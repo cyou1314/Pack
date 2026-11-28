@@ -120,6 +120,12 @@ public enum AgentProvisioningError: Error, Equatable {
     case credentialCleanupRequired(profileID: UUID)
 }
 
+/// Local credential availability, not provider authentication or connectivity.
+public enum AgentCredentialAvailability: Equatable, Sendable {
+    case available
+    case missing
+}
+
 /// Single-process metadata store. No secret material is written deliberately;
 /// callers must provide opaque vault references, not raw credential strings.
 public actor AgentRegistryStore {
@@ -205,17 +211,68 @@ public actor AgentRegistryStore {
     public func rotateAPICredential(id: UUID, apiKey: String,
                                     vault: AgentCredentialVault) async throws {
         try ensureIdle()
+        let profile = try registeredAPIProfile(id: id)
+        provisioning = true
+        defer { provisioning = false }
+
+        try Task.checkCancellation()
+        try await vault.replace(apiKey, for: profile)
+    }
+
+    private func registeredAPIProfile(id: UUID) throws -> AgentProfile {
         guard let profile = registry.profiles.first(where: { $0.id == id }) else {
             throw AgentRegistryError.unknownProfile
         }
         guard profile.mode == .officialAPI else {
             throw AgentRegistryError.unsupportedMode
         }
+        return profile
+    }
+
+    /// Does not expose the secret or imply that it is accepted by the provider.
+    /// Only a definite missing-item result means missing; all other errors propagate.
+    public func apiCredentialAvailability(id: UUID,
+                                          vault: AgentCredentialVault) async throws -> AgentCredentialAvailability {
+        try ensureIdle()
+        let profile = try registeredAPIProfile(id: id)
         provisioning = true
         defer { provisioning = false }
-
         try Task.checkCancellation()
-        try await vault.replace(apiKey, for: profile)
+        do {
+            _ = try await vault.read(for: profile)
+            return .available
+        } catch AgentVaultError.missing {
+            return .missing
+        }
+    }
+
+    /// Explicit local disconnect. Keep the metadata and identity for later repair.
+    /// An already absent credential is a successful disconnect.
+    /// Does not revoke provider-side keys or cancel already-running API requests.
+    public func disconnectAPICredential(id: UUID,
+                                        vault: AgentCredentialVault) async throws {
+        try ensureIdle()
+        let profile = try registeredAPIProfile(id: id)
+        provisioning = true
+        defer { provisioning = false }
+        try Task.checkCancellation()
+        do {
+            try await vault.remove(for: profile)
+        } catch AgentVaultError.missing {
+            // Idempotent only for a definite missing-item result.
+        }
+    }
+
+    /// Restore a missing credential without overwriting an existing one.
+    /// Use rotateAPICredential for an explicitly requested replacement.
+    public func restoreAPICredential(id: UUID, apiKey: String,
+                                     vault: AgentCredentialVault) async throws {
+        try ensureIdle()
+        let profile = try registeredAPIProfile(id: id)
+        provisioning = true
+        defer { provisioning = false }
+        try Task.checkCancellation()
+        try await vault.insert(apiKey, for: profile)
     }
 
     private func ensureIdle() throws {
