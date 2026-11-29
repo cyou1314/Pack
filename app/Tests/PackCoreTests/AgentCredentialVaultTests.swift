@@ -6,10 +6,13 @@ private actor MemorySecretBackend: AgentSecretBackend {
     private var values: [String: Data] = [:]
     private let afterInsert: (@Sendable () async -> Void)?
     private let failRemoval: Bool
+    private let failRead: Bool
 
-    init(afterInsert: (@Sendable () async -> Void)? = nil, failRemoval: Bool = false) {
+    init(afterInsert: (@Sendable () async -> Void)? = nil, failRemoval: Bool = false,
+         failRead: Bool = false) {
         self.afterInsert = afterInsert
         self.failRemoval = failRemoval
+        self.failRead = failRead
     }
     func insert(account: String, secret: Data) async throws {
         guard values[account] == nil else { throw AgentVaultError.duplicate }
@@ -17,6 +20,7 @@ private actor MemorySecretBackend: AgentSecretBackend {
         await afterInsert?()
     }
     func read(account: String) async throws -> Data {
+        if failRead { throw AgentVaultError.keychainFailure(-2) }
         guard let value = values[account] else { throw AgentVaultError.missing }
         return value
     }
@@ -243,6 +247,89 @@ final class AgentCredentialVaultTests: XCTestCase {
         XCTAssertEqual(retained, "fixture-orphan")
         // Failed rollback must not permanently lock unrelated metadata operations.
         try FileManager.default.removeItem(at: path)
+        try await store.insert(profile("gemini", mode: .nativeAccount))
+    }
+
+    func testDisconnectAndRestorePreserveProfileAndOtherCredentials() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try AgentRegistryStore(directory: directory)
+        let vault = AgentCredentialVault(backend: MemorySecretBackend())
+        let api = profile(), other = profile("openai")
+        try await store.provisionAPIProfile(api, apiKey: "fixture-first", vault: vault)
+        try await store.provisionAPIProfile(other, apiKey: "fixture-other", vault: vault)
+        let before = await store.list()
+        let initial = try await store.apiCredentialAvailability(id: api.id, vault: vault)
+        XCTAssertEqual(initial, .available)
+
+        try await store.disconnectAPICredential(id: api.id, vault: vault)
+        try await store.disconnectAPICredential(id: api.id, vault: vault)
+        let absent = try await store.apiCredentialAvailability(id: api.id, vault: vault)
+        XCTAssertEqual(absent, .missing)
+        let reopened = try AgentRegistryStore(directory: directory)
+        let persisted = await reopened.list()
+        XCTAssertEqual(persisted, before)
+
+        try await store.restoreAPICredential(id: api.id, apiKey: "fixture-restored", vault: vault)
+        do {
+            try await store.restoreAPICredential(id: api.id, apiKey: "fixture-overwrite", vault: vault)
+            XCTFail("restore must not overwrite")
+        } catch { XCTAssertEqual(error as? AgentVaultError, .duplicate) }
+        let restored = try await vault.read(for: api)
+        let unaffected = try await vault.read(for: other)
+        let after = await store.list()
+        XCTAssertEqual(restored, "fixture-restored")
+        XCTAssertEqual(unaffected, "fixture-other")
+        XCTAssertEqual(after, before)
+    }
+
+    func testCredentialOperationsRejectUnknownAndNativeProfiles() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try AgentRegistryStore(directory: directory)
+        let vault = AgentCredentialVault(backend: MemorySecretBackend())
+        let native = profile("gemini", mode: .nativeAccount)
+        try await store.insert(native)
+        for (id, expected) in [(UUID(), AgentRegistryError.unknownProfile),
+                               (native.id, AgentRegistryError.unsupportedMode)] {
+            do {
+                _ = try await store.apiCredentialAvailability(id: id, vault: vault)
+                XCTFail("status must reject non-API identity")
+            } catch { XCTAssertEqual(error as? AgentRegistryError, expected) }
+            do {
+                try await store.disconnectAPICredential(id: id, vault: vault)
+                XCTFail("disconnect must reject non-API identity")
+            } catch { XCTAssertEqual(error as? AgentRegistryError, expected) }
+            do {
+                try await store.restoreAPICredential(id: id, apiKey: "fixture", vault: vault)
+                XCTFail("restore must reject non-API identity")
+            } catch { XCTAssertEqual(error as? AgentRegistryError, expected) }
+        }
+        let remaining = await store.list()
+        XCTAssertEqual(remaining, [native])
+    }
+
+    func testCredentialBackendFailureIsNotReportedAsMissingOrDisconnected() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try AgentRegistryStore(directory: directory)
+        let vault = AgentCredentialVault(backend: MemorySecretBackend(failRemoval: true, failRead: true))
+        let api = profile()
+        try await store.provisionAPIProfile(api, apiKey: "fixture", vault: vault)
+        do {
+            _ = try await store.apiCredentialAvailability(id: api.id, vault: vault)
+            XCTFail("read failure must propagate")
+        } catch { XCTAssertEqual(error as? AgentVaultError, .keychainFailure(-2)) }
+        do {
+            try await store.disconnectAPICredential(id: api.id, vault: vault)
+            XCTFail("delete failure must propagate")
+        } catch { XCTAssertEqual(error as? AgentVaultError, .keychainFailure(-1)) }
+        do {
+            try await store.restoreAPICredential(id: api.id, apiKey: "fixture-new", vault: vault)
+            XCTFail("existing secret must remain")
+        } catch { XCTAssertEqual(error as? AgentVaultError, .duplicate) }
+        let remaining = await store.list()
+        XCTAssertEqual(remaining, [api])
         try await store.insert(profile("gemini", mode: .nativeAccount))
     }
 }
