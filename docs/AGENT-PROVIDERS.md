@@ -47,6 +47,14 @@ AgentRegistryStore 在私有 Registry 目录使用单条版本化 agent-provisio
 
 启动读取日志，拒绝异常类型、超大文件、未知版本或未知 API Provider。pendingProvisioningIntent 返回身份；inspectPendingProvisioning 只检查该身份与当前 Registry、Vault 的对应关系，区分 credentialAbsent、orphanCredentialPresent、registeredCredentialAvailable、registeredCredentialMissing、identityConflict。Keychain 非 missing 的错误仍然抛出，不视为不存在。恢复检查不会自动删除、接管或向远端发送凭证。
 
-acknowledgeResolvedProvisioning 必须匹配 operationID 并重新检查状态，仅在凭证确认不存在或对应 Profile 已登记时清理日志。疑似孤立凭证与身份冲突保留日志，等待用户核验及后续受控处置。待处理日志阻止新的 API 创建以及同一身份的生命周期修改，其他身份仍可执行允许的操作。
+acknowledgeResolvedProvisioning 必须匹配 operationID 并重新检查状态，仅在凭证确认不存在或对应 Profile 已登记时清理日志。疑似孤立凭证与身份冲突保留日志，等待用户核验；仅疑似孤立凭证可进入下述显式处置。待处理日志阻止新的 API 创建以及同一身份的生命周期修改，其他身份仍可执行允许的操作。
 
 这是中断检测和安全恢复入口，不是完整的跨存储事务。尚未提供孤立凭证的 UI 处置、跨进程锁、断电持久性保证或扫描未知来源的历史孤立凭证；真实 Keychain 及进程终止测试待 Mac 验收。新增测试使用内存 backend 和模拟重启状态，不操作真实密钥。
+
+### 孤立凭证显式处置
+
+resolveOrphanedProvisioning 只允许当前待处理 operationID 对应的 orphanCredentialPresent 状态。用户必须明确选择 adopt(profile) 或 discard，并重新输入与本地 Vault 中现有凭证完全匹配的 API Key。操作不返回或记录密钥，不向服务商发出请求。身份冲突、已登记 Profile、密钥不匹配及 Keychain 错误均不允许处置。
+
+adopt 必须匹配日志中的 Provider、Profile UUID、officialAPI 模式和规范化凭证引用，并通过 Registry 校验；成功后保存元数据，不重写原密钥。保存失败时保留密钥及日志。discard 必须由用户明确确认，仅删除匹配的本地孤立密钥，不撤销服务商密钥，不影响其他 Agent。完成后清理意图日志；清理失败不得回滚已经成功的操作。
+
+该机制以单一 Store 和受信任的 Vault 为前提；不提供跨进程原子性或证明日志本身的来源。不能重新提供匹配密钥时保留待核验状态，不能自动接管或删除。UI 与实机验收待完成。后续 Provider Adapter 只能使用已登记、模式一致、未被恢复流程阻塞的身份，且须独立实施调用授权。
