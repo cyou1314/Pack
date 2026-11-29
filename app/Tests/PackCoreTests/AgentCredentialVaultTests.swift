@@ -376,4 +376,100 @@ final class AgentCredentialVaultTests: XCTestCase {
         let after = await store.list()
         XCTAssertEqual(after, before)
     }
+
+    private func writeIntent(directory: URL, profile: AgentProfile, version: Int = 1) throws -> UUID {
+        let operation = UUID()
+        let data = try JSONSerialization.data(withJSONObject: [
+            "schemaVersion": version,
+            "operationID": operation.uuidString,
+            "providerID": profile.providerID,
+            "profileID": profile.id.uuidString
+        ])
+        try data.write(to: directory.appendingPathComponent("agent-provisioning.json"))
+        return operation
+    }
+
+    func testProvisionWritesIntentBeforeKeychainAndClearsAfterCommit() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try AgentRegistryStore(directory: directory)
+        let api = profile()
+        let journal = directory.appendingPathComponent("agent-provisioning.json")
+        let vault = AgentCredentialVault(backend: MemorySecretBackend(afterInsert: {
+            do {
+                let bytes = try Data(contentsOf: journal)
+                let intent = try JSONDecoder().decode(AgentProvisioningIntent.self, from: bytes)
+                XCTAssertEqual(intent.profileID, api.id)
+                XCTAssertEqual(intent.providerID, api.providerID)
+                XCTAssertFalse(String(decoding: bytes, as: UTF8.self).contains("fixture-secret"))
+            } catch { XCTFail("creation intent must already be persisted: \(error)") }
+        }))
+        try await store.provisionAPIProfile(api, apiKey: "fixture-secret", vault: vault)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: journal.path))
+        let pending = await store.pendingProvisioningIntent()
+        XCTAssertNil(pending)
+    }
+
+    func testInterruptedCreationWithCredentialRequiresManualRecovery() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let api = profile()
+        let operation = try writeIntent(directory: directory, profile: api)
+        let vault = AgentCredentialVault(backend: MemorySecretBackend())
+        try await vault.insert("fixture-orphan", for: api)
+        let store = try AgentRegistryStore(directory: directory)
+        let pending = await store.pendingProvisioningIntent()
+        XCTAssertEqual(pending?.operationID, operation)
+        let state = try await store.inspectPendingProvisioning(vault: vault)
+        XCTAssertEqual(state, .orphanCredentialPresent)
+        do {
+            try await store.acknowledgeResolvedProvisioning(operationID: operation, vault: vault)
+            XCTFail("unresolved orphan must retain its intent")
+        } catch { XCTAssertEqual(error as? AgentProvisioningError, .recoveryPending(profileID: api.id)) }
+        do {
+            try await store.insert(api)
+            XCTFail("metadata-only insertion must not adopt an ambiguous key")
+        } catch { XCTAssertEqual(error as? AgentProvisioningError, .recoveryPending(profileID: api.id)) }
+        do {
+            try await store.provisionAPIProfile(profile("openai"), apiKey: "fixture-other", vault: vault)
+            XCTFail("new provisioning must not overwrite the pending journal")
+        } catch { XCTAssertEqual(error as? AgentProvisioningError, .recoveryPending(profileID: api.id)) }
+        let retained = try await vault.read(for: api)
+        XCTAssertEqual(retained, "fixture-orphan")
+        // Simulate explicit external remediation; inspection itself never deletes the secret.
+        try await vault.remove(for: api)
+        let absent = try await store.inspectPendingProvisioning(vault: vault)
+        XCTAssertEqual(absent, .credentialAbsent)
+        try await store.acknowledgeResolvedProvisioning(operationID: operation, vault: vault)
+        let reopened = try AgentRegistryStore(directory: directory)
+        let cleared = await reopened.pendingProvisioningIntent()
+        XCTAssertNil(cleared)
+    }
+
+    func testInterruptedAfterRegistryCommitCanBeAcknowledgedWithoutDeletingKey() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let api = profile()
+        let vault = AgentCredentialVault(backend: MemorySecretBackend())
+        let initial = try AgentRegistryStore(directory: directory)
+        try await initial.provisionAPIProfile(api, apiKey: "fixture-committed", vault: vault)
+        let operation = try writeIntent(directory: directory, profile: api)
+        let reopened = try AgentRegistryStore(directory: directory)
+        let state = try await reopened.inspectPendingProvisioning(vault: vault)
+        XCTAssertEqual(state, .registeredCredentialAvailable)
+        try await reopened.acknowledgeResolvedProvisioning(operationID: operation, vault: vault)
+        let key = try await vault.read(for: api)
+        let profiles = await reopened.list()
+        XCTAssertEqual(key, "fixture-committed")
+        XCTAssertEqual(profiles, [api])
+    }
+
+    func testUnknownJournalVersionFailsClosed() throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        _ = try writeIntent(directory: directory, profile: profile(), version: 2)
+        XCTAssertThrowsError(try AgentRegistryStore(directory: directory)) {
+            XCTAssertEqual($0 as? AgentRegistryError, .unsupportedSchema)
+        }
+    }
 }
