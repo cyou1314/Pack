@@ -332,4 +332,48 @@ final class AgentCredentialVaultTests: XCTestCase {
         XCTAssertEqual(remaining, [api])
         try await store.insert(profile("gemini", mode: .nativeAccount))
     }
+
+    func testPermanentAPIRemovalRequiresConfirmedMissingCredential() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try AgentRegistryStore(directory: directory)
+        let vault = AgentCredentialVault(backend: MemorySecretBackend())
+        let api = profile(), other = profile("openai")
+        try await store.provisionAPIProfile(api, apiKey: "fixture-first", vault: vault)
+        try await store.provisionAPIProfile(other, apiKey: "fixture-other", vault: vault)
+        do {
+            try await store.removeDisconnectedAPIProfile(id: api.id, vault: vault)
+            XCTFail("live credentials must not be orphaned")
+        } catch { XCTAssertEqual(error as? AgentProvisioningError, .credentialStillPresent) }
+        let retained = try await vault.read(for: api)
+        XCTAssertEqual(retained, "fixture-first")
+        try await store.disconnectAPICredential(id: api.id, vault: vault)
+        try await store.removeDisconnectedAPIProfile(id: api.id, vault: vault)
+        let reopened = try AgentRegistryStore(directory: directory)
+        let remaining = await reopened.list()
+        let unaffected = try await vault.read(for: other)
+        XCTAssertEqual(remaining, [other])
+        XCTAssertEqual(unaffected, "fixture-other")
+    }
+
+    func testPermanentAPIRemovalRejectsUnavailableVaultAndNativeProfile() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try AgentRegistryStore(directory: directory)
+        let vault = AgentCredentialVault(backend: MemorySecretBackend(failRead: true))
+        let api = profile(), native = profile("gemini", mode: .nativeAccount)
+        try await store.insert(api)
+        try await store.insert(native)
+        let before = await store.list()
+        do {
+            try await store.removeDisconnectedAPIProfile(id: api.id, vault: vault)
+            XCTFail("unavailable vault is not proof of absence")
+        } catch { XCTAssertEqual(error as? AgentVaultError, .keychainFailure(-2)) }
+        do {
+            try await store.removeDisconnectedAPIProfile(id: native.id, vault: vault)
+            XCTFail("native session removal requires separate workflow")
+        } catch { XCTAssertEqual(error as? AgentRegistryError, .unsupportedMode) }
+        let after = await store.list()
+        XCTAssertEqual(after, before)
+    }
 }

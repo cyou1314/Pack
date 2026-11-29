@@ -115,6 +115,7 @@ public struct AgentRegistry: Sendable {
 
 public enum AgentProvisioningError: Error, Equatable {
     case operationInProgress
+    case credentialStillPresent
     /// Metadata was not committed and credential cleanup failed.
     /// Retain the profile identity for explicit recovery; never retry blindly.
     case credentialCleanupRequired(profileID: UUID)
@@ -275,6 +276,29 @@ public actor AgentRegistryStore {
         try await vault.insert(apiKey, for: profile)
     }
 
+    /// Permanently remove only a disconnected API profile's metadata.
+    /// Never deletes a secret implicitly; the caller must explicitly disconnect first.
+    /// A locked or unavailable vault is not proof that the credential is absent.
+    public func removeDisconnectedAPIProfile(id: UUID,
+                                             vault: AgentCredentialVault) async throws {
+        try ensureIdle()
+        let profile = try registeredAPIProfile(id: id)
+        var next = registry
+        try next.remove(id: id)
+        provisioning = true
+        defer { provisioning = false }
+
+        try Task.checkCancellation()
+        do {
+            _ = try await vault.read(for: profile)
+            throw AgentProvisioningError.credentialStillPresent
+        } catch AgentVaultError.missing {
+            // Only confirmed absence permits metadata deletion.
+        }
+        try Task.checkCancellation()
+        try persist(next)
+    }
+
     private func ensureIdle() throws {
         guard !provisioning else { throw AgentProvisioningError.operationInProgress }
     }
@@ -295,6 +319,7 @@ public actor AgentRegistryStore {
         try persist(next)
     }
 
+    /// Legacy metadata-only removal; new API UI must use removeDisconnectedAPIProfile.
     public func remove(id: UUID) throws {
         try ensureIdle()
         var next = registry
