@@ -116,6 +116,8 @@ public struct AgentRegistry: Sendable {
 public enum AgentProvisioningError: Error, Equatable {
     case operationInProgress
     case credentialStillPresent
+    case recoveryPending(profileID: UUID)
+    case recoveryJournalCleanupRequired(profileID: UUID)
     /// Metadata was not committed and credential cleanup failed.
     /// Retain the profile identity for explicit recovery; never retry blindly.
     case credentialCleanupRequired(profileID: UUID)
@@ -127,10 +129,42 @@ public enum AgentCredentialAvailability: Equatable, Sendable {
     case missing
 }
 
+/// A creation intent contains only canonical identity, never an API key.
+public struct AgentProvisioningIntent: Codable, Equatable, Sendable {
+    public let schemaVersion: Int
+    public let operationID: UUID
+    public let providerID: String
+    public let profileID: UUID
+
+    fileprivate init(profile: AgentProfile) {
+        schemaVersion = 1
+        operationID = UUID()
+        providerID = profile.providerID
+        profileID = profile.id
+    }
+
+    fileprivate var probeProfile: AgentProfile {
+        AgentProfile(id: profileID, providerID: providerID, displayName: providerID,
+                     mode: .officialAPI,
+                     credentialReference: .forProfile(id: profileID, mode: .officialAPI),
+                     contextBoundary: .packWorkspace, memoryBoundary: .packManaged)
+    }
+}
+
+public enum AgentProvisioningRecoveryState: Equatable, Sendable {
+    case credentialAbsent
+    case orphanCredentialPresent
+    case registeredCredentialAvailable
+    case registeredCredentialMissing
+    case identityConflict
+}
+
 /// Single-process metadata store. No secret material is written deliberately;
 /// callers must provide opaque vault references, not raw credential strings.
 public actor AgentRegistryStore {
     private let file: URL
+    private let journalFile: URL
+    private var pending: AgentProvisioningIntent?
     private var registry: AgentRegistry
     private var provisioning = false
 
@@ -154,6 +188,22 @@ public actor AgentRegistryStore {
               mode.intValue & 0o077 == 0 else { throw AgentRegistryError.unsafeStorage }
         let target = directory.appendingPathComponent("agent-registry.json", isDirectory: false)
         self.file = target
+        let journal = directory.appendingPathComponent("agent-provisioning.json", isDirectory: false)
+        self.journalFile = journal
+        if let attrs = try Self.attributesIfPresent(journal) {
+            guard attrs[.type] as? FileAttributeType == .typeRegular,
+                  let size = attrs[.size] as? NSNumber, size.intValue <= 4096 else {
+                throw AgentRegistryError.unsafeStorage
+            }
+            let intent = try JSONDecoder().decode(AgentProvisioningIntent.self, from: Data(contentsOf: journal))
+            guard intent.schemaVersion == 1 else { throw AgentRegistryError.unsupportedSchema }
+            guard AgentProviderCatalog.candidates.contains(where: {
+                $0.id == intent.providerID && $0.modes.contains(.officialAPI)
+            }) else { throw AgentRegistryError.unknownProvider }
+            self.pending = intent
+        } else {
+            self.pending = nil
+        }
         if let attrs = try Self.attributesIfPresent(target) {
             guard attrs[.type] as? FileAttributeType == .typeRegular else {
                 throw AgentRegistryError.unsafeStorage
@@ -175,9 +225,94 @@ public actor AgentRegistryStore {
         registry = next
     }
 
-    /// Creates a new API profile and its credential as one compensated operation.
-    /// The store must have a single owner for its directory. Other writers and
-    /// process termination between Keychain and disk are not covered.
+    private func beginJournal(_ profile: AgentProfile) throws {
+        if let pending { throw AgentProvisioningError.recoveryPending(profileID: pending.profileID) }
+        guard profile.credentialReference == .forProfile(id: profile.id, mode: .officialAPI) else {
+            throw AgentVaultError.invalidReference
+        }
+        guard AgentProviderCatalog.candidates.contains(where: {
+            $0.id == profile.providerID && $0.modes.contains(.officialAPI)
+        }) else { throw AgentVaultError.unsupportedProvider }
+        guard try Self.attributesIfPresent(journalFile) == nil else {
+            throw AgentRegistryError.unsafeStorage
+        }
+        let intent = AgentProvisioningIntent(profile: profile)
+        try JSONEncoder().encode(intent).write(to: journalFile, options: .atomic)
+        pending = intent
+    }
+
+    private func clearJournal() throws {
+        guard let intent = pending else { return }
+        do {
+            if let attrs = try Self.attributesIfPresent(journalFile) {
+                guard attrs[.type] as? FileAttributeType == .typeRegular else {
+                    throw AgentRegistryError.unsafeStorage
+                }
+                try FileManager.default.removeItem(at: journalFile)
+            }
+            pending = nil
+        } catch {
+            throw AgentProvisioningError.recoveryJournalCleanupRequired(profileID: intent.profileID)
+        }
+    }
+
+    public func pendingProvisioningIntent() -> AgentProvisioningIntent? { pending }
+
+    private func recoveryState(_ intent: AgentProvisioningIntent,
+                               vault: AgentCredentialVault) async throws -> AgentProvisioningRecoveryState {
+        let registered = registry.profiles.first(where: { $0.id == intent.profileID })
+        if let registered {
+            guard registered.mode == .officialAPI,
+                  registered.providerID == intent.providerID,
+                  registered.credentialReference == intent.probeProfile.credentialReference else {
+                return .identityConflict
+            }
+        }
+        if registry.profiles.contains(where: {
+            $0.id != intent.profileID && $0.credentialReference?.vaultKey == intent.probeProfile.credentialReference?.vaultKey
+        }) { return .identityConflict }
+        do {
+            _ = try await vault.read(for: intent.probeProfile)
+            return registered == nil ? .orphanCredentialPresent : .registeredCredentialAvailable
+        } catch AgentVaultError.missing {
+            return registered == nil ? .credentialAbsent : .registeredCredentialMissing
+        }
+    }
+
+    /// Inspect only the recorded identity. No automatic credential deletion or adoption.
+    public func inspectPendingProvisioning(vault: AgentCredentialVault) async throws -> AgentProvisioningRecoveryState? {
+        try ensureIdle()
+        guard let intent = pending else { return nil }
+        provisioning = true
+        defer { provisioning = false }
+        try Task.checkCancellation()
+        return try await recoveryState(intent, vault: vault)
+    }
+
+    /// Clear a resolved intent after rechecking the current state.
+    /// Orphaned credentials and identity conflicts require explicit later recovery.
+    public func acknowledgeResolvedProvisioning(operationID: UUID,
+                                                  vault: AgentCredentialVault) async throws {
+        try ensureIdle()
+        guard let intent = pending, intent.operationID == operationID else {
+            throw AgentRegistryError.unknownProfile
+        }
+        provisioning = true
+        defer { provisioning = false }
+        try Task.checkCancellation()
+        let state = try await recoveryState(intent, vault: vault)
+        switch state {
+        case .credentialAbsent, .registeredCredentialAvailable, .registeredCredentialMissing:
+            try Task.checkCancellation()
+            try clearJournal()
+        case .orphanCredentialPresent, .identityConflict:
+            throw AgentProvisioningError.recoveryPending(profileID: intent.profileID)
+        }
+    }
+
+    /// Creates a profile with a durable non-secret intent and compensated rollback.
+    /// The store must have a single owner for its directory. The intent detects
+    /// interrupted creation but does not prove ownership of a discovered credential.
     public func provisionAPIProfile(_ profile: AgentProfile, apiKey: String,
                                     vault: AgentCredentialVault) async throws {
         try ensureIdle()
@@ -188,8 +323,19 @@ public actor AgentRegistryStore {
         defer { provisioning = false }
 
         try Task.checkCancellation()
-        // Duplicate or failed inserts are not ours to remove.
-        try await vault.insert(apiKey, for: profile)
+        try beginJournal(profile)
+        // A duplicate or definite validation failure is not ours to remove.
+        // An ambiguous backend failure leaves the intent for inspection.
+        do {
+            try await vault.insert(apiKey, for: profile)
+        } catch let error as AgentVaultError {
+            switch error {
+            case .duplicate, .invalidSecret, .invalidReference, .unsupportedProvider:
+                try clearJournal()
+            default: break
+            }
+            throw error
+        }
         do {
             try Task.checkCancellation()
             try persist(next)
@@ -202,8 +348,11 @@ public actor AgentRegistryStore {
             } catch {
                 throw AgentProvisioningError.credentialCleanupRequired(profileID: profile.id)
             }
+            try clearJournal()
             throw provisioningError
         }
+        // Metadata is committed. A failed journal cleanup must not undo it.
+        try clearJournal()
     }
 
     /// Replaces an existing API credential for a registered profile.
@@ -212,6 +361,7 @@ public actor AgentRegistryStore {
     public func rotateAPICredential(id: UUID, apiKey: String,
                                     vault: AgentCredentialVault) async throws {
         try ensureIdle()
+        try guardPendingIdentity(id)
         let profile = try registeredAPIProfile(id: id)
         provisioning = true
         defer { provisioning = false }
@@ -253,6 +403,7 @@ public actor AgentRegistryStore {
     public func disconnectAPICredential(id: UUID,
                                         vault: AgentCredentialVault) async throws {
         try ensureIdle()
+        try guardPendingIdentity(id)
         let profile = try registeredAPIProfile(id: id)
         provisioning = true
         defer { provisioning = false }
@@ -269,6 +420,7 @@ public actor AgentRegistryStore {
     public func restoreAPICredential(id: UUID, apiKey: String,
                                      vault: AgentCredentialVault) async throws {
         try ensureIdle()
+        try guardPendingIdentity(id)
         let profile = try registeredAPIProfile(id: id)
         provisioning = true
         defer { provisioning = false }
@@ -282,6 +434,7 @@ public actor AgentRegistryStore {
     public func removeDisconnectedAPIProfile(id: UUID,
                                              vault: AgentCredentialVault) async throws {
         try ensureIdle()
+        try guardPendingIdentity(id)
         let profile = try registeredAPIProfile(id: id)
         var next = registry
         try next.remove(id: id)
@@ -299,6 +452,12 @@ public actor AgentRegistryStore {
         try persist(next)
     }
 
+    private func guardPendingIdentity(_ id: UUID) throws {
+        if let pending, pending.profileID == id {
+            throw AgentProvisioningError.recoveryPending(profileID: id)
+        }
+    }
+
     private func ensureIdle() throws {
         guard !provisioning else { throw AgentProvisioningError.operationInProgress }
     }
@@ -307,6 +466,10 @@ public actor AgentRegistryStore {
     /// New API profiles should use provisionAPIProfile.
     public func insert(_ profile: AgentProfile) throws {
         try ensureIdle()
+        try guardPendingIdentity(profile.id)
+        if let pending, profile.credentialReference?.vaultKey == pending.profileID.uuidString.lowercased() {
+            throw AgentProvisioningError.recoveryPending(profileID: pending.profileID)
+        }
         var next = registry
         try next.insert(profile)
         try persist(next)
@@ -314,6 +477,10 @@ public actor AgentRegistryStore {
 
     public func update(_ profile: AgentProfile) throws {
         try ensureIdle()
+        try guardPendingIdentity(profile.id)
+        if let pending, profile.credentialReference?.vaultKey == pending.profileID.uuidString.lowercased() {
+            throw AgentProvisioningError.recoveryPending(profileID: pending.profileID)
+        }
         var next = registry
         try next.update(profile)
         try persist(next)
@@ -322,6 +489,7 @@ public actor AgentRegistryStore {
     /// Legacy metadata-only removal; new API UI must use removeDisconnectedAPIProfile.
     public func remove(id: UUID) throws {
         try ensureIdle()
+        try guardPendingIdentity(id)
         var next = registry
         try next.remove(id: id)
         try persist(next)
