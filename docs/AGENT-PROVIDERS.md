@@ -17,9 +17,9 @@ Google 文档：[Gemini Apps](https://support.google.com/gemini/answer/13275745)
 
 ## API Profile 创建流程
 
-新 API Profile 使用单一 AgentRegistryStore 实例的 provisionAPIProfile：先验证 Registry，再插入 Keychain，最后原子持久化 Registry。写入失败或提交前检测到取消时，只回滚本次成功插入的凭证；重复凭证不会被删除。跨 await 期间阻止同一 Store 的其他元数据写操作。回滚失败返回 credentialCleanupRequired(profileID:)；调用方应保留该身份并显式处理，不得盲目重试或覆盖已有凭证。
+新 API Profile 使用单一 AgentRegistryStore 实例的 provisionAPIProfile：先验证 Registry，原子保存创建意图日志，再插入 Keychain，最后原子持久化 Registry 并清理日志。写入失败或提交前检测到取消时，只回滚本次成功插入的凭证；重复凭证不会被删除。跨 await 期间阻止同一 Store 的其他元数据写操作。回滚失败返回 credentialCleanupRequired(profileID:)；调用方应保留该身份并显式处理，不得盲目重试或覆盖已有凭证。
 
-该流程不是跨 Keychain 与文件系统的原子事务，进程被终止、多个 Store 实例或外部凭证写入不在保证范围内。后续 UI 必须统一写入入口；完整崩溃恢复、凭证孤儿排查、孤立凭证恢复及完整生命周期策略以及签名 App 实机验收仍待完成。现有 metadata-only insert 保留用于兼容导入，不用于新的 API Profile 创建。
+该流程不是跨 Keychain 与文件系统的原子事务。单一 Store 的中断创建现在可凭持久化意图检查；跨进程写入、外部凭证写入、任意孤立凭证发现和签名 App 实机验收仍不在保证范围内。后续 UI 必须统一写入入口。现有 metadata-only insert 保留用于兼容导入，不用于新的 API Profile 创建。
 
 ## 已注册 API Profile 的凭证轮换
 
@@ -41,8 +41,12 @@ Google 文档：[Gemini Apps](https://support.google.com/gemini/answer/13275745)
 
 该顺序使中断后的已登记 Profile 仍可检查、恢复或重新删除，且不会为了删除元数据而自动撤销密钥。用户需明确确认永久删除；真实历史、运行中的任务及服务商侧密钥的清理由各自策略管理。
 
-### 待实现：创建过程的持久化恢复日志
+### 创建过程的持久化恢复日志
 
-当前创建流程在 Keychain 插入成功但 Registry 提交前被终止时仍可能遗留孤立凭证。下一阶段应实现版本化、原子写入、私有目录中的操作意图日志，记录操作 UUID、Provider ID、Profile UUID 和阶段，不保存 API Key、Cookie 或账户密码。启动恢复只检查明确记录的身份及 Registry/Keychain 状态，不自动删除未知来源的 Key；存在身份冲突或无法确认归属时进入待用户核验状态。日志本身须经并发、取消、写入失败、崩溃窗口及异常数据注入测试，恢复操作不得自动重新发起远端请求。
+AgentRegistryStore 在私有 Registry 目录使用单条版本化 agent-provisioning.json。日志只包含 schemaVersion、operationID、providerID 和 profileID，不含 API Key、Cookie 或 Profile 自定义字段。Keychain 写入前原子保存意图；成功提交 Registry 或成功回滚后清理。已知重复插入、确定性参数校验失败清理意图且不删除密钥；不确定 backend 错误、回滚失败或清理失败保留恢复信息。Registry 已成功提交时，日志清理失败不会触发凭证回滚。
 
-以上为待实施设计，不代表已经实现崩溃恢复或跨进程锁。
+启动读取日志，拒绝异常类型、超大文件、未知版本或未知 API Provider。pendingProvisioningIntent 返回身份；inspectPendingProvisioning 只检查该身份与当前 Registry、Vault 的对应关系，区分 credentialAbsent、orphanCredentialPresent、registeredCredentialAvailable、registeredCredentialMissing、identityConflict。Keychain 非 missing 的错误仍然抛出，不视为不存在。恢复检查不会自动删除、接管或向远端发送凭证。
+
+acknowledgeResolvedProvisioning 必须匹配 operationID 并重新检查状态，仅在凭证确认不存在或对应 Profile 已登记时清理日志。疑似孤立凭证与身份冲突保留日志，等待用户核验及后续受控处置。待处理日志阻止新的 API 创建以及同一身份的生命周期修改，其他身份仍可执行允许的操作。
+
+这是中断检测和安全恢复入口，不是完整的跨存储事务。尚未提供孤立凭证的 UI 处置、跨进程锁、断电持久性保证或扫描未知来源的历史孤立凭证；真实 Keychain 及进程终止测试待 Mac 验收。新增测试使用内存 backend 和模拟重启状态，不操作真实密钥。
