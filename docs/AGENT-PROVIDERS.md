@@ -34,3 +34,15 @@ Google 文档：[Gemini Apps](https://support.google.com/gemini/answer/13275745)
 断开是明确的本地删除动作，保留 Profile、模型配置和身份引用，不删除原生会话、历史或其他 Profile。重复断开不存在的凭证为成功。恢复只能插入缺失的凭证，存在时拒绝覆盖；主动替换仍使用 rotateAPICredential。UI 应要求用户明确触发断开，并在执行 API 前检查本地凭证；本地 available 不代表远端认证成功。
 
 此流程不撤销服务商侧 Key，不取消已经取得凭证的运行中请求，也不自动删除 Profile。元数据永久删除、孤立凭证发现、崩溃恢复、跨进程写入隔离及真机签名环境验证另行验收。
+
+## 永久删除 API Profile 与异常恢复设计
+
+永久删除已登记 API Profile 使用 removeDisconnectedAPIProfile：先显式断开本地凭证，再确认 Vault 返回明确的 missing，最后原子提交元数据删除。已存在密钥、Keychain 不可访问、非法引用、Native Profile 或未知身份均不能通过该入口。操作门仍仅保护同一 Store 实例。兼容性的 metadata-only remove 尚保留；新 UI 不得用于 API Profile 永久删除。
+
+该顺序使中断后的已登记 Profile 仍可检查、恢复或重新删除，且不会为了删除元数据而自动撤销密钥。用户需明确确认永久删除；真实历史、运行中的任务及服务商侧密钥的清理由各自策略管理。
+
+### 待实现：创建过程的持久化恢复日志
+
+当前创建流程在 Keychain 插入成功但 Registry 提交前被终止时仍可能遗留孤立凭证。下一阶段应实现版本化、原子写入、私有目录中的操作意图日志，记录操作 UUID、Provider ID、Profile UUID 和阶段，不保存 API Key、Cookie 或账户密码。启动恢复只检查明确记录的身份及 Registry/Keychain 状态，不自动删除未知来源的 Key；存在身份冲突或无法确认归属时进入待用户核验状态。日志本身须经并发、取消、写入失败、崩溃窗口及异常数据注入测试，恢复操作不得自动重新发起远端请求。
+
+以上为待实施设计，不代表已经实现崩溃恢复或跨进程锁。
