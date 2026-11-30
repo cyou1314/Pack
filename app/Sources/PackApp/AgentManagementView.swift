@@ -390,6 +390,7 @@ struct AgentManagementView: View {
                 .pickerStyle(.segmented)
                 .onChange(of: providerID) { value in
                     newDisplayName = value == "openai" ? "OpenAI API" : "Gemini API"
+                    newAPIKey = ""
                 }
 
                 TextField("显示名称", text: $newDisplayName)
@@ -699,10 +700,15 @@ struct AgentManagementView: View {
         guard let profile = selectedProfile else {
             editDisplayName = ""
             editModelID = ""
+            replacementAPIKey = ""
+            testInput = ""
+            testMessages = []
             return
         }
         editDisplayName = profile.displayName
         editModelID = profile.modelID ?? ""
+        replacementAPIKey = ""
+        testInput = ""
         testMessages = []
         testError = ""
         testUsage = ""
