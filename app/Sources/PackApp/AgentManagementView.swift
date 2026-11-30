@@ -652,6 +652,8 @@ struct AgentManagementView: View {
     @State private var isBindingAgent = false
     @State private var isUnbindingAgent = false
     @State private var showUnbindAgentConfirmation = false
+    @State private var isReconcilingHubRegistration = false
+    @State private var showPendingHubRegistrationConfirmation = false
 
     private var selectedProfile: AgentProfile? {
         model.profiles.first(where: { $0.id == selectedProfileID })
@@ -841,6 +843,9 @@ struct AgentManagementView: View {
         let otherBindings = model.hubBindings.filter {
             $0.profileID == profile.id && $0.hubURL != currentHubURL
         }
+        let pending = model.pendingHubRegistrations.first {
+            $0.profileID == profile.id && $0.hubURL == currentHubURL
+        }
         return GroupBox("Hub 群聊身份绑定") {
             VStack(alignment: .leading, spacing: 8) {
                 if let binding {
@@ -855,6 +860,21 @@ struct AgentManagementView: View {
                             showUnbindAgentConfirmation = true
                         }
                         .disabled(isUnbindingAgent || isBindingAgent || !state.connected)
+                    }
+                } else if let pending {
+                    Text("存在一笔未完成登记：\(pending.memberName)")
+                        .font(.system(size: 11, weight: .medium))
+                    Text("上次登记可能已在 Hub 创建成员，但本机没有收到完整回执。先核对并清理这笔登记，避免重复创建成员。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.orange)
+                    HStack {
+                        Spacer()
+                        Button(isReconcilingHubRegistration ? "核对中…" : "核对并清理未完成登记",
+                               role: .destructive) {
+                            showPendingHubRegistrationConfirmation = true
+                        }
+                        .disabled(isReconcilingHubRegistration || isBindingAgent ||
+                                  isUnbindingAgent || !state.connected)
                     }
                 } else {
                     Text("将此官方 API Agent 登记为当前 Hub 的独立成员。此操作只建立本机身份映射，不会把 API Key、Prompt、聊天记录或 Pack 记忆发送到 Hub。")
@@ -883,6 +903,22 @@ struct AgentManagementView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .confirmationDialog("核对未完成的 Hub 登记？",
+                            isPresented: $showPendingHubRegistrationConfirmation) {
+            Button("核对并清理登记", role: .destructive) {
+                isReconcilingHubRegistration = true
+                Task {
+                    _ = await model.reconcilePendingHubRegistration(
+                        profileID: profile.id,
+                        hubURL: state.agentBindingHubURL,
+                        state: state)
+                    isReconcilingHubRegistration = false
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("读取当前 Hub 成员列表。如果找到该成员，将从 Hub 移除；如果未找到，则只清除本机待处理记录。不会删除 Agent API Key。")
         }
         .confirmationDialog("解除 Hub Agent 绑定？",
                             isPresented: $showUnbindAgentConfirmation) {
