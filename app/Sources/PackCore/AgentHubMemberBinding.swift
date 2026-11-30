@@ -45,6 +45,7 @@ public struct AgentHubPendingRegistration: Codable, Equatable, Identifiable, Sen
     public let profileID: UUID
     public let hubURL: String
     public let memberName: String
+    public let memberID: Int?
     public let createdAt: Date
 
     public var id: String {
@@ -52,10 +53,11 @@ public struct AgentHubPendingRegistration: Codable, Equatable, Identifiable, Sen
     }
 
     public init(profileID: UUID, hubURL: String, memberName: String,
-                createdAt: Date = Date()) {
+                memberID: Int? = nil, createdAt: Date = Date()) {
         self.profileID = profileID
         self.hubURL = hubURL
         self.memberName = memberName
+        self.memberID = memberID
         self.createdAt = createdAt
     }
 }
@@ -341,6 +343,27 @@ public actor AgentHubMemberBindingStore {
         try persistPending(pendingItems + [pending])
     }
 
+    public func recordPendingMemberID(
+        profileID: UUID, hubURL: String, memberID: Int
+    ) throws {
+        guard memberID > 0 else { throw AgentHubBindingError.invalidMemberID }
+        let hub = try Self.normalizedHubURL(hubURL)
+        guard let index = pendingItems.firstIndex(where: {
+            $0.profileID == profileID && $0.hubURL == hub
+        }) else {
+            throw AgentHubBindingError.unknownPendingRegistration
+        }
+        let old = pendingItems[index]
+        var next = pendingItems
+        next[index] = AgentHubPendingRegistration(
+            profileID: old.profileID,
+            hubURL: old.hubURL,
+            memberName: old.memberName,
+            memberID: memberID,
+            createdAt: old.createdAt)
+        try persistPending(next)
+    }
+
     public func clearPendingRegistration(profileID: UUID, hubURL: String) throws {
         let hub = try Self.normalizedHubURL(hubURL)
         let next = pendingItems.filter {
@@ -366,7 +389,8 @@ public actor AgentHubMemberBindingStore {
         try Self.validateMetadata(binding)
         if let pending = pendingItems.first(where: {
             $0.profileID == binding.profileID && $0.hubURL == binding.hubURL
-        }), pending.memberName != binding.memberName {
+        }), pending.memberName != binding.memberName ||
+            (pending.memberID != nil && pending.memberID != binding.memberID) {
             throw AgentHubBindingError.invalidMemberName
         }
         let hubProfile = "\(binding.hubURL)|\(binding.profileID.uuidString.lowercased())"
