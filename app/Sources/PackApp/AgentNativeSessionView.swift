@@ -143,6 +143,8 @@ struct AgentNativeSessionWebView: NSViewRepresentable {
 struct AgentNativeSessionSheet: View {
     let profile: AgentProfile
     let isConfirmed: Bool
+    let currentRoomName: String
+    let onPublishReply: (AgentProfile, String, String) -> Bool
     let onConfirm: () -> Void
     let onResetConfirmation: () -> Void
     let onClose: () -> Void
@@ -155,8 +157,11 @@ struct AgentNativeSessionSheet: View {
     private enum ConfirmationAction: Equatable {
         case send
         case unlockDraft
+        case publishReply
     }
     @State private var confirmationAction: ConfirmationAction?
+    @State private var publishTargetRoom = ""
+    @State private var publishNotice = ""
 
     private var startURL: URL? {
         switch profile.providerID {
@@ -313,6 +318,12 @@ struct AgentNativeSessionSheet: View {
                                     Text("本次回复")
                                         .font(.system(size: 11, weight: .semibold))
                                     Spacer()
+                                    Button("发布到群聊") {
+                                        publishTargetRoom = currentRoomName
+                                        confirmationAction = .publishReply
+                                    }
+                                    .font(.system(size: 10))
+                                    .disabled(currentRoomName.isEmpty)
                                     Button("复制回复") {
                                         NSPasteboard.general.clearContents()
                                         NSPasteboard.general.setString(webController.latestReply, forType: .string)
@@ -326,6 +337,11 @@ struct AgentNativeSessionSheet: View {
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                 }
                                 .frame(maxHeight: 130)
+                                if !publishNotice.isEmpty {
+                                    Text(publishNotice)
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                             .padding(8)
                             .background(Color.secondary.opacity(0.06))
@@ -340,7 +356,9 @@ struct AgentNativeSessionSheet: View {
                 .padding(.top, 8)
             }
             .confirmationDialog(
-                confirmationAction == .send ? "确认发送到\(providerName)？" : "确认解除本机草稿锁？",
+                confirmationAction == .send ? "确认发送到\(providerName)？" :
+                    confirmationAction == .unlockDraft ? "确认解除本机草稿锁？" :
+                    "确认发布到「\(publishTargetRoom)」？",
                 isPresented: Binding(
                     get: { confirmationAction != nil },
                     set: { if !$0 { confirmationAction = nil } }),
@@ -355,14 +373,25 @@ struct AgentNativeSessionSheet: View {
                             confirmationAction = nil
                             webController.confirmPreparedDraftHandledAfterManualCheck()
                         }
+                    } else if confirmationAction == .publishReply {
+                        Button("确认发布到群聊") {
+                            let room = publishTargetRoom
+                            confirmationAction = nil
+                            let accepted = onPublishReply(profile, webController.latestReply, room)
+                            publishNotice = accepted
+                                ? "已提交到「\(room)」；消息会保留 Agent 来源标记"
+                                : "未能启动发布，请检查 Pack 群聊发送状态"
+                        }
                     }
                     Button("取消", role: .cancel) { confirmationAction = nil }
                 } message: {
                     if confirmationAction == .send {
                         let preview = String(promptDraft.prefix(400))
                         Text(preview + (promptDraft.count > 400 ? "…" : ""))
-                    } else {
+                    } else if confirmationAction == .unlockDraft {
                         Text("请先检查服务商当前会话，确认本次消息已经提交，或网页输入框已经清空。此操作只解除 Pack 本机草稿锁，不会修改网页内容；如果输入框仍有内容，下一次自动发送会因输入框非空而停止。误确认可能造成重复发送。")
+                    } else {
+                        Text("将以当前 Pack 群主身份发布到房间「\(publishTargetRoom)」。消息正文会附加 Agent 来源标记，不会伪装成独立 Hub 成员。发布后，当前房间成员都可以看到。")
                     }
                 }
 
