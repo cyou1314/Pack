@@ -42,13 +42,14 @@ final class AgentHubMemberBindingTests: XCTestCase {
 
     private func profile(
         mode: AgentConnectionMode = .officialAPI,
-        capabilities: Set<AgentCapability> = [.chat]
+        capabilities: Set<AgentCapability> = [.chat],
+        providerID: String? = nil
     ) -> AgentProfile {
         let id = UUID()
         let native = mode == .nativeAccount
         return AgentProfile(
             id: id,
-            providerID: native ? "chatgpt" : "openai",
+            providerID: providerID ?? (native ? "chatgpt" : "openai"),
             displayName: "Binding test",
             mode: mode,
             modelID: native ? nil : "test-model",
@@ -129,6 +130,14 @@ final class AgentHubMemberBindingTests: XCTestCase {
         do {
             try await store.insert(binding(noChat), profile: noChat)
             XCTFail("profile without chat capability was bound")
+        } catch {
+            XCTAssertEqual(error as? AgentHubBindingError, .unsupportedProfile)
+        }
+
+        let unsupportedProvider = profile(providerID: "unknown-provider")
+        do {
+            try await store.insert(binding(unsupportedProvider), profile: unsupportedProvider)
+            XCTFail("unsupported API provider was bound")
         } catch {
             XCTAssertEqual(error as? AgentHubBindingError, .unsupportedProfile)
         }
