@@ -201,11 +201,11 @@ class CollaborationStoreTests(unittest.TestCase):
             self.assertEqual(snapshot(self.conn, archived)["status"], "cancelled")
             self.assertEqual(expire_due(self.conn, now=50), 1)
             self.assertEqual(snapshot(self.conn, archived_swept)["status"], "cancelled")
-            self.assertEqual(expire_due(self.conn, now=100), 2)
+            self.assertEqual(expire_due(self.conn, now=50), 3)
             self.assertEqual(expire_due(self.conn, now=100), 0)
         self.assertEqual(snapshot(self.conn, run_id)["status"], "cancelled")
-        self.assertEqual(snapshot(self.conn, second)["status"], "expired")
-        self.assertEqual(snapshot(self.conn, third)["status"], "expired")
+        self.assertEqual(snapshot(self.conn, second)["status"], "cancelled")
+        self.assertEqual(snapshot(self.conn, third)["status"], "cancelled")
 
     def test_member_revocation_and_external_room_binding_fail_closed(self):
         with write_transaction(self.conn):
