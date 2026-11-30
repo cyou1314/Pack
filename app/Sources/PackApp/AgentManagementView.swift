@@ -581,6 +581,12 @@ private final class AgentManagementModel: ObservableObject {
         if let error = error as? AgentHubBindingOperationError {
             return error.localizedDescription
         }
+        if let error = error as? HubError {
+            switch error {
+            case .badResponse(let detail): return "Hub 响应无效：\(detail)"
+            case .toolError(let detail): return "Hub 拒绝了操作：\(detail)"
+            }
+        }
         if let error = error as? AgentVaultError {
             switch error {
             case .invalidReference: return "凭证引用无效"
