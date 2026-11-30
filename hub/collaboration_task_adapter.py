@@ -49,10 +49,10 @@ BEGIN
           AND t.envelope IS NULL AND t.review_note IS NULL
           AND t.next_claim_at IS NULL AND t.sched_at IS NULL
           AND t.urgent=0
-          AND t.title='[Collaboration reservation] ' || s.role || ' / ' || s.step_key
-          AND t.body='Metadata-only placeholder for a Pack collaboration run. '
+          AND t.title=('[Collaboration reservation] ' || s.role || ' / ' || s.step_key)
+          AND t.body=('Metadata-only placeholder for a Pack collaboration run. '
               || 'Execution is disabled; do not claim or execute this task. '
-              || 'Run ID: ' || r.id || '; Step: ' || s.step_key || '; Role: ' || s.role || '.'
+              || 'Run ID: ' || r.id || '; Step: ' || s.step_key || '; Role: ' || s.role || '.')
     ) THEN RAISE(ABORT, 'invalid collaboration task link') END;
 END;
 CREATE TRIGGER IF NOT EXISTS collaboration_task_link_immutable_update
