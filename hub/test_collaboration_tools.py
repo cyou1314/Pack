@@ -86,6 +86,11 @@ def main():
                 "max_calls": 1, "deadline_seconds": 300,
             }
 
+            owner_as_agent = await call(
+                port, owner["token"], "collaboration_run_create",
+                {**args, "leader_name": "owner"})
+            assert "error" in owner_as_agent, owner_as_agent
+
             denied_dispatcher = await call(
                 port, dispatcher_token, "collaboration_run_create", args)
             denied_member = await call(
