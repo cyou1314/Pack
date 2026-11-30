@@ -179,31 +179,34 @@ def suggest_roles(*, mode: str, candidates, worker_count: int = 1,
         return None
 
     normalized = [row for row in (_candidate(item) for item in source) if row]
-    # One room member may contribute only one execution identity to a plan.
-    # Sorting first makes duplicate resolution independent of input order.
-    normalized.sort(key=lambda row: (
-        row["member_id"],
+    # Exclude unknown quota before deduplication unless the owner opted in.
+    # Then sort by readiness so a lower-ID, unknown-quota duplicate cannot
+    # reserve an account reference ahead of a known-available identity.
+    eligible = [
+        row for row in normalized
+        if row["quota_state"] == "available"
+        or allow_unknown_quota and row["quota_state"] == "unknown"
+    ]
+    eligible.sort(key=lambda row: (
         row["quota_state"] != "available",
         row["quota_pct"] if row["quota_state"] == "available" else 101,
+        row["member_id"],
         row["account_ref"].casefold(),
         row["provider"],
     ))
+
+    # One room member and one opaque account reference may appear only once.
+    # Sorting first makes duplicate resolution independent of input order.
     unique = []
     used_members = set()
     used_refs = set()
-    for row in normalized:
+    for row in eligible:
         ref = row["account_ref"].casefold()
         if row["member_id"] in used_members or ref in used_refs:
             continue
         used_members.add(row["member_id"])
         used_refs.add(ref)
         unique.append(row)
-
-    eligible = [
-        row for row in unique
-        if row["quota_state"] == "available"
-        or allow_unknown_quota and row["quota_state"] == "unknown"
-    ]
 
     def family(row):
         return _PROVIDER_FAMILIES.get(row["provider"], row["provider"])
