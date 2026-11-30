@@ -99,7 +99,14 @@ public actor AgentHubMemberBindingStore {
             throw AgentHubBindingError.invalidHubURL
         }
         components.scheme = scheme.lowercased()
-        components.host = host.lowercased()
+        let normalizedHost = host.lowercased().trimmingCharacters(
+            in: CharacterSet(charactersIn: "[]"))
+        if scheme.lowercased() == "http",
+           ["localhost", "127.0.0.1", "::1"].contains(normalizedHost) {
+            components.host = "127.0.0.1"
+        } else {
+            components.host = normalizedHost
+        }
         guard let value = components.string,
               PackHubURLPolicy.isAllowed(value) else {
             throw AgentHubBindingError.invalidHubURL
