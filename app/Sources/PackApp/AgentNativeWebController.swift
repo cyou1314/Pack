@@ -228,8 +228,9 @@ final class AgentNativeWebController: ObservableObject {
             }
             return {ambiguous:false, node:null};
           };
-          const textOf = node => (typeof node?.value === "string" ? node.value : (node?.innerText || node?.textContent || ""))
-            .replace(/\\u00a0/g, " ").trim();
+          const rawTextOf = node => typeof node?.value === "string"
+            ? node.value : (node?.innerText || node?.textContent || "");
+          const textOf = node => rawTextOf(node).replace(/\\u00a0/g, " ").trim();
           const responseNodes = () => {
             const candidates = Array.from(new Set(
               cfg.responseSelectors.flatMap(s => deepQuery(s)).filter(visible)
@@ -259,7 +260,7 @@ final class AgentNativeWebController: ObservableObject {
             const button = sendResult.node;
             if (!editor) return {ok:false, code:"composer_not_found"};
             if (!button) return {ok:false, code:"send_control_not_found"};
-            if (textOf(editor)) return {ok:false, code:"composer_not_empty"};
+            if (rawTextOf(editor).length > 0) return {ok:false, code:"composer_not_empty"};
             if (typeof suppliedPrompt !== "string" || !suppliedPrompt.trim()) {
               return {ok:false, code:"empty_prompt"};
             }
