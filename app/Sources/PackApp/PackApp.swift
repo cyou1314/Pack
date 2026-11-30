@@ -1,5 +1,6 @@
 import SwiftUI
 import Security
+import PackCore
 
 struct RoomItem: Identifiable {
     let id: Int
@@ -1028,6 +1029,36 @@ final class AppState: ObservableObject {
             if attachmentImages.count >= AttachmentLimits.imageCacheCount, let key = attachmentImages.keys.first { attachmentImages.removeValue(forKey: key) }
             attachmentImages[id] = image
         } catch { attachmentFailures.insert(id) }
+    }
+
+    func agentReplyTarget() -> AgentRoomReplyTarget? {
+        guard connected, !roomLoading, ownerClient != nil,
+              let room = rooms.first(where: { $0.name == currentRoom }), room.id > 0 else {
+            return nil
+        }
+        return AgentRoomReplyTarget(roomID: room.id, room: room.name,
+                                    hubURL: storedHubURL, clientGeneration: clientGeneration,
+                                    roomGeneration: roomGeneration)
+    }
+
+    func publishAgentReply(_ publication: AgentReplyPublication,
+                           to target: AgentRoomReplyTarget) async -> AgentRoomReplyOutcome {
+        guard agentReplyTarget() == target, let ownerClient else {
+            return .notSent("房间或 Hub 连接已变化，未发布。请关闭窗口并重新选择目标。")
+        }
+        do {
+            let receipt = try await ownerClient.publishAgentReply(
+                roomID: target.roomID, room: target.room, body: publication.body)
+            guard let messageID = optIntVal(receipt["message_id"]), messageID > 0,
+                  optIntVal(receipt["room_id"]) == target.roomID else {
+                return .uncertain
+            }
+            if clientGeneration == target.clientGeneration { await refresh() }
+            return .published(messageID)
+        } catch {
+            // Never assume an error means no write occurred, or repeat it.
+            return .uncertain
+        }
     }
 
     func sendDraft() {
