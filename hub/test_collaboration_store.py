@@ -39,18 +39,20 @@ class CollaborationStoreTests(unittest.TestCase):
         conn.executescript("""
             CREATE TABLE members(
                 id INTEGER PRIMARY KEY, role TEXT NOT NULL, removed_at REAL,
-                kind TEXT, bound_room_id INTEGER);
+                kind TEXT, bound_room_id INTEGER, access_mode TEXT);
             CREATE TABLE rooms(id INTEGER PRIMARY KEY, archived_at REAL);
             CREATE TABLE messages(
                 id INTEGER PRIMARY KEY, room_id INTEGER NOT NULL,
                 author_id INTEGER NOT NULL, kind TEXT NOT NULL, deleted_at REAL);
+            CREATE TABLE hub_settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
             INSERT INTO members VALUES
                 (1,'dispatcher',NULL,NULL,NULL),
                 (2,'member',NULL,NULL,NULL),
                 (3,'member',NULL,NULL,NULL),
                 (4,'member',NULL,NULL,NULL),
-                (5,'member',NULL,NULL,NULL);
+                (5,'member',NULL,NULL,NULL,NULL);
             INSERT INTO rooms VALUES(10,NULL);
+            INSERT INTO hub_settings VALUES('external_enabled','1');
             INSERT INTO messages VALUES(20,10,1,'chat',NULL);
             INSERT INTO messages VALUES(21,10,1,'chat',NULL);
             INSERT INTO messages VALUES(22,10,1,'chat',NULL);
@@ -189,6 +191,12 @@ class CollaborationStoreTests(unittest.TestCase):
                 self.conn, run_id, actor_id=1, actor_role="owner", now=3))
             second = self.create(source_message_id=21)
             third = self.create(source_message_id=22)
+            archived = self.create(source_message_id=23)
+            self.conn.execute("UPDATE rooms SET archived_at=10 WHERE id=10")
+            self.assertIsNone(claim_step(
+                self.conn, archived, "work-0", member_id=3,
+                eligible_member_ids=self.eligible, now=11))
+            self.assertEqual(snapshot(self.conn, archived)["status"], "cancelled")
             self.assertEqual(expire_due(self.conn, now=100), 2)
             self.assertEqual(expire_due(self.conn, now=100), 0)
         self.assertEqual(snapshot(self.conn, run_id)["status"], "cancelled")
@@ -205,11 +213,34 @@ class CollaborationStoreTests(unittest.TestCase):
             self.conn.execute(
                 "INSERT INTO members(id,role,removed_at,kind,bound_room_id) "
                 "VALUES(6,'member',NULL,'external',999)")
+            self.conn.execute(
+                "INSERT INTO members(id,role,removed_at,kind,bound_room_id,access_mode) "
+                "VALUES(6,'member',NULL,'external',10,'full')")
+            self.conn.execute(
+                "UPDATE hub_settings SET value='0' WHERE key='external_enabled'")
             with self.assertRaises(ValueError):
                 self.create(
                     source_message_id=22, mode="focus", worker_ids=(),
                     reviewer_id=None, leader_id=6,
                     eligible_member_ids=self.eligible | {6}, max_calls=1)
+            self.conn.execute(
+                "UPDATE hub_settings SET value='1' WHERE key='external_enabled'")
+            self.conn.execute(
+                "INSERT INTO members(id,role,removed_at,kind,bound_room_id,access_mode) "
+                "VALUES(7,'member',NULL,'external',999,'full')")
+            with self.assertRaises(ValueError):
+                self.create(
+                    source_message_id=23, mode="focus", worker_ids=(),
+                    reviewer_id=None, leader_id=7,
+                    eligible_member_ids=self.eligible | {7}, max_calls=1)
+            self.conn.execute(
+                "INSERT INTO members(id,role,removed_at,kind,bound_room_id,access_mode) "
+                "VALUES(8,'member',NULL,NULL,NULL,'readonly')")
+            with self.assertRaises(ValueError):
+                self.create(
+                    source_message_id=24, mode="focus", worker_ids=(),
+                    reviewer_id=None, leader_id=8,
+                    eligible_member_ids=self.eligible | {8}, max_calls=1)
 
     def test_source_message_provenance_is_required(self):
         with write_transaction(self.conn):
