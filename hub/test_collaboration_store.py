@@ -46,10 +46,10 @@ class CollaborationStoreTests(unittest.TestCase):
                 author_id INTEGER NOT NULL, kind TEXT NOT NULL, deleted_at REAL);
             CREATE TABLE hub_settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
             INSERT INTO members VALUES
-                (1,'dispatcher',NULL,NULL,NULL),
-                (2,'member',NULL,NULL,NULL),
-                (3,'member',NULL,NULL,NULL),
-                (4,'member',NULL,NULL,NULL),
+                (1,'dispatcher',NULL,NULL,NULL,NULL),
+                (2,'member',NULL,NULL,NULL,NULL),
+                (3,'member',NULL,NULL,NULL,NULL),
+                (4,'member',NULL,NULL,NULL,NULL),
                 (5,'member',NULL,NULL,NULL,NULL);
             INSERT INTO rooms VALUES(10,NULL);
             INSERT INTO hub_settings VALUES('external_enabled','1');
@@ -57,6 +57,7 @@ class CollaborationStoreTests(unittest.TestCase):
             INSERT INTO messages VALUES(21,10,1,'chat',NULL);
             INSERT INTO messages VALUES(22,10,1,'chat',NULL);
             INSERT INTO messages VALUES(23,10,1,'chat',NULL);
+            INSERT INTO messages VALUES(24,10,1,'chat',NULL);
         """)
 
     def create(self, **overrides):
@@ -210,9 +211,6 @@ class CollaborationStoreTests(unittest.TestCase):
             self.assertIsNone(claim_step(
                 self.conn, run_id, "work-0", member_id=3,
                 eligible_member_ids=self.eligible, now=11))
-            self.conn.execute(
-                "INSERT INTO members(id,role,removed_at,kind,bound_room_id) "
-                "VALUES(6,'member',NULL,'external',999)")
             self.conn.execute(
                 "INSERT INTO members(id,role,removed_at,kind,bound_room_id,access_mode) "
                 "VALUES(6,'member',NULL,'external',10,'full')")
