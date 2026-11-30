@@ -9,7 +9,7 @@ final class AgentSettingsModel: ObservableObject {
     static let shared = AgentSettingsModel()
 
     @Published private(set) var profiles: [AgentProfile] = []
-    @Published private(set) var availability: [UUID: String] = [:]
+    @Published private(set) var availability: [UUID: AgentCredentialAvailability] = [:]
     @Published private(set) var pending: AgentProvisioningIntent?
     @Published private(set) var recoveryState: AgentProvisioningRecoveryState?
     @Published private(set) var busy = false
@@ -53,13 +53,13 @@ final class AgentSettingsModel: ObservableObject {
         if pending != nil {
             recoveryState = try? await store.inspectPendingProvisioning(vault: vault)
         }
-        var next: [UUID: String] = [:]
+        var next: [UUID: AgentCredentialAvailability] = [:]
         for profile in profiles where profile.mode == .officialAPI {
             do {
                 let state = try await store.apiCredentialAvailability(id: profile.id, vault: vault)
-                next[profile.id] = state == .available ? "已保存（未验证在线有效性）" : "缺少密钥"
+                next[profile.id] = state
             } catch {
-                next[profile.id] = "凭证不可读取"
+                // An unreadable vault is neither available nor confirmed missing.
             }
         }
         availability = next
