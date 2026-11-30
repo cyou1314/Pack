@@ -52,7 +52,10 @@ public struct AgentLocalAccountResolver: Sendable {
             throw AgentAccountResolutionError.invalidReference
         }
 
-        let profile = try await registry.profile(id: id)
+        let profiles = await registry.list()
+        guard let profile = profiles.first(where: { $0.id == id }) else {
+            throw AgentRegistryError.unknownProfile
+        }
         let expectedMode: AgentConnectionMode
         switch destination.accessKind {
         case "native": expectedMode = .nativeAccount
@@ -62,7 +65,7 @@ public struct AgentLocalAccountResolver: Sendable {
 
         guard profile.providerID == destination.provider,
               profile.mode == expectedMode,
-              profile.credentialReference == .forProfile(id: id, mode: expectedMode) else {
+              profile.credentialReference == AgentCredentialReference.forProfile(id: id, mode: expectedMode) else {
             throw AgentAccountResolutionError.identityMismatch
         }
         try profile.validate()
@@ -76,7 +79,8 @@ public struct AgentLocalAccountResolver: Sendable {
             _ = try await vault.read(for: profile)
             // Recheck after the async Keychain lookup to reject metadata
             // removal or identity changes during the lookup.
-            guard try await registry.profile(id: id) == profile else {
+            let currentProfiles = await registry.list()
+            guard currentProfiles.first(where: { $0.id == id }) == profile else {
                 throw AgentAccountResolutionError.identityMismatch
             }
             return .apiCredentialPresent(profileID: id)
