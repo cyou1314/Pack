@@ -13,6 +13,7 @@ private final class AgentManagementModel: ObservableObject {
     @Published private(set) var activeNativeSessionIDs: Set<UUID> = []
     @Published private(set) var pendingRecoveryState: AgentProvisioningRecoveryState?
     @Published private(set) var pendingRecoveryOperationID: UUID?
+    @Published private(set) var pendingRecoveryIntent: AgentProvisioningIntent?
     @Published var statusMessage = ""
     @Published var errorMessage = ""
 
@@ -79,9 +80,12 @@ private final class AgentManagementModel: ObservableObject {
                 .map { ($0.id, AgentNativeSessionStore.isConfirmed(profileID: $0.id)) })
 
             if let intent = await store.pendingProvisioningIntent() {
+                pendingRecoveryIntent = intent
                 pendingRecoveryOperationID = intent.operationID
+                pendingRecoveryState = nil
                 pendingRecoveryState = try await store.inspectPendingProvisioning(vault: vault)
             } else {
+                pendingRecoveryIntent = nil
                 pendingRecoveryOperationID = nil
                 pendingRecoveryState = nil
             }
@@ -363,6 +367,64 @@ private final class AgentManagementModel: ObservableObject {
             statusMessage = "已确认恢复状态并清理事务记录"
         } catch {
             errorMessage = Self.describe(error)
+        }
+    }
+
+    func resolveOrphanedRecovery(apiKey: String, displayName: String,
+                                 modelID: String, discard: Bool) async -> Bool {
+        errorMessage = ""
+        guard let intent = pendingRecoveryIntent,
+              pendingRecoveryState == .orphanCredentialPresent else {
+            errorMessage = "当前没有可处置的孤立凭证记录，请先刷新核对。"
+            return false
+        }
+        guard !apiKey.isEmpty else {
+            errorMessage = "请重新输入与本机孤立凭证完全匹配的 API Key。"
+            return false
+        }
+
+        let resolution: AgentOrphanResolution
+        if discard {
+            resolution = .discard
+        } else {
+            let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let model = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, name.utf8.count <= 256,
+                  !model.isEmpty, model.utf8.count <= 128,
+                  model.unicodeScalars.allSatisfy({ $0.value >= 33 && $0.value != 127 }) else {
+                errorMessage = "接管前必须填写有效的显示名称和模型 ID。"
+                return false
+            }
+            let profile = AgentProfile(
+                id: intent.profileID,
+                providerID: intent.providerID,
+                displayName: name,
+                mode: .officialAPI,
+                modelID: model,
+                credentialReference: .forProfile(id: intent.profileID, mode: .officialAPI),
+                contextBoundary: .packWorkspace,
+                memoryBoundary: .packManaged,
+                enabledCapabilities: [.chat])
+            resolution = .adopt(profile)
+        }
+
+        do {
+            let (store, _) = try services()
+            try await store.resolveOrphanedProvisioning(
+                operationID: intent.operationID,
+                apiKey: apiKey,
+                resolution: resolution,
+                vault: vault)
+            await refresh()
+            statusMessage = discard
+                ? "已删除经核验的本机孤立凭证；服务商侧密钥不受影响。"
+                : "已接管经核验的孤立凭证，原密钥未被替换。"
+            return true
+        } catch {
+            let message = Self.describe(error)
+            await refresh()
+            errorMessage = message
+            return false
         }
     }
 
@@ -729,8 +791,17 @@ struct AgentManagementView: View {
                     Button("确认恢复状态并清理事务记录") {
                         Task { await model.acknowledgeResolvedRecovery() }
                     }
-                case .orphanCredentialPresent, .identityConflict:
-                    Text("为避免误删或接管凭证，Pack 不会自动处理此状态。请保留现状，完成身份核验后再执行恢复。")
+                case .orphanCredentialPresent:
+                    if let intent = model.pendingRecoveryIntent {
+                        AgentOrphanRecoveryForm(model: model, intent: intent)
+                            .id(intent.operationID)
+                    } else {
+                        Text("恢复身份暂不可用，请刷新核对；Pack 未修改本机凭证。")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.orange)
+                    }
+                case .identityConflict:
+                    Text("身份冲突：已阻止自动处理。请保留现状，不要重复创建或删除密钥。")
                         .font(.system(size: 10))
                         .foregroundStyle(.orange)
                 }
@@ -1059,3 +1130,89 @@ struct AgentManagementView: View {
     }
 }
 
+
+@MainActor
+private struct AgentOrphanRecoveryForm: View {
+    @ObservedObject var model: AgentManagementModel
+    let intent: AgentProvisioningIntent
+
+    @State private var apiKey = ""
+    @State private var displayName: String
+    @State private var modelID = ""
+    @State private var isResolving = false
+    @State private var showDiscardConfirmation = false
+
+    init(model: AgentManagementModel, intent: AgentProvisioningIntent) {
+        self.model = model
+        self.intent = intent
+        let suggestedName: String
+        switch intent.providerID {
+        case "openai": suggestedName = "OpenAI API"
+        case "gemini-api": suggestedName = "Gemini API"
+        default: suggestedName = intent.providerID + " API"
+        }
+        _displayName = State(initialValue: suggestedName)
+    }
+
+    private var canAdopt: Bool {
+        !isResolving && !apiKey.isEmpty &&
+        !displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        !modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("孤立凭证需要人工核验。Pack 不会读取、显示或记录原密钥；请重新输入原 API Key，系统只进行本机逐字节匹配。")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+            Text(verbatim: "\(intent.providerID) · \(intent.profileID.uuidString)")
+                .font(.system(size: 10))
+                .textSelection(.enabled)
+            TextField("接管后的显示名称", text: $displayName)
+                .textFieldStyle(.roundedBorder)
+            TextField("模型 ID（按原账号填写）", text: $modelID)
+                .textFieldStyle(.roundedBorder)
+            SecureField("重新输入原 API Key 以核验身份", text: $apiKey)
+                .textFieldStyle(.roundedBorder)
+
+            HStack {
+                Button(isResolving ? "核验中…" : "核验并接管配置") {
+                    resolve(discard: false)
+                }
+                .disabled(!canAdopt)
+
+                Spacer()
+
+                Button("核验后删除孤立密钥", role: .destructive) {
+                    showDiscardConfirmation = true
+                }
+                .disabled(isResolving || apiKey.isEmpty)
+            }
+        }
+        .confirmationDialog("删除经核验的孤立凭证？",
+                            isPresented: $showDiscardConfirmation) {
+            Button("删除匹配的本机密钥", role: .destructive) {
+                resolve(discard: true)
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("只有重新输入的 API Key 与本机现存凭证完全匹配时才会删除。此操作仅删除 Pack 本机钥匙串中的副本，不会撤销服务商侧密钥，也不会影响其他 Agent。")
+        }
+        .onDisappear { apiKey = "" }
+    }
+
+    private func resolve(discard: Bool) {
+        guard !isResolving else { return }
+        let submittedKey = apiKey
+        apiKey = ""
+        isResolving = true
+        Task {
+            _ = await model.resolveOrphanedRecovery(
+                apiKey: submittedKey,
+                displayName: displayName,
+                modelID: modelID,
+                discard: discard)
+            isResolving = false
+        }
+    }
+}
