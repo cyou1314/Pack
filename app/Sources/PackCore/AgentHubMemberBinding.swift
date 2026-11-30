@@ -107,6 +107,10 @@ public actor AgentHubMemberBindingStore {
         return value
     }
 
+    public static func canonicalHubURL(_ rawValue: String) throws -> String {
+        try normalizedHubURL(rawValue)
+    }
+
     private static func validateMemberName(_ name: String) throws {
         guard !name.isEmpty, name.utf8.count <= 64,
               name.unicodeScalars.allSatisfy({
@@ -322,5 +326,21 @@ public struct AgentHubMemberTokenVault: Sendable {
 public extension AgentHubMemberBindingStore {
     static func validateForVault(_ binding: AgentHubMemberBinding) throws {
         try validateMetadata(binding)
+    }
+}
+
+extension AgentHubBindingError: LocalizedError {
+    public var errorDescription: String? {
+        switch self {
+        case .invalidHubURL: return "Hub 地址不在 Pack 允许范围内。"
+        case .invalidMemberID: return "Hub 成员 ID 无效。"
+        case .invalidMemberName: return "Hub 成员名称无效或已被占用。"
+        case .unsupportedProfile: return "只有启用聊天能力的官方 API Agent 可以绑定到 Hub。"
+        case .duplicateProfile: return "该 Agent 已绑定到此 Hub。"
+        case .duplicateMember: return "该 Hub 成员已绑定到另一个 Agent。"
+        case .unknownBinding: return "找不到本机 Agent 与 Hub 成员绑定记录。"
+        case .unsupportedSchema: return "Agent Hub 绑定文件版本不受支持。"
+        case .unsafeStorage: return "Agent Hub 绑定目录或文件权限不安全。"
+        }
     }
 }
