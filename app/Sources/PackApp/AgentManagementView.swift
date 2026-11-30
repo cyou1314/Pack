@@ -116,8 +116,9 @@ private final class AgentManagementModel: ObservableObject {
             statusMessage = "\(profile.displayName) 已绑定到 Hub 成员 \(binding.memberName)。当前只完成身份绑定，自动执行仍关闭。"
             return true
         } catch {
-            errorMessage = Self.describe(error)
+            let message = Self.describe(error)
             await refresh()
+            errorMessage = message
             return false
         }
     }
@@ -135,8 +136,9 @@ private final class AgentManagementModel: ObservableObject {
             statusMessage = "已从当前 Hub 移除该 Agent 成员身份；API Key 保持不变。"
             return true
         } catch {
-            errorMessage = Self.describe(error)
+            let message = Self.describe(error)
             await refresh()
+            errorMessage = message
             return false
         }
     }
