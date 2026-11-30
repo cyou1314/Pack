@@ -56,6 +56,13 @@ final class NativeAgentWebActionPolicyTests: XCTestCase {
         }
     }
 
+    func testPromptAllowsNewlinesAndTabsButRejectsOtherControlCharacters() {
+        XCTAssertNoThrow(try NativeAgentWebActionPolicy.validate(prompt: "line one\nline two\tvalue"))
+        XCTAssertThrowsError(try NativeAgentWebActionPolicy.validate(prompt: "hello\u{001B}world")) {
+            XCTAssertEqual($0 as? NativeAgentWebActionError, .promptContainsControlCharacters)
+        }
+    }
+
     func testPromptRejectsNullAndReplyHasSeparateSizeLimit() {
         XCTAssertThrowsError(try NativeAgentWebActionPolicy.validate(prompt: "hello\0world")) {
             XCTAssertEqual($0 as? NativeAgentWebActionError, .promptContainsControlCharacters)
