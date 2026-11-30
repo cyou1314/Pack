@@ -1,5 +1,6 @@
 import SwiftUI
 import WebKit
+import PackCore
 
 /// Persistent, per-Agent WebKit storage. Only non-secret bookkeeping is stored
 /// in UserDefaults; cookies and site data remain in WebKit's local data store.
