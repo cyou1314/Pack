@@ -100,8 +100,12 @@ private final class AgentManagementModel: ObservableObject {
             errorMessage = AgentHubBindingError.unsupportedProfile.localizedDescription
             return false
         }
+        guard pendingRecoveryState == nil else {
+            errorMessage = "请先完成凭证恢复核对，再登记 Hub Agent。"
+            return false
+        }
         guard credentialAvailability[profileID] == .available else {
-            errorMessage = "请先恢复本机 API Key；凭证不可用时不能登记为可调度 Agent。"
+            errorMessage = "请先恢复本机 API Key；凭证不可用时不能完成 Hub 身份绑定。"
             return false
         }
         do {
@@ -831,7 +835,7 @@ struct AgentManagementView: View {
                             }
                         }
                         .disabled(isBindingAgent || isUnbindingAgent ||
-                                  !state.connected ||
+                                  !state.connected || model.pendingRecoveryState != nil ||
                                   !PackHubURLPolicy.isAllowed(state.agentBindingHubURL) ||
                                   model.credentialAvailability[profile.id] != .available)
                     }
@@ -1065,7 +1069,7 @@ struct AgentManagementView: View {
                     Button("断开本机密钥", role: .destructive) {
                         showDisconnectConfirmation = true
                     }
-                    .disabled(isDisconnecting || isSendingTest ||
+                    .disabled(isDisconnecting || isSendingTest || isBindingAgent ||
                               model.credentialAvailability[profile.id] != .available ||
                               model.pendingRecoveryState != nil)
 
