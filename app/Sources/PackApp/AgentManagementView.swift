@@ -801,10 +801,12 @@ struct AgentManagementView: View {
     }
 
     private func hubBindingSection(_ profile: AgentProfile) -> some View {
+        let currentHubURL = try? AgentHubMemberBindingStore.canonicalHubURL(
+            state.agentBindingHubURL)
         let binding = model.hubBinding(
             profileID: profile.id, hubURL: state.agentBindingHubURL)
         let otherBindings = model.hubBindings.filter {
-            $0.profileID == profile.id && $0.hubURL != state.agentBindingHubURL
+            $0.profileID == profile.id && $0.hubURL != currentHubURL
         }
         return GroupBox("Hub 群聊身份绑定") {
             VStack(alignment: .leading, spacing: 8) {
