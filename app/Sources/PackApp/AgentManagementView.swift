@@ -437,6 +437,7 @@ private final class AgentManagementModel: ObservableObject {
 }
 
 struct AgentManagementView: View {
+    @ObservedObject var state: AppState
     @StateObject private var model = AgentManagementModel.shared
 
     @State private var providerID = "openai"
@@ -536,6 +537,10 @@ struct AgentManagementView: View {
             AgentNativeSessionSheet(
                 profile: profile,
                 isConfirmed: model.nativeSessionConfirmed[profile.id] ?? false,
+                currentRoomName: state.currentRoom,
+                onPublishReply: { profile, body, room in
+                    state.publishNativeAgentReply(profile: profile, body: body, room: room)
+                },
                 onConfirm: { model.confirmNativeSession(id: profile.id) },
                 onResetConfirmation: { model.resetNativeSessionConfirmation(id: profile.id) },
                 onClose: { model.closeNativeSession(id: profile.id) })
