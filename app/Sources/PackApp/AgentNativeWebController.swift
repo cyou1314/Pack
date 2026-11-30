@@ -459,12 +459,12 @@ final class AgentNativeWebController: ObservableObject {
             return {ok:true, conversationKey:getConversationKey()};
           }
 
-          if (operation === "send") {
+          if (operation === "prepare") {
             if (isGenerating()) return {ok:false, code:"provider_busy"};
             const editor = editorResult.node;
             if (!editor) return {ok:false, code:"composer_not_found"};
             if (!sendResult.node) return {ok:false, code:"send_control_not_found"};
-            if (rawTextOf(editor).length > 0) return {ok:false, code:"composer_not_empty"};
+            if (normalizeText(rawTextOf(editor))) return {ok:false, code:"composer_not_empty"};
             if (typeof suppliedPrompt !== "string" || !suppliedPrompt.trim()) {
               return {ok:false, code:"empty_prompt"};
             }
@@ -504,19 +504,79 @@ final class AgentNativeWebController: ObservableObject {
             if (normalizeText(rawTextOf(editor)) !== normalizeText(suppliedPrompt)) {
               return {ok:false, code:"composer_fill_failed"};
             }
+            return {ok:true, beforeUserCount, beforeCount, conversationKey:currentKey};
+          }
+
+          if (operation === "ready") {
+            if (isGenerating()) return {ok:false, code:"provider_busy"};
+            if (getConversationKey() !== expected.conversationKey) {
+              return {ok:false, code:"conversation_changed"};
+            }
+            const editor = editorResult.node;
+            if (!editor) return {ok:false, code:"composer_not_found"};
+            if (normalizeText(rawTextOf(editor)) !== normalizeText(suppliedPrompt)) {
+              return {ok:false, code:"composer_changed"};
+            }
             const readySend = uniqueVisible(cfg.sendSelectors);
             if (readySend.ambiguous) return {ok:false, code:"ambiguous_controls"};
-            if (!readySend.node || readySend.node.disabled) {
-              return {ok:false, code:"send_control_disabled"};
+            if (!readySend.node) return {ok:false, code:"send_control_not_found"};
+            return {ok:true, ready:!readySend.node.disabled};
+          }
+
+          if (operation === "dispatch") {
+            if (isGenerating()) return {ok:false, code:"provider_busy"};
+            if (getConversationKey() !== expected.conversationKey) {
+              return {ok:false, code:"conversation_changed"};
             }
+            if (userNodes().length !== (expected.beforeUserCount || 0)) {
+              return {ok:false, code:"conversation_changed"};
+            }
+            const editor = editorResult.node;
+            if (!editor) return {ok:false, code:"composer_not_found"};
+            if (normalizeText(rawTextOf(editor)) !== normalizeText(suppliedPrompt)) {
+              return {ok:false, code:"composer_changed"};
+            }
+            const readySend = uniqueVisible(cfg.sendSelectors);
+            if (readySend.ambiguous) return {ok:false, code:"ambiguous_controls"};
+            if (!readySend.node) return {ok:false, code:"send_control_not_found"};
+            if (readySend.node.disabled) return {ok:false, code:"send_control_disabled"};
             readySend.node.click();
-            return {
-              ok:true,
-              beforeUserCount,
-              beforeCount,
-              conversationKey:currentKey,
-              isNewConversation:currentKey.startsWith("new:")
-            };
+            return {ok:true};
+          }
+
+          if (operation === "clearPrepared") {
+            const users = userNodes();
+            const beforeUserCount = expected.beforeUserCount || 0;
+            const submittedPromptIsLatest = users.length === beforeUserCount + 1 &&
+              normalizeText(textOf(users.at(-1))) === normalizeText(suppliedPrompt);
+            if (submittedPromptIsLatest) return {ok:true, alreadySent:true};
+            if (getConversationKey() !== expected.conversationKey) {
+              return {ok:false, code:"conversation_changed"};
+            }
+            if (users.length !== beforeUserCount) {
+              return {ok:false, code:"conversation_changed"};
+            }
+            const editor = editorResult.node;
+            if (!editor) return {ok:false, code:"composer_not_found"};
+            if (normalizeText(rawTextOf(editor)) !== normalizeText(suppliedPrompt)) {
+              return {ok:false, code:"composer_changed"};
+            }
+            if (editor.isContentEditable || editor.getAttribute("contenteditable") === "true") {
+              editor.textContent = "";
+              editor.dispatchEvent(new InputEvent("input", {
+                bubbles:true, inputType:"deleteContentBackward", data:null
+              }));
+            } else {
+              const prototype = editor instanceof HTMLTextAreaElement
+                ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+              const setter = Object.getOwnPropertyDescriptor(prototype, "value")?.set;
+              if (!setter) return {ok:false, code:"composer_clear_failed"};
+              setter.call(editor, "");
+              editor.dispatchEvent(new InputEvent("input", {
+                bubbles:true, inputType:"deleteContentBackward", data:null
+              }));
+            }
+            return {ok:true, cleared:true};
           }
 
           if (operation === "snapshot") {
@@ -602,6 +662,8 @@ final class AgentNativeWebController: ObservableObject {
         case "send_control_not_found": message = "没有找到发送按钮"
         case "send_control_disabled": message = "填写内容后发送按钮仍不可用；未点击发送"
         case "composer_not_empty": message = "服务商输入框已有草稿；为避免覆盖，请先手动清空"
+        case "composer_changed": message = "服务商输入框内容已变化；为避免误发送，已停止"
+        case "composer_clear_failed": message = "无法可靠地清除网页草稿，请在服务商页面手动清除"
         case "composer_fill_failed": message = "无法可靠地填写输入框，未发送消息"
         case "empty_prompt": message = "发送内容为空"
         default: message = "服务商页面结构不符合当前适配器要求，未继续操作"
