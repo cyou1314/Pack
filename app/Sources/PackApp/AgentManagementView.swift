@@ -158,7 +158,7 @@ private final class AgentManagementModel: ObservableObject {
                 throw AgentHubBindingError.unknownPendingRegistration
             }
             try await state.reconcilePendingAgentHubRegistration(
-                pending, bindingStore: store)
+                pending, bindingStore: store, tokenVault: hubTokenVault)
             hubBindings = await store.list()
             pendingHubRegistrations = try await store.pendingRegistrations()
             statusMessage = "已核对并清理未完成的 Hub 登记；现在可以重新登记该 Agent。"
