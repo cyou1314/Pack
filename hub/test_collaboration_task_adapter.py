@@ -231,7 +231,7 @@ class CollaborationTaskAdapterTests(unittest.TestCase):
                 source_message_id=21, deadline=100, now=6
             )
             self.conn.execute(
-                "UPDATE messages SET edited_at=7 WHERE id=20"
+                "UPDATE messages SET edited_at=7 WHERE id=21"
             )
         with write_transaction(self.conn):
             self.assertEqual(expire_due_with_tasks(self.conn, now=8), 1)
