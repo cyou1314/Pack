@@ -104,7 +104,6 @@ final class AgentNativeWebController: ObservableObject {
                     throw Self.pageError(sent["code"] as? String)
                 }
                 let beforeCount = sent["beforeCount"] as? Int ?? 0
-                let beforeText = sent["beforeLastText"] as? String ?? ""
                 self.statusMessage = "已发送；正在等待服务商生成回复…"
 
                 var previous = ""
@@ -126,8 +125,7 @@ final class AgentNativeWebController: ObservableObject {
                     let reply = (snapshot["latestText"] as? String ?? "")
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     let generating = snapshot["isGenerating"] as? Bool ?? true
-                    let isNew = !reply.isEmpty &&
-                        (count > beforeCount || reply != beforeText)
+                    let isNew = !reply.isEmpty && count > beforeCount
 
                     if isNew && !generating && reply == previous {
                         stableCount += 1
@@ -232,10 +230,13 @@ final class AgentNativeWebController: ObservableObject {
           };
           const textOf = node => (typeof node?.value === "string" ? node.value : (node?.innerText || node?.textContent || ""))
             .replace(/\\u00a0/g, " ").trim();
-          const responses = () => {
-            const nodes = cfg.responseSelectors.flatMap(s => deepQuery(s))
-              .filter(visible);
-            return Array.from(new Set(nodes)).map(textOf).filter(Boolean);
+          const responseNodes = () => {
+            const candidates = Array.from(new Set(
+              cfg.responseSelectors.flatMap(s => deepQuery(s)).filter(visible)
+            ));
+            return candidates.filter(node =>
+              !candidates.some(other => other !== node && other.contains(node))
+            );
           };
           const isGenerating = () => cfg.stopSelectors.some(selector =>
             deepQuery(selector).some(visible));
@@ -263,7 +264,8 @@ final class AgentNativeWebController: ObservableObject {
               return {ok:false, code:"empty_prompt"};
             }
 
-            const before = responses();
+            // Count response containers only. Never inspect prior conversation text.
+            const beforeCount = responseNodes().length;
             editor.focus();
             if (editor.isContentEditable || editor.getAttribute("contenteditable") === "true") {
               const range = document.createRange();
@@ -295,17 +297,16 @@ final class AgentNativeWebController: ObservableObject {
             button.click();
             return {
               ok:true,
-              beforeCount:before.length,
-              beforeLastText:before.at(-1) || ""
+              beforeCount
             };
           }
 
           if (operation === "snapshot") {
-            const items = responses();
+            const items = responseNodes();
             return {
               ok:true,
               responseCount:items.length,
-              latestText:items.at(-1) || "",
+              latestText:textOf(items.at(-1)),
               isGenerating:isGenerating()
             };
           }
