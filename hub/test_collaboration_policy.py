@@ -164,6 +164,20 @@ class RouteEfficiencyTests(unittest.TestCase):
         ]
         self.assertIsNone(suggest_roles(mode="focus", candidates=rows))
 
+    def test_known_quota_duplicate_wins_before_reference_deduplication(self):
+        rows = [
+            self.candidate(1, "openai", None, account_ref="shared-ref", quota_state="unknown"),
+            self.candidate(2, "gemini", 10, account_ref="SHARED-REF"),
+        ]
+        self.assertEqual(
+            suggest_roles(mode="focus", candidates=rows),
+            dict(leader=2, workers=[], reviewer=None, planned_calls=1),
+        )
+        self.assertEqual(
+            suggest_roles(mode="focus", candidates=rows, allow_unknown_quota=True),
+            dict(leader=2, workers=[], reviewer=None, planned_calls=1),
+        )
+
     def test_duplicate_member_cannot_fill_multiple_roles(self):
         rows = [
             self.candidate(1, "openai", 5, account_ref="account-a"),
