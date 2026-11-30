@@ -342,13 +342,18 @@ def expire_due(conn, *, now):
     _require_write(conn)
     now = _timestamp(now)
     due = conn.execute(
-        "SELECT r.id,rm.archived_at FROM collaboration_runs r "
+        "SELECT r.id,r.deadline,rm.archived_at,m.id AS message_id,m.deleted_at,"
+        "m.edited_at,r.source_message_edited_at "
+        "FROM collaboration_runs r "
         "JOIN rooms rm ON rm.id=r.room_id "
-        "WHERE r.status='active' AND (r.deadline<=? OR rm.archived_at IS NOT NULL)",
+        "LEFT JOIN messages m ON m.id=r.source_message_id "
+        "WHERE r.status='active' AND (r.deadline<=? OR rm.archived_at IS NOT NULL "
+        "OR m.id IS NULL OR m.deleted_at IS NOT NULL "
+        "OR m.edited_at IS NOT r.source_message_edited_at)",
         (now,),
     ).fetchall()
     for row in due:
-        status = "cancelled" if row[1] is not None else "expired"
+        status = "expired" if row[1] <= now else "cancelled"
         _stop(conn, row[0], status, now)
         _sync_linked_task_cancellation(conn, row[0], now)
     return len(due)
