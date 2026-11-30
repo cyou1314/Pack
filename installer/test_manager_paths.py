@@ -38,8 +38,12 @@ def inspect(env):
 
 def main():
     build_script = (HERE / "build-dmg.sh").read_text(encoding="utf-8")
+    local_install = (HERE.parent / "local" / "install-local.sh").read_text(encoding="utf-8")
+    local_uninstall = (HERE.parent / "local" / "uninstall-local.sh").read_text(encoding="utf-8")
     for module in ("collaboration_policy.py", "collaboration_store.py"):
         assert module in build_script, f"DMG payload omits {module}"
+        assert module in local_install, f"local installer omits {module}"
+        assert module in local_uninstall, f"local uninstaller omits {module}"
     with tempfile.TemporaryDirectory(prefix="pack-installer-path-test-") as tmp:
         home = pathlib.Path(tmp)
         test_root = home / "commander-work" / "isolated-installer-check"
