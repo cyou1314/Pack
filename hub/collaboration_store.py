@@ -426,6 +426,11 @@ def cancel_run(conn, run_id, *, actor_id, actor_role, now):
     now = _timestamp(now)
     if actor_role != "owner":
         raise ValueError("owner authorization required")
+    actor = conn.execute(
+        "SELECT role,removed_at FROM members WHERE id=?", (actor_id,)
+    ).fetchone()
+    if not actor or actor[0] != "dispatcher" or actor[1] is not None:
+        raise PermissionError("active Hub owner required")
     row = conn.execute(
         "SELECT owner_id FROM collaboration_runs WHERE id=?", (run_id,)
     ).fetchone()
