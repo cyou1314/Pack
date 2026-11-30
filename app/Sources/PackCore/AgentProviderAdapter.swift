@@ -30,7 +30,8 @@ public struct AgentChatRequest: Equatable, Sendable {
     }
 
     fileprivate func validate() throws {
-        guard !messages.isEmpty, messages.count <= 100,
+        let totalBytes = messages.reduce(0) { $0 + $1.text.utf8.count }
+        guard !messages.isEmpty, messages.count <= 100, totalBytes <= 2_000_000,
               messages.contains(where: { $0.role == .user }),
               messages.allSatisfy({
                   !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
@@ -224,8 +225,12 @@ public struct AgentProviderClient: Sendable {
             throw AgentProviderError.recoveryPending
         }
         guard let modelID = profile.modelID?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !modelID.isEmpty else {
+              !modelID.isEmpty, modelID.utf8.count <= 128,
+              modelID.unicodeScalars.allSatisfy({ $0.value >= 32 && $0.value != 127 }) else {
             throw AgentProviderError.missingModel
+        }
+        guard profile.providerID == "openai" || profile.providerID == "gemini-api" else {
+            throw AgentProviderError.unsupportedProvider(profile.providerID)
         }
 
         try Task.checkCancellation()
@@ -318,6 +323,7 @@ private enum OpenAIResponsesAdapter {
             struct Content: Decodable {
                 let type: String
                 let text: String?
+                let refusal: String?
             }
             let type: String
             let content: [Content]?
@@ -370,8 +376,8 @@ private enum OpenAIResponsesAdapter {
         let text = (decoded.output ?? [])
             .filter { $0.type == "message" }
             .flatMap { $0.content ?? [] }
-            .filter { $0.type == "output_text" }
-            .compactMap(\.text)
+            .filter { $0.type == "output_text" || $0.type == "refusal" }
+            .compactMap { $0.type == "refusal" ? $0.refusal : $0.text }
             .joined()
         guard !text.isEmpty else {
             if let status = decoded.status, status != "completed" {
