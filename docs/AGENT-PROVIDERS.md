@@ -13,7 +13,15 @@ Google 文档：[Gemini Apps](https://support.google.com/gemini/answer/13275745)
 
 新增 AgentCredentialVault，API Profile 使用 AgentCredentialReference.forProfile 生成 UUID 引用。Keychain generic-password service 为 com.cyou.pack.agent-api.v1，account 为 providerID:profileUUID。使用 Data Protection Keychain、非同步、WhenUnlockedThisDeviceOnly。不得以明文 JSON、命令行参数、环境变量或日志传输 API key。Native Profile 只使用独立浏览器会话存储，不把 Cookie/Google 密码录入 Vault。
 
-插入不覆盖已有值；轮换和删除为独立显式操作。旧任意字符串引用不自动迁移，Vault 拒绝访问，Registry 兼容读取仍保留。UI 尚未接入，完整生命周期事务、浏览器 IPC、原生账号登录及签名 App 的实机 Keychain 验收仍待完成。API Key 不降级到文件、命令行参数或日志。
+插入不覆盖已有值；轮换和删除为独立显式操作。旧任意字符串引用不自动迁移，Vault 拒绝访问，Registry 兼容读取仍保留。macOS 设置页已接入第一阶段 API Profile 管理；原生账号登录、浏览器 IPC、孤立凭证人工处置 UI 及签名 App 的实机 Keychain 验收仍待完成。API Key 不降级到文件、命令行参数或日志。
+
+## macOS Agent 管理界面第一阶段
+
+设置页的 Agent 管理区当前支持 OpenAI 与 Gemini 官方 API Profile：添加配置、手动填写模型 ID、更新显示名称/模型 ID、轮换或恢复本机 API Key、显式断开本机密钥、在确认密钥缺失后删除 Profile，以及独立文本测试对话。Provider 选择和模型 ID 由用户确认；本阶段不调用模型列表接口、不自动猜测模型名称。
+
+Agent Registry 元数据存放于 `~/Library/Application Support/Pack/Agents/`，专用目录创建时设置 0700 权限；发现目录为符号链接或权限不满足要求时拒绝读写，不自动 chmod 或迁移现有数据。API Key 仅写入 Data Protection Keychain。测试对话只存在当前设置窗口的内存中；每次真实请求前显示费用确认，成功后显示 token 用量。测试请求使用统一 AgentProviderClient，不接入 Pack 主群聊，不共享 Muse 或原生账号的上下文和记忆。
+
+UI 的“本机密钥已保存”只表示 Keychain 中存在，不代表服务商已认证。断开只删除本机密钥副本，不撤销服务商侧 Key；删除 Profile 必须先断开且确认凭证缺失。安全恢复 UI 只允许用户确认 credentialAbsent / registeredCredentialAvailable / registeredCredentialMissing 状态；orphanCredentialPresent 和 identityConflict 保留并阻止写操作，不会自动接管或删除。原生账号模式仍保留独立身份边界，但本轮没有实现原生登录添加流程。
 
 ## Provider Adapter 第一阶段
 
@@ -38,25 +46,25 @@ OpenAI 使用 Responses API 的 Bearer Header、role/content input 和 max_outpu
 
 新 API Profile 使用单一 AgentRegistryStore 实例的 provisionAPIProfile：先验证 Registry，原子保存创建意图日志，再插入 Keychain，最后原子持久化 Registry 并清理日志。写入失败或提交前检测到取消时，只回滚本次成功插入的凭证；重复凭证不会被删除。跨 await 期间阻止同一 Store 的其他元数据写操作。回滚失败返回 credentialCleanupRequired(profileID:)；调用方应保留该身份并显式处理，不得盲目重试或覆盖已有凭证。
 
-该流程不是跨 Keychain 与文件系统的原子事务。单一 Store 的中断创建现在可凭持久化意图检查；跨进程写入、外部凭证写入、任意孤立凭证发现和签名 App 实机验收仍不在保证范围内。后续 UI 必须统一写入入口。现有 metadata-only insert 保留用于兼容导入，不用于新的 API Profile 创建。
+该流程不是跨 Keychain 与文件系统的原子事务。单一 Store 的中断创建现在可凭持久化意图检查；跨进程写入、外部凭证写入、任意孤立凭证发现和签名 App 实机验收仍不在保证范围内。Agent 管理 UI 统一经同一个 Store 执行创建；现有 metadata-only insert 保留用于兼容导入，不用于新的 API Profile 创建。
 
 ## 已注册 API Profile 的凭证轮换
 
 通过同一 Store 的 rotateAPICredential(id:apiKey:vault:) 操作：仅允许已登记的 officialAPI Profile，使用登记时的不可变身份及凭证引用；不覆盖其他 Profile，不创建缺失凭证，不改变 Registry 内容。与创建及元数据写操作共用互斥门。轮换前检查取消；Keychain 成功替换后不以取消为由回滚旧密钥。此操作仅替换本地保存的凭证，不代表服务商已撤销旧 Key，也不验证新 Key 在线有效性。
 
-所有生命周期写操作应由同一 Store 所有者统一调用；直接调用 Vault 写接口或不同 Store 实例不受该门保护。崩溃后的孤立凭证恢复与 UI 接入仍待完成。测试使用内存 backend 注入重入及清理失败，不接触真实 Keychain。
+所有生命周期写操作应由同一 Store 所有者统一调用；直接调用 Vault 写接口或不同 Store 实例不受该门保护。管理 UI 已提供轮换入口；崩溃后的孤立凭证人工处置 UI 与实机验收仍待完成。测试使用内存 backend 注入重入及清理失败，不接触真实 Keychain。
 
 ## 本地凭证断开与恢复
 
 统一由同一个 AgentRegistryStore 提供 apiCredentialAvailability、disconnectAPICredential、restoreAPICredential。三者只接受登记的 officialAPI Profile UUID，与创建、轮换、元数据操作共用操作门。状态检查只返回 available 或 missing，不返回 Key；仅 Keychain 确认不存在时才返回 missing，锁定、权限或数据错误继续抛出。
 
-断开是明确的本地删除动作，保留 Profile、模型配置和身份引用，不删除原生会话、历史或其他 Profile。重复断开不存在的凭证为成功。恢复只能插入缺失的凭证，存在时拒绝覆盖；主动替换仍使用 rotateAPICredential。UI 应要求用户明确触发断开，并在执行 API 前检查本地凭证；本地 available 不代表远端认证成功。
+断开是明确的本地删除动作，保留 Profile、模型配置和身份引用，不删除原生会话、历史或其他 Profile。重复断开不存在的凭证为成功。恢复只能插入缺失的凭证，存在时拒绝覆盖；主动替换仍使用 rotateAPICredential。UI 要求用户明确触发断开，并在执行测试 API 前检查本地凭证；本地 available 不代表远端认证成功。
 
 此流程不撤销服务商侧 Key，不取消已经取得凭证的运行中请求，也不自动删除 Profile。元数据永久删除、孤立凭证发现、崩溃恢复、跨进程写入隔离及真机签名环境验证另行验收。
 
 ## 永久删除 API Profile 与异常恢复设计
 
-永久删除已登记 API Profile 使用 removeDisconnectedAPIProfile：先显式断开本地凭证，再确认 Vault 返回明确的 missing，最后原子提交元数据删除。已存在密钥、Keychain 不可访问、非法引用、Native Profile 或未知身份均不能通过该入口。操作门仍仅保护同一 Store 实例。兼容性的 metadata-only remove 尚保留；新 UI 不得用于 API Profile 永久删除。
+永久删除已登记 API Profile 使用 removeDisconnectedAPIProfile：先显式断开本地凭证，再确认 Vault 返回明确的 missing，最后原子提交元数据删除。已存在密钥、Keychain 不可访问、非法引用、Native Profile 或未知身份均不能通过该入口。操作门仍仅保护同一 Store 实例。兼容性的 metadata-only remove 尚保留；管理 UI 仅在本机密钥明确 missing 时开放永久删除。
 
 该顺序使中断后的已登记 Profile 仍可检查、恢复或重新删除，且不会为了删除元数据而自动撤销密钥。用户需明确确认永久删除；真实历史、运行中的任务及服务商侧密钥的清理由各自策略管理。
 
@@ -76,4 +84,4 @@ resolveOrphanedProvisioning 只允许当前待处理 operationID 对应的 orpha
 
 adopt 必须匹配日志中的 Provider、Profile UUID、officialAPI 模式和规范化凭证引用，并通过 Registry 校验；成功后保存元数据，不重写原密钥。保存失败时保留密钥及日志。discard 必须由用户明确确认，仅删除匹配的本地孤立密钥，不撤销服务商密钥，不影响其他 Agent。完成后清理意图日志；清理失败不得回滚已经成功的操作。
 
-该机制以单一 Store 和受信任的 Vault 为前提；不提供跨进程原子性或证明日志本身的来源。不能重新提供匹配密钥时保留待核验状态，不能自动接管或删除。UI 与实机验收待完成。后续 Provider Adapter 只能使用已登记、模式一致、未被恢复流程阻塞的身份，且须独立实施调用授权。
+该机制以单一 Store 和受信任的 Vault 为前提；不提供跨进程原子性或证明日志本身的来源。不能重新提供匹配密钥时保留待核验状态，不能自动接管或删除。管理 UI 会显示该状态并停止相关操作，但尚未提供完整的 adopt/discard 人工处置界面；实机验收待完成。后续 Provider Adapter 只能使用已登记、模式一致、未被恢复流程阻塞的身份，且须独立实施调用授权。
