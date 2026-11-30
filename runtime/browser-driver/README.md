@@ -9,4 +9,4 @@ The package version is fixed, but registry integrity metadata could not be retri
 Run mock tests: node --test runtime/browser-driver/sessions.test.mjs.
 Real Chromium smoke (separate dev environment): cd runtime/browser-driver; npm install --ignore-scripts --no-audit --no-fund; node node_modules/playwright-core/cli.js install chromium; node --test chromium.smoke.mjs.
 
-PackApp 的第一阶段原生账号网页会话目前使用 WebKit 的 per-Agent 持久数据分区，不调用本 Browser Driver。Browser Driver 仍是独立实验模块，尚未接入 App、任务调度或 Agent 工具授权；不要把它视为当前原生账号会话的运行时。
+PackApp 的原生账号会话使用 WebKit 的 per-Agent 持久数据分区；ChatGPT/Gemini 已增加固定页面适配器支持的用户确认文本发送和本次新回复读取。该能力直接操作可见 WKWebView，不调用本 Browser Driver，不读取历史文本或导出 Cookie，也不接入 Hub/群聊。Browser Driver 仍是独立实验模块，尚未接入 App、IPC、任务调度或 Agent 工具授权；不要把它视为当前原生账号会话的运行时。
