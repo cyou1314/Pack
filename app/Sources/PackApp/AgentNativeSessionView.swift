@@ -58,7 +58,7 @@ struct AgentNativeSessionWebView: NSViewRepresentable {
     let onError: (String) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onError: onError)
+        Coordinator(controller: controller, onError: onError)
     }
 
     func makeNSView(context: Context) -> WKWebView {
@@ -68,12 +68,14 @@ struct AgentNativeSessionWebView: NSViewRepresentable {
         view.navigationDelegate = context.coordinator
         view.uiDelegate = context.coordinator
         view.allowsBackForwardNavigationGestures = true
+        controller.setProviderID(providerID)
         controller.attach(view)
         view.load(URLRequest(url: startURL))
         return view
     }
 
     func updateNSView(_ view: WKWebView, context: Context) {
+        controller.setProviderID(providerID)
         controller.attach(view)
     }
 
@@ -83,10 +85,16 @@ struct AgentNativeSessionWebView: NSViewRepresentable {
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+        private let controller: AgentNativeWebController
         private let onError: (String) -> Void
 
-        init(onError: @escaping (String) -> Void) {
+        init(controller: AgentNativeWebController, onError: @escaping (String) -> Void) {
+            self.controller = controller
             self.onError = onError
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            controller.pageDidFinish(webView)
         }
 
         func webView(_ webView: WKWebView,
