@@ -129,6 +129,7 @@ final class AgentProviderAdapterTests: XCTestCase {
             JSONSerialization.jsonObject(with: request.body) as? [String: Any])
         XCTAssertEqual(body["model"] as? String, "test-openai-model")
         XCTAssertEqual(body["max_output_tokens"] as? Int, 256)
+        XCTAssertEqual(body["store"] as? Bool, false)
         let input = try XCTUnwrap(body["input"] as? [[String: Any]])
         XCTAssertEqual(input.compactMap { $0["role"] as? String }, ["system", "user"])
         let bodyText = String(decoding: request.body, as: UTF8.self)
@@ -182,6 +183,7 @@ final class AgentProviderAdapterTests: XCTestCase {
             JSONSerialization.jsonObject(with: request.body) as? [String: Any])
         XCTAssertEqual(body["model"] as? String, "gemini-test-model")
         XCTAssertEqual(body["system_instruction"] as? String, "Use Chinese.")
+        XCTAssertEqual(body["store"] as? Bool, false)
         let input = try XCTUnwrap(body["input"] as? [[String: Any]])
         XCTAssertEqual(input.compactMap { $0["type"] as? String },
                        ["user_input", "model_output", "user_input"])
