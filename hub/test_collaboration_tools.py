@@ -138,6 +138,29 @@ def main():
                 ).fetchone()
                 assert task == ("cancelled", "collaboration_cancelled"), task
 
+            # The periodic Hub sweeper expires collaboration reservations
+            # and cancels their blocked native task placeholders automatically.
+            expiring_source = await call(port, owner["token"], "room_post", {
+                "room": "pack-main", "body": "short-lived reservation"})
+            expiring = await call(port, owner["token"], "collaboration_run_create", {
+                **args, "source_message_id": expiring_source["message_id"],
+                "deadline_seconds": 60})
+            with sqlite3.connect(hub.DB_PATH) as conn:
+                conn.execute(
+                    "UPDATE collaboration_runs SET deadline=? WHERE id=?",
+                    (time.time() - 1, expiring["run"]["id"]))
+                conn.commit()
+            hub.sweep_once()
+            with sqlite3.connect(hub.DB_PATH) as conn:
+                expired_status = conn.execute(
+                    "SELECT status FROM collaboration_runs WHERE id=?",
+                    (expiring["run"]["id"],)).fetchone()[0]
+                expired_task_status = conn.execute(
+                    "SELECT status FROM tasks WHERE id=?",
+                    (expiring["task_ids"]["answer"],)).fetchone()[0]
+            assert expired_status == "expired", expired_status
+            assert expired_task_status == "cancelled", expired_task_status
+
             # A member-authored message cannot be used as an owner's source.
             other_source = await call(port, agent["token"], "room_post", {
                 "room": "pack-main", "body": "not owner-authored"})
