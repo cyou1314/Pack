@@ -12,32 +12,31 @@ final class AgentNativeWebController: ObservableObject {
     private weak var webView: WKWebView?
     private var operation: Task<Void, Never>?
     private var operationID: UUID?
-
-    func attach(_ webView: WKWebView) {
-        self.webView = webView
-        if webView.isLoading {
-            statusMessage = "服务商页面正在加载"
-        } else if NativeAgentWebActionPolicy.permitsAutomation(
-            providerID: currentProviderID, url: webView.url) {
-            statusMessage = "页面已就绪；发送操作仍需本人确认"
-        }
-    }
-
-    // The provider identity is supplied at action time; this fallback is only
-    // used for neutral attach status and never grants an action.
     private var currentProviderID = ""
 
+    func attach(_ webView: WKWebView) {
+        guard self.webView !== webView else { return }
+        if isSending { cancel() }
+        self.webView = webView
+        updateReadiness(for: webView)
+    }
+
     func setProviderID(_ providerID: String) {
+        guard currentProviderID != providerID else { return }
         currentProviderID = providerID
-        if let webView,
-           NativeAgentWebActionPolicy.permitsAutomation(providerID: providerID, url: webView.url) {
-            statusMessage = "页面已就绪；发送操作仍需本人确认"
-        }
+        if isSending { cancel() }
+        if let webView { updateReadiness(for: webView) }
     }
 
     func pageDidFinish(_ webView: WKWebView) {
-        guard self.webView === webView else { return }
-        if NativeAgentWebActionPolicy.permitsAutomation(
+        guard self.webView === webView, !isSending else { return }
+        updateReadiness(for: webView)
+    }
+
+    private func updateReadiness(for webView: WKWebView) {
+        if webView.isLoading {
+            statusMessage = "服务商页面正在加载"
+        } else if NativeAgentWebActionPolicy.permitsAutomation(
             providerID: currentProviderID, url: webView.url) {
             statusMessage = "页面已就绪；发送操作仍需本人确认"
         } else {
@@ -52,15 +51,21 @@ final class AgentNativeWebController: ObservableObject {
     }
 
     func cancel() {
+        let hadOperation = operation != nil
         operation?.cancel()
         operation = nil
         operationID = nil
         isSending = false
-        statusMessage = "已停止等待；服务商页面中的生成可能仍在继续"
+        if hadOperation {
+            statusMessage = "已停止等待；服务商页面中的生成可能仍在继续"
+        }
     }
 
     func send(prompt: String, providerID: String) {
-        guard operation == nil, let webView else { return }
+        guard operation == nil, let webView else {
+            statusMessage = "网页会话尚未准备好"
+            return
+        }
         do {
             try NativeAgentWebActionPolicy.validate(prompt: prompt)
         } catch {
@@ -97,37 +102,85 @@ final class AgentNativeWebController: ObservableObject {
                     throw Self.pageError(preflight["code"] as? String)
                 }
 
+                // A sheet may close while WebKit is evaluating the preflight.
+                // Re-check both cancellation and ownership before dispatching.
+                try Task.checkCancellation()
+                guard self.operationID == currentOperationID else {
+                    throw CancellationError()
+                }
+                guard NativeAgentWebActionPolicy.permitsAutomation(
+                    providerID: providerID, url: webView.url) else {
+                    throw NativeAgentWebActionError.providerOriginMismatch
+                }
+
+                let expectedConversationKey = preflight["conversationKey"] as? String
                 let sent = try await self.evaluate(
-                    self.script(operation: "send", providerID: providerID, prompt: trimmedPrompt),
+                    self.script(operation: "send",
+                                providerID: providerID,
+                                prompt: trimmedPrompt,
+                                expectedConversationKey: expectedConversationKey),
                     in: webView)
                 guard sent["ok"] as? Bool == true else {
                     throw Self.pageError(sent["code"] as? String)
                 }
-                let beforeCount = sent["beforeCount"] as? Int ?? 0
-                self.statusMessage = "已发送；正在等待服务商生成回复…"
+                var beforeUserCount = sent["beforeUserCount"] as? Int ?? 0
+                let beforeResponseCount = sent["beforeCount"] as? Int ?? 0
+                var conversationKey = sent["conversationKey"] as? String ?? ""
+                var allowNewConversation = sent["isNewConversation"] as? Bool ?? false
+                var responseIdentity: String?
+                self.statusMessage = "已发送；正在等待当前会话的新回复…"
 
                 var previous = ""
                 var stableCount = 0
                 for _ in 0..<90 {
                     try Task.checkCancellation()
+                    guard self.operationID == currentOperationID else {
+                        throw CancellationError()
+                    }
                     try await Task.sleep(nanoseconds: 2_000_000_000)
+                    try Task.checkCancellation()
                     guard NativeAgentWebActionPolicy.permitsAutomation(
                         providerID: providerID, url: webView.url) else {
                         throw NativeAgentWebActionError.providerOriginMismatch
                     }
+
                     let snapshot = try await self.evaluate(
-                        self.script(operation: "snapshot", providerID: providerID),
+                        self.script(operation: "snapshot",
+                                    providerID: providerID,
+                                    prompt: trimmedPrompt,
+                                    beforeUserCount: beforeUserCount,
+                                    beforeCount: beforeResponseCount,
+                                    expectedConversationKey: conversationKey,
+                                    allowNewConversation: allowNewConversation,
+                                    expectedResponseIdentity: responseIdentity),
                         in: webView)
                     guard snapshot["ok"] as? Bool == true else {
                         throw Self.pageError(snapshot["code"] as? String)
                     }
-                    let count = snapshot["responseCount"] as? Int ?? 0
+
+                    if let boundKey = snapshot["conversationKey"] as? String,
+                       !boundKey.isEmpty {
+                        conversationKey = boundKey
+                        allowNewConversation = false
+                    }
+                    if let identity = snapshot["responseIdentity"] as? String,
+                       !identity.isEmpty {
+                        if let responseIdentity, responseIdentity != identity {
+                            throw Self.pageError("response_changed")
+                        }
+                        responseIdentity = identity
+                    }
+
+                    guard snapshot["ready"] as? Bool == true else {
+                        previous = ""
+                        stableCount = 0
+                        continue
+                    }
+
                     let reply = (snapshot["latestText"] as? String ?? "")
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     let generating = snapshot["isGenerating"] as? Bool ?? true
-                    let isNew = !reply.isEmpty && count > beforeCount
-
-                    if isNew && !generating && reply == previous {
+                    if !reply.isEmpty && !generating && reply == previous {
                         stableCount += 1
                     } else {
                         stableCount = 0
@@ -136,16 +189,16 @@ final class AgentNativeWebController: ObservableObject {
 
                     if stableCount >= 2 {
                         self.latestReply = try NativeAgentWebActionPolicy.boundedReply(reply)
-                        self.statusMessage = "已收到回复；内容仅保留在本机 Pack 窗口"
+                        self.statusMessage = "已收到当前会话的新回复；内容仅保留在本机 Pack 窗口"
                         return
                     }
                 }
                 throw NSError(domain: "Pack.NativeAgentWeb", code: 1,
-                              userInfo: [NSLocalizedDescriptionKey: "等待回复超时；请检查服务商页面"])
+                              userInfo: [NSLocalizedDescriptionKey: "等待当前会话回复超时；请检查服务商页面"])
             } catch is CancellationError {
                 // cancel() already published the correct local-wait status.
             } catch {
-                if !Task.isCancelled {
+                if !Task.isCancelled && self.operationID == currentOperationID {
                     self.statusMessage = Self.describe(error)
                 }
             }
@@ -153,7 +206,9 @@ final class AgentNativeWebController: ObservableObject {
     }
 
     private func evaluate(_ script: String, in webView: WKWebView) async throws -> [String: Any] {
+        try Task.checkCancellation()
         let value = try await webView.evaluateJavaScript(script)
+        try Task.checkCancellation()
         guard let result = value as? [String: Any] else {
             throw NSError(domain: "Pack.NativeAgentWeb", code: 2,
                           userInfo: [NSLocalizedDescriptionKey: "服务商页面返回了无法识别的结果"])
@@ -161,19 +216,29 @@ final class AgentNativeWebController: ObservableObject {
         return result
     }
 
-    private func script(operation: String, providerID: String, prompt: String? = nil) throws -> String {
+    private func script(operation: String,
+                        providerID: String,
+                        prompt: String? = nil,
+                        beforeUserCount: Int? = nil,
+                        beforeCount: Int? = nil,
+                        expectedConversationKey: String? = nil,
+                        allowNewConversation: Bool = false,
+                        expectedResponseIdentity: String? = nil) throws -> String {
         let config: [String: Any]
         switch providerID {
         case "chatgpt":
             config = [
+                "providerID": providerID,
                 "origin": "https://chatgpt.com",
                 "editorSelectors": ["#prompt-textarea", "[data-testid='prompt-textarea']"],
                 "sendSelectors": ["button[data-testid='send-button']"],
+                "userSelectors": ["[data-message-author-role='user']"],
                 "responseSelectors": ["[data-message-author-role='assistant']"],
                 "stopSelectors": ["button[data-testid='stop-button']"]
             ]
         case "gemini":
             config = [
+                "providerID": providerID,
                 "origin": "https://gemini.google.com",
                 "editorSelectors": ["rich-textarea [contenteditable='true']",
                                     "div[contenteditable='true'][role='textbox']",
@@ -181,6 +246,8 @@ final class AgentNativeWebController: ObservableObject {
                 "sendSelectors": ["button[aria-label*='Send message']",
                                   "button[aria-label*='发送']",
                                   "button[data-test-id='send-button']"],
+                "userSelectors": ["user-query", ".user-query",
+                                  "[data-test-id='user-query']"],
                 "responseSelectors": ["model-response", ".model-response-text",
                                       "[data-test-id='model-response']"],
                 "stopSelectors": ["button[aria-label*='Stop']",
@@ -199,12 +266,20 @@ final class AgentNativeWebController: ObservableObject {
         } else {
             promptLiteral = "null"
         }
+        var expected: [String: Any] = ["allowNewConversation": allowNewConversation]
+        if let beforeUserCount { expected["beforeUserCount"] = beforeUserCount }
+        if let beforeCount { expected["beforeCount"] = beforeCount }
+        if let expectedConversationKey { expected["conversationKey"] = expectedConversationKey }
+        if let expectedResponseIdentity { expected["responseIdentity"] = expectedResponseIdentity }
+        let expectedData = try JSONSerialization.data(withJSONObject: expected, options: [.sortedKeys])
+        let expectedLiteral = String(decoding: expectedData, as: UTF8.self)
 
         return """
         (() => {
           const cfg = \(configLiteral);
           const operation = "\(operation)";
           const suppliedPrompt = \(promptLiteral);
+          const expected = \(expectedLiteral);
           if (location.origin !== cfg.origin) {
             return {ok:false, code:"wrong_origin", origin:location.origin};
           }
@@ -230,17 +305,33 @@ final class AgentNativeWebController: ObservableObject {
           };
           const rawTextOf = node => typeof node?.value === "string"
             ? node.value : (node?.innerText || node?.textContent || "");
-          const textOf = node => rawTextOf(node).replace(/\\u00a0/g, " ").trim();
-          const responseNodes = () => {
+          const normalizeText = value => String(value || "")
+            .replace(/\\u00a0/g, " ").replace(/\\r\\n?/g, "\\n").trim();
+          const textOf = node => normalizeText(rawTextOf(node));
+          const outermostVisibleNodes = selectors => {
             const candidates = Array.from(new Set(
-              cfg.responseSelectors.flatMap(s => deepQuery(s)).filter(visible)
+              selectors.flatMap(s => deepQuery(s)).filter(visible)
             ));
             return candidates.filter(node =>
               !candidates.some(other => other !== node && other.contains(node))
             );
           };
+          const userNodes = () => outermostVisibleNodes(cfg.userSelectors);
+          const responseNodes = () => outermostVisibleNodes(cfg.responseSelectors);
           const isGenerating = () => cfg.stopSelectors.some(selector =>
             deepQuery(selector).some(visible));
+          const getConversationKey = () => {
+            const route = location.pathname.replace(/\\/+$/, "") || "/";
+            if (cfg.providerID === "chatgpt") {
+              const match = route.match(/(?:^|\\/)c\\/([^/]+)/);
+              return match ? "chatgpt:c:" + match[1] : "new:chatgpt:" + route;
+            }
+            if (cfg.providerID === "gemini") {
+              const match = route.match(/(?:^|\\/)app\\/([^/]+)/);
+              return match ? "gemini:app:" + match[1] : "new:gemini:" + route;
+            }
+            return "unknown:" + route;
+          };
           const editorResult = uniqueVisible(cfg.editorSelectors);
           const sendResult = uniqueVisible(cfg.sendSelectors);
           if (editorResult.ambiguous || sendResult.ambiguous) {
@@ -253,21 +344,25 @@ final class AgentNativeWebController: ObservableObject {
             if (!sendResult.node) {
               return {ok:false, code:"send_control_not_found"};
             }
-            return {ok:true, composerEmpty:!textOf(editorResult.node)};
+            return {ok:true, conversationKey:getConversationKey()};
           }
 
           if (operation === "send") {
             if (isGenerating()) return {ok:false, code:"provider_busy"};
             const editor = editorResult.node;
-            const button = sendResult.node;
             if (!editor) return {ok:false, code:"composer_not_found"};
-            if (!button) return {ok:false, code:"send_control_not_found"};
+            if (!sendResult.node) return {ok:false, code:"send_control_not_found"};
             if (rawTextOf(editor).length > 0) return {ok:false, code:"composer_not_empty"};
             if (typeof suppliedPrompt !== "string" || !suppliedPrompt.trim()) {
               return {ok:false, code:"empty_prompt"};
             }
+            const currentKey = getConversationKey();
+            if (expected.conversationKey && currentKey !== expected.conversationKey) {
+              return {ok:false, code:"conversation_changed"};
+            }
 
-            // Count response containers only. Never inspect prior conversation text.
+            // Baselines are counts only; no previous message text is read.
+            const beforeUserCount = userNodes().length;
             const beforeCount = responseNodes().length;
             editor.focus();
             if (editor.isContentEditable || editor.getAttribute("contenteditable") === "true") {
@@ -277,7 +372,7 @@ final class AgentNativeWebController: ObservableObject {
               selection.removeAllRanges();
               selection.addRange(range);
               document.execCommand("insertText", false, suppliedPrompt);
-              if (textOf(editor) !== suppliedPrompt.trim()) {
+              if (normalizeText(rawTextOf(editor)) !== normalizeText(suppliedPrompt)) {
                 editor.textContent = suppliedPrompt;
                 editor.dispatchEvent(new InputEvent("input", {
                   bubbles:true, inputType:"insertText", data:suppliedPrompt
@@ -294,7 +389,7 @@ final class AgentNativeWebController: ObservableObject {
               }));
             }
 
-            if (textOf(editor) !== suppliedPrompt.trim()) {
+            if (normalizeText(rawTextOf(editor)) !== normalizeText(suppliedPrompt)) {
               return {ok:false, code:"composer_fill_failed"};
             }
             const readySend = uniqueVisible(cfg.sendSelectors);
@@ -305,16 +400,57 @@ final class AgentNativeWebController: ObservableObject {
             readySend.node.click();
             return {
               ok:true,
-              beforeCount
+              beforeUserCount,
+              beforeCount,
+              conversationKey:currentKey,
+              isNewConversation:currentKey.startsWith("new:")
             };
           }
 
           if (operation === "snapshot") {
+            const currentKey = getConversationKey();
+            const users = userNodes();
+            const beforeUserCount = expected.beforeUserCount || 0;
+            const beforeCount = expected.beforeCount || 0;
+            if (users.length <= beforeUserCount) {
+              return {ok:true, ready:false, conversationKey:expected.conversationKey};
+            }
+            if (users.length !== beforeUserCount + 1 ||
+                normalizeText(textOf(users.at(-1))) !== normalizeText(suppliedPrompt)) {
+              return {ok:false, code:"conversation_changed"};
+            }
+
+            let boundConversationKey = expected.conversationKey || "";
+            if (expected.allowNewConversation && boundConversationKey.startsWith("new:")) {
+              if (currentKey.startsWith("new:")) {
+                return {ok:false, code:"conversation_id_unavailable"};
+              }
+              boundConversationKey = currentKey;
+            } else if (currentKey !== boundConversationKey) {
+              return {ok:false, code:"conversation_changed"};
+            }
+
             const items = responseNodes();
+            if (items.length <= beforeCount) {
+              return {ok:true, ready:false, conversationKey:boundConversationKey};
+            }
+            const latestNode = items.at(-1);
+            const latestText = textOf(latestNode);
+            if (!latestText) {
+              return {ok:true, ready:false, conversationKey:boundConversationKey};
+            }
+            const responseIdentity = latestNode.getAttribute("data-message-id") ||
+              latestNode.getAttribute("data-id") || latestNode.id || "index:" + (items.length - 1);
+            if (expected.responseIdentity && responseIdentity !== expected.responseIdentity) {
+              return {ok:false, code:"response_changed"};
+            }
             return {
               ok:true,
+              ready:true,
+              conversationKey:boundConversationKey,
+              responseIdentity,
               responseCount:items.length,
-              latestText:textOf(items.at(-1)),
+              latestText,
               isGenerating:isGenerating()
             };
           }
@@ -329,6 +465,9 @@ final class AgentNativeWebController: ObservableObject {
         case "wrong_origin": message = "当前网页不是对应服务商的主聊天页面"
         case "ambiguous_controls": message = "页面中存在多个候选输入或发送控件，已停止以避免误操作"
         case "provider_busy": message = "服务商仍在生成上一条回复；请等待完成后再发送"
+        case "conversation_changed": message = "当前会话已切换或新增了其他消息；为避免串读，已停止"
+        case "conversation_id_unavailable": message = "服务商没有提供可验证的新会话标识；已停止读取"
+        case "response_changed": message = "当前助手回复标识发生变化；为避免读取错误内容，已停止"
         case "composer_not_found": message = "没有找到可见的消息输入框"
         case "send_control_not_found": message = "没有找到发送按钮"
         case "send_control_disabled": message = "填写内容后发送按钮仍不可用；未点击发送"
