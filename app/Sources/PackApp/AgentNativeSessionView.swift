@@ -249,6 +249,13 @@ struct AgentNativeSessionSheet: View {
                                 .foregroundStyle(.secondary)
                                 .lineLimit(2)
                             Spacer()
+                            if webController.hasPreparedDraft {
+                                Button(webController.isClearingDraft ? "清除中…" : "清除网页草稿") {
+                                    webController.clearPreparedDraft()
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(webController.isSending || webController.isClearingDraft)
+                            }
                             if webController.isSending {
                                 Button("停止等待") { webController.cancel() }
                                     .buttonStyle(.bordered)
@@ -257,8 +264,13 @@ struct AgentNativeSessionSheet: View {
                                 showSendConfirmation = true
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(webController.isSending ||
+                            .disabled(webController.isSending || webController.hasPreparedDraft ||
                                       promptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                        if webController.hasPreparedDraft {
+                            Text("本次 Prompt 已填入服务商输入框，但尚未确认发送。可在网页中手动发送，或清除草稿后重试。")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
                         }
                         if !webController.latestReply.isEmpty {
                             VStack(alignment: .leading, spacing: 6) {
