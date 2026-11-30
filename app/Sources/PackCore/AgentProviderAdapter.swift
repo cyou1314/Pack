@@ -373,6 +373,10 @@ private enum OpenAIResponsesAdapter {
         } catch {
             throw AgentProviderError.malformedResponse("openai")
         }
+        guard decoded.status == "completed" else {
+            throw AgentProviderError.incompleteResponse(
+                "openai", status: decoded.status ?? "unknown")
+        }
         let text = (decoded.output ?? [])
             .filter { $0.type == "message" }
             .flatMap { $0.content ?? [] }
@@ -380,9 +384,6 @@ private enum OpenAIResponsesAdapter {
             .compactMap { $0.type == "refusal" ? $0.refusal : $0.text }
             .joined()
         guard !text.isEmpty else {
-            if let status = decoded.status, status != "completed" {
-                throw AgentProviderError.incompleteResponse("openai", status: status)
-            }
             throw AgentProviderError.emptyResponse("openai")
         }
         return AgentChatResponse(
@@ -499,6 +500,10 @@ private enum GeminiInteractionsAdapter {
             throw AgentProviderError.malformedResponse("gemini-api")
         }
 
+        guard decoded.status == "completed" else {
+            throw AgentProviderError.incompleteResponse(
+                "gemini-api", status: decoded.status ?? "unknown")
+        }
         let outputSteps = (decoded.steps ?? []).filter { $0.type == "model_output" }
         let text = outputSteps
             .flatMap { $0.content ?? [] }
@@ -506,12 +511,6 @@ private enum GeminiInteractionsAdapter {
             .compactMap(\.text)
             .joined()
         guard !text.isEmpty else {
-            if let status = decoded.status, status == "requires_action" {
-                throw AgentProviderError.incompleteResponse("gemini-api", status: status)
-            }
-            if let status = decoded.status, status != "completed" {
-                throw AgentProviderError.incompleteResponse("gemini-api", status: status)
-            }
             throw AgentProviderError.emptyResponse("gemini-api")
         }
         return AgentChatResponse(
