@@ -312,11 +312,13 @@ private enum OpenAIResponsesAdapter {
         let model: String
         let input: [InputMessage]
         let maxOutputTokens: Int
+        let store: Bool
 
         enum CodingKeys: String, CodingKey {
             case model
             case input
             case maxOutputTokens = "max_output_tokens"
+            case store
         }
     }
 
@@ -352,7 +354,7 @@ private enum OpenAIResponsesAdapter {
         }
         let body = try AgentProviderHTTP.jsonBody(
             RequestBody(model: modelID, input: messages,
-                        maxOutputTokens: request.maxOutputTokens))
+                        maxOutputTokens: request.maxOutputTokens, store: false))
         let url = URL(string: "https://api.openai.com/v1/responses")!
         let httpRequest = AgentProviderHTTP.request(
             url: url, apiKeyHeader: "Authorization", apiKey: "Bearer " + apiKey,
@@ -426,12 +428,14 @@ private enum GeminiInteractionsAdapter {
         let input: [InputStep]
         let systemInstruction: String?
         let generationConfig: GenerationConfig
+        let store: Bool
 
         enum CodingKeys: String, CodingKey {
             case model
             case input
             case systemInstruction = "system_instruction"
             case generationConfig = "generation_config"
+            case store
         }
     }
 
@@ -483,7 +487,8 @@ private enum GeminiInteractionsAdapter {
             RequestBody(model: modelID, input: input,
                         systemInstruction: systemText.isEmpty ? nil : systemText,
                         generationConfig: GenerationConfig(
-                            maxOutputTokens: request.maxOutputTokens)))
+                            maxOutputTokens: request.maxOutputTokens),
+                        store: false))
         let url = URL(string: "https://generativelanguage.googleapis.com/v1/interactions")!
         let httpRequest = AgentProviderHTTP.request(
             url: url, apiKeyHeader: "x-goog-api-key", apiKey: apiKey,
