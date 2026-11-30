@@ -43,7 +43,8 @@ class CollaborationStoreTests(unittest.TestCase):
             CREATE TABLE rooms(id INTEGER PRIMARY KEY, archived_at REAL);
             CREATE TABLE messages(
                 id INTEGER PRIMARY KEY, room_id INTEGER NOT NULL,
-                author_id INTEGER NOT NULL, kind TEXT NOT NULL, deleted_at REAL);
+                author_id INTEGER NOT NULL, kind TEXT NOT NULL, deleted_at REAL,
+                edited_at REAL);
             CREATE TABLE hub_settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
             INSERT INTO members VALUES
                 (1,'dispatcher',NULL,NULL,NULL,NULL),
@@ -53,11 +54,11 @@ class CollaborationStoreTests(unittest.TestCase):
                 (5,'member',NULL,NULL,NULL,NULL);
             INSERT INTO rooms VALUES(10,NULL);
             INSERT INTO hub_settings VALUES('external_enabled','1');
-            INSERT INTO messages VALUES(20,10,1,'chat',NULL);
-            INSERT INTO messages VALUES(21,10,1,'chat',NULL);
-            INSERT INTO messages VALUES(22,10,1,'chat',NULL);
-            INSERT INTO messages VALUES(23,10,1,'chat',NULL);
-            INSERT INTO messages VALUES(24,10,1,'chat',NULL);
+            INSERT INTO messages VALUES(20,10,1,'chat',NULL,NULL);
+            INSERT INTO messages VALUES(21,10,1,'chat',NULL,NULL);
+            INSERT INTO messages VALUES(22,10,1,'chat',NULL,NULL);
+            INSERT INTO messages VALUES(23,10,1,'chat',NULL,NULL);
+            INSERT INTO messages VALUES(24,10,1,'chat',NULL,NULL);
         """)
 
     def create(self, **overrides):
@@ -245,17 +246,27 @@ class CollaborationStoreTests(unittest.TestCase):
     def test_source_message_provenance_is_required(self):
         with write_transaction(self.conn):
             self.conn.execute(
-                "INSERT INTO messages VALUES(30,10,2,'chat',NULL)")
+                "INSERT INTO messages VALUES(30,10,2,'chat',NULL,NULL)")
             with self.assertRaises(ValueError):
                 self.create(source_message_id=30)
             self.conn.execute(
-                "INSERT INTO messages VALUES(31,10,1,'chat',123)")
+                "INSERT INTO messages VALUES(31,10,1,'chat',123,NULL)")
             with self.assertRaises(ValueError):
                 self.create(source_message_id=31)
             self.conn.execute("INSERT INTO rooms VALUES(11,123)")
-            self.conn.execute("INSERT INTO messages VALUES(32,11,1,'chat',NULL)")
+            self.conn.execute("INSERT INTO messages VALUES(32,11,1,'chat',NULL,NULL)")
             with self.assertRaises(ValueError):
                 self.create(room_id=11, source_message_id=32)
+
+    def test_source_message_edit_cancels_run(self):
+        with write_transaction(self.conn):
+            run_id = self.create(source_message_id=24)
+            self.conn.execute(
+                "UPDATE messages SET edited_at=11 WHERE id=24")
+            self.assertIsNone(claim_step(
+                self.conn, run_id, "work-0", member_id=3,
+                eligible_member_ids=self.eligible, now=12))
+            self.assertEqual(snapshot(self.conn, run_id)["status"], "cancelled")
 
     def test_transaction_rollback_and_restart_persistence(self):
         with self.assertRaises(RuntimeError):
