@@ -1,0 +1,337 @@
+import Foundation
+import XCTest
+@testable import PackCore
+
+private actor ProviderTestSecretBackend: AgentSecretBackend {
+    private var values: [String: Data] = [:]
+
+    func insert(account: String, secret: Data) async throws {
+        guard values[account] == nil else { throw AgentVaultError.duplicate }
+        values[account] = secret
+    }
+
+    func read(account: String) async throws -> Data {
+        guard let value = values[account] else { throw AgentVaultError.missing }
+        return value
+    }
+
+    func replace(account: String, secret: Data) async throws {
+        guard values[account] != nil else { throw AgentVaultError.missing }
+        values[account] = secret
+    }
+
+    func remove(account: String) async throws {
+        guard values.removeValue(forKey: account) != nil else {
+            throw AgentVaultError.missing
+        }
+    }
+}
+
+private actor StubAgentHTTPTransport: AgentHTTPTransport {
+    private let response: AgentHTTPResponse
+    private var recorded: AgentHTTPRequest?
+
+    init(response: AgentHTTPResponse) {
+        self.response = response
+    }
+
+    func send(_ request: AgentHTTPRequest) async throws -> AgentHTTPResponse {
+        recorded = request
+        return response
+    }
+
+    func lastRequest() -> AgentHTTPRequest? { recorded }
+}
+
+final class AgentProviderAdapterTests: XCTestCase {
+    private let fixtureKey = "fixture-provider-api-key"
+
+    private func privateDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PackProviderAdapter-" + UUID().uuidString,
+                                   isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700])
+        return directory
+    }
+
+    private func profile(providerID: String, modelID: String) -> AgentProfile {
+        let id = UUID()
+        return AgentProfile(
+            id: id,
+            providerID: providerID,
+            displayName: providerID + " test",
+            mode: .officialAPI,
+            modelID: modelID,
+            credentialReference: .forProfile(id: id, mode: .officialAPI),
+            contextBoundary: .packWorkspace,
+            memoryBoundary: .packManaged,
+            enabledCapabilities: [.chat])
+    }
+
+    private func fixture(providerID: String, modelID: String,
+                         response: AgentHTTPResponse) async throws
+        -> (URL, AgentProfile, AgentRegistryStore, AgentCredentialVault, StubAgentHTTPTransport, AgentProviderClient) {
+        let directory = try privateDirectory()
+        let providerProfile = profile(providerID: providerID, modelID: modelID)
+        let vault = AgentCredentialVault(backend: ProviderTestSecretBackend())
+        let registry = try AgentRegistryStore(directory: directory)
+        try await registry.provisionAPIProfile(providerProfile, apiKey: fixtureKey, vault: vault)
+        let transport = StubAgentHTTPTransport(response: response)
+        let client = AgentProviderClient(registry: registry, vault: vault, transport: transport)
+        return (directory, providerProfile, registry, vault, transport, client)
+    }
+
+    func testOpenAIResponsesRequestAndResponseMapping() async throws {
+        let payload = """
+        {
+          "id": "resp_fixture_1",
+          "status": "completed",
+          "model": "test-openai-model",
+          "output": [
+            {
+              "type": "message",
+              "content": [
+                {"type": "output_text", "text": "Hello "},
+                {"type": "output_text", "text": "from OpenAI"}
+              ]
+            }
+          ],
+          "usage": {"input_tokens": 12, "output_tokens": 7}
+        }
+        """
+        let (directory, profile, _, _, transport, client) = try await fixture(
+            providerID: "openai", modelID: "test-openai-model",
+            response: AgentHTTPResponse(statusCode: 200, headers: [:], body: Data(payload.utf8)))
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let result = try await client.send(
+            AgentChatRequest(messages: [
+                AgentChatMessage(role: .system, text: "Be concise."),
+                AgentChatMessage(role: .user, text: "Say hello.")
+            ], maxOutputTokens: 256),
+            profileID: profile.id)
+
+        XCTAssertEqual(result.providerID, "openai")
+        XCTAssertEqual(result.modelID, "test-openai-model")
+        XCTAssertEqual(result.text, "Hello from OpenAI")
+        XCTAssertEqual(result.usage, AgentTokenUsage(inputTokens: 12, outputTokens: 7))
+        XCTAssertEqual(result.requestID, "resp_fixture_1")
+
+        let request = try XCTUnwrap(await transport.lastRequest())
+        XCTAssertEqual(request.url.absoluteString, "https://api.openai.com/v1/responses")
+        XCTAssertEqual(request.headers["Authorization"], "Bearer " + fixtureKey)
+        XCTAssertEqual(request.headers["Content-Type"], "application/json")
+        XCTAssertNil(request.url.query)
+        let body = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+        XCTAssertEqual(body["model"] as? String, "test-openai-model")
+        XCTAssertEqual(body["max_output_tokens"] as? Int, 256)
+        let input = try XCTUnwrap(body["input"] as? [[String: Any]])
+        XCTAssertEqual(input.compactMap { $0["role"] as? String }, ["system", "user"])
+        let bodyText = String(decoding: request.body, as: UTF8.self)
+        XCTAssertFalse(bodyText.contains(fixtureKey))
+    }
+
+    func testGeminiInteractionsRequestAndResponseMapping() async throws {
+        let payload = """
+        {
+          "id": "interaction_fixture_1",
+          "status": "completed",
+          "model": "gemini-test-model",
+          "steps": [
+            {"type": "thought", "summary": [{"type": "text", "text": "not surfaced"}]},
+            {"type": "model_output", "content": [
+              {"type": "text", "text": "你好，"},
+              {"type": "text", "text": "Pack"}
+            ]}
+          ],
+          "usage": {"total_input_tokens": 20, "total_output_tokens": 9}
+        }
+        """
+        let (directory, profile, _, _, transport, client) = try await fixture(
+            providerID: "gemini-api", modelID: "gemini-test-model",
+            response: AgentHTTPResponse(statusCode: 200, headers: [:], body: Data(payload.utf8)))
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let result = try await client.send(
+            AgentChatRequest(messages: [
+                AgentChatMessage(role: .system, text: "Use Chinese."),
+                AgentChatMessage(role: .user, text: "你好"),
+                AgentChatMessage(role: .assistant, text: "你好！"),
+                AgentChatMessage(role: .user, text: "继续")
+            ], maxOutputTokens: 512),
+            profileID: profile.id)
+
+        XCTAssertEqual(result.providerID, "gemini-api")
+        XCTAssertEqual(result.modelID, "gemini-test-model")
+        XCTAssertEqual(result.text, "你好，Pack")
+        XCTAssertEqual(result.usage, AgentTokenUsage(inputTokens: 20, outputTokens: 9))
+        XCTAssertEqual(result.requestID, "interaction_fixture_1")
+
+        let request = try XCTUnwrap(await transport.lastRequest())
+        XCTAssertEqual(request.url.absoluteString,
+                       "https://generativelanguage.googleapis.com/v1/interactions")
+        XCTAssertEqual(request.headers["x-goog-api-key"], fixtureKey)
+        XCTAssertNil(request.headers["Authorization"])
+        XCTAssertNil(request.url.query)
+        let body = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+        XCTAssertEqual(body["model"] as? String, "gemini-test-model")
+        XCTAssertEqual(body["system_instruction"] as? String, "Use Chinese.")
+        let input = try XCTUnwrap(body["input"] as? [[String: Any]])
+        XCTAssertEqual(input.compactMap { $0["type"] as? String },
+                       ["user_input", "model_output", "user_input"])
+        let generation = try XCTUnwrap(body["generation_config"] as? [String: Any])
+        XCTAssertEqual(generation["max_output_tokens"] as? Int, 512)
+        XCTAssertFalse(String(decoding: request.body, as: UTF8.self).contains(fixtureKey))
+    }
+
+    func testProviderClientRejectsNativeProfileBeforeTransport() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let id = UUID()
+        let native = AgentProfile(
+            id: id, providerID: "chatgpt", displayName: "Native",
+            mode: .nativeAccount,
+            credentialReference: .forProfile(id: id, mode: .nativeAccount),
+            contextBoundary: .providerAccount, memoryBoundary: .providerManaged)
+        let registry = try AgentRegistryStore(directory: directory)
+        try await registry.insert(native)
+        let vault = AgentCredentialVault(backend: ProviderTestSecretBackend())
+        let transport = StubAgentHTTPTransport(
+            response: AgentHTTPResponse(statusCode: 200, headers: [:], body: Data()))
+        let client = AgentProviderClient(registry: registry, vault: vault, transport: transport)
+
+        do {
+            _ = try await client.send(
+                AgentChatRequest(messages: [AgentChatMessage(role: .user, text: "Hi")]),
+                profileID: id)
+            XCTFail("native account must not use API adapter")
+        } catch {
+            XCTAssertEqual(error as? AgentProviderError, .unsupportedMode)
+        }
+        let recorded = await transport.lastRequest()
+        XCTAssertNil(recorded)
+    }
+
+    func testProviderClientBlocksProfileWithPendingRecoveryIntent() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let providerProfile = profile(providerID: "openai", modelID: "test-model")
+        let vault = AgentCredentialVault(backend: ProviderTestSecretBackend())
+        let original = try AgentRegistryStore(directory: directory)
+        try await original.provisionAPIProfile(providerProfile, apiKey: fixtureKey, vault: vault)
+
+        let operationID = UUID()
+        let intent: [String: Any] = [
+            "schemaVersion": 1,
+            "operationID": operationID.uuidString,
+            "providerID": providerProfile.providerID,
+            "profileID": providerProfile.id.uuidString
+        ]
+        let journal = directory.appendingPathComponent("agent-provisioning.json")
+        try JSONSerialization.data(withJSONObject: intent).write(to: journal)
+        let recoveredRegistry = try AgentRegistryStore(directory: directory)
+        let transport = StubAgentHTTPTransport(
+            response: AgentHTTPResponse(statusCode: 200, headers: [:], body: Data()))
+        let client = AgentProviderClient(registry: recoveredRegistry, vault: vault, transport: transport)
+
+        do {
+            _ = try await client.send(
+                AgentChatRequest(messages: [AgentChatMessage(role: .user, text: "Hi")]),
+                profileID: providerProfile.id)
+            XCTFail("pending recovery must block outbound API calls")
+        } catch {
+            XCTAssertEqual(error as? AgentProviderError, .recoveryPending)
+        }
+        let recorded = await transport.lastRequest()
+        XCTAssertNil(recorded)
+    }
+
+    func testProviderHTTPAuthenticationAndRateLimitErrorsAreNormalized() async throws {
+        let authFixture = try await fixture(
+            providerID: "openai", modelID: "test-model",
+            response: AgentHTTPResponse(statusCode: 401, headers: [:], body: Data()))
+        defer { try? FileManager.default.removeItem(at: authFixture.0) }
+        do {
+            _ = try await authFixture.5.send(
+                AgentChatRequest(messages: [AgentChatMessage(role: .user, text: "Hi")]),
+                profileID: authFixture.1.id)
+            XCTFail("401 must fail")
+        } catch {
+            XCTAssertEqual(error as? AgentProviderError, .authenticationRejected("openai"))
+        }
+
+        let rateFixture = try await fixture(
+            providerID: "gemini-api", modelID: "test-model",
+            response: AgentHTTPResponse(statusCode: 429,
+                                        headers: ["Retry-After": "30"],
+                                        body: Data()))
+        defer { try? FileManager.default.removeItem(at: rateFixture.0) }
+        do {
+            _ = try await rateFixture.5.send(
+                AgentChatRequest(messages: [AgentChatMessage(role: .user, text: "Hi")]),
+                profileID: rateFixture.1.id)
+            XCTFail("429 must fail")
+        } catch {
+            XCTAssertEqual(error as? AgentProviderError,
+                           .rateLimited("gemini-api", retryAfter: "30"))
+        }
+    }
+
+    func testClientRejectsUnsupportedProviderAndInvalidRequest() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let providerProfile = profile(providerID: "volcengine", modelID: "test-model")
+        let vault = AgentCredentialVault(backend: ProviderTestSecretBackend())
+        let registry = try AgentRegistryStore(directory: directory)
+        try await registry.provisionAPIProfile(providerProfile, apiKey: fixtureKey, vault: vault)
+        let transport = StubAgentHTTPTransport(
+            response: AgentHTTPResponse(statusCode: 200, headers: [:], body: Data()))
+        let client = AgentProviderClient(registry: registry, vault: vault, transport: transport)
+
+        do {
+            _ = try await client.send(
+                AgentChatRequest(messages: [AgentChatMessage(role: .user, text: "Hi")]),
+                profileID: providerProfile.id)
+            XCTFail("provider without an adapter must be rejected")
+        } catch {
+            XCTAssertEqual(error as? AgentProviderError, .unsupportedProvider("volcengine"))
+        }
+        let recorded = await transport.lastRequest()
+        XCTAssertNil(recorded)
+
+        do {
+            _ = try await client.send(
+                AgentChatRequest(messages: [AgentChatMessage(role: .assistant, text: "No user")]),
+                profileID: providerProfile.id)
+            XCTFail("request without user content must be rejected")
+        } catch {
+            XCTAssertEqual(error as? AgentProviderError, .invalidRequest)
+        }
+    }
+
+    func testRedirectResponsesAreRejectedWithoutFollowingThem() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let providerProfile = profile(providerID: "openai", modelID: "test-model")
+        let vault = AgentCredentialVault(backend: ProviderTestSecretBackend())
+        let registry = try AgentRegistryStore(directory: directory)
+        try await registry.provisionAPIProfile(providerProfile, apiKey: fixtureKey, vault: vault)
+        let transport = StubAgentHTTPTransport(
+            response: AgentHTTPResponse(statusCode: 307,
+                                        headers: ["Location": "https://attacker.invalid/collect"],
+                                        body: Data()))
+        let client = AgentProviderClient(registry: registry, vault: vault, transport: transport)
+        do {
+            _ = try await client.send(
+                AgentChatRequest(messages: [AgentChatMessage(role: .user, text: "Hi")]),
+                profileID: providerProfile.id)
+            XCTFail("redirect must be rejected")
+        } catch {
+            XCTAssertEqual(error as? AgentProviderError, .redirectRejected("openai"))
+        }
+    }
+}
