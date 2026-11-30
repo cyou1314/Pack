@@ -30,10 +30,32 @@ labels = {kind: prefix+'-'+kind for kind in ('hub','watch','backup','engine')}
 # Keep this exact allowlist in sync with build-dmg.sh; the regression test
 # checks both lists. Never copy the whole Hub directory (it can hold secrets).
 HUB_PROGRAM_FILES = (
-    'hub.py', 'room_watch.py', 'backup-db.sh', 'verify-backup.sh',
-    'collaboration_policy.py', 'collaboration_store.py',
-    'collaboration_dispatch.py', 'collaboration_guard.py', 'collaboration_context.py',
+    'hub.py',
+    'room_watch.py',
+    'backup-db.sh',
+    'verify-backup.sh',
+    'collaboration_policy.py',
+    'collaboration_store.py',
+    'collaboration_dispatch.py',
+    'collaboration_guard.py',
+    'collaboration_context.py',
     'collaboration_migrate.py',
+    'collaboration_connection_binding.py',
+    'collaboration_identity_inventory.py',
+    'collaboration_compact_handoff.py',
+    'collaboration_handoff_migration.py',
+    'agent_execution_control.py',
+    'registry_binding_migration.py',
+    'registry_claim_capacity.py',
+    'agent_registry_shadow.py',
+    'registry_offline_chain.py',
+    'registry_v1_port.py',
+    'registry_v2_v3_port.py',
+    'registry_task_refs.py',
+    'registry_ddl_compare.py',
+    'registry_event_v4_v5_port.py',
+    'registry_consumer_v6_port.py',
+    'registry_session_v7_port.py',
 )
 INSTALLER_MARKER = 'com.cyou.pack.installer.v1'
 OWNER_MARKER = '.pack-installer-owner.json'
