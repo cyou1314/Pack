@@ -171,6 +171,7 @@ final class AppState: ObservableObject {
     private var lastHubDiscoveryUptime: TimeInterval?
     private var discoveryInProgress = false
     private var clientGeneration = 0
+    private var roomCatalogClientGeneration: Int?
     private var consecutiveRefreshFailures = 0
     private let hubDiscoveryInterval: TimeInterval = 60
     private let hubDiscoveryTimeout: TimeInterval = 5
@@ -228,11 +229,13 @@ final class AppState: ObservableObject {
             let summaryRes = try? await client.call(name: "room_summary_get", args: ["room": room])
             guard room == currentRoom, generation == roomGeneration, currentClientGeneration == clientGeneration else { return }
             if let summaryRes { roomSummary = summaryVal(summaryRes) }
+            roomCatalogClientGeneration = nil
             if let arr = roomRes["rooms"] as? [[String: Any]] {
                 let updated = arr.map { RoomItem(id: intVal($0["id"]), name: ($0["name"] as? String) ?? "?", lastMessageId: intVal($0["last_message_id"])) }.reversed()
                 for item in updated where rooms.first(where: { $0.id == item.id })?.lastMessageId != item.lastMessageId {
                     unreadCounts.removeValue(forKey: item.name)
                 }
+                roomCatalogClientGeneration = currentClientGeneration
                 rooms = Array(updated)
             }
             guard let arr = msgRes["messages"] as? [[String: Any]] else { throw HubError.badResponse("missing messages") }
@@ -497,6 +500,7 @@ final class AppState: ObservableObject {
 
     private func installHubClients(_ cfg: PackConfig) {
         clientGeneration += 1
+        roomCatalogClientGeneration = nil
         questionResponderName = nil
         localQuestionAnswers.removeAll()
         client = HubClient(cfg: cfg)
@@ -1033,6 +1037,7 @@ final class AppState: ObservableObject {
 
     func agentReplyTarget() -> AgentRoomReplyTarget? {
         guard connected, !roomLoading, ownerClient != nil,
+              roomCatalogClientGeneration == clientGeneration,
               let room = rooms.first(where: { $0.name == currentRoom }), room.id > 0 else {
             return nil
         }
