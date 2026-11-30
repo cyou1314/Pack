@@ -119,6 +119,17 @@ def _id_set(values, label):
     return set(values)
 
 
+def _is_owner_member(conn, member_id):
+    row = conn.execute(
+        "SELECT name,role,removed_at,COALESCE(kind,'') FROM members WHERE id=?",
+        (member_id,),
+    ).fetchone()
+    return bool(
+        row and row[0] == "owner" and row[1] == "member"
+        and row[2] is None and row[3] != "external"
+    )
+
+
 def _member_is_eligible(conn, member_id, room_id):
     row = conn.execute(
         "SELECT role,removed_at,COALESCE(kind,''),bound_room_id,"
@@ -199,11 +210,8 @@ def create_run(conn, *, room_id, source_message_id, owner_id, now, deadline,
         separators=(",", ":"),
     )
 
-    owner = conn.execute(
-        "SELECT role,removed_at FROM members WHERE id=?", (owner_id,)
-    ).fetchone()
-    if not owner or owner[0] != "dispatcher" or owner[1] is not None:
-        raise ValueError("active Hub owner required")
+    if not _is_owner_member(conn, owner_id):
+        raise ValueError("active owner member required")
 
     room = conn.execute(
         "SELECT archived_at FROM rooms WHERE id=?", (room_id,)
@@ -426,11 +434,8 @@ def cancel_run(conn, run_id, *, actor_id, actor_role, now):
     now = _timestamp(now)
     if actor_role != "owner":
         raise ValueError("owner authorization required")
-    actor = conn.execute(
-        "SELECT role,removed_at FROM members WHERE id=?", (actor_id,)
-    ).fetchone()
-    if not actor or actor[0] != "dispatcher" or actor[1] is not None:
-        raise PermissionError("active Hub owner required")
+    if not _is_owner_member(conn, actor_id):
+        raise PermissionError("active owner member required")
     row = conn.execute(
         "SELECT owner_id FROM collaboration_runs WHERE id=?", (run_id,)
     ).fetchone()
