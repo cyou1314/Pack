@@ -687,8 +687,8 @@ struct AgentManagementView: View {
                 AgentChatMessage(role: .assistant, text: response.text)
             ]
             testInput = ""
-            let input = response.usage.inputTokens.map(String.init) ?? "—"
-            let output = response.usage.outputTokens.map(String.init) ?? "—"
+            let input = response.usage.inputTokens.map { String($0) } ?? "—"
+            let output = response.usage.outputTokens.map { String($0) } ?? "—"
             testUsage = "请求成功 · \(response.modelID) · 输入 \(input) Token · 输出 \(output) Token"
         } catch {
             testError = AgentManagementModel.describe(error)
