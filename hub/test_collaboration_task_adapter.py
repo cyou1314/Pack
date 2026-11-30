@@ -70,6 +70,9 @@ class CollaborationTaskAdapterTests(unittest.TestCase):
                 (id,room_id,author_id,kind,body,task_id,created_at,deleted_at,edited_at)
                 VALUES(20,10,1,'chat','private owner request must never be copied into task content',
                        NULL,1,NULL,NULL);
+            INSERT INTO messages
+                (id,room_id,author_id,kind,body,task_id,created_at,deleted_at,edited_at)
+                VALUES(21,10,1,'chat','second private request',NULL,2,NULL,NULL);
         """)
 
     def args(self, **overrides):
@@ -146,7 +149,7 @@ class CollaborationTaskAdapterTests(unittest.TestCase):
             run_id, task_ids = self.create()
         with write_transaction(self.conn):
             self.assertIsNone(claim_step(
-                self.conn, run_id, "leader", member_id=2,
+                self.conn, run_id, "work-0", member_id=3,
                 eligible_member_ids=self.eligible, now=2,
             ))
         task_id = next(iter(task_ids.values()))
@@ -220,7 +223,7 @@ class CollaborationTaskAdapterTests(unittest.TestCase):
 
         with write_transaction(self.conn):
             edited_run, edited_tasks = self.create(
-                source_message_id=20, deadline=100, now=6
+                source_message_id=21, deadline=100, now=6
             )
             self.conn.execute(
                 "UPDATE messages SET edited_at=7 WHERE id=20"
