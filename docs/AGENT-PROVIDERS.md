@@ -13,7 +13,7 @@ Google 文档：[Gemini Apps](https://support.google.com/gemini/answer/13275745)
 
 新增 AgentCredentialVault，API Profile 使用 AgentCredentialReference.forProfile 生成 UUID 引用。Keychain generic-password service 为 com.cyou.pack.agent-api.v1，account 为 providerID:profileUUID。使用 Data Protection Keychain、非同步、WhenUnlockedThisDeviceOnly。不得以明文 JSON、命令行参数、环境变量或日志传输 API key。Native Profile 只使用独立浏览器会话存储，不把 Cookie/Google 密码录入 Vault。
 
-插入不覆盖已有值；轮换和删除为独立显式操作。旧任意字符串引用不自动迁移，Vault 拒绝访问，Registry 兼容读取仍保留。macOS 设置页已接入第一阶段 API Profile 管理和原生账号会话容器；原生网页对话目前仅有 ChatGPT/Gemini 的用户确认文本操作，Browser Driver IPC、主群聊调度、孤立 API 凭证人工处置 UI 及签名 App 的实机 Keychain 验收仍待完成。API Key 不降级到文件、命令行参数或日志。
+插入不覆盖已有值；轮换和删除为独立显式操作。旧任意字符串引用不自动迁移，Vault 拒绝访问，Registry 兼容读取仍保留。macOS 设置页已接入第一阶段 API Profile 管理和原生账号会话容器；原生网页对话目前仅有 ChatGPT/Gemini 的用户确认文本操作，Browser Driver IPC、主群聊自动调度及签名 App 的真实 Keychain 实机验收仍待完成。API Key 不降级到文件、命令行参数或日志。
 
 ## macOS Agent 管理界面第一阶段
 
@@ -82,7 +82,7 @@ OpenAI 使用 Responses API 的 Bearer Header、role/content input 和 max_outpu
 
 通过同一 Store 的 rotateAPICredential(id:apiKey:vault:) 操作：仅允许已登记的 officialAPI Profile，使用登记时的不可变身份及凭证引用；不覆盖其他 Profile，不创建缺失凭证，不改变 Registry 内容。与创建及元数据写操作共用互斥门。轮换前检查取消；Keychain 成功替换后不以取消为由回滚旧密钥。此操作仅替换本地保存的凭证，不代表服务商已撤销旧 Key，也不验证新 Key 在线有效性。
 
-所有生命周期写操作应由同一 Store 所有者统一调用；直接调用 Vault 写接口或不同 Store 实例不受该门保护。管理 UI 已提供轮换入口；崩溃后的孤立凭证人工处置 UI 与实机验收仍待完成。测试使用内存 backend 注入重入及清理失败，不接触真实 Keychain。
+所有生命周期写操作应由同一 Store 所有者统一调用；直接调用 Vault 写接口或不同 Store 实例不受该门保护。管理 UI 已提供轮换入口和孤立凭证人工处置入口；真实 Keychain 的签名 App 实机验收仍待完成。测试使用内存 backend 注入重入及清理失败，不接触真实 Keychain。
 
 ## 本地凭证断开与恢复
 
@@ -106,7 +106,7 @@ AgentRegistryStore 在私有 Registry 目录使用单条版本化 agent-provisio
 
 acknowledgeResolvedProvisioning 必须匹配 operationID 并重新检查状态，仅在凭证确认不存在或对应 Profile 已登记时清理日志。疑似孤立凭证与身份冲突保留日志，等待用户核验；仅疑似孤立凭证可进入下述显式处置。待处理日志阻止新的 API 创建以及同一身份的生命周期修改，其他身份仍可执行允许的操作。
 
-这是中断检测和安全恢复入口，不是完整的跨存储事务。尚未提供孤立凭证的 UI 处置、跨进程锁、断电持久性保证或扫描未知来源的历史孤立凭证；真实 Keychain 及进程终止测试待 Mac 验收。新增测试使用内存 backend 和模拟重启状态，不操作真实密钥。
+这是中断检测和安全恢复入口，不是完整的跨存储事务。孤立凭证的显式 UI 处置已接入；跨进程锁、断电持久性保证和扫描未知来源的历史孤立凭证仍未实现。真实 Keychain 及进程终止测试待 Mac 验收。新增测试使用内存 backend 和模拟重启状态，不操作真实密钥。
 
 ### 孤立凭证显式处置
 
@@ -114,4 +114,4 @@ resolveOrphanedProvisioning 只允许当前待处理 operationID 对应的 orpha
 
 adopt 必须匹配日志中的 Provider、Profile UUID、officialAPI 模式和规范化凭证引用，并通过 Registry 校验；成功后保存元数据，不重写原密钥。保存失败时保留密钥及日志。discard 必须由用户明确确认，仅删除匹配的本地孤立密钥，不撤销服务商密钥，不影响其他 Agent。完成后清理意图日志；清理失败不得回滚已经成功的操作。
 
-该机制以单一 Store 和受信任的 Vault 为前提；不提供跨进程原子性或证明日志本身的来源。不能重新提供匹配密钥时保留待核验状态，不能自动接管或删除。管理 UI 会显示该状态并停止相关操作，但尚未提供完整的 adopt/discard 人工处置界面；实机验收待完成。后续 Provider Adapter 只能使用已登记、模式一致、未被恢复流程阻塞的身份，且须独立实施调用授权。
+该机制以单一 Store 和受信任的 Vault 为前提；不提供跨进程原子性或证明日志本身的来源。不能重新提供匹配密钥时保留待核验状态，不能自动接管或删除。管理 UI 已提供显式 adopt/discard 入口：接管需要填写显示名称和模型 ID，接管或删除都必须重新输入与孤立凭证逐字节匹配的 API Key，删除还需二次确认。真实 Keychain 的签名 App 实机验收仍待完成。后续 Provider Adapter 只能使用已登记、模式一致、未被恢复流程阻塞的身份，且须独立实施调用授权。
