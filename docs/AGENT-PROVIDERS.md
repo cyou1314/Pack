@@ -31,7 +31,7 @@ UI 的“本机密钥已保存”只表示 Keychain 中存在，不代表服务�
 - Gemini：`https://gemini.google.com/`（[Google 官方 Gemini 网页入口与登录说明](https://support.google.com/gemini/answer/13278668)）
 - 豆包：`https://www.doubao.com/chat/`
 
-每个 Agent 使用以 Profile UUID 为标识的独立持久化 `WKWebsiteDataStore`。WebKit 管理该分区的站点数据；Pack 不读取表单、密码、验证码、Cookie 或网页历史，不导出 Cookie 到 Muse Engine、Browser Driver、Hub 或其他进程。删除 Profile 前要求关闭对应会话窗口；显式删除会先清除本机 WebKit 分区，再删除 Registry 元数据。该操作不注销或删除服务商云端账号，也不删除服务商云端历史。用户确认登录状态只保存在本机偏好中，是用户自报状态，不是服务商认证或连通性验证。
+每个 Agent 使用以 Profile UUID 为标识的独立持久化 `WKWebsiteDataStore`。WebKit 管理该分区的站点数据；Pack 不读取表单、密码、验证码、Cookie 或网页历史，不导出 Cookie 到 Muse Engine、Browser Driver、Hub 或其他进程。用户可单独清除某个 Profile 的本机 WebKit 分区并保留配置，便于退出或切换账号；删除 Profile 前要求关闭对应会话窗口，显式删除会先清除本机 WebKit 分区，再删除 Registry 元数据。以上操作均不注销或删除服务商云端账号，也不删除服务商云端历史。用户确认登录状态只保存在本机偏好中，是用户自报状态，不是服务商认证或连通性验证。
 
 本阶段的原生会话仅支持用户在独立网页窗口中登录和交互；其 Profile 当前不启用任何 Pack Agent capability，不能被调度为聊天 Agent。服务商账号自己的历史、记忆、Gems/工具等能力仍由服务商网页及账号资格决定。Pack 不抓取页面内容，不把这些能力暴露为 Pack Agent 工具，也不接入主群聊、任务调度或自动化执行。后续若加入浏览器自动化，必须在独立授权层中显式批准动作，并继续保留每 Profile 隔离、可见浏览器和用户可中止边界。
 
