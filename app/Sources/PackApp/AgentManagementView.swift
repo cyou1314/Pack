@@ -575,6 +575,12 @@ private final class AgentManagementModel: ObservableObject {
     }
 
     static func describe(_ error: Error) -> String {
+        if let error = error as? AgentHubBindingError {
+            return error.localizedDescription
+        }
+        if let error = error as? AgentHubBindingOperationError {
+            return error.localizedDescription
+        }
         if let error = error as? AgentVaultError {
             switch error {
             case .invalidReference: return "凭证引用无效"
