@@ -123,7 +123,7 @@ final class AgentNativeWebController: ObservableObject {
                 guard sent["ok"] as? Bool == true else {
                     throw Self.pageError(sent["code"] as? String)
                 }
-                var beforeUserCount = sent["beforeUserCount"] as? Int ?? 0
+                let beforeUserCount = sent["beforeUserCount"] as? Int ?? 0
                 let beforeResponseCount = sent["beforeCount"] as? Int ?? 0
                 var conversationKey = sent["conversationKey"] as? String ?? ""
                 var allowNewConversation = sent["isNewConversation"] as? Bool ?? false
@@ -423,7 +423,7 @@ final class AgentNativeWebController: ObservableObject {
             let boundConversationKey = expected.conversationKey || "";
             if (expected.allowNewConversation && boundConversationKey.startsWith("new:")) {
               if (currentKey.startsWith("new:")) {
-                return {ok:false, code:"conversation_id_unavailable"};
+                return {ok:true, ready:false, conversationKey:boundConversationKey};
               }
               boundConversationKey = currentKey;
             } else if (currentKey !== boundConversationKey) {
