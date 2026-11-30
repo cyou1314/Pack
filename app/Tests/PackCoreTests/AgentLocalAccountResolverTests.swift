@@ -109,9 +109,8 @@ final class AgentLocalAccountResolverTests: XCTestCase {
         }
 
         try await vault.insert("fixture-key", for: api)
-        XCTAssertEqual(
-            try await resolver.resolve(destination),
-            .apiCredentialPresent(profileID: api.id))
+        let apiResolution = try await resolver.resolve(destination)
+        XCTAssertEqual(apiResolution, .apiCredentialPresent(profileID: api.id))
 
         // Removal must follow the explicit disconnect -> verify absence path.
         try await vault.remove(for: api)
@@ -133,9 +132,9 @@ final class AgentLocalAccountResolverTests: XCTestCase {
             vault: AgentCredentialVault(backend: ResolverSecretBackend()))
         let id = native.id.uuidString.lowercased()
 
-        XCTAssertEqual(
-            try await resolver.resolve(.init(accountRef: id, provider: "chatgpt", accessKind: "native")),
-            .nativeSessionRequired(profileID: native.id))
+        let nativeResolution = try await resolver.resolve(
+            .init(accountRef: id, provider: "chatgpt", accessKind: "native"))
+        XCTAssertEqual(nativeResolution, .nativeSessionRequired(profileID: native.id))
 
         for destination in [
             AgentExecutionDestination(accountRef: id, provider: "gemini", accessKind: "native"),
