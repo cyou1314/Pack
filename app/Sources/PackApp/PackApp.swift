@@ -1185,12 +1185,10 @@ final class AppState: ObservableObject {
             hubURL: targetHubURL,
             memberID: memberID,
             memberName: memberName)
-        var tokenStored = false
         do {
             try await bindingStore.recordPendingMemberID(
                 profileID: profile.id, hubURL: targetHubURL, memberID: memberID)
             try await tokenVault.insert(token, for: binding)
-            tokenStored = true
             try await bindingStore.insert(binding, profile: profile)
         } catch {
             var cleanupFailed = false
