@@ -1635,6 +1635,7 @@ UNCLAIMED_GRACE_EXTERNAL = 2700  # external 指派卡巡检宽限（30–45 分�
 EXTERNAL_ALLOWED_TOOLS = frozenset({
     "heartbeat", "member_list",
     "inbox_pull", "inbox_mark_read", "inbox_send",
+    "collaboration_run_get",
     "room_list", "room_summary_get", "room_read_new", "room_post",
     "message_edit", "message_delete",
     "attachment_put", "attachment_list", "attachment_get",
@@ -1701,7 +1702,7 @@ ACCESS_MODES = ("full", "workspace", "readonly")
 # 按施工单口径整工具移出名单（且它本是调度员专属、成员进不去）。
 READONLY_ALLOWED_TOOLS = frozenset({
     "member_list", "room_list", "room_summary_get", "room_read_new",
-    "inbox_pull", "task_list", "task_transfers_list", "task_audit",
+    "collaboration_run_get", "inbox_pull", "task_list", "task_transfers_list", "task_audit",
     "run_list", "rule_list", "egress_rule_list", "template_list",
     "skill_list", "skill_read", "memory_read", "attachment_list",
     "attachment_get", "desktop_status", "pair_code_list", "heartbeat",
