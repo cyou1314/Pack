@@ -173,7 +173,7 @@ class CollaborationStoreTests(unittest.TestCase):
         self.assertEqual(state["calls_used"], 2)
         self.assertEqual(
             {step["status"] for step in state["steps"]},
-            {"failed", "cancelled", "pending"},
+            {"failed", "cancelled"},
         )
 
     def test_owner_only_cancel_and_expiry(self):
@@ -239,13 +239,16 @@ class CollaborationStoreTests(unittest.TestCase):
         self.assertIsNone(snapshot(self.conn, run_id))
         with write_transaction(self.conn):
             run_id = self.create()
+            self.assertTrue(claim_step(
+                self.conn, run_id, "work-0", member_id=3,
+                eligible_member_ids=self.eligible, now=2))
         reopened = self.connect()
         try:
             with write_transaction(reopened):
                 self.assertIsNone(claim_step(
                     reopened, run_id, "work-0", member_id=3,
-                    eligible_member_ids=self.eligible, now=2))
-            self.assertEqual(snapshot(reopened, run_id)["calls_used"], 0)
+                    eligible_member_ids=self.eligible, now=3))
+            self.assertEqual(snapshot(reopened, run_id)["calls_used"], 1)
         finally:
             reopened.close()
 
