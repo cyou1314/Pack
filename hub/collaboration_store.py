@@ -147,6 +147,30 @@ def _member_is_eligible(conn, member_id, room_id):
     return True
 
 
+def _has_task_link(conn, run_id, step_key):
+    table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' "
+        "AND name='collaboration_task_links'"
+    ).fetchone()
+    if not table:
+        return False
+    return conn.execute(
+        "SELECT 1 FROM collaboration_task_links WHERE run_id=? AND step_key=?",
+        (run_id, step_key),
+    ).fetchone() is not None
+
+
+def _sync_linked_task_cancellation(conn, run_id, now):
+    table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' "
+        "AND name='collaboration_task_links'"
+    ).fetchone()
+    if not table:
+        return 0
+    from collaboration_task_adapter import sync_terminal_tasks
+    return sync_terminal_tasks(conn, run_id, now=now)
+
+
 def _selected_ids(leader_id, worker_ids, reviewer_id):
     _positive_id(leader_id, "leader member ID")
     if not isinstance(worker_ids, tuple) or len(worker_ids) > 3:
@@ -318,14 +342,20 @@ def expire_due(conn, *, now):
     _require_write(conn)
     now = _timestamp(now)
     due = conn.execute(
-        "SELECT r.id,rm.archived_at FROM collaboration_runs r "
+        "SELECT r.id,r.deadline,rm.archived_at,m.id AS message_id,m.deleted_at,"
+        "m.edited_at,r.source_message_edited_at "
+        "FROM collaboration_runs r "
         "JOIN rooms rm ON rm.id=r.room_id "
-        "WHERE r.status='active' AND (r.deadline<=? OR rm.archived_at IS NOT NULL)",
+        "LEFT JOIN messages m ON m.id=r.source_message_id "
+        "WHERE r.status='active' AND (r.deadline<=? OR rm.archived_at IS NOT NULL "
+        "OR m.id IS NULL OR m.deleted_at IS NOT NULL "
+        "OR m.edited_at IS NOT r.source_message_edited_at)",
         (now,),
     ).fetchall()
     for row in due:
-        status = "cancelled" if row[1] is not None else "expired"
+        status = "expired" if row[1] <= now else "cancelled"
         _stop(conn, row[0], status, now)
+        _sync_linked_task_cancellation(conn, row[0], now)
     return len(due)
 
 
@@ -341,7 +371,14 @@ def claim_step(conn, run_id, step_key, *, member_id, eligible_member_ids, now):
         raise ValueError("invalid run or step key")
     now = _timestamp(now)
     eligible = _id_set(eligible_member_ids, "eligible_member_ids")
-    if member_id not in eligible or not _active(conn, run_id, now):
+    if member_id not in eligible:
+        return None
+    if not _active(conn, run_id, now):
+        _sync_linked_task_cancellation(conn, run_id, now)
+        return None
+    # A linked native Hub task is held by the adapter. The ledger-only claim
+    # primitive must never bypass the task lifecycle or make that placeholder runnable.
+    if _has_task_link(conn, run_id, step_key):
         return None
     run = conn.execute(
         "SELECT room_id FROM collaboration_runs WHERE id=?", (run_id,)
@@ -387,6 +424,9 @@ def finish_step(conn, run_id, step_key, *, fence, succeeded, now):
         raise ValueError("invalid completion")
     now = _timestamp(now)
     if not _active(conn, run_id, now):
+        _sync_linked_task_cancellation(conn, run_id, now)
+        return False
+    if _has_task_link(conn, run_id, step_key):
         return False
     row = conn.execute(
         "SELECT r.room_id,s.member_id FROM collaboration_runs r "
@@ -442,7 +482,9 @@ def cancel_run(conn, run_id, *, actor_id, actor_role, now):
         return False
     if row[0] != actor_id:
         raise PermissionError("only the run owner may cancel it")
-    return _active(conn, run_id, now) and _stop(conn, run_id, "cancelled", now)
+    changed = _active(conn, run_id, now) and _stop(conn, run_id, "cancelled", now)
+    _sync_linked_task_cancellation(conn, run_id, now)
+    return changed
 
 
 def snapshot(conn, run_id):

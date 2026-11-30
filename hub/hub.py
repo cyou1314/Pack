@@ -1086,6 +1086,8 @@ def init():
     # this connection is idle; no task execution or MCP tool is enabled here.
     from collaboration_store import initialize as initialize_collaboration_store
     initialize_collaboration_store(conn)
+    from collaboration_task_adapter import initialize as initialize_collaboration_task_adapter
+    initialize_collaboration_task_adapter(conn)
     conn.close()
     print("init ok")
 

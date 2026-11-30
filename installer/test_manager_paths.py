@@ -40,7 +40,7 @@ def main():
     build_script = (HERE / "build-dmg.sh").read_text(encoding="utf-8")
     local_install = (HERE.parent / "local" / "install-local.sh").read_text(encoding="utf-8")
     local_uninstall = (HERE.parent / "local" / "uninstall-local.sh").read_text(encoding="utf-8")
-    for module in ("collaboration_policy.py", "collaboration_store.py"):
+    for module in ("collaboration_policy.py", "collaboration_store.py", "collaboration_task_adapter.py"):
         assert module in build_script, f"DMG payload omits {module}"
         assert module in local_install, f"local installer omits {module}"
         assert module in local_uninstall, f"local uninstaller omits {module}"
@@ -158,7 +158,7 @@ def main():
         (bundle / "python" / "bin" / "python3").write_text("#!/bin/sh\n")
         (bundle / "hub").mkdir()
         for name in ("hub.py", "room_watch.py", "backup-db.sh", "verify-backup.sh",
-                     "collaboration_policy.py", "collaboration_store.py"):
+                     "collaboration_policy.py", "collaboration_store.py", "collaboration_task_adapter.py"):
             (bundle / "hub" / name).write_text("# fixture\n")
         (bundle / "engine" / "app").mkdir(parents=True)
         (bundle / "engine" / "app" / "headless.cjs").write_text("// fixture\n")
@@ -218,6 +218,7 @@ assert manager.is_managed_root(manager.engine, "engine")
 assert manager.is_managed_root(manager.socket_dir, "socket")
 assert (manager.hub / "collaboration_policy.py").is_file()
 assert (manager.hub / "collaboration_store.py").is_file()
+assert (manager.hub / "collaboration_task_adapter.py").is_file()
 assert not loaded, loaded
 assert not (manager.agents / (manager.labels["hub"] + ".plist")).exists()
 assert not (manager.agents / (manager.labels["watch"] + ".plist")).exists()
@@ -239,6 +240,7 @@ assert not (manager.hub / "python").exists()
 assert not (manager.hub / "hub.py").exists()
 assert not (manager.hub / "collaboration_policy.py").exists()
 assert not (manager.hub / "collaboration_store.py").exists()
+assert not (manager.hub / "collaboration_task_adapter.py").exists()
 assert not (manager.engine / "app").exists()
 assert not (manager.engine / "Electron.app").exists()
 assert (manager.hub / "attachments").is_dir()

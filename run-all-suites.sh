@@ -129,11 +129,12 @@ prepare_stage() {
 
   if [ "$with_hub" = "1" ]; then
     # Replace only the disposable copy. The source staging hub.py is untouched.
-    # Keep the Hub's small internal policy/ledger modules beside it so staged
-    # imports exercise the same candidate implementation as the live Hub.
+    # Keep the Hub's internal policy, ledger and task adapter beside it so
+    # staged imports exercise the same candidate implementation as the live Hub.
     cp "$HUB" "$work/hub.py"
     cp "$ROOT/hub/collaboration_policy.py" "$work/collaboration_policy.py"
     cp "$ROOT/hub/collaboration_store.py" "$work/collaboration_store.py"
+    cp "$ROOT/hub/collaboration_task_adapter.py" "$work/collaboration_task_adapter.py"
   fi
 
   rm -f "$work/pack.db" "$work/pack.db-wal" "$work/pack.db-shm" \
