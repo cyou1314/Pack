@@ -153,6 +153,7 @@ struct AgentNativeSessionSheet: View {
     @State private var promptDraft = ""
     @State private var showWebActions = false
     @State private var showSendConfirmation = false
+    @State private var showUnsentUnlockConfirmation = false
 
     private var startURL: URL? {
         switch profile.providerID {
@@ -269,11 +270,20 @@ struct AgentNativeSessionSheet: View {
                                       promptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
                         if webController.hasPreparedDraft {
-                            Text(webController.dispatchOutcomeUncertain
-                                 ? "发送操作结果暂不可确认。请检查服务商页面；不要重复发送。Pack 会在确认本次消息已提交后解除重试锁。"
-                                 : "本次 Prompt 已填入服务商输入框，但尚未确认发送。可在网页中手动发送，或清除草稿后重试。")
-                                .font(.system(size: 10))
-                                .foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(webController.dispatchOutcomeUncertain
+                                     ? "发送操作结果暂不可确认。请检查服务商页面；不要重复发送。Pack 会在确认本次消息已提交后解除重试锁。"
+                                     : "本次 Prompt 已填入服务商输入框，但尚未确认发送。可在网页中手动发送，或清除草稿后重试。")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                                if webController.dispatchOutcomeUncertain {
+                                    Button("我已检查，确认本次未发送…") {
+                                        showUnsentUnlockConfirmation = true
+                                    }
+                                    .font(.system(size: 10))
+                                    .disabled(webController.isSending || webController.isClearingDraft)
+                                }
+                            }
                         }
                         if !webController.latestReply.isEmpty {
                             VStack(alignment: .leading, spacing: 6) {
@@ -316,6 +326,15 @@ struct AgentNativeSessionSheet: View {
             } message: {
                 let preview = String(promptDraft.prefix(400))
                 Text(preview + (promptDraft.count > 400 ? "…" : ""))
+            }
+            .confirmationDialog("确认解除发送锁？", isPresented: $showUnsentUnlockConfirmation,
+                                titleVisibility: .visible) {
+                Button("确认未发送并解除锁", role: .destructive) {
+                    webController.confirmUnsentAfterManualCheck()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("请先检查服务商当前会话，确认本次 Prompt 没有出现在消息列表且没有正在生成。此操作只解除 Pack 本机重试锁，不会修改网页内容；如果判断错误，可能造成重复发送。")
             }
 
             Text("若服务商限制嵌入式浏览器登录，可能需要等待后续独立浏览器接入；Pack 不会绕过服务商的登录或安全检查。当前网页对话仅支持本人确认后发送文本，不能自动调用账号工具、历史或记忆。")
