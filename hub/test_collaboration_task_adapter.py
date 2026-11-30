@@ -5,6 +5,7 @@ import unittest
 
 from collaboration_store import (
     claim_step,
+    expire_due as expire_store_due,
     initialize as initialize_store,
     write_transaction,
 )
@@ -206,7 +207,7 @@ class CollaborationTaskAdapterTests(unittest.TestCase):
         with write_transaction(self.conn):
             expired_run, expired_tasks = self.create(deadline=5)
         with write_transaction(self.conn):
-            self.assertEqual(expire_due_with_tasks(self.conn, now=5), 1)
+            self.assertEqual(expire_store_due(self.conn, now=5), 1)
         self.assertEqual(
             self.conn.execute(
                 "SELECT status FROM collaboration_runs WHERE id=?", (expired_run,)
