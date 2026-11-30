@@ -9,6 +9,8 @@ private final class AgentManagementModel: ObservableObject {
 
     @Published private(set) var profiles: [AgentProfile] = []
     @Published private(set) var credentialAvailability: [UUID: AgentCredentialAvailability] = [:]
+    @Published private(set) var nativeSessionConfirmed: [UUID: Bool] = [:]
+    @Published private(set) var activeNativeSessionIDs: Set<UUID> = []
     @Published private(set) var pendingRecoveryState: AgentProvisioningRecoveryState?
     @Published private(set) var pendingRecoveryOperationID: UUID?
     @Published var statusMessage = ""
@@ -72,6 +74,9 @@ private final class AgentManagementModel: ObservableObject {
         do {
             let (store, _) = try services()
             profiles = await store.list()
+            nativeSessionConfirmed = Dictionary(uniqueKeysWithValues: profiles
+                .filter { $0.mode == .nativeAccount }
+                .map { ($0.id, AgentNativeSessionStore.isConfirmed(profileID: $0.id)) })
 
             if let intent = await store.pendingProvisioningIntent() {
                 pendingRecoveryOperationID = intent.operationID
@@ -134,6 +139,128 @@ private final class AgentManagementModel: ObservableObject {
             await refresh()
             errorMessage = message
             return nil
+        }
+    }
+
+    func addNativeProfile(providerID: String, displayName: String) async -> UUID? {
+        errorMessage = ""
+        let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else {
+            errorMessage = "显示名称不能为空"
+            return nil
+        }
+        guard ["chatgpt", "gemini", "doubao"].contains(providerID) else {
+            errorMessage = "该服务商暂未开放原生账号会话"
+            return nil
+        }
+        do {
+            let (store, _) = try services()
+            let profileID = UUID()
+            let profile = AgentProfile(
+                id: profileID,
+                providerID: providerID,
+                displayName: name,
+                mode: .nativeAccount,
+                credentialReference: .forProfile(id: profileID, mode: .nativeAccount),
+                contextBoundary: .providerAccount,
+                memoryBoundary: .providerManaged,
+                enabledCapabilities: [])
+            try await store.insert(profile)
+            await refresh()
+            statusMessage = "\(name) 已创建独立原生账号配置；尚未验证登录状态"
+            return profileID
+        } catch {
+            let message = Self.describe(error)
+            await refresh()
+            errorMessage = message
+            return nil
+        }
+    }
+
+    func openNativeSession(id: UUID) -> Bool {
+        guard profiles.contains(where: { $0.id == id && $0.mode == .nativeAccount }) else {
+            errorMessage = "找不到原生账号 Agent"
+            return false
+        }
+        guard activeNativeSessionIDs.insert(id).inserted else {
+            errorMessage = "该 Agent 的会话已在另一个 Pack 窗口打开"
+            return false
+        }
+        errorMessage = ""
+        return true
+    }
+
+    func closeNativeSession(id: UUID) {
+        activeNativeSessionIDs.remove(id)
+    }
+
+    func confirmNativeSession(id: UUID) {
+        guard profiles.contains(where: { $0.id == id && $0.mode == .nativeAccount }) else { return }
+        AgentNativeSessionStore.confirm(profileID: id)
+        nativeSessionConfirmed[id] = true
+        statusMessage = "已记录你的登录确认；Pack 未向服务商验证登录状态"
+    }
+
+    func resetNativeSessionConfirmation(id: UUID) {
+        AgentNativeSessionStore.resetConfirmation(profileID: id)
+        nativeSessionConfirmed[id] = false
+        statusMessage = "已重置本机登录确认状态；WebKit 会话数据未清除"
+    }
+
+    func clearNativeSessionData(id: UUID) async -> Bool {
+        errorMessage = ""
+        guard activeNativeSessionIDs.insert(id).inserted else {
+            errorMessage = "请先关闭该 Agent 的账号会话窗口"
+            return false
+        }
+        defer { activeNativeSessionIDs.remove(id) }
+        do {
+            let (store, _) = try services()
+            let currentProfiles = await store.list()
+            guard let profile = currentProfiles.first(where: { $0.id == id }),
+                  profile.mode == .nativeAccount else {
+                errorMessage = "找不到原生账号 Agent"
+                return false
+            }
+            let removed = try await AgentNativeSessionStore.remove(profileID: id)
+            await refresh()
+            statusMessage = removed
+                ? "已清除该 Agent 的本机 WebKit 登录数据；配置保留，可重新登录"
+                : "该 Agent 尚无已登记的 WebKit 会话数据；配置保留"
+            return true
+        } catch {
+            let message = Self.describe(error)
+            await refresh()
+            errorMessage = message
+            return false
+        }
+    }
+
+    func removeNativeProfile(id: UUID) async -> Bool {
+        errorMessage = ""
+        guard activeNativeSessionIDs.insert(id).inserted else {
+            errorMessage = "请先关闭该 Agent 的账号会话窗口"
+            return false
+        }
+        defer { activeNativeSessionIDs.remove(id) }
+        do {
+            let (store, _) = try services()
+            let currentProfiles = await store.list()
+            guard let profile = currentProfiles.first(where: { $0.id == id }),
+                  profile.mode == .nativeAccount else {
+                errorMessage = "找不到原生账号 Agent"
+                return false
+            }
+            _ = try await AgentNativeSessionStore.remove(profileID: id)
+            try await store.remove(id: id)
+            await refresh()
+            statusMessage = "已删除原生账号配置及 Pack 本机 WebKit 会话数据；服务商账号本身不受影响"
+            return true
+        } catch {
+            let message = Self.describe(error)
+            await refresh()
+            errorMessage = message
+            return false
         }
     }
 
@@ -314,6 +441,13 @@ struct AgentManagementView: View {
 
     @State private var providerID = "openai"
     @State private var newDisplayName = "OpenAI API"
+    @State private var nativeProviderID = "chatgpt"
+    @State private var nativeDisplayName = "ChatGPT 个人账号"
+    @State private var isAddingNative = false
+    @State private var activeNativeProfile: AgentProfile?
+    @State private var activeNativeProfileID: UUID?
+    @State private var showDeleteNativeConfirmation = false
+    @State private var showClearNativeSessionConfirmation = false
     @State private var newModelID = ""
     @State private var newAPIKey = ""
     @State private var selectedProfileID: UUID?
@@ -342,10 +476,11 @@ struct AgentManagementView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Agent 管理").font(.system(size: 16, weight: .semibold))
-            Text("原生账号与官方 API 是两种独立模式。此处先管理 OpenAI 和 Gemini API；原生账号不会被转换、导入或覆盖。")
+            Text("原生账号与官方 API 是两种独立模式。原生账号使用服务商网页和独立本机会话；官方 API 使用 Pack 管理的 API Key。两种模式不会互相转换。")
                 .font(.system(size: 11)).foregroundStyle(.secondary)
 
             addProfileSection
+            addNativeProfileSection
 
             if let recovery = model.pendingRecoveryState {
                 recoverySection(recovery)
@@ -370,10 +505,7 @@ struct AgentManagementView: View {
                     apiProfileSection(profile)
                     testChatSection(profile)
                 } else {
-                    GroupBox("原生账号") {
-                        Text("此配置属于服务商原生账号模式，不会通过 Pack API Key 或官方 API Adapter 调用。")
-                            .font(.system(size: 11)).foregroundStyle(.secondary)
-                    }
+                    nativeProfileSection(profile)
                 }
             }
         }
@@ -394,6 +526,26 @@ struct AgentManagementView: View {
                 self.selectedProfileID = nil
                 syncEditorFromSelection()
             }
+        }
+        .sheet(item: $activeNativeProfile, onDismiss: {
+            if let id = activeNativeProfileID {
+                model.closeNativeSession(id: id)
+            }
+            activeNativeProfileID = nil
+        }) { profile in
+            AgentNativeSessionSheet(
+                profile: profile,
+                isConfirmed: model.nativeSessionConfirmed[profile.id] ?? false,
+                onConfirm: { model.confirmNativeSession(id: profile.id) },
+                onResetConfirmation: { model.resetNativeSessionConfirmation(id: profile.id) },
+                onClose: { model.closeNativeSession(id: profile.id) })
+        }
+        .onDisappear {
+            if let id = activeNativeProfileID {
+                model.closeNativeSession(id: id)
+            }
+            activeNativeProfileID = nil
+            activeNativeProfile = nil
         }
     }
 
@@ -449,6 +601,118 @@ struct AgentManagementView: View {
         }
     }
 
+    private var addNativeProfileSection: some View {
+        GroupBox("添加原生账号 Agent") {
+            VStack(alignment: .leading, spacing: 9) {
+                Picker("服务商", selection: $nativeProviderID) {
+                    Text("ChatGPT").tag("chatgpt")
+                    Text("Gemini").tag("gemini")
+                    Text("豆包").tag("doubao")
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: nativeProviderID) { _, value in
+                    switch value {
+                    case "gemini": nativeDisplayName = "Gemini 个人账号"
+                    case "doubao": nativeDisplayName = "豆包个人账号"
+                    default: nativeDisplayName = "ChatGPT 个人账号"
+                    }
+                }
+
+                TextField("显示名称", text: $nativeDisplayName)
+                    .textFieldStyle(.roundedBorder)
+                Text("使用服务商自己的网页账号。每个 Agent 使用独立 WebKit 数据分区；Pack 不提取或向 Hub 导出密码、Cookie、历史和个人记忆。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+
+                HStack {
+                    Spacer()
+                    Button(isAddingNative ? "创建中…" : "创建原生账号配置") {
+                        isAddingNative = true
+                        Task {
+                            let id = await model.addNativeProfile(
+                                providerID: nativeProviderID,
+                                displayName: nativeDisplayName)
+                            isAddingNative = false
+                            if let id {
+                                selectedProfileID = id
+                                syncEditorFromSelection()
+                            }
+                        }
+                    }
+                    .disabled(isAddingNative ||
+                              nativeDisplayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func nativeProfileSection(_ profile: AgentProfile) -> some View {
+        GroupBox("原生账号会话") {
+            VStack(alignment: .leading, spacing: 9) {
+                Text("上下文：服务商账号 · 记忆：服务商管理")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                Text("打开独立网页会话后，由账号本人在服务商页面登录和使用。Pack 不读取页面内容，也不会将该账号接入主群聊或自动化任务。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+
+                HStack {
+                    Text(credentialLabel(profile))
+                        .font(.system(size: 10))
+                        .foregroundStyle(credentialColor(profile))
+                    Spacer()
+                    Button("打开账号会话") {
+                        guard model.openNativeSession(id: profile.id) else { return }
+                        activeNativeProfileID = profile.id
+                        activeNativeProfile = profile
+                    }
+                }
+
+                HStack {
+                    Button("清除本机登录会话", role: .destructive) {
+                        showClearNativeSessionConfirmation = true
+                    }
+                    .disabled(isDeleting || model.activeNativeSessionIDs.contains(profile.id))
+                    Spacer()
+                    Button("删除配置并清除本机数据", role: .destructive) {
+                        showDeleteNativeConfirmation = true
+                    }
+                    .disabled(isDeleting || model.activeNativeSessionIDs.contains(profile.id))
+                }
+                Text("清除会话会删除该 Agent 的本机 Cookie 和站点存储，但保留配置；删除配置会同时移除本机分区和 Profile。两者都不会删除服务商云端账号或历史，且必须先关闭会话窗口。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .confirmationDialog("清除本机登录会话？", isPresented: $showClearNativeSessionConfirmation) {
+            Button("清除本机数据", role: .destructive) {
+                isDeleting = true
+                Task {
+                    _ = await model.clearNativeSessionData(id: profile.id)
+                    isDeleting = false
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将清除此 Agent 的本机 WebKit Cookie 和站点数据。Agent 配置保留，服务商云端账号和历史不受影响。")
+        }
+        .confirmationDialog("删除原生账号配置？", isPresented: $showDeleteNativeConfirmation) {
+            Button("删除并清除本机数据", role: .destructive) {
+                isDeleting = true
+                Task {
+                    let removed = await model.removeNativeProfile(id: profile.id)
+                    isDeleting = false
+                    if removed { selectedProfileID = nil }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将删除此 Agent 的本机 WebKit 登录分区及配置。不会注销或删除服务商云端账号。")
+        }
+    }
+
     private func recoverySection(_ recovery: AgentProvisioningRecoveryState) -> some View {
         GroupBox("凭证恢复保护") {
             VStack(alignment: .leading, spacing: 8) {
@@ -489,7 +753,7 @@ struct AgentManagementView: View {
         GroupBox("已配置 Agent") {
             VStack(alignment: .leading, spacing: 8) {
                 if model.profiles.isEmpty {
-                    Text("尚无 Agent 配置。添加 API Agent 后会显示在这里。")
+                    Text("尚无 Agent 配置。可添加原生账号或官方 API Agent。")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 } else {
                     ForEach(model.profiles) { profile in
@@ -501,7 +765,7 @@ struct AgentManagementView: View {
                                     Text(profile.displayName)
                                         .font(.system(size: 12, weight: .medium))
                                         .foregroundStyle(.primary)
-                                    Text("\(providerName(profile.providerID)) · \(profile.mode == .officialAPI ? "官方 API" : "原生账号") · \(profile.modelID ?? "未设置模型")")
+                                    Text("\(providerName(profile.providerID)) · \(profile.mode == .officialAPI ? "官方 API" : "原生账号") · \(profile.mode == .officialAPI ? (profile.modelID ?? "未设置模型") : "独立网页会话")")
                                         .font(.system(size: 10))
                                         .foregroundStyle(.secondary)
                                 }
@@ -756,7 +1020,9 @@ struct AgentManagementView: View {
     }
 
     private func credentialLabel(_ profile: AgentProfile) -> String {
-        guard profile.mode == .officialAPI else { return "原生账号" }
+        if profile.mode == .nativeAccount {
+            return model.nativeSessionConfirmed[profile.id] == true ? "已手动确认（未验证）" : "等待本人登录"
+        }
         switch model.credentialAvailability[profile.id] {
         case .available: return "本机密钥已保存"
         case .missing: return "本机密钥缺失"
@@ -765,7 +1031,9 @@ struct AgentManagementView: View {
     }
 
     private func credentialColor(_ profile: AgentProfile) -> Color {
-        guard profile.mode == .officialAPI else { return .secondary }
+        if profile.mode == .nativeAccount {
+            return model.nativeSessionConfirmed[profile.id] == true ? .secondary : .orange
+        }
         switch model.credentialAvailability[profile.id] {
         case .available: return .green
         case .missing: return .orange
