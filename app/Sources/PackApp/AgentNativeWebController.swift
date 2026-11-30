@@ -161,6 +161,8 @@ final class AgentNativeWebController: ObservableObject {
                     if let boundKey = snapshot["conversationKey"] as? String,
                        !boundKey.isEmpty {
                         conversationKey = boundKey
+                    }
+                    if snapshot["conversationBound"] as? Bool == true {
                         allowNewConversation = false
                     }
                     if let identity = snapshot["responseIdentity"] as? String,
@@ -413,7 +415,11 @@ final class AgentNativeWebController: ObservableObject {
             const beforeUserCount = expected.beforeUserCount || 0;
             const beforeCount = expected.beforeCount || 0;
             if (users.length <= beforeUserCount) {
-              return {ok:true, ready:false, conversationKey:expected.conversationKey};
+              return {
+                ok:true, ready:false,
+                conversationKey:expected.conversationKey,
+                conversationBound:!expected.allowNewConversation
+              };
             }
             if (users.length !== beforeUserCount + 1 ||
                 normalizeText(textOf(users.at(-1))) !== normalizeText(suppliedPrompt)) {
@@ -423,7 +429,11 @@ final class AgentNativeWebController: ObservableObject {
             let boundConversationKey = expected.conversationKey || "";
             if (expected.allowNewConversation && boundConversationKey.startsWith("new:")) {
               if (currentKey.startsWith("new:")) {
-                return {ok:true, ready:false, conversationKey:boundConversationKey};
+                return {
+                  ok:true, ready:false,
+                  conversationKey:boundConversationKey,
+                  conversationBound:false
+                };
               }
               boundConversationKey = currentKey;
             } else if (currentKey !== boundConversationKey) {
@@ -432,7 +442,7 @@ final class AgentNativeWebController: ObservableObject {
 
             const items = responseNodes();
             if (items.length <= beforeCount) {
-              return {ok:true, ready:false, conversationKey:boundConversationKey};
+              return {ok:true, ready:false, conversationKey:boundConversationKey, conversationBound:true};
             }
             const latestNode = items.at(-1);
             const responseIdentity = latestNode.getAttribute("data-message-id") ||
@@ -442,12 +452,13 @@ final class AgentNativeWebController: ObservableObject {
             }
             const latestText = textOf(latestNode);
             if (!latestText) {
-              return {ok:true, ready:false, conversationKey:boundConversationKey};
+              return {ok:true, ready:false, conversationKey:boundConversationKey, conversationBound:true};
             }
             return {
               ok:true,
               ready:true,
               conversationKey:boundConversationKey,
+              conversationBound:true,
               responseIdentity,
               responseCount:items.length,
               latestText,
