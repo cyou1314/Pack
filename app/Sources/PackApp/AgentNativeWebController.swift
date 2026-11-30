@@ -645,20 +645,18 @@ final class AgentNativeWebController: ObservableObject {
           }
 
           if (operation === "clearPrepared") {
-            const users = userNodes();
             const beforeUserCount = expected.beforeUserCount || 0;
-            const currentKey = getConversationKey();
             const expectedKey = String(expected.conversationKey || "");
-            const sameRoute = currentKey === expectedKey;
-            const submittedPromptExists = users.slice(beforeUserCount).some(node =>
-              normalizeText(textOf(node)) === normalizeText(suppliedPrompt));
-            const newRouteContainsSubmittedPrompt = expectedKey.startsWith("new:") &&
-              !currentKey.startsWith("new:") && submittedPromptExists;
-            if (!sameRoute && !newRouteContainsSubmittedPrompt) {
+            // Validate the route before enumerating or reading any message text.
+            // A newly assigned route is not assumed to belong to this operation:
+            // the user may have navigated elsewhere while the draft was pending.
+            if (getConversationKey() !== expectedKey) {
               return {ok:false, code:"conversation_changed"};
             }
+            const users = userNodes();
+            const submittedPromptExists = users.slice(beforeUserCount).some(node =>
+              normalizeText(textOf(node)) === normalizeText(suppliedPrompt));
             // A matching user message is proof that the prepared prompt was sent.
-            // A stop-button alone is not proof: another actor may be generating.
             if (submittedPromptExists) return {ok:true, alreadySent:true};
             // If the click evaluation was interrupted, never unlock a retry until
             // the exact submitted message appears or the user can verify the page.
