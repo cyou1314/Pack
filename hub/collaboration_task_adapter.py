@@ -322,6 +322,212 @@ def create_run_with_tasks(conn, *, now, **run_args):
     return run_id, task_ids
 
 
+def is_linked_task(conn, task_id):
+    return conn.execute(
+        "SELECT 1 FROM collaboration_task_links WHERE task_id=?", (task_id,)
+    ).fetchone() is not None
+
+
+def enable_linked_task_claims(conn, run_id, *, actor_id, actor_role, now):
+    """Internal-only gate for exercising the native task claim lifecycle.
+
+    This does not invoke a Provider, create a context package or authorize
+    execution. No public Hub tool calls this helper in this phase.
+    """
+    _require_write(conn)
+    now = collaboration_store._timestamp(now)
+    if actor_role != "owner":
+        raise ValueError("owner authorization required")
+    if not collaboration_store._is_owner_member(conn, actor_id):
+        raise PermissionError("active owner member required")
+    run = conn.execute(
+        "SELECT owner_id,room_id,status,task_claims_enabled "
+        "FROM collaboration_runs WHERE id=?", (run_id,)
+    ).fetchone()
+    if not run:
+        return False
+    if run["owner_id"] != actor_id:
+        raise PermissionError("only the run owner may enable task claims")
+    if not collaboration_store._active(conn, run_id, now):
+        _cancel_terminal_tasks(conn, run_id, now)
+        return False
+    if run["task_claims_enabled"]:
+        return False
+    rows = conn.execute(
+        "SELECT l.task_id,l.step_key,s.member_id,s.status AS step_status,"
+        "t.status AS task_status,t.fail_class "
+        "FROM collaboration_task_links l "
+        "JOIN collaboration_steps s ON s.run_id=l.run_id AND s.step_key=l.step_key "
+        "JOIN tasks t ON t.id=l.task_id WHERE l.run_id=? ORDER BY l.step_key",
+        (run_id,),
+    ).fetchall()
+    expected = conn.execute(
+        "SELECT COUNT(*) FROM collaboration_steps WHERE run_id=?", (run_id,)
+    ).fetchone()[0]
+    if not rows or len(rows) != expected:
+        raise RuntimeError("complete native task binding required")
+    for row in rows:
+        if (row["step_status"] != "pending" or row["task_status"] != "blocked"
+                or row["fail_class"] != "collaboration_hold"
+                or not collaboration_store._member_is_eligible(
+                    conn, row["member_id"], run["room_id"]
+                )):
+            raise ValueError("collaboration step is not eligible for task-claim activation")
+    changed = conn.execute(
+        "UPDATE collaboration_runs SET task_claims_enabled=1,updated_at=? "
+        "WHERE id=? AND status='active' AND task_claims_enabled=0",
+        (now, run_id),
+    ).rowcount
+    if changed != 1:
+        return False
+    for row in rows:
+        conn.execute(
+            "INSERT INTO collaboration_task_mutations"
+            "(task_id,run_id,step_key,action,actor_id,fence,created_at) "
+            "VALUES(?,?,?,'activate',?,NULL,?)",
+            (row["task_id"], run_id, row["step_key"], actor_id, now),
+        )
+        cur = conn.execute(
+            "UPDATE tasks SET status='open',fail_class=NULL,updated_at=? "
+            "WHERE id=? AND status='blocked' AND fail_class='collaboration_hold'",
+            (now, row["task_id"]),
+        )
+        if cur.rowcount != 1:
+            raise RuntimeError("collaboration task activation lost its state guard")
+        conn.execute(
+            "DELETE FROM collaboration_task_mutations WHERE task_id=?",
+            (row["task_id"],),
+        )
+    return True
+
+
+def claim_linked_task(conn, task_id, *, member_id, claim_token, now, lease_expires):
+    """Atomically reserve a DAG step and its linked Hub task."""
+    _require_write(conn)
+    now = collaboration_store._timestamp(now)
+    lease_expires = collaboration_store._timestamp(lease_expires)
+    if not isinstance(claim_token, str) or not claim_token or lease_expires <= now:
+        raise ValueError("invalid linked task claim")
+    row = conn.execute(
+        "SELECT l.run_id,l.step_key,r.room_id,r.status,r.task_claims_enabled,"
+        "r.calls_used,r.max_calls,s.member_id,s.status AS step_status,"
+        "t.status AS task_status,t.assignee "
+        "FROM collaboration_task_links l "
+        "JOIN collaboration_runs r ON r.id=l.run_id "
+        "JOIN collaboration_steps s ON s.run_id=l.run_id AND s.step_key=l.step_key "
+        "JOIN tasks t ON t.id=l.task_id WHERE l.task_id=?",
+        (task_id,),
+    ).fetchone()
+    if not row:
+        return None
+    run_id, step_key = row["run_id"], row["step_key"]
+    if not collaboration_store._active(conn, run_id, now):
+        _cancel_terminal_tasks(conn, run_id, now)
+        return None
+    if (not row["task_claims_enabled"] or row["status"] != "active"
+            or row["step_status"] != "pending" or row["task_status"] != "open"
+            or row["member_id"] != member_id or row["assignee"] != member_id
+            or row["calls_used"] >= row["max_calls"]
+            or not collaboration_store._member_is_eligible(
+                conn, member_id, row["room_id"]
+            )):
+        return None
+    blocked = conn.execute(
+        "SELECT 1 FROM collaboration_dependencies d "
+        "LEFT JOIN collaboration_steps p "
+        "ON p.run_id=d.run_id AND p.step_key=d.prerequisite "
+        "WHERE d.run_id=? AND d.step_key=? "
+        "AND (p.status IS NULL OR p.status!='succeeded') LIMIT 1",
+        (run_id, step_key),
+    ).fetchone()
+    if blocked:
+        return None
+    fence = uuid.uuid4().hex
+    changed = conn.execute(
+        "UPDATE collaboration_steps SET status='running',fence=?,started_at=?,ended_at=NULL "
+        "WHERE run_id=? AND step_key=? AND member_id=? AND status='pending'",
+        (fence, now, run_id, step_key, member_id),
+    ).rowcount
+    if changed != 1:
+        return None
+    budget = conn.execute(
+        "UPDATE collaboration_runs SET calls_used=calls_used+1,updated_at=? "
+        "WHERE id=? AND status='active' AND task_claims_enabled=1 AND calls_used<max_calls",
+        (now, run_id),
+    ).rowcount
+    if budget != 1:
+        raise RuntimeError("collaboration call budget changed during task claim")
+    conn.execute(
+        "INSERT INTO collaboration_task_mutations"
+        "(task_id,run_id,step_key,action,actor_id,fence,created_at) "
+        "VALUES(?,?,?,'claim',?,?,?)",
+        (task_id, run_id, step_key, member_id, fence, now),
+    )
+    cur = conn.execute(
+        "UPDATE tasks SET status='claimed',assignee=?,claim_token=?,lease_expires=?,"
+        "attempts=attempts+1,next_claim_at=NULL,sched_at=NULL,updated_at=? "
+        "WHERE id=? AND status='open' AND assignee=?",
+        (member_id, claim_token, lease_expires, now, task_id, member_id),
+    )
+    conn.execute(
+        "DELETE FROM collaboration_task_mutations WHERE task_id=?", (task_id,)
+    )
+    if cur.rowcount != 1:
+        raise RuntimeError("collaboration task claim lost its state guard")
+    return fence
+
+
+def mark_linked_working(conn, task_id, *, member_id, claim_token, now, lease_expires):
+    """Renew a linked task lease without changing its DAG fence."""
+    _require_write(conn)
+    now = collaboration_store._timestamp(now)
+    lease_expires = collaboration_store._timestamp(lease_expires)
+    if not isinstance(claim_token, str) or not claim_token or lease_expires <= now:
+        raise ValueError("invalid linked task lease")
+    row = conn.execute(
+        "SELECT l.run_id,l.step_key,r.status,r.task_claims_enabled,"
+        "s.member_id,s.status AS step_status,s.fence,"
+        "t.status AS task_status,t.assignee,t.claim_token "
+        "FROM collaboration_task_links l "
+        "JOIN collaboration_runs r ON r.id=l.run_id "
+        "JOIN collaboration_steps s ON s.run_id=l.run_id AND s.step_key=l.step_key "
+        "JOIN tasks t ON t.id=l.task_id WHERE l.task_id=?",
+        (task_id,),
+    ).fetchone()
+    if not row:
+        return None
+    run_id, step_key = row["run_id"], row["step_key"]
+    if not collaboration_store._active(conn, run_id, now):
+        _cancel_terminal_tasks(conn, run_id, now)
+        return False
+    if (not row["task_claims_enabled"] or row["status"] != "active"
+            or row["step_status"] != "running" or row["member_id"] != member_id
+            or row["task_status"] not in ("claimed", "working")
+            or row["assignee"] != member_id
+            or row["claim_token"] != claim_token
+            or not collaboration_store._member_is_eligible(
+                conn, member_id,
+                conn.execute("SELECT room_id FROM collaboration_runs WHERE id=?",
+                             (run_id,)).fetchone()[0]
+            )):
+        return False
+    conn.execute(
+        "INSERT INTO collaboration_task_mutations"
+        "(task_id,run_id,step_key,action,actor_id,fence,created_at) "
+        "VALUES(?,?,?,'working',?,?,?)",
+        (task_id, run_id, step_key, member_id, row["fence"], now),
+    )
+    cur = conn.execute(
+        "UPDATE tasks SET status='working',lease_expires=?,updated_at=? "
+        "WHERE id=? AND assignee=? AND claim_token=? AND status IN ('claimed','working')",
+        (lease_expires, now, task_id, member_id, claim_token),
+    )
+    conn.execute(
+        "DELETE FROM collaboration_task_mutations WHERE task_id=?", (task_id,)
+    )
+    return cur.rowcount == 1
+
+
 def _cancel_terminal_tasks(conn, run_id, now):
     run = conn.execute(
         "SELECT status FROM collaboration_runs WHERE id=?", (run_id,)
@@ -331,8 +537,8 @@ def _cancel_terminal_tasks(conn, run_id, now):
     rows = conn.execute(
         "SELECT l.task_id,l.step_key FROM collaboration_task_links l "
         "JOIN tasks t ON t.id=l.task_id "
-        "WHERE l.run_id=? AND t.status='blocked' "
-        "AND t.fail_class='collaboration_hold' ORDER BY l.step_key",
+        "WHERE l.run_id=? AND t.status IN ('blocked','open','claimed','working','review') "
+        "ORDER BY l.step_key",
         (run_id,),
     ).fetchall()
     changed = 0
@@ -344,8 +550,8 @@ def _cancel_terminal_tasks(conn, run_id, now):
         )
         cur = conn.execute(
             "UPDATE tasks SET status='cancelled',fail_class='collaboration_cancelled',"
-            "claim_token=NULL,lease_expires=NULL,updated_at=? "
-            "WHERE id=? AND status='blocked' AND fail_class='collaboration_hold'",
+            "claim_token=NULL,lease_expires=NULL,next_claim_at=NULL,updated_at=? "
+            "WHERE id=? AND status IN ('blocked','open','claimed','working','review')",
             (float(now), row["task_id"]),
         )
         conn.execute(
