@@ -8,6 +8,8 @@ public enum AgentHubBindingError: Error, Equatable {
     case unsupportedProfile
     case duplicateProfile
     case duplicateMember
+    case duplicatePendingRegistration
+    case unknownPendingRegistration
     case unknownBinding
     case unsupportedSchema
     case unsafeStorage
@@ -37,6 +39,27 @@ public struct AgentHubMemberBinding: Codable, Equatable, Identifiable, Sendable 
     }
 }
 
+/// Durable, non-secret intent written before the remote Hub registration.
+/// It lets the app reconcile a member if the network reply or process is lost.
+public struct AgentHubPendingRegistration: Codable, Equatable, Identifiable, Sendable {
+    public let profileID: UUID
+    public let hubURL: String
+    public let memberName: String
+    public let createdAt: Date
+
+    public var id: String {
+        "\(hubURL)|\(profileID.uuidString.lowercased())"
+    }
+
+    public init(profileID: UUID, hubURL: String, memberName: String,
+                createdAt: Date = Date()) {
+        self.profileID = profileID
+        self.hubURL = hubURL
+        self.memberName = memberName
+        self.createdAt = createdAt
+    }
+}
+
 /// Local metadata store. It deliberately stores no Hub token, API key,
 /// browser cookie, prompt, chat history or provider memory.
 public actor AgentHubMemberBindingStore {
@@ -45,8 +68,15 @@ public actor AgentHubMemberBindingStore {
         let bindings: [AgentHubMemberBinding]
     }
 
+    private struct PendingSnapshot: Codable {
+        let schemaVersion: Int
+        let registrations: [AgentHubPendingRegistration]
+    }
+
     private let file: URL
+    private let pendingFile: URL
     private var bindings: [AgentHubMemberBinding]
+    private var pendingItems: [AgentHubPendingRegistration]
 
     public init(directory: URL) throws {
         guard directory.isFileURL else { throw AgentHubBindingError.unsafeStorage }
@@ -60,7 +90,11 @@ public actor AgentHubMemberBindingStore {
 
         let target = directory.appendingPathComponent(
             "agent-hub-bindings.json", isDirectory: false)
+        let pendingTarget = directory.appendingPathComponent(
+            "agent-hub-registration-pending.json", isDirectory: false)
         self.file = target
+        self.pendingFile = pendingTarget
+
         if let attributes = try Self.attributesIfPresent(target) {
             guard attributes[.type] as? FileAttributeType == .typeRegular,
                   let size = attributes[.size] as? NSNumber,
@@ -78,6 +112,25 @@ public actor AgentHubMemberBindingStore {
             self.bindings = snapshot.bindings
         } else {
             self.bindings = []
+        }
+
+        if let attributes = try Self.attributesIfPresent(pendingTarget) {
+            guard attributes[.type] as? FileAttributeType == .typeRegular,
+                  let size = attributes[.size] as? NSNumber,
+                  size.intValue <= 65_536,
+                  let mode = attributes[.posixPermissions] as? NSNumber,
+                  mode.intValue & 0o077 == 0 else {
+                throw AgentHubBindingError.unsafeStorage
+            }
+            let snapshot = try JSONDecoder().decode(
+                PendingSnapshot.self, from: Data(contentsOf: pendingTarget))
+            guard snapshot.schemaVersion == 1 else {
+                throw AgentHubBindingError.unsupportedSchema
+            }
+            try Self.validatePendingSnapshot(snapshot.registrations)
+            self.pendingItems = snapshot.registrations
+        } else {
+            self.pendingItems = []
         }
     }
 
@@ -161,6 +214,27 @@ public actor AgentHubMemberBindingStore {
         }
     }
 
+    private static func validatePendingSnapshot(
+        _ values: [AgentHubPendingRegistration]
+    ) throws {
+        var profiles = Set<String>()
+        var names = Set<String>()
+        for item in values {
+            guard try normalizedHubURL(item.hubURL) == item.hubURL else {
+                throw AgentHubBindingError.invalidHubURL
+            }
+            try validateMemberName(item.memberName)
+            let profileKey = "\(item.hubURL)|\(item.profileID.uuidString.lowercased())"
+            let nameKey = "\(item.hubURL)|\(item.memberName)"
+            guard profiles.insert(profileKey).inserted else {
+                throw AgentHubBindingError.duplicatePendingRegistration
+            }
+            guard names.insert(nameKey).inserted else {
+                throw AgentHubBindingError.invalidMemberName
+            }
+        }
+    }
+
     private func persist(_ next: [AgentHubMemberBinding]) throws {
         try Self.validateSnapshot(next)
         let encoder = JSONEncoder()
@@ -176,6 +250,21 @@ public actor AgentHubMemberBindingStore {
         bindings = next
     }
 
+    private func persistPending(_ next: [AgentHubPendingRegistration]) throws {
+        try Self.validatePendingSnapshot(next)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(PendingSnapshot(schemaVersion: 1, registrations: next))
+        if let attributes = try Self.attributesIfPresent(pendingFile),
+           attributes[.type] as? FileAttributeType != .typeRegular {
+            throw AgentHubBindingError.unsafeStorage
+        }
+        try data.write(to: pendingFile, options: .atomic)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o600], ofItemAtPath: pendingFile.path)
+        pendingItems = next
+    }
+
     public func list() -> [AgentHubMemberBinding] {
         bindings.sorted {
             if $0.hubURL != $1.hubURL { return $0.hubURL < $1.hubURL }
@@ -189,6 +278,78 @@ public actor AgentHubMemberBindingStore {
         return bindings.first {
             $0.profileID == profileID && $0.hubURL == hub
         }
+    }
+
+    public func pendingRegistration(profileID: UUID, hubURL: String) throws
+        -> AgentHubPendingRegistration? {
+        let hub = try Self.normalizedHubURL(hubURL)
+        if bindings.contains(where: { $0.profileID == profileID && $0.hubURL == hub }) {
+            return nil
+        }
+        return pendingItems.first {
+            $0.profileID == profileID && $0.hubURL == hub
+        }
+    }
+
+    public func pendingRegistrations() throws -> [AgentHubPendingRegistration] {
+        let visible = pendingItems.filter { pending in
+            !bindings.contains(where: {
+                $0.profileID == pending.profileID && $0.hubURL == pending.hubURL
+            })
+        }
+        if visible.count != pendingItems.count {
+            try persistPending(visible)
+        }
+        return visible.sorted {
+            if $0.hubURL != $1.hubURL { return $0.hubURL < $1.hubURL }
+            return $0.memberName < $1.memberName
+        }
+    }
+
+    public func beginRegistration(
+        _ pending: AgentHubPendingRegistration,
+        profile: AgentProfile
+    ) throws {
+        try profile.validate()
+        guard profile.id == pending.profileID,
+              profile.mode == .officialAPI,
+              profile.enabledCapabilities.contains(.chat),
+              AgentProviderCatalog.candidates.contains(where: {
+                  $0.id == profile.providerID && $0.modes.contains(.officialAPI)
+              }) else {
+            throw AgentHubBindingError.unsupportedProfile
+        }
+        guard try Self.normalizedHubURL(pending.hubURL) == pending.hubURL else {
+            throw AgentHubBindingError.invalidHubURL
+        }
+        try Self.validateMemberName(pending.memberName)
+        if bindings.contains(where: {
+            $0.profileID == pending.profileID && $0.hubURL == pending.hubURL
+        }) {
+            throw AgentHubBindingError.duplicateProfile
+        }
+        if pendingItems.contains(where: {
+            $0.profileID == pending.profileID && $0.hubURL == pending.hubURL
+        }) {
+            throw AgentHubBindingError.duplicatePendingRegistration
+        }
+        if pendingItems.contains(where: {
+            $0.hubURL == pending.hubURL && $0.memberName == pending.memberName
+        }) {
+            throw AgentHubBindingError.invalidMemberName
+        }
+        try persistPending(pendingItems + [pending])
+    }
+
+    public func clearPendingRegistration(profileID: UUID, hubURL: String) throws {
+        let hub = try Self.normalizedHubURL(hubURL)
+        let next = pendingItems.filter {
+            !($0.profileID == profileID && $0.hubURL == hub)
+        }
+        guard next.count != pendingItems.count else {
+            throw AgentHubBindingError.unknownPendingRegistration
+        }
+        try persistPending(next)
     }
 
     public func insert(_ binding: AgentHubMemberBinding,
@@ -348,6 +509,8 @@ extension AgentHubBindingError: LocalizedError {
         case .unsupportedProfile: return "只有启用聊天能力的官方 API Agent 可以绑定到 Hub。"
         case .duplicateProfile: return "该 Agent 已绑定到此 Hub。"
         case .duplicateMember: return "该 Hub 成员已绑定到另一个 Agent。"
+        case .duplicatePendingRegistration: return "该 Agent 在此 Hub 已有一笔待核对登记。"
+        case .unknownPendingRegistration: return "找不到待核对的 Hub 登记记录。"
         case .unknownBinding: return "找不到本机 Agent 与 Hub 成员绑定记录。"
         case .unsupportedSchema: return "Agent Hub 绑定文件版本不受支持。"
         case .unsafeStorage: return "Agent Hub 绑定目录或文件权限不安全。"
