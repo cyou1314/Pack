@@ -246,13 +246,18 @@ final class AgentHubMemberBindingTests: XCTestCase {
             createdAt: Date(timeIntervalSince1970: 1_800_000_000))
 
         try await store.beginRegistration(pending, profile: api)
+        try await store.recordPendingMemberID(
+            profileID: api.id, hubURL: hubURL, memberID: 42)
+        let recorded = AgentHubPendingRegistration(
+            profileID: api.id, hubURL: hubURL, memberName: pending.memberName,
+            memberID: 42, createdAt: pending.createdAt)
         let found = try await store.pendingRegistration(
             profileID: api.id, hubURL: hubURL)
-        XCTAssertEqual(found, pending)
+        XCTAssertEqual(found, recorded)
 
         let reloaded = try AgentHubMemberBindingStore(directory: folder)
         let persisted = try await reloaded.pendingRegistrations()
-        XCTAssertEqual(persisted, [pending])
+        XCTAssertEqual(persisted, [recorded])
 
         do {
             try await reloaded.beginRegistration(pending, profile: api)
@@ -277,6 +282,8 @@ final class AgentHubMemberBindingTests: XCTestCase {
             hubURL: hubURL,
             memberName: "pack-agent-openai-0123456789abcdef0123456789abcdef-12345678")
         try await store.beginRegistration(pending, profile: api)
+        try await store.recordPendingMemberID(
+            profileID: api.id, hubURL: hubURL, memberID: 42)
 
         let binding = AgentHubMemberBinding(
             profileID: api.id,
