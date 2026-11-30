@@ -73,7 +73,7 @@ def initialize(conn):
     if not enabled or enabled[0] != 1:
         raise RuntimeError("SQLite foreign-key enforcement must be enabled")
     try:
-        conn.executescript("BEGIN IMMEDIATE;\\n" + SCHEMA + "\\nCOMMIT;")
+        conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nCOMMIT;")
     except BaseException:
         conn.rollback()
         raise
