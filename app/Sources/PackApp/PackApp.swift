@@ -1200,12 +1200,12 @@ final class AppState: ObservableObject {
             } catch {
                 cleanupFailed = true
             }
-            if tokenStored {
-                do {
-                    try await tokenVault.remove(for: binding)
-                } catch {
-                    cleanupFailed = true
-                }
+            do {
+                try await tokenVault.remove(for: binding)
+            } catch AgentVaultError.missing {
+                // The Keychain write did not commit, or cleanup already ran.
+            } catch {
+                cleanupFailed = true
             }
             if cleanupFailed {
                 throw AgentHubBindingOperationError.rollbackFailed(memberName)
