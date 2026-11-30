@@ -149,6 +149,8 @@ class RouteEfficiencyTests(unittest.TestCase):
         )
 
     def test_malformed_or_untrusted_candidates_are_excluded(self):
+        invalid_member = self.candidate(8, "volcengine", 20)
+        invalid_member["member_id"] = True
         rows = [
             self.candidate(1, "openai", 20, execution_allowed=False),
             self.candidate(2, "gemini", 20, online="yes"),
@@ -157,7 +159,7 @@ class RouteEfficiencyTests(unittest.TestCase):
             self.candidate(5, "openai", 20, account_ref=" "),
             self.candidate(6, "gemini", 20, active_plan=True),
             self.candidate(7, "doubao", 20, queue=True),
-            {"member_id": True, **self.candidate(8, "volcengine", 20)},
+            invalid_member,
             {"member_id": 9, "provider": "openai"},
         ]
         self.assertIsNone(suggest_roles(mode="focus", candidates=rows))
