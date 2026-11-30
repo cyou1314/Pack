@@ -11,6 +11,7 @@ final class AgentNativeWebController: ObservableObject {
     @Published private(set) var hasPreparedDraft = false
     @Published private(set) var isClearingDraft = false
     @Published private(set) var dispatchOutcomeUncertain = false
+    @Published private(set) var dispatchConfirmed = false
 
     private struct PreparedDraft {
         let prompt: String
@@ -68,7 +69,9 @@ final class AgentNativeWebController: ObservableObject {
         // Keep the operation owned until its in-flight WebKit evaluation returns.
         // This prevents a second send from racing a composer mutation whose result
         // has not yet been reconciled into preparedDraft.
-        if preparedDraft?.dispatchMayHaveOccurred == true {
+        if dispatchConfirmed {
+            statusMessage = "正在停止；消息已提交，服务商生成可能仍在继续"
+        } else if preparedDraft?.dispatchMayHaveOccurred == true {
             statusMessage = "正在停止；发送动作可能已提交，请检查网页，不要重复发送"
         } else if preparedDraft != nil {
             statusMessage = "正在停止；网页输入框保留本次草稿，尚未自动发送"
@@ -101,6 +104,7 @@ final class AgentNativeWebController: ObservableObject {
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         latestReply = ""
         dispatchOutcomeUncertain = false
+        dispatchConfirmed = false
         isSending = true
         statusMessage = "正在检查服务商页面…"
         let currentOperationID = UUID()
@@ -252,6 +256,7 @@ final class AgentNativeWebController: ObservableObject {
                 }
                 dispatchMayHaveOccurred = false
                 dispatchWasConfirmed = true
+                self.dispatchConfirmed = true
                 self.dispatchOutcomeUncertain = false
                 self.preparedDraft = nil
                 self.hasPreparedDraft = false
