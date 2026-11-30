@@ -158,12 +158,14 @@ public final class AgentURLSessionTransport: AgentHTTPTransport, @unchecked Send
     }
 
     public func send(_ request: AgentHTTPRequest) async throws -> AgentHTTPResponse {
-        guard request.url.scheme == "https",
-              request.url.host != nil,
-              request.url.user == nil,
-              request.url.password == nil,
-              request.url.query == nil,
-              request.url.fragment == nil else {
+        guard let components = URLComponents(url: request.url,
+                                              resolvingAgainstBaseURL: false),
+              components.scheme == "https",
+              components.host != nil,
+              components.user == nil,
+              components.password == nil,
+              components.query == nil,
+              components.fragment == nil else {
             throw AgentProviderError.invalidRequest
         }
 
