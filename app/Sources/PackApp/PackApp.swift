@@ -1100,16 +1100,24 @@ final class AppState: ObservableObject {
             throw AgentHubBindingError.duplicateProfile
         }
 
-        let profileSuffix = String(
-            profile.id.uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(8))
-        let memberName = "pack-agent-\(profile.providerID)-\(profileSuffix)"
+        let profileSuffix = profile.id.uuidString
+            .replacingOccurrences(of: "-", with: "").lowercased()
+        let memberPrefix = "pack-agent-\(profile.providerID)-\(profileSuffix)-"
         let memberList = try await targetClient.call(name: "member_list")
         guard let existingMembers = memberList["members"] as? [[String: Any]] else {
             throw HubError.badResponse("member_list missing members")
         }
-        if existingMembers.contains(where: { ($0["name"] as? String) == memberName }) {
-            throw AgentHubBindingOperationError.memberNameAlreadyExists(memberName)
+        // A previous registration may have committed remotely while its reply
+        // was lost. Refuse to create another member until that orphan is reconciled.
+        if let existingName = existingMembers.compactMap({ $0["name"] as? String })
+            .first(where: { $0.hasPrefix(memberPrefix) }) {
+            throw AgentHubBindingOperationError.memberNameAlreadyExists(existingName)
         }
+        // Hub member names remain reserved after soft deletion. A fresh suffix
+        // permits an explicit unbind followed by a clean rebind of the same Agent.
+        let attemptSuffix = String(
+            UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(8))
+        let memberName = memberPrefix + attemptSuffix
 
         let response: [String: Any]
         do {
