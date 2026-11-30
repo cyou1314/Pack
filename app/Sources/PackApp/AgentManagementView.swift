@@ -164,7 +164,7 @@ private final class AgentManagementModel: ObservableObject {
                 credentialReference: .forProfile(id: profileID, mode: .nativeAccount),
                 contextBoundary: .providerAccount,
                 memoryBoundary: .providerManaged,
-                enabledCapabilities: [.chat])
+                enabledCapabilities: [])
             try await store.insert(profile)
             await refresh()
             statusMessage = "\(name) 已创建独立原生账号配置；尚未验证登录状态"
