@@ -109,6 +109,9 @@ from agent_execution_control import require_execution
 
 assert pathlib.Path(hub.__file__).resolve().parent == pathlib.Path(__import__("os").environ["PACK_STAGED_HUB"]).resolve()
 conn = sqlite3.connect(":memory:")
+hub.REGISTRY_EXECUTION_ENABLED = False
+assert hub._registry_execution_gate(
+    conn, 1, ("executor", "openai", "api", "opaque-ref")) is None
 collaboration_store.initialize(conn)
 with collaboration_store.write_transaction(conn):
     run_id = collaboration_store.create_run(
