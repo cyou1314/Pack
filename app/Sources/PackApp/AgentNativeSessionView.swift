@@ -264,7 +264,7 @@ struct AgentNativeSessionSheet: View {
                                 showSendConfirmation = true
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(webController.isSending || webController.hasPreparedDraft ||
+                            .disabled(webController.isSending || webController.isClearingDraft || webController.hasPreparedDraft ||
                                       promptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
                         if webController.hasPreparedDraft {
