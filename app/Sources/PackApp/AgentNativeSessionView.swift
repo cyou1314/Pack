@@ -275,17 +275,15 @@ struct AgentNativeSessionSheet: View {
                         if webController.hasPreparedDraft {
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(webController.dispatchOutcomeUncertain
-                                     ? "发送操作结果暂不可确认。请检查服务商页面；不要重复发送。Pack 会在确认本次消息已提交后解除重试锁。"
+                                     ? "发送操作结果暂不可确认。请检查服务商页面；不要重复发送。Pack 会在识别本次消息后解除重试锁，也允许你人工核验后解除。"
                                      : "本次 Prompt 已填入服务商输入框，但尚未确认发送。可在网页中手动发送，或清除草稿后重试。")
                                     .font(.system(size: 10))
                                     .foregroundStyle(.secondary)
-                                if webController.dispatchOutcomeUncertain {
-                                    Button("我已检查网页，解除本机草稿锁…") {
-                                        confirmationAction = .unlockDraft
-                                    }
-                                    .font(.system(size: 10))
-                                    .disabled(webController.isSending || webController.isClearingDraft)
+                                Button("我已检查网页，解除本机草稿锁…") {
+                                    confirmationAction = .unlockDraft
                                 }
+                                .font(.system(size: 10))
+                                .disabled(webController.isSending || webController.isClearingDraft)
                             }
                         }
                         if !webController.latestReply.isEmpty {
