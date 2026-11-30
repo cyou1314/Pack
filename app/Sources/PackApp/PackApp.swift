@@ -1073,7 +1073,11 @@ final class AppState: ObservableObject {
             return false
         }
         let providerName = profile.providerID == "chatgpt" ? "ChatGPT" : "Gemini"
-        let markedBody = "【Pack Agent 来源｜原生账号｜\(providerName)｜\(profile.displayName)】\n\n\(reply)"
+        let safeDisplayName = profile.displayName
+            .replacingOccurrences(of: "\\r", with: " ")
+            .replacingOccurrences(of: "\\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let markedBody = "【Pack Agent 来源｜原生账号｜\(providerName)｜\(safeDisplayName)】\n\n\(reply)"
         guard markedBody.count <= 19_500 else {
             lastActionNote = "发布失败：回复过长，请先在 Agent 窗口中整理后再发布"
             return false
