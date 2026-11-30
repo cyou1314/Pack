@@ -12,6 +12,7 @@ final class AgentNativeWebController: ObservableObject {
     @Published private(set) var isClearingDraft = false
     @Published private(set) var dispatchOutcomeUncertain = false
     @Published private(set) var dispatchConfirmed = false
+    @Published private(set) var isBindingConversation = false
 
     private struct PreparedDraft {
         let prompt: String
@@ -69,7 +70,9 @@ final class AgentNativeWebController: ObservableObject {
         // Keep the operation owned until its in-flight WebKit evaluation returns.
         // This prevents a second send from racing a composer mutation whose result
         // has not yet been reconciled into preparedDraft.
-        if dispatchConfirmed {
+        if isBindingConversation {
+            statusMessage = "正在停止；新会话绑定将中止，请检查服务商页面"
+        } else if dispatchConfirmed {
             statusMessage = "正在停止；消息已提交，服务商生成可能仍在继续"
         } else if preparedDraft?.dispatchMayHaveOccurred == true {
             statusMessage = "正在停止；发送动作可能已提交，请检查网页，不要重复发送"
@@ -105,6 +108,7 @@ final class AgentNativeWebController: ObservableObject {
         latestReply = ""
         dispatchOutcomeUncertain = false
         dispatchConfirmed = false
+        isBindingConversation = false
         isSending = true
         statusMessage = "正在检查服务商页面…"
         let currentOperationID = UUID()
@@ -119,6 +123,7 @@ final class AgentNativeWebController: ObservableObject {
                     self.operation = nil
                     self.operationID = nil
                     self.isSending = false
+                    self.isBindingConversation = false
                 }
             }
             do {
@@ -159,7 +164,7 @@ final class AgentNativeWebController: ObservableObject {
                         providerID: providerID, url: webView.url) else {
                     throw CancellationError()
                 }
-                guard let conversationKey = prepared["conversationKey"] as? String else {
+                guard var conversationKey = prepared["conversationKey"] as? String else {
                     throw NSError(domain: "Pack.NativeAgentWeb", code: 4,
                                   userInfo: [NSLocalizedDescriptionKey: "无法绑定服务商会话"])
                 }
@@ -226,6 +231,7 @@ final class AgentNativeWebController: ObservableObject {
                     providerID: providerID, url: webView.url) else {
                     throw NativeAgentWebActionError.providerOriginMismatch
                 }
+                self.isBindingConversation = conversationKey.hasPrefix("new:")
                 dispatchMayHaveOccurred = true
                 self.dispatchOutcomeUncertain = true
                 self.preparedDraft = PreparedDraft(
@@ -260,6 +266,11 @@ final class AgentNativeWebController: ObservableObject {
                 self.dispatchOutcomeUncertain = false
                 self.preparedDraft = nil
                 self.hasPreparedDraft = false
+                if let dispatchedKey = dispatched["conversationKey"] as? String,
+                   !dispatchedKey.isEmpty, !dispatchedKey.hasPrefix("new:") {
+                    conversationKey = dispatchedKey
+                    self.isBindingConversation = false
+                }
                 try Task.checkCancellation()
                 var boundConversationKey = conversationKey
                 var allowNewConversation = conversationKey.hasPrefix("new:")
@@ -278,6 +289,28 @@ final class AgentNativeWebController: ObservableObject {
                     guard NativeAgentWebActionPolicy.permitsAutomation(
                         providerID: providerID, url: webView.url) else {
                         throw NativeAgentWebActionError.providerOriginMismatch
+                    }
+
+                    if allowNewConversation {
+                        let binding = try await self.evaluate(
+                            self.script(operation: "bindConversation",
+                                        providerID: providerID,
+                                        beforeUserCount: beforeUserCount,
+                                        expectedConversationKey: boundConversationKey,
+                                        allowNewConversation: true),
+                            in: webView)
+                        guard binding["ok"] as? Bool == true else {
+                            throw Self.pageError(binding["code"] as? String)
+                        }
+                        if binding["bound"] as? Bool == true,
+                           let stableKey = binding["conversationKey"] as? String,
+                           !stableKey.isEmpty, !stableKey.hasPrefix("new:") {
+                            boundConversationKey = stableKey
+                            allowNewConversation = false
+                            self.isBindingConversation = false
+                        } else {
+                            continue
+                        }
                     }
 
                     let snapshot = try await self.evaluate(
@@ -691,34 +724,41 @@ final class AgentNativeWebController: ObservableObject {
             return {ok:true, cleared:true};
           }
 
-          if (operation === "snapshot") {
+          if (operation === "bindConversation") {
             const currentKey = getConversationKey();
-            const users = userNodes();
-            const beforeUserCount = expected.beforeUserCount || 0;
-            const beforeCount = expected.beforeCount || 0;
-            let boundConversationKey = expected.conversationKey || "";
-            let conversationBound = !expected.allowNewConversation;
-            if (expected.allowNewConversation && boundConversationKey.startsWith("new:")) {
-              if (currentKey.startsWith("new:")) {
-                if (users.length > beforeUserCount &&
-                    (users.length !== beforeUserCount + 1 ||
-                     normalizeText(textOf(users.at(-1))) !== normalizeText(suppliedPrompt))) {
-                  return {ok:false, code:"conversation_changed"};
-                }
-                return {
-                  ok:true, ready:false,
-                  conversationKey:boundConversationKey,
-                  conversationBound:false
-                };
-              }
-              // Bind as soon as the provider assigns a stable route, even if
-              // the newly submitted user message has not rendered yet.
-              boundConversationKey = currentKey;
-              conversationBound = true;
-            } else if (currentKey !== boundConversationKey) {
+            const expectedKey = String(expected.conversationKey || "");
+            if (!expected.allowNewConversation || !expectedKey.startsWith("new:")) {
               return {ok:false, code:"conversation_changed"};
             }
+            if (currentKey.startsWith("new:")) {
+              return {ok:true, bound:false, conversationKey:expectedKey};
+            }
+            // Bind only from structural evidence. Do not read message text until
+            // the stable route has been bound to this operation.
+            const users = userNodes();
+            const beforeUserCount = expected.beforeUserCount || 0;
+            if (users.length <= beforeUserCount) {
+              return {ok:true, bound:false, conversationKey:expectedKey};
+            }
+            if (users.length !== beforeUserCount + 1) {
+              return {ok:false, code:"conversation_changed"};
+            }
+            return {ok:true, bound:true, conversationKey:currentKey};
+          }
 
+          if (operation === "snapshot") {
+            const currentKey = getConversationKey();
+            const boundConversationKey = String(expected.conversationKey || "");
+            const beforeUserCount = expected.beforeUserCount || 0;
+            const beforeCount = expected.beforeCount || 0;
+            // Never enumerate or read user message text until the exact route
+            // has been bound to this send operation.
+            if (expected.allowNewConversation || currentKey !== boundConversationKey ||
+                boundConversationKey.startsWith("new:")) {
+              return {ok:false, code:"conversation_changed"};
+            }
+            const users = userNodes();
+            const conversationBound = true;
             if (users.length <= beforeUserCount) {
               return {
                 ok:true, ready:false,
