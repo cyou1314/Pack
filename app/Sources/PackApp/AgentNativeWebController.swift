@@ -414,11 +414,34 @@ final class AgentNativeWebController: ObservableObject {
             const users = userNodes();
             const beforeUserCount = expected.beforeUserCount || 0;
             const beforeCount = expected.beforeCount || 0;
+            let boundConversationKey = expected.conversationKey || "";
+            let conversationBound = !expected.allowNewConversation;
+            if (expected.allowNewConversation && boundConversationKey.startsWith("new:")) {
+              if (currentKey.startsWith("new:")) {
+                if (users.length > beforeUserCount &&
+                    (users.length !== beforeUserCount + 1 ||
+                     normalizeText(textOf(users.at(-1))) !== normalizeText(suppliedPrompt))) {
+                  return {ok:false, code:"conversation_changed"};
+                }
+                return {
+                  ok:true, ready:false,
+                  conversationKey:boundConversationKey,
+                  conversationBound:false
+                };
+              }
+              // Bind as soon as the provider assigns a stable route, even if
+              // the newly submitted user message has not rendered yet.
+              boundConversationKey = currentKey;
+              conversationBound = true;
+            } else if (currentKey !== boundConversationKey) {
+              return {ok:false, code:"conversation_changed"};
+            }
+
             if (users.length <= beforeUserCount) {
               return {
                 ok:true, ready:false,
-                conversationKey:expected.conversationKey,
-                conversationBound:!expected.allowNewConversation
+                conversationKey:boundConversationKey,
+                conversationBound
               };
             }
             if (users.length !== beforeUserCount + 1 ||
@@ -426,23 +449,9 @@ final class AgentNativeWebController: ObservableObject {
               return {ok:false, code:"conversation_changed"};
             }
 
-            let boundConversationKey = expected.conversationKey || "";
-            if (expected.allowNewConversation && boundConversationKey.startsWith("new:")) {
-              if (currentKey.startsWith("new:")) {
-                return {
-                  ok:true, ready:false,
-                  conversationKey:boundConversationKey,
-                  conversationBound:false
-                };
-              }
-              boundConversationKey = currentKey;
-            } else if (currentKey !== boundConversationKey) {
-              return {ok:false, code:"conversation_changed"};
-            }
-
             const items = responseNodes();
             if (items.length <= beforeCount) {
-              return {ok:true, ready:false, conversationKey:boundConversationKey, conversationBound:true};
+              return {ok:true, ready:false, conversationKey:boundConversationKey, conversationBound};
             }
             const latestNode = items.at(-1);
             const responseIdentity = latestNode.getAttribute("data-message-id") ||
