@@ -134,6 +134,7 @@ prepare_stage() {
     cp "$HUB" "$work/hub.py"
     cp "$ROOT/hub/collaboration_policy.py" "$work/collaboration_policy.py"
     cp "$ROOT/hub/collaboration_store.py" "$work/collaboration_store.py"
+    cp "$ROOT/hub/collaboration_task_adapter.py" "$work/collaboration_task_adapter.py"
   fi
 
   rm -f "$work/pack.db" "$work/pack.db-wal" "$work/pack.db-shm" \
