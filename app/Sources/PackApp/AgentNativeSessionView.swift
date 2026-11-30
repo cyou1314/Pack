@@ -80,8 +80,7 @@ struct AgentNativeSessionWebView: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ view: WKWebView, coordinator: Coordinator) {
-        // The representable's controller is released by the sheet's
-        // onDisappear callback; the coordinator owns only navigation events.
+        coordinator.detach(view)
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
@@ -91,6 +90,10 @@ struct AgentNativeSessionWebView: NSViewRepresentable {
         init(controller: AgentNativeWebController, onError: @escaping (String) -> Void) {
             self.controller = controller
             self.onError = onError
+        }
+
+        func detach(_ view: WKWebView) {
+            controller.detach(view)
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
