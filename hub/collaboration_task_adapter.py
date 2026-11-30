@@ -5,8 +5,6 @@ does not dispatch Providers, expose task claims, or copy source-message content.
 Every linked task is immutable through legacy Hub task APIs until a future
 collaboration-aware execution adapter authorizes a specific transition.
 """
-import math
-
 import collaboration_store
 
 
@@ -102,7 +100,9 @@ BEGIN
           AND NEW.status='cancelled'
           AND NEW.fail_class='collaboration_cancelled'
           AND NEW.claim_token IS NULL AND NEW.lease_expires IS NULL
+          AND NEW.id=OLD.id
           AND NEW.room_id=OLD.room_id
+          AND NEW.created_at=OLD.created_at
           AND NEW.title=OLD.title
           AND NEW.body=OLD.body
           AND NEW.created_by=OLD.created_by
@@ -280,45 +280,15 @@ def sync_terminal_tasks(conn, run_id, *, now):
 def cancel_run_with_tasks(conn, run_id, *, actor_id, actor_role, now):
     """Owner-cancel a run and atomically cancel every still-held native task."""
     _require_write(conn)
-    changed = collaboration_store.cancel_run(
+    return collaboration_store.cancel_run(
         conn, run_id, actor_id=actor_id, actor_role=actor_role, now=now
     )
-    _cancel_terminal_tasks(conn, run_id, now)
-    return changed
 
 
 def expire_due_with_tasks(conn, *, now):
-    """Expire/stop stale runs and synchronize their held task placeholders."""
+    """Expire stale runs and synchronize their held tasks in one transaction."""
     _require_write(conn)
-    if type(now) not in (int, float) or not math.isfinite(now):
-        raise ValueError("invalid timestamp")
-    now = float(now)
-    due = conn.execute(
-        "SELECT r.id,r.deadline,rm.archived_at,m.id AS message_id,m.deleted_at,"
-        "m.edited_at,r.source_message_edited_at "
-        "FROM collaboration_runs r "
-        "JOIN rooms rm ON rm.id=r.room_id "
-        "LEFT JOIN messages m ON m.id=r.source_message_id "
-        "WHERE r.status='active' AND (r.deadline<=? OR rm.archived_at IS NOT NULL "
-        "OR m.id IS NULL OR m.deleted_at IS NOT NULL "
-        "OR m.edited_at IS NOT r.source_message_edited_at)",
-        (now,),
-    ).fetchall()
-    for row in due:
-        status = "expired" if row["deadline"] <= now else "cancelled"
-        changed = conn.execute(
-            "UPDATE collaboration_runs SET status=?,updated_at=? "
-            "WHERE id=? AND status='active'",
-            (status, now, row["id"]),
-        ).rowcount
-        if changed:
-            conn.execute(
-                "UPDATE collaboration_steps SET status='cancelled',fence=NULL,ended_at=? "
-                "WHERE run_id=? AND status IN ('pending','running')",
-                (now, row["id"]),
-            )
-            _cancel_terminal_tasks(conn, row["id"], now)
-    return len(due)
+    return collaboration_store.expire_due(conn, now=now)
 
 
 def task_links_snapshot(conn, run_id):
