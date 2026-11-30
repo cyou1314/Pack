@@ -26,7 +26,7 @@ Google 文档：[Gemini Apps](https://support.google.com/gemini/answer/13275745)
 | volcengine | — | — | 仅登记候选，尚无 Adapter |
 | 其他 | — | — | 不允许通过 API Client |
 
-OpenAI 使用 Responses API 的 Bearer Header、role/content input 和 max_output_tokens。Gemini 新项目使用官方推荐的 Interactions API（稳定 v1），API Key 通过 x-goog-api-key Header 传递；system_instruction、user_input/model_output 历史步骤及 generation_config.max_output_tokens 按官方协议映射。Gemini GenerateContent 旧协议不作为新 Adapter 的默认入口。
+OpenAI 使用 Responses API 的 Bearer Header、role/content input 和 max_output_tokens。Gemini 新项目使用官方推荐的 Interactions API（稳定 v1），API Key 通过 x-goog-api-key Header 传递；system_instruction、user_input/model_output 历史步骤及 generation_config.max_output_tokens 按官方协议映射。Gemini GenerateContent 仍有官方文档；Pack 新接入优先采用 Google 当前推荐的 Interactions API，第一阶段暂不实现 GenerateContent Adapter。
 
 公共消息协议当前只支持 system/user/assistant 纯文本。统一响应包含 provider/model/text/token usage/request ID。HTTP 401/403、429、重定向、其他非成功状态、传输失败、无文本和不完整响应被分类；不会自动重试，避免未知幂等性导致重复计费。请求使用 HTTPS 固定官方 Host、无 URL 查询密钥、无 Cookie 的临时 URLSession；重定向被拒绝。请求和响应体不写日志，API Key 不进入请求 Body。
 
