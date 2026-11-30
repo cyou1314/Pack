@@ -1094,8 +1094,9 @@ final class AppState: ObservableObject {
             throw AgentHubBindingError.duplicateProfile
         }
 
-        let memberName = "pack-agent-" + profile.id.uuidString
-            .replacingOccurrences(of: "-", with: "").lowercased()
+        let profileSuffix = String(
+            profile.id.uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(8))
+        let memberName = "pack-agent-\(profile.providerID)-\(profileSuffix)"
         let memberList = try await targetClient.call(name: "member_list")
         guard let existingMembers = memberList["members"] as? [[String: Any]] else {
             throw HubError.badResponse("member_list missing members")
@@ -1106,7 +1107,7 @@ final class AppState: ObservableObject {
 
         let response = try await targetClient.call(name: "member_register", args: [
             "name": memberName,
-            "profile": "Pack API Agent · \(profile.providerID)"
+            "profile": "Pack API Agent · \(profile.displayName) · \(profile.providerID)"
         ])
         let memberID = optIntVal(response["member_id"]) ?? 0
         guard memberID > 0, let token = response["token"] as? String, !token.isEmpty else {
