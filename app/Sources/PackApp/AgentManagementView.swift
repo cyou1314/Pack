@@ -9,6 +9,7 @@ private final class AgentManagementModel: ObservableObject {
 
     @Published private(set) var profiles: [AgentProfile] = []
     @Published private(set) var credentialAvailability: [UUID: AgentCredentialAvailability] = [:]
+    @Published private(set) var hubBindings: [AgentHubMemberBinding] = []
     @Published private(set) var nativeSessionConfirmed: [UUID: Bool] = [:]
     @Published private(set) var activeNativeSessionIDs: Set<UUID> = []
     @Published private(set) var pendingRecoveryState: AgentProvisioningRecoveryState?
@@ -19,7 +20,10 @@ private final class AgentManagementModel: ObservableObject {
 
     private var registry: AgentRegistryStore?
     private var providerClient: AgentProviderClient?
+    private var agentDirectory: URL?
+    private var hubBindingStore: AgentHubMemberBindingStore?
     private let vault = AgentCredentialVault()
+    private let hubTokenVault = AgentHubMemberTokenVault()
 
     private func validateDirectory(_ url: URL, requirePrivate: Bool) throws {
         let values = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
@@ -65,9 +69,72 @@ private final class AgentManagementModel: ObservableObject {
 
         let store = try AgentRegistryStore(directory: agentDirectory)
         let client = AgentProviderClient(registry: store, vault: vault)
+        self.agentDirectory = agentDirectory
         registry = store
         providerClient = client
         return (store, client)
+    }
+
+    private func bindingServices() throws -> AgentHubMemberBindingStore {
+        if let hubBindingStore { return hubBindingStore }
+        if agentDirectory == nil { _ = try services() }
+        guard let agentDirectory else { throw AgentHubBindingError.unsafeStorage }
+        let store = try AgentHubMemberBindingStore(directory: agentDirectory)
+        hubBindingStore = store
+        return store
+    }
+
+    func hubBinding(profileID: UUID, hubURL: String) -> AgentHubMemberBinding? {
+        guard let canonical = try? AgentHubMemberBindingStore.canonicalHubURL(hubURL) else {
+            return nil
+        }
+        return hubBindings.first {
+            $0.profileID == profileID && $0.hubURL == canonical
+        }
+    }
+
+    func registerWithHub(profileID: UUID, state: AppState) async -> Bool {
+        errorMessage = ""
+        guard let profile = profiles.first(where: { $0.id == profileID }),
+              profile.mode == .officialAPI else {
+            errorMessage = AgentHubBindingError.unsupportedProfile.localizedDescription
+            return false
+        }
+        guard credentialAvailability[profileID] == .available else {
+            errorMessage = "请先恢复本机 API Key；凭证不可用时不能登记为可调度 Agent。"
+            return false
+        }
+        do {
+            let store = try bindingServices()
+            let binding = try await state.registerAgentHubMember(
+                profile: profile, bindingStore: store, tokenVault: hubTokenVault)
+            hubBindings = await store.list()
+            statusMessage = "\(profile.displayName) 已绑定到 Hub 成员 \(binding.memberName)。当前只完成身份绑定，自动执行仍关闭。"
+            return true
+        } catch {
+            errorMessage = Self.describe(error)
+            await refresh()
+            return false
+        }
+    }
+
+    func unbindFromHub(profileID: UUID, hubURL: String, state: AppState) async -> Bool {
+        errorMessage = ""
+        do {
+            let store = try bindingServices()
+            guard let binding = try await store.binding(profileID: profileID, hubURL: hubURL) else {
+                throw AgentHubBindingError.unknownBinding
+            }
+            try await state.removeAgentHubMember(
+                binding, bindingStore: store, tokenVault: hubTokenVault)
+            hubBindings = await store.list()
+            statusMessage = "已从当前 Hub 移除该 Agent 成员身份；API Key 保持不变。"
+            return true
+        } catch {
+            errorMessage = Self.describe(error)
+            await refresh()
+            return false
+        }
     }
 
     func refresh() async {
@@ -75,6 +142,12 @@ private final class AgentManagementModel: ObservableObject {
         do {
             let (store, _) = try services()
             profiles = await store.list()
+            do {
+                hubBindings = try await bindingServices().list()
+            } catch {
+                hubBindings = []
+                errorMessage = "Hub 绑定记录读取失败：\(Self.describe(error))"
+            }
             nativeSessionConfirmed = Dictionary(uniqueKeysWithValues: profiles
                 .filter { $0.mode == .nativeAccount }
                 .map { ($0.id, AgentNativeSessionStore.isConfirmed(profileID: $0.id)) })
@@ -344,6 +417,11 @@ private final class AgentManagementModel: ObservableObject {
         errorMessage = ""
         do {
             let (store, _) = try services()
+            let bindings = try await bindingServices().list()
+            if bindings.contains(where: { $0.profileID == id }) {
+                errorMessage = "请先解除此 Agent 的 Hub 成员绑定，再删除配置。"
+                return false
+            }
             try await store.removeDisconnectedAPIProfile(id: id, vault: vault)
             await refresh()
             statusMessage = "Agent 配置已删除"
@@ -534,6 +612,9 @@ struct AgentManagementView: View {
     @State private var showSendConfirmation = false
     @State private var showDisconnectConfirmation = false
     @State private var showDeleteConfirmation = false
+    @State private var isBindingAgent = false
+    @State private var isUnbindingAgent = false
+    @State private var showUnbindAgentConfirmation = false
 
     private var selectedProfile: AgentProfile? {
         model.profiles.first(where: { $0.id == selectedProfileID })
@@ -569,6 +650,7 @@ struct AgentManagementView: View {
             if let profile = selectedProfile {
                 if profile.mode == .officialAPI {
                     apiProfileSection(profile)
+                    hubBindingSection(profile)
                     testChatSection(profile)
                 } else {
                     nativeProfileSection(profile)
@@ -711,6 +793,73 @@ struct AgentManagementView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func hubBindingSection(_ profile: AgentProfile) -> some View {
+        let binding = model.hubBinding(
+            profileID: profile.id, hubURL: state.agentBindingHubURL)
+        let otherBindings = model.hubBindings.filter {
+            $0.profileID == profile.id && $0.hubURL != state.agentBindingHubURL
+        }
+        return GroupBox("Hub 群聊身份绑定") {
+            VStack(alignment: .leading, spacing: 8) {
+                if let binding {
+                    Text("已登记：\(binding.memberName) · Hub 成员 #\(binding.memberID)")
+                        .font(.system(size: 11, weight: .medium))
+                    Text("Hub 只保存成员身份与任务元数据。Hub 成员令牌保存在此 Mac 的独立钥匙串命名空间，不包含 Agent API Key。当前仍未开放自动派活。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    HStack {
+                        Spacer()
+                        Button(isUnbindingAgent ? "解除中…" : "解除 Hub 绑定", role: .destructive) {
+                            showUnbindAgentConfirmation = true
+                        }
+                        .disabled(isUnbindingAgent || isBindingAgent || !state.connected)
+                    }
+                } else {
+                    Text("将此官方 API Agent 登记为当前 Hub 的独立成员。此操作只建立本机身份映射，不会把 API Key、Prompt、聊天记录或 Pack 记忆发送到 Hub。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    HStack {
+                        Spacer()
+                        Button(isBindingAgent ? "登记中…" : "登记为 Hub Agent") {
+                            isBindingAgent = true
+                            Task {
+                                _ = await model.registerWithHub(profileID: profile.id, state: state)
+                                isBindingAgent = false
+                            }
+                        }
+                        .disabled(isBindingAgent || isUnbindingAgent ||
+                                  !state.connected ||
+                                  !PackHubURLPolicy.isAllowed(state.agentBindingHubURL) ||
+                                  model.credentialAvailability[profile.id] != .available)
+                    }
+                }
+                if !otherBindings.isEmpty {
+                    Text("此 Agent 还绑定到其他 Hub：\(otherBindings.map(\.hubURL).joined(separator: "、"))。切换到对应 Hub 后才能解除旧绑定。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.orange)
+                        .textSelection(.enabled)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .confirmationDialog("解除 Hub Agent 绑定？",
+                            isPresented: $showUnbindAgentConfirmation) {
+            Button("解除并移除 Hub 成员", role: .destructive) {
+                isUnbindingAgent = true
+                Task {
+                    _ = await model.unbindFromHub(
+                        profileID: profile.id,
+                        hubURL: state.agentBindingHubURL,
+                        state: state)
+                    isUnbindingAgent = false
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将从当前 Hub 移除该成员，并删除此 Mac 上对应的 Hub 成员令牌和绑定记录。不会删除 Agent API Key 或服务商账号。")
         }
     }
 
