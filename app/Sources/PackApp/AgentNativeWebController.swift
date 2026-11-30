@@ -312,9 +312,13 @@ final class AgentNativeWebController: ObservableObject {
                 }
                 self.preparedDraft = nil
                 self.hasPreparedDraft = false
-                self.statusMessage = result["alreadySent"] as? Bool == true
-                    ? "检测到本次消息已在服务商页面提交；未清除页面内容"
-                    : "已清除未发送的网页草稿"
+                if result["alreadySent"] as? Bool == true {
+                    self.statusMessage = "检测到本次消息已在服务商页面提交；未清除页面内容"
+                } else if result["alreadyCleared"] as? Bool == true {
+                    self.statusMessage = "检测到网页草稿已被清空；已解除重试锁"
+                } else {
+                    self.statusMessage = "已清除未发送的网页草稿"
+                }
             } catch {
                 self.statusMessage = Self.describe(error)
             }
@@ -565,7 +569,9 @@ final class AgentNativeWebController: ObservableObject {
             }
             const editor = editorResult.node;
             if (!editor) return {ok:false, code:"composer_not_found"};
-            if (normalizeText(rawTextOf(editor)) !== normalizeText(suppliedPrompt)) {
+            const currentComposer = normalizeText(rawTextOf(editor));
+            if (!currentComposer) return {ok:true, alreadyCleared:true};
+            if (currentComposer !== normalizeText(suppliedPrompt)) {
               return {ok:false, code:"composer_changed"};
             }
             if (editor.isContentEditable || editor.getAttribute("contenteditable") === "true") {
