@@ -413,6 +413,13 @@ struct AgentNativeSessionSheet: View {
         .padding(14)
         .frame(minWidth: 860, minHeight: 720)
         .onAppear { webController.setProviderID(profile.providerID) }
+        .onChange(of: webController.latestReply) { _, value in
+            if value.isEmpty {
+                lastPublishedRoom = ""
+                lastPublishedReply = ""
+                publishNotice = ""
+            }
+        }
         .onDisappear {
             webController.cancel()
             onClose()
