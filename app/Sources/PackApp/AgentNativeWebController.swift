@@ -398,13 +398,12 @@ final class AgentNativeWebController: ObservableObject {
         }
     }
 
-    func confirmUnsentAfterManualCheck() {
-        guard operation == nil, !isClearingDraft,
-              let draft = preparedDraft, draft.dispatchMayHaveOccurred else { return }
+    func confirmPreparedDraftHandledAfterManualCheck() {
+        guard operation == nil, !isClearingDraft, preparedDraft != nil else { return }
         preparedDraft = nil
         hasPreparedDraft = false
         dispatchOutcomeUncertain = false
-        statusMessage = "已按你的确认解除发送锁；请确认网页输入框已清空后再重试"
+        statusMessage = "已按你的确认解除本机草稿锁；请确认网页输入框已清空后再重试"
     }
 
     private func evaluate(_ script: String,
