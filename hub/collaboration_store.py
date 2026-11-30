@@ -131,13 +131,16 @@ def _is_owner_member(conn, member_id):
 
 def _member_is_eligible(conn, member_id, room_id):
     row = conn.execute(
-        "SELECT role,removed_at,COALESCE(kind,''),bound_room_id,"
+        "SELECT name,role,removed_at,COALESCE(kind,''),bound_room_id,"
         "COALESCE(access_mode,'full') FROM members WHERE id=?", (member_id,)
     ).fetchone()
-    if not row or row[0] != "member" or row[1] is not None or row[4] == "readonly":
+    # The installer-provisioned owner is the human authority, not an Agent
+    # execution identity, even though its Hub role is also 'member'.
+    if (not row or row[0] == "owner" or row[1] != "member"
+            or row[2] is not None or row[5] == "readonly"):
         return False
-    if row[2] == "external":
-        if row[3] != room_id:
+    if row[3] == "external":
+        if row[4] != room_id:
             return False
         setting = conn.execute(
             "SELECT value FROM hub_settings WHERE key='external_enabled'"
