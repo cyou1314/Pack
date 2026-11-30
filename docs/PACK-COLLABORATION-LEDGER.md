@@ -34,8 +34,10 @@ chat in the same room when a new run is created.
   run's call budget.
 - A failed step fails the run and cancels other pending/running ledger steps.
 - Only the run owner can logically cancel it.
-- Removed members and external members bound to another room cannot claim or
-  complete a step.
+- Removed members, read-only members, disabled external members and external
+  members bound to another room cannot claim or complete a step.
+- Archiving a room logically cancels its active runs on the next ledger
+  transition; archived rooms cannot start new runs.
 - Expiry is logical bookkeeping only; it does not prove that external work has
   stopped. A future Hub adapter must reconcile and cancel linked tasks and
   leases in the same transaction.
