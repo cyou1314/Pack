@@ -59,3 +59,6 @@ bash installer/build-dmg.sh "/path/to/output/Pack-local-installer.dmg"
 3. 在 macOS CI 中使用该固定 Engine 运行完整 DMG 构建和安装器验收。
 
 在这三项完成前，Hub / Swift App 的 CI 通过不等于完整 DMG 可以从干净克隆复现。
+
+
+The Hub payload includes the internal collaboration modules `collaboration_policy.py` and `collaboration_store.py` alongside `hub.py`. Keep both in the DMG staging copy, install copy list, reinstall validation list and uninstall ownership list; the Hub imports them at startup.

@@ -109,6 +109,7 @@ _lock = threading.Lock()
 def db():
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=30000")
     return conn
 
@@ -1080,6 +1081,11 @@ def init():
             conn.execute("UPDATE members SET avatar=? WHERE id=?",
                          (json.dumps(a), r["id"]))
     conn.commit()
+    # The collaboration ledger references the base Hub identities and source
+    # messages. Initialize only after legacy schema migrations are complete and
+    # this connection is idle; no task execution or MCP tool is enabled here.
+    from collaboration_store import initialize as initialize_collaboration_store
+    initialize_collaboration_store(conn)
     conn.close()
     print("init ok")
 

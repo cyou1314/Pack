@@ -1,0 +1,63 @@
+# Pack Collaboration Ledger
+
+## Scope
+
+The collaboration ledger is a persistent metadata layer for the bounded plans
+created by `hub/collaboration_policy.py`. It records the run, its role steps,
+dependency edges, deadline, call budget and guarded step transitions.
+
+This slice is intentionally **not** a live collaboration dispatcher. It does
+not create Hub tasks, invoke Providers, publish Agent output, grant tools, or
+share private context. The fencing token returned by `claim_step` is an
+internal concurrency token and must never be exposed as a user credential.
+
+## Data boundary
+
+The schema stores only:
+- Hub room, source-message, owner and member identifiers;
+- collaboration mode, step keys, role names and dependency edges;
+- lifecycle state, call-budget counters, timestamps and internal fencing tokens.
+
+It does not store message bodies, prompts, Provider output, private memories,
+credentials, API keys, context packages or raw collaboration request bodies.
+The source message is referenced by ID and must be an active chat authored by
+the installer-provisioned `owner` member in the same room when a new run is
+created. The Hub `dispatcher` token is a service identity, not the human owner. Its edit revision timestamp is
+pinned as metadata; editing or deleting the source invalidates the run on the
+next ledger transition, without copying the message body into the ledger.
+
+## Consistency and safety
+
+- Hub SQLite connections enable foreign-key enforcement.
+- Run creation, step reservation, completion, cancellation and expiry require
+  a caller-owned `BEGIN IMMEDIATE` transaction.
+- A run is idempotent by `(room_id, source_message_id)`; a changed plan or
+  deadline for the same source message is rejected.
+- Step reservations are single-winner, dependency-gated and bounded by the
+  run's call budget.
+- A failed step fails the run and cancels other pending/running ledger steps.
+- Only the run owner can logically cancel it.
+- Removed members, read-only members, disabled external members and external
+  members bound to another room cannot claim or complete a step.
+- Editing/deleting the source chat or archiving its room logically cancels an
+  active run on the next ledger transition; the expiry sweep also cancels runs
+  in archived rooms. Archived rooms cannot start new runs.
+- Expiry is logical bookkeeping only; it does not prove that external work has
+  stopped. A future Hub adapter must reconcile and cancel linked tasks and
+  leases in the same transaction.
+
+## Next integration boundary
+
+Before live execution is enabled, a trusted Hub adapter must:
+1. Authenticate the dispatcher/owner and verify source-message provenance.
+2. Resolve active room members, Agent identity, access mode, credentials and
+   current Provider readiness on every dispatch.
+3. Create the ledger run and legacy Hub task/task-card/audit rows atomically.
+4. Guard every task mutation path (claim, update, complete, review, retry,
+   transfer, timeout, cancellation and deletion) for linked tasks.
+5. Reconcile Hub task terminal states into the ledger with fencing and Outbox
+   delivery; uncertain Provider outcomes must not be blindly retried.
+6. Keep context grants explicit, least-privilege, revocable and outside this
+   metadata-only schema.
+
+Legacy chat and task behavior remain unchanged until that adapter is complete.
