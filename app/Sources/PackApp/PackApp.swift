@@ -1187,6 +1187,8 @@ final class AppState: ObservableObject {
             memberName: memberName)
         var tokenStored = false
         do {
+            try await bindingStore.recordPendingMemberID(
+                profileID: profile.id, hubURL: targetHubURL, memberID: memberID)
             try await tokenVault.insert(token, for: binding)
             tokenStored = true
             try await bindingStore.insert(binding, profile: profile)
@@ -1282,7 +1284,8 @@ final class AppState: ObservableObject {
 
     func reconcilePendingAgentHubRegistration(
         _ pending: AgentHubPendingRegistration,
-        bindingStore: AgentHubMemberBindingStore
+        bindingStore: AgentHubMemberBindingStore,
+        tokenVault: AgentHubMemberTokenVault
     ) async throws {
         guard connected, let targetClient = client else {
             throw AgentHubBindingOperationError.hubUnavailable
@@ -1296,14 +1299,32 @@ final class AppState: ObservableObject {
         guard let rows = memberList["members"] as? [[String: Any]] else {
             throw HubError.badResponse("member_list missing members")
         }
+        var resolvedMemberID = pending.memberID
         if let existing = rows.first(where: {
             ($0["name"] as? String) == pending.memberName
         }) {
             guard let memberID = optIntVal(existing["id"]), memberID > 0 else {
                 throw HubError.badResponse("pending member missing a valid id")
             }
+            if let pendingID = pending.memberID, pendingID != memberID {
+                throw AgentHubBindingOperationError.staleMemberIdentity
+            }
+            resolvedMemberID = memberID
             _ = try await targetClient.call(
                 name: "member_remove", args: ["name": pending.memberName])
+        }
+        if let memberID = resolvedMemberID {
+            let orphan = AgentHubMemberBinding(
+                profileID: pending.profileID,
+                hubURL: pending.hubURL,
+                memberID: memberID,
+                memberName: pending.memberName,
+                createdAt: pending.createdAt)
+            do {
+                try await tokenVault.remove(for: orphan)
+            } catch AgentVaultError.missing {
+                // The process may have stopped before the one-time token was stored.
+            }
         }
         try await bindingStore.clearPendingRegistration(
             profileID: pending.profileID, hubURL: pending.hubURL)
