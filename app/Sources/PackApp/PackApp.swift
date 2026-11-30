@@ -1263,6 +1263,36 @@ final class AppState: ObservableObject {
         await refresh()
     }
 
+    func reconcilePendingAgentHubRegistration(
+        _ pending: AgentHubPendingRegistration,
+        bindingStore: AgentHubMemberBindingStore
+    ) async throws {
+        guard connected, let targetClient = client else {
+            throw AgentHubBindingOperationError.hubUnavailable
+        }
+        let targetHubURL = try AgentHubMemberBindingStore.canonicalHubURL(storedHubURL)
+        guard targetHubURL == pending.hubURL else {
+            throw AgentHubBindingOperationError.differentHub
+        }
+
+        let memberList = try await targetClient.call(name: "member_list")
+        guard let rows = memberList["members"] as? [[String: Any]] else {
+            throw HubError.badResponse("member_list missing members")
+        }
+        if let existing = rows.first(where: {
+            ($0["name"] as? String) == pending.memberName
+        }) {
+            guard let memberID = optIntVal(existing["id"]), memberID > 0 else {
+                throw HubError.badResponse("pending member missing a valid id")
+            }
+            _ = try await targetClient.call(
+                name: "member_remove", args: ["name": pending.memberName])
+        }
+        try await bindingStore.clearPendingRegistration(
+            profileID: pending.profileID, hubURL: pending.hubURL)
+        await refresh()
+    }
+
     func publishAgentReply(_ publication: AgentReplyPublication,
                            to target: AgentRoomReplyTarget) async -> AgentRoomReplyOutcome {
         guard agentReplyTarget() == target, let ownerClient else {
