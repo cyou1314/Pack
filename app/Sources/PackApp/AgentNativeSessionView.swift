@@ -154,7 +154,7 @@ struct AgentNativeSessionSheet: View {
     @State private var showWebActions = false
     private enum ConfirmationAction: Equatable {
         case send
-        case unlockUnsent
+        case unlockDraft
     }
     @State private var confirmationAction: ConfirmationAction?
 
@@ -280,8 +280,8 @@ struct AgentNativeSessionSheet: View {
                                     .font(.system(size: 10))
                                     .foregroundStyle(.secondary)
                                 if webController.dispatchOutcomeUncertain {
-                                    Button("我已检查，确认本次未发送…") {
-                                        confirmationAction = .unlockUnsent
+                                    Button("我已检查网页，解除本机草稿锁…") {
+                                        confirmationAction = .unlockDraft
                                     }
                                     .font(.system(size: 10))
                                     .disabled(webController.isSending || webController.isClearingDraft)
@@ -321,7 +321,7 @@ struct AgentNativeSessionSheet: View {
                 .padding(.top, 8)
             }
             .confirmationDialog(
-                confirmationAction == .send ? "确认发送到\(providerName)？" : "确认解除发送锁？",
+                confirmationAction == .send ? "确认发送到\(providerName)？" : "确认解除本机草稿锁？",
                 isPresented: Binding(
                     get: { confirmationAction != nil },
                     set: { if !$0 { confirmationAction = nil } }),
@@ -331,10 +331,10 @@ struct AgentNativeSessionSheet: View {
                             confirmationAction = nil
                             webController.send(prompt: promptDraft, providerID: profile.providerID)
                         }
-                    } else if confirmationAction == .unlockUnsent {
-                        Button("确认未发送并解除锁", role: .destructive) {
+                    } else if confirmationAction == .unlockDraft {
+                        Button("确认已检查并解除草稿锁", role: .destructive) {
                             confirmationAction = nil
-                            webController.confirmUnsentAfterManualCheck()
+                            webController.confirmPreparedDraftHandledAfterManualCheck()
                         }
                     }
                     Button("取消", role: .cancel) { confirmationAction = nil }
@@ -343,7 +343,7 @@ struct AgentNativeSessionSheet: View {
                         let preview = String(promptDraft.prefix(400))
                         Text(preview + (promptDraft.count > 400 ? "…" : ""))
                     } else {
-                        Text("请先检查服务商当前会话，确认本次 Prompt 没有出现在消息列表且没有正在生成。此操作只解除 Pack 本机重试锁，不会修改网页内容；如果判断错误，可能造成重复发送。")
+                        Text("请先检查服务商当前会话，确认本次消息已经提交，或网页输入框已经清空。此操作只解除 Pack 本机草稿锁，不会修改网页内容；如果输入框仍有内容，下一次自动发送会因输入框非空而停止。误确认可能造成重复发送。")
                     }
                 }
 
