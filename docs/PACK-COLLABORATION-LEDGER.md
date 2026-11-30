@@ -74,4 +74,6 @@ Before live execution is enabled, a trusted Hub adapter must:
 6. Keep context grants explicit, least-privilege, revocable and outside this
    metadata-only schema.
 
-Legacy chat and task behavior remain unchanged until that adapter is complete.
+Legacy chat and unlinked task behavior remain unchanged. Linked collaboration
+placeholders remain blocked and fail closed until the collaboration-aware
+execution adapter is complete.
