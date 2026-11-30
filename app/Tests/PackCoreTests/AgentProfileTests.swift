@@ -17,6 +17,32 @@ final class AgentProfileTests: XCTestCase {
         XCTAssertNoThrow(try profile.validate())
     }
 
+    func testNativeSessionReferenceIsScopedToProfileUUID() throws {
+        let id = UUID()
+        let reference = AgentCredentialReference.forProfile(id: id, mode: .nativeAccount)
+        XCTAssertEqual(reference.kind, .nativeSession)
+        XCTAssertEqual(reference.vaultKey, id.uuidString.lowercased())
+
+        let profile = AgentProfile(
+            id: id,
+            providerID: "gemini",
+            displayName: "Gemini 个人账号",
+            mode: .nativeAccount,
+            credentialReference: reference,
+            contextBoundary: .providerAccount,
+            memoryBoundary: .providerManaged)
+        XCTAssertNoThrow(try profile.validate())
+    }
+
+    func testNativeAccountProvidersAreRegisteredAsNativeOnly() throws {
+        for providerID in ["chatgpt", "gemini", "doubao"] {
+            let provider = try XCTUnwrap(
+                AgentProviderCatalog.candidates.first(where: { $0.id == providerID }))
+            XCTAssertTrue(provider.modes.contains(.nativeAccount))
+            XCTAssertFalse(provider.modes.contains(.officialAPI))
+        }
+    }
+
     func testOfficialAPIUsesPackWorkspaceAndPackManagedMemory() throws {
         let profile = AgentProfile(
             providerID: "doubao",
