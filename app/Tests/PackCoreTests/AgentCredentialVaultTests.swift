@@ -472,4 +472,104 @@ final class AgentCredentialVaultTests: XCTestCase {
             XCTAssertEqual($0 as? AgentRegistryError, .unsupportedSchema)
         }
     }
+
+    func testOrphanAdoptionRequiresMatchingKeyAndIdentity() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let api = profile()
+        let operation = try writeIntent(directory: directory, profile: api)
+        let vault = AgentCredentialVault(backend: MemorySecretBackend())
+        try await vault.insert("fixture-existing", for: api)
+        let store = try AgentRegistryStore(directory: directory)
+        do {
+            try await store.resolveOrphanedProvisioning(operationID: operation, apiKey: "fixture-wrong",
+                                                       resolution: .adopt(api), vault: vault)
+            XCTFail("wrong key must not adopt")
+        } catch { XCTAssertEqual(error as? AgentProvisioningError, .recoveryCredentialMismatch) }
+        do {
+            try await store.resolveOrphanedProvisioning(operationID: operation, apiKey: "fixture-existing",
+                                                       resolution: .adopt(profile("openai")), vault: vault)
+            XCTFail("identity must match journal")
+        } catch { XCTAssertEqual(error as? AgentProvisioningError, .recoveryIdentityMismatch) }
+        let pending = await store.pendingProvisioningIntent()
+        let before = await store.list()
+        XCTAssertEqual(pending?.operationID, operation)
+        XCTAssertTrue(before.isEmpty)
+
+        try await store.resolveOrphanedProvisioning(operationID: operation, apiKey: "fixture-existing",
+                                                   resolution: .adopt(api), vault: vault)
+        let reopened = try AgentRegistryStore(directory: directory)
+        let profiles = await reopened.list()
+        let cleared = await reopened.pendingProvisioningIntent()
+        let retained = try await vault.read(for: api)
+        XCTAssertEqual(profiles, [api])
+        XCTAssertNil(cleared)
+        XCTAssertEqual(retained, "fixture-existing")
+    }
+
+    func testOrphanDiscardRequiresMatchingOperationAndKey() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let api = profile(), other = profile("openai")
+        let operation = try writeIntent(directory: directory, profile: api)
+        let vault = AgentCredentialVault(backend: MemorySecretBackend())
+        try await vault.insert("fixture-existing", for: api)
+        try await vault.insert("fixture-other", for: other)
+        let store = try AgentRegistryStore(directory: directory)
+        do {
+            try await store.resolveOrphanedProvisioning(operationID: UUID(), apiKey: "fixture-existing",
+                                                       resolution: .discard, vault: vault)
+            XCTFail("wrong operation must fail")
+        } catch { XCTAssertEqual(error as? AgentRegistryError, .unknownProfile) }
+        do {
+            try await store.resolveOrphanedProvisioning(operationID: operation, apiKey: "fixture-wrong",
+                                                       resolution: .discard, vault: vault)
+            XCTFail("wrong key must not delete")
+        } catch { XCTAssertEqual(error as? AgentProvisioningError, .recoveryCredentialMismatch) }
+        let retained = try await vault.read(for: api)
+        XCTAssertEqual(retained, "fixture-existing")
+        try await store.resolveOrphanedProvisioning(operationID: operation, apiKey: "fixture-existing",
+                                                   resolution: .discard, vault: vault)
+        let cleared = await store.pendingProvisioningIntent()
+        let unaffected = try await vault.read(for: other)
+        XCTAssertNil(cleared)
+        XCTAssertEqual(unaffected, "fixture-other")
+        do {
+            _ = try await vault.read(for: api)
+            XCTFail("explicit discard must remove only the verified orphan")
+        } catch { XCTAssertEqual(error as? AgentVaultError, .missing) }
+    }
+
+    func testOrphanResolutionRejectsRegisteredProfileAndPreservesJournalOnWriteFailure() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let api = profile()
+        let operation = try writeIntent(directory: directory, profile: api)
+        let vault = AgentCredentialVault(backend: MemorySecretBackend())
+        try await vault.insert("fixture-existing", for: api)
+        let store = try AgentRegistryStore(directory: directory)
+        let path = directory.appendingPathComponent("agent-registry.json")
+        try FileManager.default.createDirectory(at: path, withIntermediateDirectories: false)
+        do {
+            try await store.resolveOrphanedProvisioning(operationID: operation, apiKey: "fixture-existing",
+                                                       resolution: .adopt(api), vault: vault)
+            XCTFail("failed metadata write must not resolve the intent")
+        } catch { XCTAssertEqual(error as? AgentRegistryError, .unsafeStorage) }
+        let pending = await store.pendingProvisioningIntent()
+        let key = try await vault.read(for: api)
+        XCTAssertEqual(pending?.operationID, operation)
+        XCTAssertEqual(key, "fixture-existing")
+        try FileManager.default.removeItem(at: path)
+        try await store.resolveOrphanedProvisioning(operationID: operation, apiKey: "fixture-existing",
+                                                   resolution: .adopt(api), vault: vault)
+        let later = try writeIntent(directory: directory, profile: api)
+        let reopened = try AgentRegistryStore(directory: directory)
+        do {
+            try await reopened.resolveOrphanedProvisioning(operationID: later, apiKey: "fixture-existing",
+                                                          resolution: .discard, vault: vault)
+            XCTFail("registered credential must not be discarded as orphan")
+        } catch { XCTAssertEqual(error as? AgentProvisioningError, .orphanRecoveryNotApplicable) }
+        let preserved = try await vault.read(for: api)
+        XCTAssertEqual(preserved, "fixture-existing")
+    }
 }

@@ -116,6 +116,9 @@ public struct AgentRegistry: Sendable {
 public enum AgentProvisioningError: Error, Equatable {
     case operationInProgress
     case credentialStillPresent
+    case orphanRecoveryNotApplicable
+    case recoveryCredentialMismatch
+    case recoveryIdentityMismatch
     case recoveryPending(profileID: UUID)
     case recoveryJournalCleanupRequired(profileID: UUID)
     /// Metadata was not committed and credential cleanup failed.
@@ -157,6 +160,12 @@ public enum AgentProvisioningRecoveryState: Equatable, Sendable {
     case registeredCredentialAvailable
     case registeredCredentialMissing
     case identityConflict
+}
+
+/// Explicit user-selected resolution of a verified orphan. No default action.
+public enum AgentOrphanResolution: Sendable {
+    case adopt(AgentProfile)
+    case discard
 }
 
 /// Single-process metadata store. No secret material is written deliberately;
@@ -308,6 +317,55 @@ public actor AgentRegistryStore {
         case .orphanCredentialPresent, .identityConflict:
             throw AgentProvisioningError.recoveryPending(profileID: intent.profileID)
         }
+    }
+
+    /// Resolve an orphan only after the user selects an action and supplies the
+    /// matching API key. The journal alone does not prove credential ownership.
+    /// Callers must obtain explicit confirmation for discard; no remote calls.
+    public func resolveOrphanedProvisioning(operationID: UUID, apiKey: String,
+                                            resolution: AgentOrphanResolution,
+                                            vault: AgentCredentialVault) async throws {
+        try ensureIdle()
+        guard let intent = pending, intent.operationID == operationID else {
+            throw AgentRegistryError.unknownProfile
+        }
+        provisioning = true
+        defer { provisioning = false }
+
+        try Task.checkCancellation()
+        guard try await recoveryState(intent, vault: vault) == .orphanCredentialPresent else {
+            throw AgentProvisioningError.orphanRecoveryNotApplicable
+        }
+        // Never return, log, or persist either secret. Exact byte comparison
+        // avoids Unicode normalization; API keys are restricted to ASCII.
+        let existing = try await vault.read(for: intent.probeProfile)
+        guard existing.utf8.elementsEqual(apiKey.utf8) else {
+            throw AgentProvisioningError.recoveryCredentialMismatch
+        }
+        try Task.checkCancellation()
+
+        switch resolution {
+        case .adopt(let profile):
+            guard profile.id == intent.profileID,
+                  profile.providerID == intent.providerID,
+                  profile.mode == .officialAPI,
+                  profile.credentialReference == intent.probeProfile.credentialReference else {
+                throw AgentProvisioningError.recoveryIdentityMismatch
+            }
+            var next = registry
+            try next.insert(profile)
+            // Failure leaves both the credential and journal intact.
+            try persist(next)
+        case .discard:
+            // Explicit discard only; a failed removal preserves the journal.
+            do {
+                try await vault.remove(for: intent.probeProfile)
+            } catch AgentVaultError.missing {
+                // The requested local absence already holds.
+            }
+        }
+        // Once adoption/deletion succeeds, do not undo it on cleanup failure.
+        try clearJournal()
     }
 
     /// Creates a profile with a durable non-secret intent and compensated rollback.
