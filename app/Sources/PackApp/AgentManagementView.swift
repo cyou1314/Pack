@@ -507,7 +507,15 @@ struct AgentManagementView: View {
                 profile: profile,
                 isConfirmed: model.nativeSessionConfirmed[profile.id] ?? false,
                 onConfirm: { model.confirmNativeSession(id: profile.id) },
-                onResetConfirmation: { model.resetNativeSessionConfirmation(id: profile.id) })
+                onResetConfirmation: { model.resetNativeSessionConfirmation(id: profile.id) },
+                onClose: { model.closeNativeSession(id: profile.id) })
+        }
+        .onDisappear {
+            if let id = activeNativeProfileID {
+                model.closeNativeSession(id: id)
+            }
+            activeNativeProfileID = nil
+            activeNativeProfile = nil
         }
     }
 
