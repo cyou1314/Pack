@@ -20,8 +20,9 @@ The schema stores only:
 
 It does not store message bodies, prompts, Provider output, private memories,
 credentials, API keys, context packages or raw collaboration request bodies.
-The source message is referenced by ID and must be an active owner-authored
-chat in the same room when a new run is created. Its edit revision timestamp is
+The source message is referenced by ID and must be an active chat authored by
+the installer-provisioned `owner` member in the same room when a new run is
+created. The Hub `dispatcher` token is a service identity, not the human owner. Its edit revision timestamp is
 pinned as metadata; editing or deleting the source invalidates the run on the
 next ledger transition, without copying the message body into the ledger.
 
