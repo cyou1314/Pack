@@ -379,7 +379,7 @@ struct AgentNativeSessionSheet: View {
                             confirmationAction = nil
                             let accepted = onPublishReply(profile, webController.latestReply, room)
                             publishNotice = accepted
-                                ? "已提交到「\(room)」；消息会保留 Agent 来源标记"
+                                ? "已开始发送到「\(room)」；请以群聊中的实际消息为准"
                                 : "未能启动发布，请检查 Pack 群聊发送状态"
                         }
                     }
