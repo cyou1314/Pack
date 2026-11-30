@@ -503,7 +503,7 @@ struct AgentManagementView: View {
             }
             activeNativeProfileID = nil
         }) { profile in
-            NativeAgentSessionSheet(
+            AgentNativeSessionSheet(
                 profile: profile,
                 isConfirmed: model.nativeSessionConfirmed[profile.id] ?? false,
                 onConfirm: { model.confirmNativeSession(id: profile.id) },
