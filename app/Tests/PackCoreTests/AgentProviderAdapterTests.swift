@@ -171,7 +171,8 @@ final class AgentProviderAdapterTests: XCTestCase {
         XCTAssertEqual(result.usage, AgentTokenUsage(inputTokens: 20, outputTokens: 9))
         XCTAssertEqual(result.requestID, "interaction_fixture_1")
 
-        let request = try XCTUnwrap(await transport.lastRequest())
+        let recordedRequest = await transport.lastRequest()
+        let request = try XCTUnwrap(recordedRequest)
         XCTAssertEqual(request.url.absoluteString,
                        "https://generativelanguage.googleapis.com/v1/interactions")
         XCTAssertEqual(request.headers["x-goog-api-key"], fixtureKey)
