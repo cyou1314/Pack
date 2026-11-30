@@ -491,7 +491,8 @@ def snapshot(conn, run_id):
     """Return room-scoped metadata only; the caller must authorize room reads."""
     row = conn.execute(
         "SELECT id,room_id,source_message_id,owner_id,mode,status,"
-        "max_calls,calls_used,deadline FROM collaboration_runs WHERE id=?",
+        "max_calls,calls_used,deadline,task_claims_enabled "
+        "FROM collaboration_runs WHERE id=?",
         (run_id,),
     ).fetchone()
     if row is None:
@@ -518,6 +519,7 @@ def snapshot(conn, run_id):
         "max_calls": row[6],
         "calls_used": row[7],
         "deadline": row[8],
+        "task_claims_enabled": bool(row[9]),
         "steps": [
             {
                 "key": step[0],
