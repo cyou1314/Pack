@@ -120,12 +120,13 @@ def _id_set(values, label):
 
 def _is_owner_member(conn, member_id):
     row = conn.execute(
-        "SELECT name,role,removed_at,COALESCE(kind,'') FROM members WHERE id=?",
+        "SELECT name,role,removed_at,COALESCE(kind,''),"
+        "COALESCE(access_mode,'full') FROM members WHERE id=?",
         (member_id,),
     ).fetchone()
     return bool(
         row and row[0] == "owner" and row[1] == "member"
-        and row[2] is None and row[3] != "external"
+        and row[2] is None and row[3] != "external" and row[4] != "readonly"
     )
 
 
