@@ -636,27 +636,29 @@ final class AgentNativeWebController: ObservableObject {
             const currentKey = getConversationKey();
             const expectedKey = String(expected.conversationKey || "");
             const sameRoute = currentKey === expectedKey;
+            const submittedPromptExists = users.slice(beforeUserCount).some(node =>
+              normalizeText(textOf(node)) === normalizeText(suppliedPrompt));
             const newRouteContainsSubmittedPrompt = expectedKey.startsWith("new:") &&
-              !currentKey.startsWith("new:") &&
-              users.slice(beforeUserCount).some(node =>
-                normalizeText(textOf(node)) === normalizeText(suppliedPrompt));
+              !currentKey.startsWith("new:") && submittedPromptExists;
             if (!sameRoute && !newRouteContainsSubmittedPrompt) {
+              return {ok:false, code:"conversation_changed"};
+            }
+            // A matching user message is proof that the prepared prompt was sent.
+            // A stop-button alone is not proof: another actor may be generating.
+            if (submittedPromptExists) return {ok:true, alreadySent:true};
+            // If the click evaluation was interrupted, never unlock a retry until
+            // the exact submitted message appears or the user can verify the page.
+            if (expected.dispatchMayHaveOccurred) {
+              return {ok:false, code:"dispatch_uncertain"};
+            }
+            if (users.length !== beforeUserCount) {
               return {ok:false, code:"conversation_changed"};
             }
 
             const editor = editorResult.node;
             if (!editor) return {ok:false, code:"composer_not_found"};
             const currentComposer = normalizeText(rawTextOf(editor));
-            if (!currentComposer) {
-              const promptWasSubmitted = users.slice(beforeUserCount).some(node =>
-                normalizeText(textOf(node)) === normalizeText(suppliedPrompt)) || isGenerating();
-              return promptWasSubmitted
-                ? {ok:true, alreadySent:true}
-                : {ok:true, alreadyCleared:true};
-            }
-            if (users.length !== beforeUserCount) {
-              return {ok:false, code:"conversation_changed"};
-            }
+            if (!currentComposer) return {ok:true, alreadyCleared:true};
             if (currentComposer !== normalizeText(suppliedPrompt)) {
               return {ok:false, code:"composer_changed"};
             }
