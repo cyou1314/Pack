@@ -293,13 +293,16 @@ def expire_due(conn, *, now):
     """Mark overdue runs expired; this does not prove external work has stopped."""
     _require_write(conn)
     now = _timestamp(now)
-    ids = conn.execute(
-        "SELECT id FROM collaboration_runs WHERE status='active' AND deadline<=?",
+    due = conn.execute(
+        "SELECT r.id,r.deadline,rm.archived_at FROM collaboration_runs r "
+        "JOIN rooms rm ON rm.id=r.room_id "
+        "WHERE r.status='active' AND (r.deadline<=? OR rm.archived_at IS NOT NULL)",
         (now,),
     ).fetchall()
-    for row in ids:
-        _stop(conn, row[0], "expired", now)
-    return len(ids)
+    for row in due:
+        status = "cancelled" if row[2] is not None else "expired"
+        _stop(conn, row[0], status, now)
+    return len(due)
 
 
 def claim_step(conn, run_id, step_key, *, member_id, eligible_member_ids, now):
