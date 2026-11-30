@@ -315,6 +315,33 @@ final class AgentProviderAdapterTests: XCTestCase {
         }
     }
 
+    func testIncompleteProviderResponseIsNotReportedAsSuccess() async throws {
+        let payload = """
+        {
+          "id": "resp_incomplete",
+          "status": "incomplete",
+          "output": [
+            {"type": "message", "content": [
+              {"type": "output_text", "text": "partial"}
+            ]}
+          ]
+        }
+        """
+        let (directory, profile, _, _, _, client) = try await fixture(
+            providerID: "openai", modelID: "test-model",
+            response: AgentHTTPResponse(statusCode: 200, headers: [:], body: Data(payload.utf8)))
+        defer { try? FileManager.default.removeItem(at: directory) }
+        do {
+            _ = try await client.send(
+                AgentChatRequest(messages: [AgentChatMessage(role: .user, text: "Hi")]),
+                profileID: profile.id)
+            XCTFail("incomplete output must not be reported as a complete answer")
+        } catch {
+            XCTAssertEqual(error as? AgentProviderError,
+                           .incompleteResponse("openai", status: "incomplete"))
+        }
+    }
+
     func testRedirectResponsesAreRejectedWithoutFollowingThem() async throws {
         let directory = try privateDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
