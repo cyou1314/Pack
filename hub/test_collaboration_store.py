@@ -193,11 +193,14 @@ class CollaborationStoreTests(unittest.TestCase):
             second = self.create(source_message_id=21)
             third = self.create(source_message_id=22)
             archived = self.create(source_message_id=23)
+            archived_swept = self.create(source_message_id=24)
             self.conn.execute("UPDATE rooms SET archived_at=10 WHERE id=10")
             self.assertIsNone(claim_step(
                 self.conn, archived, "work-0", member_id=3,
                 eligible_member_ids=self.eligible, now=11))
             self.assertEqual(snapshot(self.conn, archived)["status"], "cancelled")
+            self.assertEqual(expire_due(self.conn, now=50), 1)
+            self.assertEqual(snapshot(self.conn, archived_swept)["status"], "cancelled")
             self.assertEqual(expire_due(self.conn, now=100), 2)
             self.assertEqual(expire_due(self.conn, now=100), 0)
         self.assertEqual(snapshot(self.conn, run_id)["status"], "cancelled")
