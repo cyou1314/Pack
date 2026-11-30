@@ -582,7 +582,7 @@ struct AgentManagementView: View {
 
                 TextField("显示名称", text: $nativeDisplayName)
                     .textFieldStyle(.roundedBorder)
-                Text("使用服务商自己的网页账号。每个 Agent 使用独立 WebKit 数据分区；密码、Cookie、历史和个人记忆不会导入 Pack。")
+                Text("使用服务商自己的网页账号。每个 Agent 使用独立 WebKit 数据分区；Pack 不提取或向 Hub 导出密码、Cookie、历史和个人记忆。")
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
 
@@ -602,8 +602,7 @@ struct AgentManagementView: View {
                         }
                     }
                     .disabled(isAddingNative ||
-                              nativeDisplayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                              model.pendingRecoveryState != nil)
+                              nativeDisplayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
