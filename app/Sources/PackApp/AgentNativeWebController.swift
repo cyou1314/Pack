@@ -179,6 +179,10 @@ final class AgentNativeWebController: ObservableObject {
                     }
                     try await Task.sleep(nanoseconds: 250_000_000)
                 }
+                try Task.checkCancellation()
+                guard self.operationID == currentOperationID else {
+                    throw CancellationError()
+                }
                 guard sendReady else {
                     self.statusMessage = "网页输入框已填入，但发送按钮未就绪；尚未发送。可手动发送，或清除网页草稿后重试"
                     return
