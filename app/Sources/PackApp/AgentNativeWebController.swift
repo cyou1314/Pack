@@ -558,25 +558,29 @@ final class AgentNativeWebController: ObservableObject {
             const users = userNodes();
             const beforeUserCount = expected.beforeUserCount || 0;
             const currentKey = getConversationKey();
-            if ((currentKey === expected.conversationKey ||
-                 String(expected.conversationKey || "").startsWith("new:")) && isGenerating()) {
-              return {ok:true, alreadySent:true};
-            }
-            const submittedPromptIsLatest = users.length === beforeUserCount + 1 &&
-              normalizeText(textOf(users.at(-1))) === normalizeText(suppliedPrompt) &&
-              (currentKey === expected.conversationKey ||
-               String(expected.conversationKey || "").startsWith("new:"));
-            if (submittedPromptIsLatest) return {ok:true, alreadySent:true};
-            if (getConversationKey() !== expected.conversationKey) {
+            const expectedKey = String(expected.conversationKey || "");
+            const sameRoute = currentKey === expectedKey;
+            const newRouteContainsSubmittedPrompt = expectedKey.startsWith("new:") &&
+              !currentKey.startsWith("new:") &&
+              users.slice(beforeUserCount).some(node =>
+                normalizeText(textOf(node)) === normalizeText(suppliedPrompt));
+            if (!sameRoute && !newRouteContainsSubmittedPrompt) {
               return {ok:false, code:"conversation_changed"};
+            }
+
+            const editor = editorResult.node;
+            if (!editor) return {ok:false, code:"composer_not_found"};
+            const currentComposer = normalizeText(rawTextOf(editor));
+            if (!currentComposer) {
+              const promptWasSubmitted = users.slice(beforeUserCount).some(node =>
+                normalizeText(textOf(node)) === normalizeText(suppliedPrompt)) || isGenerating();
+              return promptWasSubmitted
+                ? {ok:true, alreadySent:true}
+                : {ok:true, alreadyCleared:true};
             }
             if (users.length !== beforeUserCount) {
               return {ok:false, code:"conversation_changed"};
             }
-            const editor = editorResult.node;
-            if (!editor) return {ok:false, code:"composer_not_found"};
-            const currentComposer = normalizeText(rawTextOf(editor));
-            if (!currentComposer) return {ok:true, alreadyCleared:true};
             if (currentComposer !== normalizeText(suppliedPrompt)) {
               return {ok:false, code:"composer_changed"};
             }
