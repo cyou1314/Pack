@@ -77,3 +77,12 @@ Before live execution is enabled, a trusted Hub adapter must:
 Legacy chat and unlinked task behavior remain unchanged. Linked collaboration
 placeholders remain blocked and fail closed until the collaboration-aware
 execution adapter is complete.
+
+
+## Hub control tools
+
+- `collaboration_run_create`: owner-only; accepts a room, an owner-authored source chat ID, mode, distinct Agent member names, a bounded call budget and a 60–3600 second deadline. It atomically creates the ledger run and blocked native task cards. Repeating the same request for the same source message returns the original reservation; changing its plan is rejected.
+- `collaboration_run_get`: returns metadata and linked task IDs to authenticated room members; external members are restricted to their bound room.
+- `collaboration_run_cancel`: owner-only; atomically cancels the run and its still-held task placeholders.
+
+The installer-provisioned human `owner` is never eligible as an Agent execution member. A reservation is not evidence of Provider readiness or permission to execute.
