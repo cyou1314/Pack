@@ -6,6 +6,7 @@ public enum NativeAgentWebActionError: Error, Equatable {
     case invalidURL
     case emptyPrompt
     case promptTooLarge
+    case replyTooLarge
     case promptContainsControlCharacters
 }
 
@@ -53,7 +54,7 @@ public enum NativeAgentWebActionPolicy {
 
     public static func boundedReply(_ reply: String) throws -> String {
         guard reply.utf8.count <= maximumReplyBytes else {
-            throw NativeAgentWebActionError.promptTooLarge
+            throw NativeAgentWebActionError.replyTooLarge
         }
         return reply
     }
