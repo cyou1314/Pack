@@ -1117,9 +1117,13 @@ final class AppState: ObservableObject {
         }
         // A previous registration may have committed remotely while its reply
         // was lost. Refuse to create another member until that orphan is reconciled.
+        let legacyMemberName = "pack-agent-\(profile.providerID)-\(profileSuffix.prefix(8))"
         if let existingName = existingMembers.compactMap({ $0["name"] as? String })
-            .first(where: { $0.hasPrefix(memberPrefix) }) {
-            throw AgentHubBindingOperationError.memberNameAlreadyExists(existingName)
+            .first(where: { $0.hasPrefix(memberPrefix) || $0 == legacyMemberName }) {
+            let orphan = AgentHubPendingRegistration(
+                profileID: profile.id, hubURL: targetHubURL, memberName: existingName)
+            try await bindingStore.beginRegistration(orphan, profile: profile)
+            throw AgentHubBindingOperationError.registrationOutcomeUncertain(existingName)
         }
         // Hub member names remain reserved after soft deletion. A fresh suffix
         // permits an explicit unbind followed by a clean rebind of the same Agent.
@@ -1137,14 +1141,25 @@ final class AppState: ObservableObject {
                 "profile": "Pack API Agent · \(profile.providerID)"
             ])
         } catch HubError.toolError(let detail) {
-            // A structured MCP tool rejection is a definite non-commit. Keep
-            // it distinct from transport failures, which may follow a remote commit.
+            // A structured MCP tool rejection is a definite non-commit unless
+            // a concurrent registration created this exact member meanwhile.
+            if detail.contains("member name already exists") {
+                do {
+                    let latest = try await targetClient.call(name: "member_list")
+                    let rows = latest["members"] as? [[String: Any]] ?? []
+                    if rows.contains(where: { ($0["name"] as? String) == memberName }) {
+                        throw AgentHubBindingOperationError.registrationOutcomeUncertain(
+                            memberName)
+                    }
+                } catch let error as AgentHubBindingOperationError {
+                    throw error
+                } catch {
+                    throw AgentHubBindingOperationError.registrationOutcomeUncertain(
+                        memberName)
+                }
+            }
             try? await bindingStore.clearPendingRegistration(
                 profileID: profile.id, hubURL: targetHubURL)
-            if detail.contains("member name already exists") ||
-               detail.contains("member name reserved") {
-                throw AgentHubBindingOperationError.memberNameAlreadyExists(memberName)
-            }
             throw AgentHubBindingOperationError.registrationRejected(memberName)
         } catch {
             // A transport error may arrive after the remote write committed.
