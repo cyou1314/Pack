@@ -61,17 +61,15 @@ final class AgentNativeWebController: ObservableObject {
     }
 
     func cancel() {
-        let hadOperation = operation != nil
-        operation?.cancel()
-        operation = nil
-        operationID = nil
-        isSending = false
-        if hadOperation {
-            if preparedDraft != nil {
-                statusMessage = "已停止等待；网页输入框可能保留草稿，或刚刚已提交，请检查服务商页面"
-            } else {
-                statusMessage = "已停止等待；服务商页面中的生成可能仍在继续"
-            }
+        guard let operation else { return }
+        operation.cancel()
+        // Keep the operation owned until its in-flight WebKit evaluation returns.
+        // This prevents a second send from racing a composer mutation whose result
+        // has not yet been reconciled into preparedDraft.
+        if preparedDraft != nil {
+            statusMessage = "正在停止；网页输入框保留本次草稿，尚未自动发送"
+        } else {
+            statusMessage = "正在停止并确认网页操作是否已完成…"
         }
     }
 
@@ -135,9 +133,20 @@ final class AgentNativeWebController: ObservableObject {
                                 providerID: providerID,
                                 prompt: trimmedPrompt,
                                 expectedConversationKey: expectedConversationKey),
-                    in: webView)
+                    in: webView,
+                    checkCancellationAfter: false)
                 guard prepared["ok"] as? Bool == true else {
+                    if Task.isCancelled {
+                        self.statusMessage = "已停止等待；未能确认网页输入框状态，请检查服务商页面"
+                        throw CancellationError()
+                    }
                     throw Self.pageError(prepared["code"] as? String)
+                }
+                guard self.webView === webView,
+                      self.currentProviderID == providerID,
+                      NativeAgentWebActionPolicy.permitsAutomation(
+                        providerID: providerID, url: webView.url) else {
+                    throw CancellationError()
                 }
                 guard let conversationKey = prepared["conversationKey"] as? String else {
                     throw NSError(domain: "Pack.NativeAgentWeb", code: 4,
@@ -152,6 +161,13 @@ final class AgentNativeWebController: ObservableObject {
                     beforeUserCount: beforeUserCount)
                 self.hasPreparedDraft = true
                 self.statusMessage = "已填入网页输入框；正在等待发送按钮启用…"
+                // The prepare script may have changed the page even if cancellation
+                // arrived while WebKit was evaluating it. Record ownership first,
+                // then honor cancellation before any readiness check or dispatch.
+                if Task.isCancelled || self.operationID != currentOperationID {
+                    self.statusMessage = "已停止等待；网页输入框保留本次草稿，尚未自动发送"
+                    throw CancellationError()
+                }
 
                 var sendReady = false
                 for _ in 0..<20 {
@@ -283,10 +299,18 @@ final class AgentNativeWebController: ObservableObject {
                 throw NSError(domain: "Pack.NativeAgentWeb", code: 1,
                               userInfo: [NSLocalizedDescriptionKey: "等待当前会话回复超时；请检查服务商页面"])
             } catch is CancellationError {
-                // cancel() already published the correct local-wait status.
+                if self.operationID == currentOperationID {
+                    self.statusMessage = self.preparedDraft != nil
+                        ? "已停止等待；网页输入框保留本次草稿，尚未自动发送"
+                        : "已停止等待；请检查服务商页面是否完成了输入操作"
+                }
             } catch {
-                if !Task.isCancelled && self.operationID == currentOperationID {
-                    self.statusMessage = Self.describe(error)
+                if self.operationID == currentOperationID {
+                    self.statusMessage = Task.isCancelled
+                        ? (self.preparedDraft != nil
+                            ? "已停止等待；网页输入框保留本次草稿，尚未自动发送"
+                            : "已停止等待；请检查服务商页面是否完成了输入操作")
+                        : Self.describe(error)
                 }
             }
         }
@@ -325,10 +349,14 @@ final class AgentNativeWebController: ObservableObject {
         }
     }
 
-    private func evaluate(_ script: String, in webView: WKWebView) async throws -> [String: Any] {
+    private func evaluate(_ script: String,
+                          in webView: WKWebView,
+                          checkCancellationAfter: Bool = true) async throws -> [String: Any] {
         try Task.checkCancellation()
         let value = try await webView.evaluateJavaScript(script)
-        try Task.checkCancellation()
+        if checkCancellationAfter {
+            try Task.checkCancellation()
+        }
         guard let result = value as? [String: Any] else {
             throw NSError(domain: "Pack.NativeAgentWeb", code: 2,
                           userInfo: [NSLocalizedDescriptionKey: "服务商页面返回了无法识别的结果"])
