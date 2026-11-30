@@ -1,5 +1,6 @@
 import SwiftUI
 import Security
+import PackCore
 
 struct RoomItem: Identifiable {
     let id: Int
@@ -1051,6 +1052,44 @@ final class AppState: ObservableObject {
         sendChat(outgoing, client: ownerClient, retry: false)
     }
 
+    @discardableResult
+    func publishNativeAgentReply(profile: AgentProfile, body: String, room: String) -> Bool {
+        guard profile.mode == .nativeAccount,
+              NativeAgentWebActionPolicy.supports(providerID: profile.providerID) else {
+            lastActionNote = "发布失败：该 Agent 不是受支持的原生账号会话"
+            return false
+        }
+        let reply = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !reply.isEmpty else {
+            lastActionNote = "发布失败：Agent 回复为空"
+            return false
+        }
+        guard sendingMessage == nil else {
+            lastActionNote = "发布失败：当前已有一条群聊消息正在发送"
+            return false
+        }
+        guard let ownerClient else {
+            lastActionNote = "发布失败：缺少群主凭证"
+            return false
+        }
+        let providerName = profile.providerID == "chatgpt" ? "ChatGPT" : "Gemini"
+        let markedBody = "【Pack Agent 来源｜原生账号｜\(providerName)｜\(profile.displayName)】\n\n\(reply)"
+        guard markedBody.count <= 19_500 else {
+            lastActionNote = "发布失败：回复过长，请先在 Agent 窗口中整理后再发布"
+            return false
+        }
+        let outgoing = FailedChatMessage(
+            id: UUID(),
+            room: room,
+            body: markedBody,
+            wireBody: ReplyCodec.encode(markedBody, reply: nil),
+            reply: nil,
+            attachments: [])
+        sendChat(outgoing, client: ownerClient, retry: false,
+                 successNote: "已将 \(profile.displayName) 的回复发布到「\(room)」")
+        return true
+    }
+
     func retryFailedMessage(_ message: FailedChatMessage) {
         guard sendingMessage == nil, let ownerClient,
               failedMessagesByRoom[message.room]?.contains(where: { $0.id == message.id }) == true else { return }
@@ -1058,7 +1097,8 @@ final class AppState: ObservableObject {
         sendChat(message, client: ownerClient, retry: true)
     }
 
-    private func sendChat(_ message: FailedChatMessage, client: HubClient, retry: Bool) {
+    private func sendChat(_ message: FailedChatMessage, client: HubClient, retry: Bool,
+                          successNote: String = "已发送") {
         sendingRoom = message.room
         sendingMessage = message.body
         sendingReply = message.reply
@@ -1076,7 +1116,7 @@ final class AppState: ObservableObject {
                 failedMessagesByRoom[message.room]?.removeAll { $0.id == message.id }
                 failedMessageNotices[message.id] = nil
                 sendingReply = nil; sendingMessage = nil; sendingRoom = nil; sendingFailedID = nil
-                lastActionNote = "已发送"
+                lastActionNote = successNote
                 await refresh()
             } catch {
                 if failedMessagesByRoom[message.room]?.contains(where: { $0.id == message.id }) != true {
