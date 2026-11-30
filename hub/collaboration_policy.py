@@ -214,7 +214,7 @@ def suggest_roles(*, mode: str, candidates, worker_count: int = 1,
     selected = []
     used_families = set()
     while len(selected) < needed:
-        remaining = [row for row in eligible if row not in selected]
+        remaining = [row for row in unique if row not in selected]
         if not remaining:
             break
         chosen = min(remaining, key=lambda row: (
