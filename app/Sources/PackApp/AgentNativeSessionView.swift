@@ -1,5 +1,6 @@
 import SwiftUI
 import WebKit
+import AppKit
 import PackCore
 
 /// Persistent, per-Agent WebKit storage. Only non-secret bookkeeping is stored
@@ -51,7 +52,9 @@ enum AgentNativeSessionStore {
 
 struct AgentNativeSessionWebView: NSViewRepresentable {
     let profileID: UUID
+    let providerID: String
     let startURL: URL
+    let controller: AgentNativeWebController
     let onError: (String) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -65,11 +68,19 @@ struct AgentNativeSessionWebView: NSViewRepresentable {
         view.navigationDelegate = context.coordinator
         view.uiDelegate = context.coordinator
         view.allowsBackForwardNavigationGestures = true
+        controller.attach(view)
         view.load(URLRequest(url: startURL))
         return view
     }
 
-    func updateNSView(_ view: WKWebView, context: Context) {}
+    func updateNSView(_ view: WKWebView, context: Context) {
+        controller.attach(view)
+    }
+
+    static func dismantleNSView(_ view: WKWebView, coordinator: Coordinator) {
+        // The representable's controller is released by the sheet's
+        // onDisappear callback; the coordinator owns only navigation events.
+    }
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         private let onError: (String) -> Void
@@ -126,7 +137,11 @@ struct AgentNativeSessionSheet: View {
     let onClose: () -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @StateObject private var webController = AgentNativeWebController()
     @State private var navigationError = ""
+    @State private var promptDraft = ""
+    @State private var showWebActions = false
+    @State private var showSendConfirmation = false
 
     private var startURL: URL? {
         switch profile.providerID {
@@ -171,7 +186,9 @@ struct AgentNativeSessionSheet: View {
             if let startURL {
                 AgentNativeSessionWebView(
                     profileID: profile.id,
+                    providerID: profile.providerID,
                     startURL: startURL,
+                    controller: webController,
                     onError: { navigationError = $0 }
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -205,12 +222,86 @@ struct AgentNativeSessionSheet: View {
                 Spacer()
             }
 
-            Text("若服务商限制嵌入式浏览器登录，可能需要等待后续独立浏览器接入；Pack 不会绕过服务商的登录或安全检查。此阶段提供原生账号网页会话，不代表已支持 Pack 自动操作该账号。")
+            DisclosureGroup("网页对话（实验功能，发送前二次确认）", isExpanded: $showWebActions) {
+                VStack(alignment: .leading, spacing: 8) {
+                    if NativeAgentWebActionPolicy.supports(providerID: profile.providerID) {
+                        Text("只在 ChatGPT / Gemini 主聊天域名执行固定文本操作。发送前会显示确认；仅读取本次新回复，不读取历史记录，不导出 Cookie。回复留在本机，不自动发送到 Hub 或群聊。")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                        TextEditor(text: $promptDraft)
+                            .font(.system(size: 12))
+                            .frame(minHeight: 76, maxHeight: 112)
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25)))
+                        HStack(spacing: 8) {
+                            Text(webController.statusMessage)
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                            Spacer()
+                            if webController.isSending {
+                                Button("停止等待") { webController.cancel() }
+                                    .buttonStyle(.bordered)
+                            }
+                            Button("发送到\(providerName)") {
+                                showSendConfirmation = true
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(webController.isSending ||
+                                      promptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                        if !webController.latestReply.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text("本次回复")
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Spacer()
+                                    Button("复制回复") {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(webController.latestReply, forType: .string)
+                                    }
+                                    .font(.system(size: 10))
+                                }
+                                ScrollView {
+                                    Text(webController.latestReply)
+                                        .font(.system(size: 11))
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .frame(maxHeight: 130)
+                            }
+                            .padding(8)
+                            .background(Color.secondary.opacity(0.06))
+                            .clipShape(RoundedRectangle(cornerRadius: 7))
+                        }
+                    } else {
+                        Text("该服务商目前只支持手动网页交互。自动对话适配器尚未完成，Pack 不会猜测页面控件或尝试发送。")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.top, 8)
+            }
+            .confirmationDialog("确认发送到\(providerName)？", isPresented: $showSendConfirmation,
+                                titleVisibility: .visible) {
+                Button("确认发送", role: .destructive) {
+                    webController.send(prompt: promptDraft, providerID: profile.providerID)
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                let preview = String(promptDraft.prefix(400))
+                Text(preview + (promptDraft.count > 400 ? "…" : ""))
+            }
+
+            Text("若服务商限制嵌入式浏览器登录，可能需要等待后续独立浏览器接入；Pack 不会绕过服务商的登录或安全检查。当前网页对话仅支持本人确认后发送文本，不能自动调用账号工具、历史或记忆。")
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
         }
         .padding(14)
-        .frame(minWidth: 860, minHeight: 620)
-        .onDisappear(perform: onClose)
+        .frame(minWidth: 860, minHeight: 720)
+        .onAppear { webController.setProviderID(profile.providerID) }
+        .onDisappear {
+            webController.cancel()
+            onClose()
+        }
     }
 }
