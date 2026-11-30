@@ -25,7 +25,7 @@ enum AgentHubBindingOperationError: LocalizedError {
         case .memberNameAlreadyExists(let name):
             return "Hub 成员名 \(name) 已被占用；未自动删除现有成员。请核对该成员后再重试。"
         case .registrationOutcomeUncertain(let name):
-            return "Hub 登记结果不确定，未自动重试。请先在 Hub 成员列表核对 \(name)；确认不存在后再重试。"
+            return "Hub 登记结果不确定，已保存待核对记录：\(name)。请使用 Agent 管理中的「核对并清理未完成登记」，完成核对后再重新登记。"
         case .registrationRejected(let name):
             return "Hub 明确拒绝登记 \(name)，本机未建立绑定。请检查当前调度员权限及 Hub 返回的成员规则。"
         case .invalidRegistration:
