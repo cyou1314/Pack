@@ -321,21 +321,6 @@ public struct AgentHubMemberTokenVault: Sendable {
 
 public extension AgentHubMemberBindingStore {
     static func validateForVault(_ binding: AgentHubMemberBinding) throws {
-        try validateMetadataForVault(binding)
-    }
-
-    private static func validateMetadataForVault(_ binding: AgentHubMemberBinding) throws {
-        guard binding.memberID > 0,
-              PackHubURLPolicy.isAllowed(binding.hubURL),
-              !binding.memberName.isEmpty,
-              binding.memberName.utf8.count <= 64,
-              binding.memberName.unicodeScalars.allSatisfy({
-                  ($0.value >= 48 && $0.value <= 57) ||
-                  ($0.value >= 65 && $0.value <= 90) ||
-                  ($0.value >= 97 && $0.value <= 122) ||
-                  $0.value == 45 || $0.value == 46 || $0.value == 95
-              }) else {
-            throw AgentVaultError.invalidReference
-        }
+        try validateMetadata(binding)
     }
 }
