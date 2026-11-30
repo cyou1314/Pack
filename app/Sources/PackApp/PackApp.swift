@@ -1102,6 +1102,11 @@ final class AppState: ObservableObject {
         if try await bindingStore.binding(profileID: profile.id, hubURL: targetHubURL) != nil {
             throw AgentHubBindingError.duplicateProfile
         }
+        if let pending = try await bindingStore.pendingRegistration(
+            profileID: profile.id, hubURL: targetHubURL) {
+            throw AgentHubBindingOperationError.registrationOutcomeUncertain(
+                pending.memberName)
+        }
 
         let profileSuffix = profile.id.uuidString
             .replacingOccurrences(of: "-", with: "").lowercased()
@@ -1121,6 +1126,9 @@ final class AppState: ObservableObject {
         let attemptSuffix = String(
             UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(8))
         let memberName = memberPrefix + attemptSuffix
+        let pending = AgentHubPendingRegistration(
+            profileID: profile.id, hubURL: targetHubURL, memberName: memberName)
+        try await bindingStore.beginRegistration(pending, profile: profile)
 
         let response: [String: Any]
         do {
@@ -1131,6 +1139,8 @@ final class AppState: ObservableObject {
         } catch HubError.toolError(let detail) {
             // A structured MCP tool rejection is a definite non-commit. Keep
             // it distinct from transport failures, which may follow a remote commit.
+            try? await bindingStore.clearPendingRegistration(
+                profileID: profile.id, hubURL: targetHubURL)
             if detail.contains("member name already exists") ||
                detail.contains("member name reserved") {
                 throw AgentHubBindingOperationError.memberNameAlreadyExists(memberName)
@@ -1145,6 +1155,8 @@ final class AppState: ObservableObject {
         guard memberID > 0, let token = response["token"] as? String, !token.isEmpty else {
             do {
                 _ = try await targetClient.call(name: "member_remove", args: ["name": memberName])
+                try await bindingStore.clearPendingRegistration(
+                    profileID: profile.id, hubURL: targetHubURL)
             } catch {
                 throw AgentHubBindingOperationError.rollbackFailed(memberName)
             }
@@ -1179,8 +1191,12 @@ final class AppState: ObservableObject {
             if cleanupFailed {
                 throw AgentHubBindingOperationError.rollbackFailed(memberName)
             }
+            try? await bindingStore.clearPendingRegistration(
+                profileID: profile.id, hubURL: targetHubURL)
             throw error
         }
+        try? await bindingStore.clearPendingRegistration(
+            profileID: profile.id, hubURL: targetHubURL)
 
         guard targetGeneration == clientGeneration,
               (try? AgentHubMemberBindingStore.canonicalHubURL(storedHubURL)) == targetHubURL else {
