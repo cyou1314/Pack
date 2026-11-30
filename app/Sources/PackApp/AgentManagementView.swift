@@ -375,7 +375,7 @@ struct AgentManagementView: View {
                 syncEditorFromSelection()
             }
         }
-        .onChange(of: selectedProfileID) { _ in
+        .onChange(of: selectedProfileID) { _, _ in
             syncEditorFromSelection()
         }
     }
@@ -388,7 +388,7 @@ struct AgentManagementView: View {
                     Text("Gemini").tag("gemini-api")
                 }
                 .pickerStyle(.segmented)
-                .onChange(of: providerID) { value in
+                .onChange(of: providerID) { _, value in
                     newDisplayName = value == "openai" ? "OpenAI API" : "Gemini API"
                     newAPIKey = ""
                 }
