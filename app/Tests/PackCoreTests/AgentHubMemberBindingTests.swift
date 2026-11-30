@@ -108,7 +108,8 @@ final class AgentHubMemberBindingTests: XCTestCase {
                                memberName: "pack-agent-abcdef12",
                                hubURL: "https://pack-test.pinggy-free.link/mcp")
         try await store.insert(otherHub, profile: firstProfile)
-        XCTAssertEqual(await store.list().count, 2)
+        let allBindings = await store.list()
+        XCTAssertEqual(allBindings.count, 2)
     }
 
     func testOnlyChatEnabledOfficialAPIProfilesCanBeBound() async throws {
@@ -171,7 +172,8 @@ final class AgentHubMemberBindingTests: XCTestCase {
         XCTAssertTrue(values.isEmpty)
 
         let reloaded = try AgentHubMemberBindingStore(directory: folder)
-        XCTAssertTrue(await reloaded.list().isEmpty)
+        let reloadedBindings = await reloaded.list()
+        XCTAssertTrue(reloadedBindings.isEmpty)
     }
 
     func testHubTokenVaultIsScopedAndNeverWrittenToBindingFile() async throws {
@@ -185,7 +187,8 @@ final class AgentHubMemberBindingTests: XCTestCase {
         let vault = AgentHubMemberTokenVault(backend: backend)
         let token = "pk-mem-test-token-0123456789abcdef"
         try await vault.insert(token, for: value)
-        XCTAssertEqual(try await vault.read(for: value), token)
+        let storedToken = try await vault.read(for: value)
+        XCTAssertEqual(storedToken, token)
 
         let otherHub = binding(api, memberID: 42, memberName: value.memberName,
                                hubURL: "https://pack-test.pinggy-free.link/mcp")
