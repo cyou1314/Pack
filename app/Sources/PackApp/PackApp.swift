@@ -10,7 +10,7 @@ struct RoomItem: Identifiable {
 
 enum AgentHubBindingOperationError: LocalizedError {
     case hubUnavailable
-    case memberNameAlreadyExists
+    case memberNameAlreadyExists(String)
     case invalidRegistration
     case rollbackFailed(String)
     case differentHub
@@ -20,8 +20,8 @@ enum AgentHubBindingOperationError: LocalizedError {
         switch self {
         case .hubUnavailable:
             return "Hub 未连接或地址不在 Pack 允许范围内。"
-        case .memberNameAlreadyExists:
-            return "该 Agent 的 Hub 成员名称已被占用；未自动删除现有成员。"
+        case .memberNameAlreadyExists(let name):
+            return "Hub 成员名 \(name) 已被占用；未自动删除现有成员。请核对该成员后再重试。"
         case .invalidRegistration:
             return "Hub 登记结果缺少有效成员 ID 或成员令牌。"
         case .rollbackFailed(let name):
@@ -1105,7 +1105,7 @@ final class AppState: ObservableObject {
             throw HubError.badResponse("member_list missing members")
         }
         if existingMembers.contains(where: { ($0["name"] as? String) == memberName }) {
-            throw AgentHubBindingOperationError.memberNameAlreadyExists
+            throw AgentHubBindingOperationError.memberNameAlreadyExists(memberName)
         }
 
         let response = try await targetClient.call(name: "member_register", args: [
