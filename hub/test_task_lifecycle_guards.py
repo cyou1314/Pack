@@ -169,6 +169,43 @@ def main():
         a = asyncio.run(register("guard-member-a"))
         b = asyncio.run(register("guard-member-b"))
         result = asyncio.run(run_checks(port, dispatcher_token, a["token"], b["token"]))
+        # User-confirmed Agent publication stays an ordinary owner chat and
+        # cannot be redirected by a stale/renamed/archived room.
+        owner = asyncio.run(register("owner"))
+        async def check_agent_publication():
+            room = await call(port, dispatcher_token, "room_create", {"name": "agent-publication"})
+            rid = room["room_id"]
+            args = {"room_id": rid, "room": "agent-publication", "body": "owner-reviewed Agent quote"}
+            for token in (dispatcher_token, a["token"]):
+                rejected = await call(port, token, "room_publish_agent_reply", args)
+                assert "error" in rejected, rejected
+            wrong = await call(port, owner["token"], "room_publish_agent_reply", {**args, "room_id": rid + 1000})
+            assert "error" in wrong, wrong
+            oversized = await call(port, owner["token"], "room_publish_agent_reply", {**args, "body": "界" * 20001})
+            assert "error" in oversized, oversized
+            accepted = await call(port, owner["token"], "room_publish_agent_reply", args)
+            assert accepted["room_id"] == rid and accepted["message_id"] > 0, accepted
+            renamed = await call(port, dispatcher_token, "room_rename", {"room": args["room"], "new_name": "agent-publication-renamed"})
+            assert "error" not in renamed, renamed
+            # Reuse the old room name: still must not redirect the old target.
+            recreated = await call(port, dispatcher_token, "room_create", {"name": args["room"]})
+            assert recreated["room_id"] != rid, recreated
+            stale = await call(port, owner["token"], "room_publish_agent_reply", args)
+            assert "error" in stale, stale
+            archived = await call(port, dispatcher_token, "room_archive", {"room": "agent-publication-renamed"})
+            assert "error" not in archived, archived
+            denied = await call(port, owner["token"], "room_publish_agent_reply", {**args, "room": "agent-publication-renamed"})
+            assert "error" in denied, denied
+            with hub.db() as conn:
+                rows = conn.execute("""SELECT m.room_id,m.kind,m.body,m.task_id,a.name
+                    FROM messages m JOIN members a ON a.id=m.author_id
+                    WHERE m.room_id IN (?,?)""", (rid, recreated["room_id"])).fetchall()
+                assert len(rows) == 1, [dict(row) for row in rows]
+                assert tuple(rows[0]) == (rid, "chat", args["body"], None, "owner"), dict(rows[0])
+                audit_rows = conn.execute("SELECT detail FROM audit WHERE action='agent_reply_publish'").fetchall()
+                assert len(audit_rows) == 1 and args["body"] not in audit_rows[0]["detail"]
+        asyncio.run(check_agent_publication())
+
 
         conn = sqlite3.connect(hub.DB_PATH)
         conn.row_factory = sqlite3.Row
