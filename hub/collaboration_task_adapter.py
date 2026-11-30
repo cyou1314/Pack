@@ -5,6 +5,8 @@ does not dispatch Providers, expose task claims, or copy source-message content.
 Every linked task is immutable through legacy Hub task APIs until a future
 collaboration-aware execution adapter authorizes a specific transition.
 """
+import uuid
+
 import collaboration_store
 
 
@@ -22,7 +24,9 @@ CREATE TABLE IF NOT EXISTS collaboration_task_mutations (
     task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE RESTRICT,
     run_id TEXT NOT NULL,
     step_key TEXT NOT NULL,
-    action TEXT NOT NULL CHECK(action='cancel'),
+    action TEXT NOT NULL CHECK(action IN ('activate','claim','working','cancel')),
+    actor_id INTEGER REFERENCES members(id) ON DELETE RESTRICT,
+    fence TEXT,
     created_at REAL NOT NULL,
     FOREIGN KEY(run_id, step_key)
         REFERENCES collaboration_task_links(run_id, step_key) ON DELETE RESTRICT
@@ -77,13 +81,32 @@ BEGIN
         SELECT 1
         FROM collaboration_task_links l
         JOIN collaboration_runs r ON r.id=l.run_id
+        JOIN collaboration_steps s
+          ON s.run_id=l.run_id AND s.step_key=l.step_key
         JOIN tasks t ON t.id=l.task_id
         WHERE l.run_id=NEW.run_id AND l.step_key=NEW.step_key
           AND l.task_id=NEW.task_id
-          AND r.status IN ('succeeded','failed','cancelled','expired')
-          AND t.status='blocked'
-          AND t.fail_class='collaboration_hold'
-          AND NEW.action='cancel'
+          AND (
+              (NEW.action='cancel'
+               AND r.status IN ('succeeded','failed','cancelled','expired')
+               AND t.status IN ('blocked','open','claimed','working','review'))
+              OR
+              (NEW.action='activate'
+               AND r.status='active' AND r.task_claims_enabled=1
+               AND s.status='pending'
+               AND t.status='blocked' AND t.fail_class='collaboration_hold'
+               AND NEW.actor_id=r.owner_id AND NEW.fence IS NULL)
+              OR
+              (NEW.action='claim'
+               AND r.status='active' AND r.task_claims_enabled=1
+               AND s.status='running' AND s.fence=NEW.fence
+               AND s.member_id=NEW.actor_id AND t.status='open')
+              OR
+              (NEW.action='working'
+               AND r.status='active' AND r.task_claims_enabled=1
+               AND s.status='running' AND s.fence=NEW.fence
+               AND s.member_id=NEW.actor_id AND t.status IN ('claimed','working'))
+          )
     ) THEN RAISE(ABORT, 'invalid collaboration task mutation') END;
 END;
 CREATE TRIGGER IF NOT EXISTS collaboration_task_mutation_immutable_update
@@ -102,25 +125,55 @@ BEGIN
         FROM collaboration_task_mutations m
         JOIN collaboration_task_links l
           ON l.run_id=m.run_id AND l.step_key=m.step_key AND l.task_id=m.task_id
-        WHERE m.task_id=OLD.id AND m.action='cancel'
-          AND OLD.status='blocked' AND OLD.fail_class='collaboration_hold'
-          AND NEW.status='cancelled'
-          AND NEW.fail_class='collaboration_cancelled'
-          AND NEW.claim_token IS NULL AND NEW.lease_expires IS NULL
+        WHERE m.task_id=OLD.id
           AND NEW.id=OLD.id
           AND NEW.room_id=OLD.room_id
           AND NEW.created_at=OLD.created_at
           AND NEW.title=OLD.title
           AND NEW.body=OLD.body
           AND NEW.created_by=OLD.created_by
-          AND NEW.assignee IS OLD.assignee
-          AND NEW.attempts=OLD.attempts
           AND NEW.result IS OLD.result
           AND NEW.envelope IS OLD.envelope
           AND NEW.review_note IS OLD.review_note
-          AND NEW.next_claim_at IS OLD.next_claim_at
-          AND NEW.sched_at IS OLD.sched_at
           AND NEW.urgent IS OLD.urgent
+          AND (
+              (m.action='activate'
+               AND OLD.status='blocked' AND OLD.fail_class='collaboration_hold'
+               AND NEW.status='open' AND NEW.fail_class IS NULL
+               AND NEW.assignee IS OLD.assignee
+               AND NEW.claim_token IS NULL AND NEW.lease_expires IS NULL
+               AND NEW.attempts=OLD.attempts
+               AND NEW.next_claim_at IS OLD.next_claim_at
+               AND NEW.sched_at IS OLD.sched_at)
+              OR
+              (m.action='claim'
+               AND OLD.status='open' AND NEW.status='claimed'
+               AND NEW.assignee=m.actor_id
+               AND NEW.claim_token IS NOT NULL AND NEW.lease_expires IS NOT NULL
+               AND NEW.attempts=OLD.attempts+1
+               AND NEW.next_claim_at IS NULL AND NEW.sched_at IS NULL
+               AND NEW.fail_class IS OLD.fail_class)
+              OR
+              (m.action='working'
+               AND OLD.status IN ('claimed','working') AND NEW.status='working'
+               AND NEW.assignee IS OLD.assignee
+               AND NEW.claim_token IS OLD.claim_token
+               AND NEW.lease_expires IS NOT NULL
+               AND NEW.attempts=OLD.attempts
+               AND NEW.next_claim_at IS OLD.next_claim_at
+               AND NEW.sched_at IS OLD.sched_at
+               AND NEW.fail_class IS OLD.fail_class)
+              OR
+              (m.action='cancel'
+               AND OLD.status IN ('blocked','open','claimed','working','review')
+               AND NEW.status='cancelled'
+               AND NEW.fail_class='collaboration_cancelled'
+               AND NEW.claim_token IS NULL AND NEW.lease_expires IS NULL
+               AND NEW.assignee IS OLD.assignee
+               AND NEW.attempts=OLD.attempts
+               AND NEW.next_claim_at IS NULL
+               AND NEW.sched_at IS OLD.sched_at)
+          )
     ) THEN RAISE(ABORT, 'collaboration-managed task; legacy mutation is disabled') END;
 END;
 CREATE TRIGGER IF NOT EXISTS collaboration_task_guard_delete
@@ -149,8 +202,33 @@ def initialize(conn):
     }
     if not required <= present:
         raise RuntimeError("base Hub and collaboration schemas must be initialized first")
+    columns = {
+        row[1] for row in conn.execute("PRAGMA table_info(collaboration_runs)")
+    }
+    if "task_claims_enabled" not in columns:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "ALTER TABLE collaboration_runs ADD COLUMN task_claims_enabled "
+            "INTEGER NOT NULL DEFAULT 0 CHECK(task_claims_enabled IN (0,1))"
+        )
+        conn.commit()
+    mutation_table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' "
+        "AND name='collaboration_task_mutations'"
+    ).fetchone()
+    if mutation_table and conn.execute(
+        "SELECT COUNT(*) FROM collaboration_task_mutations"
+    ).fetchone()[0]:
+        raise RuntimeError("cannot migrate while a task mutation authorization is present")
     try:
-        conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nCOMMIT;")
+        conn.executescript(
+            "BEGIN IMMEDIATE;\n"
+            "DROP TRIGGER IF EXISTS collaboration_task_mutation_validate;\n"
+            "DROP TRIGGER IF EXISTS collaboration_task_mutation_immutable_update;\n"
+            "DROP TRIGGER IF EXISTS collaboration_task_guard_update;\n"
+            "DROP TABLE IF EXISTS collaboration_task_mutations;\n"
+            + SCHEMA + "\nCOMMIT;"
+        )
     except BaseException:
         conn.rollback()
         raise
