@@ -1096,7 +1096,9 @@ final class AppState: ObservableObject {
         let memberName = "pack-agent-" + profile.id.uuidString
             .replacingOccurrences(of: "-", with: "").lowercased()
         let memberList = try await targetClient.call(name: "member_list")
-        let existingMembers = memberList["members"] as? [[String: Any]] ?? []
+        guard let existingMembers = memberList["members"] as? [[String: Any]] else {
+            throw HubError.badResponse("member_list missing members")
+        }
         if existingMembers.contains(where: { ($0["name"] as? String) == memberName }) {
             throw AgentHubBindingOperationError.memberNameAlreadyExists
         }
@@ -1120,18 +1122,27 @@ final class AppState: ObservableObject {
             hubURL: targetHubURL,
             memberID: memberID,
             memberName: memberName)
+        var tokenStored = false
         do {
             try await tokenVault.insert(token, for: binding)
+            tokenStored = true
             try await bindingStore.insert(binding, profile: profile)
         } catch {
+            var cleanupFailed = false
             do {
+                _ = try await targetClient.call(
+                    name: "member_remove", args: ["name": memberName])
+            } catch {
+                cleanupFailed = true
+            }
+            if tokenStored {
                 do {
                     try await tokenVault.remove(for: binding)
-                } catch AgentVaultError.missing {
-                    // A failed Keychain insert leaves nothing to clean.
+                } catch {
+                    cleanupFailed = true
                 }
-                _ = try await targetClient.call(name: "member_remove", args: ["name": memberName])
-            } catch {
+            }
+            if cleanupFailed {
                 throw AgentHubBindingOperationError.rollbackFailed(memberName)
             }
             throw error
@@ -1142,9 +1153,21 @@ final class AppState: ObservableObject {
             // The Hub changed while registration was in flight. Remove the
             // just-created identity from the original endpoint, not the new one.
             do {
-                _ = try await targetClient.call(name: "member_remove", args: ["name": memberName])
+                _ = try await targetClient.call(
+                    name: "member_remove", args: ["name": memberName])
+            } catch {
+                throw AgentHubBindingOperationError.rollbackFailed(memberName)
+            }
+            do {
                 try await tokenVault.remove(for: binding)
-                _ = try await bindingStore.remove(profileID: profile.id, hubURL: targetHubURL)
+            } catch AgentVaultError.missing {
+                // A previous cleanup attempt may already have removed it.
+            } catch {
+                throw AgentHubBindingOperationError.rollbackFailed(memberName)
+            }
+            do {
+                _ = try await bindingStore.remove(
+                    profileID: profile.id, hubURL: targetHubURL)
             } catch {
                 throw AgentHubBindingOperationError.rollbackFailed(memberName)
             }
@@ -1169,7 +1192,9 @@ final class AppState: ObservableObject {
         }
 
         let memberList = try await targetClient.call(name: "member_list")
-        let rows = memberList["members"] as? [[String: Any]] ?? []
+        guard let rows = memberList["members"] as? [[String: Any]] else {
+            throw HubError.badResponse("member_list missing members")
+        }
         if let sameName = rows.first(where: { ($0["name"] as? String) == binding.memberName }) {
             guard optIntVal(sameName["id"]) == binding.memberID else {
                 throw AgentHubBindingOperationError.staleMemberIdentity
