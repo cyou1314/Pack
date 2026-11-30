@@ -455,9 +455,15 @@ private final class AgentManagementModel: ObservableObject {
         errorMessage = ""
         do {
             let (store, _) = try services()
-            let bindings = try await bindingServices().list()
+            let bindingStore = try bindingServices()
+            let bindings = await bindingStore.list()
             if bindings.contains(where: { $0.profileID == id }) {
                 errorMessage = "请先解除此 Agent 的 Hub 成员绑定，再删除配置。"
+                return false
+            }
+            let pending = try await bindingStore.pendingRegistrations()
+            if pending.contains(where: { $0.profileID == id }) {
+                errorMessage = "请先核对并清理此 Agent 的 Hub 待处理登记，再删除配置。"
                 return false
             }
             try await store.removeDisconnectedAPIProfile(id: id, vault: vault)
