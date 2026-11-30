@@ -160,10 +160,14 @@ class CollaborationTaskAdapterTests(unittest.TestCase):
             "UPDATE tasks SET title='rewritten' WHERE id=?",
             "UPDATE tasks SET urgent=1 WHERE id=?",
             "DELETE FROM tasks WHERE id=?",
+            "UPDATE collaboration_task_links SET task_id=task_id WHERE task_id=?",
+            "DELETE FROM collaboration_task_links WHERE task_id=?",
         ):
             with self.subTest(sql=sql):
                 with self.assertRaisesRegex(
-                    sqlite3.IntegrityError, "collaboration-managed task"
+                    sqlite3.IntegrityError,
+                    "collaboration-managed task" if sql.startswith(("UPDATE tasks", "DELETE FROM tasks"))
+                    else "collaboration task links are immutable",
                 ):
                     self.conn.execute(sql, (task_id,))
                 self.conn.rollback()
