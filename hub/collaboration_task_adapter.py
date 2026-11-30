@@ -38,6 +38,13 @@ BEGIN
         JOIN tasks t ON t.id=NEW.task_id
         WHERE r.id=NEW.run_id AND r.status='active'
           AND s.status='pending'
+          AND NOT EXISTS (
+              SELECT 1 FROM collaboration_task_links l
+              WHERE l.run_id=NEW.run_id AND l.step_key=NEW.step_key
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM collaboration_task_links l WHERE l.task_id=NEW.task_id
+          )
           AND t.room_id=r.room_id AND t.created_by=r.owner_id
           AND t.assignee=s.member_id
           AND t.status='blocked'
