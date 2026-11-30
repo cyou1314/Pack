@@ -215,7 +215,8 @@ private final class AgentManagementModel: ObservableObject {
         }
         do {
             let (store, _) = try services()
-            guard let profile = await store.list().first(where: { $0.id == id }),
+            let currentProfiles = await store.list()
+            guard let profile = currentProfiles.first(where: { $0.id == id }),
                   profile.mode == .nativeAccount else {
                 errorMessage = "找不到原生账号 Agent"
                 return false
@@ -444,7 +445,7 @@ struct AgentManagementView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Agent 管理").font(.system(size: 16, weight: .semibold))
-            Text("原生账号与官方 API 是两种独立模式。此处先管理 OpenAI 和 Gemini API；原生账号不会被转换、导入或覆盖。")
+            Text("原生账号与官方 API 是两种独立模式。原生账号使用服务商网页和独立本机会话；官方 API 使用 Pack 管理的 API Key。两种模式不会互相转换。")
                 .font(.system(size: 11)).foregroundStyle(.secondary)
 
             addProfileSection
@@ -698,7 +699,7 @@ struct AgentManagementView: View {
         GroupBox("已配置 Agent") {
             VStack(alignment: .leading, spacing: 8) {
                 if model.profiles.isEmpty {
-                    Text("尚无 Agent 配置。添加 API Agent 后会显示在这里。")
+                    Text("尚无 Agent 配置。可添加原生账号或官方 API Agent。")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 } else {
                     ForEach(model.profiles) { profile in
