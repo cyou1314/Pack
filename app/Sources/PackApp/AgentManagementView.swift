@@ -207,6 +207,35 @@ private final class AgentManagementModel: ObservableObject {
         statusMessage = "已重置本机登录确认状态；WebKit 会话数据未清除"
     }
 
+    func clearNativeSessionData(id: UUID) async -> Bool {
+        errorMessage = ""
+        guard activeNativeSessionIDs.insert(id).inserted else {
+            errorMessage = "请先关闭该 Agent 的账号会话窗口"
+            return false
+        }
+        defer { activeNativeSessionIDs.remove(id) }
+        do {
+            let (store, _) = try services()
+            let currentProfiles = await store.list()
+            guard let profile = currentProfiles.first(where: { $0.id == id }),
+                  profile.mode == .nativeAccount else {
+                errorMessage = "找不到原生账号 Agent"
+                return false
+            }
+            let removed = try await AgentNativeSessionStore.remove(profileID: id)
+            await refresh()
+            statusMessage = removed
+                ? "已清除该 Agent 的本机 WebKit 登录数据；配置保留，可重新登录"
+                : "该 Agent 尚无已登记的 WebKit 会话数据；配置保留"
+            return true
+        } catch {
+            let message = Self.describe(error)
+            await refresh()
+            errorMessage = message
+            return false
+        }
+    }
+
     func removeNativeProfile(id: UUID) async -> Bool {
         errorMessage = ""
         guard activeNativeSessionIDs.insert(id).inserted else {
@@ -418,6 +447,7 @@ struct AgentManagementView: View {
     @State private var activeNativeProfile: AgentProfile?
     @State private var activeNativeProfileID: UUID?
     @State private var showDeleteNativeConfirmation = false
+    @State private var showClearNativeSessionConfirmation = false
     @State private var newModelID = ""
     @State private var newAPIKey = ""
     @State private var selectedProfileID: UUID?
@@ -640,17 +670,33 @@ struct AgentManagementView: View {
                 }
 
                 HStack {
+                    Button("清除本机登录会话", role: .destructive) {
+                        showClearNativeSessionConfirmation = true
+                    }
+                    .disabled(isDeleting || model.activeNativeSessionIDs.contains(profile.id))
                     Spacer()
-                    Button("删除配置并清除本机登录数据", role: .destructive) {
+                    Button("删除配置并清除本机数据", role: .destructive) {
                         showDeleteNativeConfirmation = true
                     }
                     .disabled(isDeleting || model.activeNativeSessionIDs.contains(profile.id))
                 }
-                Text("删除只清除 Pack 本机的该 Agent WebKit 分区和配置，不会删除服务商云端账号或云端历史。请先关闭会话窗口。")
+                Text("清除会话会删除该 Agent 的本机 Cookie 和站点存储，但保留配置；删除配置会同时移除本机分区和 Profile。两者都不会删除服务商云端账号或历史，且必须先关闭会话窗口。")
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .confirmationDialog("清除本机登录会话？", isPresented: $showClearNativeSessionConfirmation) {
+            Button("清除本机数据", role: .destructive) {
+                isDeleting = true
+                Task {
+                    _ = await model.clearNativeSessionData(id: profile.id)
+                    isDeleting = false
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将清除此 Agent 的本机 WebKit Cookie 和站点数据。Agent 配置保留，服务商云端账号和历史不受影响。")
         }
         .confirmationDialog("删除原生账号配置？", isPresented: $showDeleteNativeConfirmation) {
             Button("删除并清除本机数据", role: .destructive) {
