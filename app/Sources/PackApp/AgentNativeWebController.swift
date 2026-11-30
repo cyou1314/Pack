@@ -76,7 +76,7 @@ final class AgentNativeWebController: ObservableObject {
     }
 
     func send(prompt: String, providerID: String) {
-        guard operation == nil, let webView else {
+        guard operation == nil, !isClearingDraft, let webView else {
             statusMessage = "网页会话尚未准备好"
             return
         }
