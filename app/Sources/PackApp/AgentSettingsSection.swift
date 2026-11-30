@@ -103,8 +103,8 @@ struct AgentSettingsSection: View {
                     model.acknowledge(operationID: intent.operationID)
                 }.disabled(model.busy)
             case .orphanCredentialPresent:
-                Text("存在疑似孤立凭证。此版暂不开放孤立凭证接管或删除界面，原密钥及恢复记录保持不变。")
-                    .font(DesignTokens.fontSmall)
+                AgentOrphanSettings(model: model, intent: intent)
+                    .id(intent.operationID)
             case .identityConflict:
                 Text("身份冲突：已阻止自动处理，请勿重复创建。").font(DesignTokens.fontSmall)
             case nil:
@@ -257,5 +257,46 @@ private struct AgentProfileSettings: View {
         case .delete: model.remove(id: profile.id)
         case .test: model.test(id: profile.id)
         }
+    }
+}
+
+
+@MainActor
+private struct AgentOrphanSettings: View {
+    @ObservedObject var model: AgentSettingsModel
+    let intent: AgentProvisioningIntent
+    @State private var key = ""
+    @State private var name = ""
+    @State private var modelID = ""
+    @State private var confirmDiscard = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DesignTokens.detailSpacing) {
+            Text("重新输入原密钥核验身份。无法核验时请保留记录；不会自动接管或删除。")
+                .font(DesignTokens.fontSmall)
+            SecureField("原 API Key", text: $key).textFieldStyle(.roundedBorder)
+            TextField("恢复后的显示名称", text: $name).textFieldStyle(.roundedBorder)
+            TextField("恢复后的模型 ID", text: $modelID).textFieldStyle(.roundedBorder)
+            HStack {
+                Button("恢复为 Agent") { resolve(discard: false) }
+                    .disabled(key.isEmpty || !AgentSettingsModel.validFields(name: name, model: modelID))
+                Button("删除孤立凭证", role: .destructive) { confirmDiscard = true }
+                    .disabled(key.isEmpty)
+            }
+        }
+        .disabled(model.busy)
+        .onDisappear { key = "" }
+        .alert("删除孤立凭证？", isPresented: $confirmDiscard) {
+            Button("取消", role: .cancel) {}
+            Button("核验并删除本地凭证", role: .destructive) { resolve(discard: true) }
+        } message: {
+            Text("仅删除与当前恢复记录和输入密钥匹配的本地孤立凭证。不撤销服务商密钥。")
+        }
+    }
+
+    private func resolve(discard: Bool) {
+        guard !model.busy, model.pending == intent else { return }
+        model.resolveOrphan(intent: intent, key: key, name: name, model: modelID, discard: discard)
+        key = ""
     }
 }
