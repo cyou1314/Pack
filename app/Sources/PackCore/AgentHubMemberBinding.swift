@@ -354,6 +354,9 @@ public actor AgentHubMemberBindingStore {
             throw AgentHubBindingError.unknownPendingRegistration
         }
         let old = pendingItems[index]
+        if let existingID = old.memberID, existingID != memberID {
+            throw AgentHubBindingError.invalidMemberID
+        }
         var next = pendingItems
         next[index] = AgentHubPendingRegistration(
             profileID: old.profileID,
