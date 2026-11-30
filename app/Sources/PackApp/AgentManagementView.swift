@@ -180,11 +180,16 @@ private final class AgentManagementModel: ObservableObject {
             do {
                 let bindingStore = try bindingServices()
                 hubBindings = await bindingStore.list()
-                pendingHubRegistrations = try await bindingStore.pendingRegistrations()
             } catch {
                 hubBindings = []
-                pendingHubRegistrations = []
                 errorMessage = "Hub 绑定记录读取失败：\(Self.describe(error))"
+            }
+            do {
+                let bindingStore = try bindingServices()
+                pendingHubRegistrations = try await bindingStore.pendingRegistrations()
+            } catch {
+                pendingHubRegistrations = []
+                errorMessage = "Hub 待处理登记读取失败：\(Self.describe(error))"
             }
             nativeSessionConfirmed = Dictionary(uniqueKeysWithValues: profiles
                 .filter { $0.mode == .nativeAccount }
