@@ -209,10 +209,11 @@ private final class AgentManagementModel: ObservableObject {
 
     func removeNativeProfile(id: UUID) async -> Bool {
         errorMessage = ""
-        guard !activeNativeSessionIDs.contains(id) else {
+        guard activeNativeSessionIDs.insert(id).inserted else {
             errorMessage = "请先关闭该 Agent 的账号会话窗口"
             return false
         }
+        defer { activeNativeSessionIDs.remove(id) }
         do {
             let (store, _) = try services()
             let currentProfiles = await store.list()
