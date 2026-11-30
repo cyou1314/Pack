@@ -924,7 +924,7 @@ struct AgentManagementView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("读取当前 Hub 成员列表。如果找到该成员，将从 Hub 移除；如果未找到，则只清除本机待处理记录。不会删除 Agent API Key。")
+            Text("读取当前 Hub 成员列表。如果找到该成员，将执行 Hub 成员移除；该成员未完成的任务会按 Hub 规则回收。如果未找到，则只清除本机待处理记录。不会删除 Agent API Key。")
         }
         .confirmationDialog("解除 Hub Agent 绑定？",
                             isPresented: $showUnbindAgentConfirmation) {
@@ -940,7 +940,7 @@ struct AgentManagementView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("将从当前 Hub 移除该成员，并删除此 Mac 上对应的 Hub 成员令牌和绑定记录。不会删除 Agent API Key 或服务商账号。")
+            Text("将从当前 Hub 移除该成员，并删除此 Mac 上对应的 Hub 成员令牌和绑定记录。该成员未完成的任务会按 Hub 规则回收；不会删除 Agent API Key 或服务商账号。")
         }
     }
 
