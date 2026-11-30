@@ -260,6 +260,12 @@ def _cancel_terminal_tasks(conn, run_id, now):
     return changed
 
 
+def sync_terminal_tasks(conn, run_id, *, now):
+    """Synchronize held task placeholders after any terminal ledger transition."""
+    _require_write(conn)
+    return _cancel_terminal_tasks(conn, run_id, now)
+
+
 def cancel_run_with_tasks(conn, run_id, *, actor_id, actor_role, now):
     """Owner-cancel a run and atomically cancel every still-held native task."""
     _require_write(conn)
