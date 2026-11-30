@@ -114,6 +114,7 @@ private final class AgentManagementModel: ObservableObject {
             let binding = try await state.registerAgentHubMember(
                 profile: profile, bindingStore: store, tokenVault: hubTokenVault)
             hubBindings = await store.list()
+            pendingHubRegistrations = try await store.pendingRegistrations()
             statusMessage = "\(profile.displayName) 已绑定到 Hub 成员 \(binding.memberName)。当前只完成身份绑定，自动执行仍关闭。"
             return true
         } catch {
