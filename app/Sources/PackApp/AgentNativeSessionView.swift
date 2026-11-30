@@ -141,6 +141,7 @@ struct AgentNativeSessionWebView: NSViewRepresentable {
 }
 
 struct AgentNativeSessionSheet: View {
+    @ObservedObject var state: AppState
     let profile: AgentProfile
     let isConfirmed: Bool
     let onConfirm: () -> Void
@@ -261,7 +262,7 @@ struct AgentNativeSessionSheet: View {
             DisclosureGroup("网页对话（实验功能，发送前二次确认）", isExpanded: $showWebActions) {
                 VStack(alignment: .leading, spacing: 8) {
                     if NativeAgentWebActionPolicy.supports(providerID: profile.providerID) {
-                        Text("只在 ChatGPT / Gemini 主聊天域名执行固定文本操作。发送前会显示确认；仅读取本次新回复，不读取历史记录，不导出 Cookie。回复留在本机，不自动发送到 Hub 或群聊。")
+                        Text("只在 ChatGPT / Gemini 主聊天域名执行固定文本操作。发送前会显示确认；仅读取本次新回复，不读取历史记录，不导出 Cookie。回复默认留在本机，仅在单独审阅确认后转发到群聊。")
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                         TextEditor(text: $promptDraft)
@@ -326,6 +327,9 @@ struct AgentNativeSessionSheet: View {
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                 }
                                 .frame(maxHeight: 130)
+                                AgentRoomPublishButton(state: state, profile: profile,
+                                                       reply: webController.latestReply)
+                                    .id(webController.latestReply)
                             }
                             .padding(8)
                             .background(Color.secondary.opacity(0.06))
