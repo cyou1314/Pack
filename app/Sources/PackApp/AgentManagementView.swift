@@ -10,6 +10,7 @@ private final class AgentManagementModel: ObservableObject {
     @Published private(set) var profiles: [AgentProfile] = []
     @Published private(set) var credentialAvailability: [UUID: AgentCredentialAvailability] = [:]
     @Published private(set) var hubBindings: [AgentHubMemberBinding] = []
+    @Published private(set) var pendingHubRegistrations: [AgentHubPendingRegistration] = []
     @Published private(set) var nativeSessionConfirmed: [UUID: Bool] = [:]
     @Published private(set) var activeNativeSessionIDs: Set<UUID> = []
     @Published private(set) var pendingRecoveryState: AgentProvisioningRecoveryState?
@@ -145,15 +146,43 @@ private final class AgentManagementModel: ObservableObject {
         }
     }
 
+    func reconcilePendingHubRegistration(
+        profileID: UUID, hubURL: String, state: AppState
+    ) async -> Bool {
+        errorMessage = ""
+        do {
+            let store = try bindingServices()
+            guard let pending = try await store.pendingRegistration(
+                profileID: profileID, hubURL: hubURL) else {
+                throw AgentHubBindingError.unknownPendingRegistration
+            }
+            try await state.reconcilePendingAgentHubRegistration(
+                pending, bindingStore: store)
+            hubBindings = await store.list()
+            pendingHubRegistrations = try await store.pendingRegistrations()
+            statusMessage = "已核对并清理未完成的 Hub 登记；现在可以重新登记该 Agent。"
+            return true
+        } catch {
+            let message = Self.describe(error)
+            await state.refresh()
+            await refresh()
+            errorMessage = message
+            return false
+        }
+    }
+
     func refresh() async {
         errorMessage = ""
         do {
             let (store, _) = try services()
             profiles = await store.list()
             do {
-                hubBindings = try await bindingServices().list()
+                let bindingStore = try bindingServices()
+                hubBindings = await bindingStore.list()
+                pendingHubRegistrations = try await bindingStore.pendingRegistrations()
             } catch {
                 hubBindings = []
+                pendingHubRegistrations = []
                 errorMessage = "Hub 绑定记录读取失败：\(Self.describe(error))"
             }
             nativeSessionConfirmed = Dictionary(uniqueKeysWithValues: profiles
