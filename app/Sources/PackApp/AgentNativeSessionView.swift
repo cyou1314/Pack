@@ -161,6 +161,9 @@ struct AgentNativeSessionSheet: View {
     }
     @State private var confirmationAction: ConfirmationAction?
     @State private var publishTargetRoom = ""
+    @State private var publishTargetReply = ""
+    @State private var lastPublishedRoom = ""
+    @State private var lastPublishedReply = ""
     @State private var publishNotice = ""
 
     private var startURL: URL? {
@@ -320,10 +323,14 @@ struct AgentNativeSessionSheet: View {
                                     Spacer()
                                     Button("发布到群聊") {
                                         publishTargetRoom = currentRoomName
+                                        publishTargetReply = webController.latestReply
+                                        publishNotice = ""
                                         confirmationAction = .publishReply
                                     }
                                     .font(.system(size: 10))
-                                    .disabled(currentRoomName.isEmpty)
+                                    .disabled(currentRoomName.isEmpty ||
+                                              (lastPublishedRoom == currentRoomName &&
+                                               lastPublishedReply == webController.latestReply))
                                     Button("复制回复") {
                                         NSPasteboard.general.clearContents()
                                         NSPasteboard.general.setString(webController.latestReply, forType: .string)
@@ -377,7 +384,11 @@ struct AgentNativeSessionSheet: View {
                         Button("确认发布到群聊") {
                             let room = publishTargetRoom
                             confirmationAction = nil
-                            let accepted = onPublishReply(profile, webController.latestReply, room)
+                            let accepted = onPublishReply(profile, publishTargetReply, room)
+                            if accepted {
+                                lastPublishedRoom = room
+                                lastPublishedReply = publishTargetReply
+                            }
                             publishNotice = accepted
                                 ? "已开始发送到「\(room)」；请以群聊中的实际消息为准"
                                 : "未能启动发布，请检查 Pack 群聊发送状态"
