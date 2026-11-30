@@ -235,4 +235,65 @@ final class AgentHubMemberBindingTests: XCTestCase {
             XCTAssertEqual(error as? AgentVaultError, .invalidSecret)
         }
     }
+    func testPendingRegistrationSurvivesRestartAndCanBeReconciled() async throws {
+        let folder = try directory()
+        let store = try AgentHubMemberBindingStore(directory: folder)
+        let api = profile()
+        let pending = AgentHubPendingRegistration(
+            profileID: api.id,
+            hubURL: hubURL,
+            memberName: "pack-agent-openai-0123456789abcdef0123456789abcdef-12345678",
+            createdAt: Date(timeIntervalSince1970: 1_800_000_000))
+
+        try await store.beginRegistration(pending, profile: api)
+        let found = try await store.pendingRegistration(
+            profileID: api.id, hubURL: hubURL)
+        XCTAssertEqual(found, pending)
+
+        let reloaded = try AgentHubMemberBindingStore(directory: folder)
+        let persisted = try await reloaded.pendingRegistrations()
+        XCTAssertEqual(persisted, [pending])
+
+        do {
+            try await reloaded.beginRegistration(pending, profile: api)
+            XCTFail("duplicate pending registration was accepted")
+        } catch {
+            XCTAssertEqual(
+                error as? AgentHubBindingError, .duplicatePendingRegistration)
+        }
+
+        try await reloaded.clearPendingRegistration(
+            profileID: api.id, hubURL: hubURL)
+        let remaining = try await reloaded.pendingRegistrations()
+        XCTAssertTrue(remaining.isEmpty)
+    }
+
+    func testPersistedBindingSupersedesItsPendingRegistration() async throws {
+        let folder = try directory()
+        let store = try AgentHubMemberBindingStore(directory: folder)
+        let api = profile()
+        let pending = AgentHubPendingRegistration(
+            profileID: api.id,
+            hubURL: hubURL,
+            memberName: "pack-agent-openai-0123456789abcdef0123456789abcdef-12345678")
+        try await store.beginRegistration(pending, profile: api)
+
+        let binding = AgentHubMemberBinding(
+            profileID: api.id,
+            hubURL: hubURL,
+            memberID: 42,
+            memberName: pending.memberName)
+        try await store.insert(binding, profile: api)
+
+        let pendingLookup = try await store.pendingRegistration(
+            profileID: api.id, hubURL: hubURL)
+        XCTAssertNil(pendingLookup)
+        let visiblePending = try await store.pendingRegistrations()
+        XCTAssertTrue(visiblePending.isEmpty)
+
+        let reloaded = try AgentHubMemberBindingStore(directory: folder)
+        let bindings = await reloaded.list()
+        XCTAssertEqual(bindings, [binding])
+    }
+
 }
