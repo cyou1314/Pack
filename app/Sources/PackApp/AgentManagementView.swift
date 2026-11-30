@@ -114,7 +114,7 @@ private final class AgentManagementModel: ObservableObject {
             let binding = try await state.registerAgentHubMember(
                 profile: profile, bindingStore: store, tokenVault: hubTokenVault)
             hubBindings = await store.list()
-            pendingHubRegistrations = try await store.pendingRegistrations()
+            pendingHubRegistrations = (try? await store.pendingRegistrations()) ?? []
             statusMessage = "\(profile.displayName) 已绑定到 Hub 成员 \(binding.memberName)。当前只完成身份绑定，自动执行仍关闭。"
             return true
         } catch {
@@ -160,7 +160,7 @@ private final class AgentManagementModel: ObservableObject {
             try await state.reconcilePendingAgentHubRegistration(
                 pending, bindingStore: store, tokenVault: hubTokenVault)
             hubBindings = await store.list()
-            pendingHubRegistrations = try await store.pendingRegistrations()
+            pendingHubRegistrations = (try? await store.pendingRegistrations()) ?? []
             statusMessage = "已核对并清理未完成的 Hub 登记；现在可以重新登记该 Agent。"
             return true
         } catch {
