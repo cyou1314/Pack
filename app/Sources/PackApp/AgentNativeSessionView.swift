@@ -123,6 +123,7 @@ struct AgentNativeSessionSheet: View {
     let isConfirmed: Bool
     let onConfirm: () -> Void
     let onResetConfirmation: () -> Void
+    let onClose: () -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var navigationError = ""
@@ -191,7 +192,7 @@ struct AgentNativeSessionSheet: View {
                 if isConfirmed {
                     Label("你已确认登录（未进行远端验证）", systemImage: "checkmark.circle")
                         .font(.system(size: 11))
-                        .foregroundStyle(.green)
+                        .foregroundStyle(.secondary)
                     Button("重置确认") { onResetConfirmation() }
                         .font(.system(size: 11))
                 } else {
@@ -210,5 +211,6 @@ struct AgentNativeSessionSheet: View {
         }
         .padding(14)
         .frame(minWidth: 860, minHeight: 620)
+        .onDisappear(perform: onClose)
     }
 }
