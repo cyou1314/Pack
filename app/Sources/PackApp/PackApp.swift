@@ -1080,6 +1080,7 @@ final class AppState: ObservableObject {
         bindingStore: AgentHubMemberBindingStore,
         tokenVault: AgentHubMemberTokenVault
     ) async throws -> AgentHubMemberBinding {
+        try profile.validate()
         guard profile.mode == .officialAPI,
               profile.enabledCapabilities.contains(.chat) else {
             throw AgentHubBindingError.unsupportedProfile
