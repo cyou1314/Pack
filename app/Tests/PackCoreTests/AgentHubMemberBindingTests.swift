@@ -81,6 +81,9 @@ final class AgentHubMemberBindingTests: XCTestCase {
         try await store.insert(first, profile: firstProfile)
         let found = try await store.binding(profileID: firstProfile.id, hubURL: hubURL)
         XCTAssertEqual(found, first)
+        let aliasLookup = try await store.binding(
+            profileID: firstProfile.id, hubURL: "http://localhost:8794/mcp")
+        XCTAssertEqual(aliasLookup, first)
 
         let reloaded = try AgentHubMemberBindingStore(directory: folder)
         let values = await reloaded.list()
