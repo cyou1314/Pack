@@ -248,6 +248,7 @@ final class AgentNativeWebController: ObservableObject {
           }
 
           if (operation === "inspect") {
+            if (isGenerating()) return {ok:false, code:"provider_busy"};
             if (!editorResult.node) return {ok:false, code:"composer_not_found"};
             if (!sendResult.node) {
               return {ok:false, code:"send_control_not_found"};
@@ -256,6 +257,7 @@ final class AgentNativeWebController: ObservableObject {
           }
 
           if (operation === "send") {
+            if (isGenerating()) return {ok:false, code:"provider_busy"};
             const editor = editorResult.node;
             const button = sendResult.node;
             if (!editor) return {ok:false, code:"composer_not_found"};
@@ -326,6 +328,7 @@ final class AgentNativeWebController: ObservableObject {
         switch code {
         case "wrong_origin": message = "当前网页不是对应服务商的主聊天页面"
         case "ambiguous_controls": message = "页面中存在多个候选输入或发送控件，已停止以避免误操作"
+        case "provider_busy": message = "服务商仍在生成上一条回复；请等待完成后再发送"
         case "composer_not_found": message = "没有找到可见的消息输入框"
         case "send_control_not_found": message = "没有找到发送按钮"
         case "send_control_disabled": message = "填写内容后发送按钮仍不可用；未点击发送"
