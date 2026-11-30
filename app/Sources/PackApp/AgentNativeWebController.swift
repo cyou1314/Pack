@@ -332,21 +332,24 @@ final class AgentNativeWebController: ObservableObject {
     }
 
     private static func describe(_ error: Error) -> String {
-        switch error {
-        case NativeAgentWebActionError.emptyPrompt:
-            return "请输入要发送的内容"
-        case NativeAgentWebActionError.promptTooLarge:
-            return "发送内容超过 16 KB 限制"
-        case NativeAgentWebActionError.replyTooLarge:
-            return "服务商回复超过 64 KB 限制；未在 Pack 中保存"
-        case NativeAgentWebActionError.promptContainsControlCharacters:
-            return "发送内容包含不支持的控制字符"
-        case NativeAgentWebActionError.unsupportedProvider:
-            return "该服务商尚无自动对话适配器"
-        case NativeAgentWebActionError.providerOriginMismatch:
-            return "页面已离开服务商主聊天域名；为安全起见已停止读取"
-        default:
+        guard let actionError = error as? NativeAgentWebActionError else {
             return error.localizedDescription
+        }
+        switch actionError {
+        case .emptyPrompt:
+            return "请输入要发送的内容"
+        case .promptTooLarge:
+            return "发送内容超过 16 KB 限制"
+        case .replyTooLarge:
+            return "服务商回复超过 64 KB 限制；未在 Pack 中保存"
+        case .promptContainsControlCharacters:
+            return "发送内容包含不支持的控制字符"
+        case .unsupportedProvider:
+            return "该服务商尚无自动对话适配器"
+        case .providerOriginMismatch:
+            return "页面已离开服务商主聊天域名；为安全起见已停止读取"
+        case .invalidURL:
+            return "服务商页面地址无效"
         }
     }
 }
