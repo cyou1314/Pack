@@ -248,7 +248,7 @@ final class AgentNativeWebController: ObservableObject {
 
           if (operation === "inspect") {
             if (!editorResult.node) return {ok:false, code:"composer_not_found"};
-            if (!sendResult.node || sendResult.node.disabled) {
+            if (!sendResult.node) {
               return {ok:false, code:"send_control_not_found"};
             }
             return {ok:true, composerEmpty:!textOf(editorResult.node)};
@@ -258,7 +258,7 @@ final class AgentNativeWebController: ObservableObject {
             const editor = editorResult.node;
             const button = sendResult.node;
             if (!editor) return {ok:false, code:"composer_not_found"};
-            if (!button || button.disabled) return {ok:false, code:"send_control_not_found"};
+            if (!button) return {ok:false, code:"send_control_not_found"};
             if (textOf(editor)) return {ok:false, code:"composer_not_empty"};
             if (typeof suppliedPrompt !== "string" || !suppliedPrompt.trim()) {
               return {ok:false, code:"empty_prompt"};
@@ -294,7 +294,12 @@ final class AgentNativeWebController: ObservableObject {
             if (textOf(editor) !== suppliedPrompt.trim()) {
               return {ok:false, code:"composer_fill_failed"};
             }
-            button.click();
+            const readySend = uniqueVisible(cfg.sendSelectors);
+            if (readySend.ambiguous) return {ok:false, code:"ambiguous_controls"};
+            if (!readySend.node || readySend.node.disabled) {
+              return {ok:false, code:"send_control_disabled"};
+            }
+            readySend.node.click();
             return {
               ok:true,
               beforeCount
@@ -321,7 +326,8 @@ final class AgentNativeWebController: ObservableObject {
         case "wrong_origin": message = "当前网页不是对应服务商的主聊天页面"
         case "ambiguous_controls": message = "页面中存在多个候选输入或发送控件，已停止以避免误操作"
         case "composer_not_found": message = "没有找到可见的消息输入框"
-        case "send_control_not_found": message = "没有找到可用的发送按钮"
+        case "send_control_not_found": message = "没有找到发送按钮"
+        case "send_control_disabled": message = "填写内容后发送按钮仍不可用；未点击发送"
         case "composer_not_empty": message = "服务商输入框已有草稿；为避免覆盖，请先手动清空"
         case "composer_fill_failed": message = "无法可靠地填写输入框，未发送消息"
         case "empty_prompt": message = "发送内容为空"
