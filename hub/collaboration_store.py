@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS collaboration_runs (
     id TEXT PRIMARY KEY CHECK(length(id)=32 AND id NOT GLOB '*[^0-9a-f]*'),
     room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE RESTRICT,
     source_message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE RESTRICT,
+    source_message_edited_at REAL,
     owner_id INTEGER NOT NULL REFERENCES members(id) ON DELETE RESTRICT,
     mode TEXT NOT NULL CHECK(mode IN ('focus','compare','team')),
     plan_json TEXT NOT NULL,
@@ -204,30 +205,36 @@ def create_run(conn, *, room_id, source_message_id, owner_id, now, deadline,
     if not owner or owner[0] != "dispatcher" or owner[1] is not None:
         raise ValueError("active Hub owner required")
 
-    existing = conn.execute(
-        "SELECT id,owner_id,mode,plan_json,max_calls,deadline "
-        "FROM collaboration_runs WHERE room_id=? AND source_message_id=?",
-        (room_id, source_message_id),
-    ).fetchone()
-    if existing:
-        if tuple(existing[1:]) != (owner_id, mode, plan_json, max_calls, deadline):
-            raise ValueError("source request conflicts with existing plan")
-        return existing[0]
-
-    if deadline <= now:
-        raise ValueError("deadline must be in the future")
     room = conn.execute(
         "SELECT archived_at FROM rooms WHERE id=?", (room_id,)
     ).fetchone()
     if not room or room[0] is not None:
         raise ValueError("active room required")
     source = conn.execute(
-        "SELECT room_id,author_id,kind,deleted_at FROM messages WHERE id=?",
+        "SELECT room_id,author_id,kind,deleted_at,edited_at FROM messages WHERE id=?",
         (source_message_id,),
     ).fetchone()
     if (not source or source[0] != room_id or source[1] != owner_id
             or source[2] != "chat" or source[3] is not None):
         raise ValueError("source must be an active owner-authored room chat")
+    source_edited_at = (
+        _timestamp(source[4]) if source[4] is not None else None
+    )
+
+    existing = conn.execute(
+        "SELECT id,owner_id,mode,plan_json,max_calls,deadline,source_message_edited_at "
+        "FROM collaboration_runs WHERE room_id=? AND source_message_id=?",
+        (room_id, source_message_id),
+    ).fetchone()
+    if existing:
+        if tuple(existing[1:]) != (
+            owner_id, mode, plan_json, max_calls, deadline, source_edited_at
+        ):
+            raise ValueError("source request conflicts with existing plan")
+        return existing[0]
+
+    if deadline <= now:
+        raise ValueError("deadline must be in the future")
 
     for member_id in selected:
         if not _member_is_eligible(conn, member_id, room_id):
@@ -236,11 +243,11 @@ def create_run(conn, *, room_id, source_message_id, owner_id, now, deadline,
     run_id = uuid.uuid4().hex
     conn.execute(
         "INSERT INTO collaboration_runs"
-        "(id,room_id,source_message_id,owner_id,mode,plan_json,max_calls,"
-        "calls_used,deadline,status,created_at,updated_at) "
-        "VALUES(?,?,?,?,?,?,?,0,?,'active',?,?)",
-        (run_id, room_id, source_message_id, owner_id, mode, plan_json,
-         max_calls, deadline, now, now),
+        "(id,room_id,source_message_id,source_message_edited_at,owner_id,"
+        "mode,plan_json,max_calls,calls_used,deadline,status,created_at,updated_at) "
+        "VALUES(?,?,?,?,?,?,?,?,0,?,'active',?,?)",
+        (run_id, room_id, source_message_id, source_edited_at, owner_id,
+         mode, plan_json, max_calls, deadline, now, now),
     )
     conn.executemany(
         "INSERT INTO collaboration_steps"
@@ -273,7 +280,8 @@ def _stop(conn, run_id, status, now):
 
 def _active(conn, run_id, now):
     row = conn.execute(
-        "SELECT status,deadline,room_id FROM collaboration_runs WHERE id=?", (run_id,)
+        "SELECT status,deadline,room_id,source_message_id,owner_id,"
+        "source_message_edited_at FROM collaboration_runs WHERE id=?", (run_id,)
     ).fetchone()
     if not row or row[0] != "active":
         return False
@@ -284,6 +292,15 @@ def _active(conn, run_id, now):
         "SELECT archived_at FROM rooms WHERE id=?", (row[2],)
     ).fetchone()
     if not room or room[0] is not None:
+        _stop(conn, run_id, "cancelled", now)
+        return False
+    source = conn.execute(
+        "SELECT room_id,author_id,kind,deleted_at,edited_at FROM messages WHERE id=?",
+        (row[3],),
+    ).fetchone()
+    if (not source or source[0] != row[2] or source[1] != row[4]
+            or source[2] != "chat" or source[3] is not None
+            or source[4] != row[5]):
         _stop(conn, run_id, "cancelled", now)
         return False
     return True
