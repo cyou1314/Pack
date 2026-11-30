@@ -13,7 +13,7 @@ Google 文档：[Gemini Apps](https://support.google.com/gemini/answer/13275745)
 
 新增 AgentCredentialVault，API Profile 使用 AgentCredentialReference.forProfile 生成 UUID 引用。Keychain generic-password service 为 com.cyou.pack.agent-api.v1，account 为 providerID:profileUUID。使用 Data Protection Keychain、非同步、WhenUnlockedThisDeviceOnly。不得以明文 JSON、命令行参数、环境变量或日志传输 API key。Native Profile 只使用独立浏览器会话存储，不把 Cookie/Google 密码录入 Vault。
 
-插入不覆盖已有值；轮换和删除为独立显式操作。旧任意字符串引用不自动迁移，Vault 拒绝访问，Registry 兼容读取仍保留。macOS 设置页已接入第一阶段 API Profile 管理；原生账号登录、浏览器 IPC、孤立凭证人工处置 UI 及签名 App 的实机 Keychain 验收仍待完成。API Key 不降级到文件、命令行参数或日志。
+插入不覆盖已有值；轮换和删除为独立显式操作。旧任意字符串引用不自动迁移，Vault 拒绝访问，Registry 兼容读取仍保留。macOS 设置页已接入第一阶段 API Profile 管理和原生账号会话容器；原生会话自动化、浏览器 IPC、孤立 API 凭证人工处置 UI 及签名 App 的实机 Keychain 验收仍待完成。API Key 不降级到文件、命令行参数或日志。
 
 ## macOS Agent 管理界面第一阶段
 
@@ -21,7 +21,21 @@ Google 文档：[Gemini Apps](https://support.google.com/gemini/answer/13275745)
 
 Agent Registry 元数据存放于 `~/Library/Application Support/Pack/Agents/`，专用目录创建时设置 0700 权限；发现目录为符号链接或权限不满足要求时拒绝读写，不自动 chmod 或迁移现有数据。API Key 仅写入 Data Protection Keychain。测试对话只存在当前设置窗口的内存中；每次真实请求前显示费用确认，成功后显示 token 用量。测试请求使用统一 AgentProviderClient，不接入 Pack 主群聊，不共享 Muse 或原生账号的上下文和记忆。
 
-UI 的“本机密钥已保存”只表示 Keychain 中存在，不代表服务商已认证。断开只删除本机密钥副本，不撤销服务商侧 Key；删除 Profile 必须先断开且确认凭证缺失。安全恢复 UI 只允许用户确认 credentialAbsent / registeredCredentialAvailable / registeredCredentialMissing 状态；orphanCredentialPresent 和 identityConflict 保留并阻止写操作，不会自动接管或删除。原生账号模式仍保留独立身份边界，但本轮没有实现原生登录添加流程。
+UI 的“本机密钥已保存”只表示 Keychain 中存在，不代表服务商已认证。断开只删除本机密钥副本，不撤销服务商侧 Key；删除 Profile 必须先断开且确认凭证缺失。安全恢复 UI 只允许用户确认 credentialAbsent / registeredCredentialAvailable / registeredCredentialMissing 状态；orphanCredentialPresent 和 identityConflict 保留并阻止写操作，不会自动接管或删除。
+
+## macOS 原生账号会话第一阶段
+
+设置页支持创建 ChatGPT（`chatgpt`）、Gemini（`gemini`）和豆包（`doubao`）原生账号 Profile。Profile 使用 `nativeAccount`、`nativeSession` UUID 引用、`providerAccount` 上下文边界及 `providerManaged` 记忆边界；不需要 API Key，不读取或写入 API Credential Vault。账号登录入口分别为：
+
+- ChatGPT：`https://chatgpt.com/`（[OpenAI 官方网页入口](https://learn.chatgpt.com/docs/web)）
+- Gemini：`https://gemini.google.com/app`（[Google 官方 Gemini 网页入口与登录说明](https://support.google.com/gemini/answer/13278668)）
+- 豆包：`https://www.doubao.com/chat/`
+
+每个 Agent 使用以 Profile UUID 为标识的独立持久化 `WKWebsiteDataStore`。WebKit 管理该分区的站点数据；Pack 不读取表单、密码、验证码、Cookie 或网页历史，不导出 Cookie 到 Muse Engine、Browser Driver、Hub 或其他进程。删除 Profile 前要求关闭对应会话窗口；显式删除会先清除本机 WebKit 分区，再删除 Registry 元数据。该操作不注销或删除服务商云端账号，也不删除服务商云端历史。用户确认登录状态只保存在本机偏好中，是用户自报状态，不是服务商认证或连通性验证。
+
+本阶段的原生会话仅支持用户在独立网页窗口中登录和交互；服务商账号自己的历史、记忆、Gems/工具等能力仍由服务商网页及账号资格决定。Pack 不抓取页面内容，不把这些能力暴露为 Pack Agent 工具，也不接入主群聊、任务调度或自动化执行。后续若加入浏览器自动化，必须在独立授权层中显式批准动作，并继续保留每 Profile 隔离、可见浏览器和用户可中止边界。
+
+**嵌入式登录限制：** Google 当前列出的 Gemini 网页支持浏览器包括 Chrome、Safari、Firefox、Opera 和 Edge；其帮助文档没有明确承诺 WKWebView 内嵌登录可用。若服务商拒绝嵌入式浏览器或要求额外安全检查，Pack 不尝试伪造 User-Agent、注入 Cookie 或绕过登录检查；须在真实 Mac 上验证，必要时再设计独立浏览器配置接入。登录状态按钮只表示用户手动确认，不自动判断登录成功。
 
 ## Provider Adapter 第一阶段
 
