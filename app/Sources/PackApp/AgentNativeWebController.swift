@@ -345,7 +345,7 @@ final class AgentNativeWebController: ObservableObject {
                     if dispatchMayHaveOccurred {
                         self.statusMessage = "发送动作结果暂不可确认；请检查服务商页面，不要重复发送"
                     } else if dispatchWasConfirmed {
-                        self.statusMessage = "消息已发送，但等待回复失败：\\(Self.describe(error))"
+                        self.statusMessage = "消息已发送，但等待回复失败：\(Self.describe(error))"
                     } else if Task.isCancelled {
                         self.statusMessage = self.preparedDraft != nil
                             ? "已停止等待；网页输入框保留本次草稿，尚未自动发送"
