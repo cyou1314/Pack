@@ -371,11 +371,14 @@ def claim_step(conn, run_id, step_key, *, member_id, eligible_member_ids, now):
         raise ValueError("invalid run or step key")
     now = _timestamp(now)
     eligible = _id_set(eligible_member_ids, "eligible_member_ids")
+    if member_id not in eligible:
+        return None
+    if not _active(conn, run_id, now):
+        _sync_linked_task_cancellation(conn, run_id, now)
+        return None
     # A linked native Hub task is held by the adapter. The ledger-only claim
     # primitive must never bypass the task lifecycle or make that placeholder runnable.
     if _has_task_link(conn, run_id, step_key):
-        return None
-    if member_id not in eligible or not _active(conn, run_id, now):
         return None
     run = conn.execute(
         "SELECT room_id FROM collaboration_runs WHERE id=?", (run_id,)
@@ -420,9 +423,10 @@ def finish_step(conn, run_id, step_key, *, fence, succeeded, now):
     if type(succeeded) is not bool or not isinstance(fence, str) or not fence:
         raise ValueError("invalid completion")
     now = _timestamp(now)
-    if _has_task_link(conn, run_id, step_key):
-        return False
     if not _active(conn, run_id, now):
+        _sync_linked_task_cancellation(conn, run_id, now)
+        return False
+    if _has_task_link(conn, run_id, step_key):
         return False
     row = conn.execute(
         "SELECT r.room_id,s.member_id FROM collaboration_runs r "
