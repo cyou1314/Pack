@@ -208,7 +208,7 @@ final class AgentNativeWebController: ObservableObject {
             }
             return {ambiguous:false, node:null};
           };
-          const textOf = node => (node?.innerText || node?.textContent || "")
+          const textOf = node => (typeof node?.value === "string" ? node.value : (node?.innerText || node?.textContent || ""))
             .replace(/\\u00a0/g, " ").trim();
           const responses = () => {
             const nodes = cfg.responseSelectors.flatMap(s => deepQuery(s))
