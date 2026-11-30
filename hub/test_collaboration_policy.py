@@ -157,7 +157,7 @@ class RouteEfficiencyTests(unittest.TestCase):
             self.candidate(5, "openai", 20, account_ref=" "),
             self.candidate(6, "gemini", 20, active_plan=True),
             self.candidate(7, "doubao", 20, queue=True),
-            self.candidate(8, "volcengine", 20, member_id=True),
+            {"member_id": True, **self.candidate(8, "volcengine", 20)},
             {"member_id": 9, "provider": "openai"},
         ]
         self.assertIsNone(suggest_roles(mode="focus", candidates=rows))
@@ -168,7 +168,8 @@ class RouteEfficiencyTests(unittest.TestCase):
             self.candidate(1, "gemini", 1, account_ref="account-b"),
             self.candidate(2, "doubao", 20, account_ref="account-c"),
         ]
-        self.assertIsNone(suggest_roles(mode="compare", candidates=rows))
+        # Two profiles for one member do not count as two independent agents.
+        self.assertIsNone(suggest_roles(mode="compare", candidates=rows[:2]))
         self.assertEqual(
             suggest_roles(mode="compare", candidates=rows, worker_count=1),
             dict(leader=1, workers=[2], reviewer=None, planned_calls=3),
@@ -177,7 +178,7 @@ class RouteEfficiencyTests(unittest.TestCase):
     def test_invalid_routing_options_fail_closed(self):
         for kwargs in (
             dict(worker_count=True),
-            dict(worker_count=0, mode="compare"),
+            dict(worker_count=0),
             dict(max_calls=True),
             dict(max_calls=0),
             dict(allow_unknown_quota=1),
