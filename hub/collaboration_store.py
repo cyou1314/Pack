@@ -290,7 +290,7 @@ def _active(conn, run_id, now):
 
 
 def expire_due(conn, *, now):
-    """Mark overdue runs expired; this does not prove external work has stopped."""
+    """Expire overdue runs and cancel archived-room runs; external work may continue."""
     _require_write(conn)
     now = _timestamp(now)
     due = conn.execute(
