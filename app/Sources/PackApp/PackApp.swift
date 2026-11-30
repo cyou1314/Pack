@@ -1146,7 +1146,9 @@ final class AppState: ObservableObject {
             if detail.contains("member name already exists") {
                 do {
                     let latest = try await targetClient.call(name: "member_list")
-                    let rows = latest["members"] as? [[String: Any]] ?? []
+                    guard let rows = latest["members"] as? [[String: Any]] else {
+                        throw HubError.badResponse("member_list missing members")
+                    }
                     if rows.contains(where: { ($0["name"] as? String) == memberName }) {
                         throw AgentHubBindingOperationError.registrationOutcomeUncertain(
                             memberName)
