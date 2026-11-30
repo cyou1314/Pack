@@ -1472,8 +1472,15 @@ def sweep_once():
                          t["id"], now))
                 audit(conn, "sweeper", "task_unclaimed_escalate",
                       f"task {t['id']} assignee_id={t['assignee']} assignee={t['a_name']} cond={cond_tag} ")
+        # Collaboration placeholders are intentionally blocked, but their
+        # ledger deadlines still need the same periodic lifecycle sweep as Hub
+        # tasks. Keep run expiry and held-task cancellation in this transaction.
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        from collaboration_task_adapter import expire_due_with_tasks
+        expired_runs = expire_due_with_tasks(conn, now=now)
         conn.commit()
-        return len(rows) + n_expired
+        return len(rows) + n_expired + expired_runs
     finally:
         conn.close()
 def sweeper():
