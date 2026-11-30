@@ -3814,19 +3814,32 @@ def build_server():
                     if _is_executor_pinned(t0["title"], t0["body"]):
                         conn.close()
                         raise ValueError("forbidden: executor-pinned task")
-            cur = conn.execute(
-                """UPDATE tasks SET status='claimed', assignee=?, claim_token=?,
-                   lease_expires=?, attempts=attempts+1, next_claim_at=NULL, sched_at=NULL, updated_at=?
-                   WHERE id=? AND status='open' AND (assignee IS NULL OR assignee=?)
-                     AND (next_claim_at IS NULL OR next_claim_at<=?)""",
-                (me["id"], tok, now + LEASE_SECONDS, now, task_id, me["id"], now))
-            won = cur.rowcount == 1
-            if won:
-                audit(conn, me["name"], "task_claim", f"task {task_id}")
-                # 防御：本任务名下若还挂着一把没放干净的旧锁（各出口本应
-                # 已放，此处兜底），新认领开始前清掉，免得新持有人被
-                # 自己任务的残锁挡住。
-                _desktop_release_for_task(conn, task_id, me["name"], "orphan_on_claim")
+            from collaboration_task_adapter import claim_linked_task, is_linked_task
+            if is_linked_task(conn, task_id):
+                from collaboration_store import write_transaction
+                with write_transaction(conn):
+                    fence = claim_linked_task(
+                        conn, task_id, member_id=me["id"], claim_token=tok,
+                        now=now, lease_expires=now + LEASE_SECONDS)
+                    won = fence is not None
+                    if won:
+                        audit(conn, me["name"], "task_claim", f"task {task_id}")
+                        _desktop_release_for_task(
+                            conn, task_id, me["name"], "orphan_on_claim")
+            else:
+                cur = conn.execute(
+                    """UPDATE tasks SET status='claimed', assignee=?, claim_token=?,
+                       lease_expires=?, attempts=attempts+1, next_claim_at=NULL, sched_at=NULL, updated_at=?
+                       WHERE id=? AND status='open' AND (assignee IS NULL OR assignee=?)
+                         AND (next_claim_at IS NULL OR next_claim_at<=?)""",
+                    (me["id"], tok, now + LEASE_SECONDS, now, task_id, me["id"], now))
+                won = cur.rowcount == 1
+                if won:
+                    audit(conn, me["name"], "task_claim", f"task {task_id}")
+                    # 防御：本任务名下若还挂着一把没放干净的旧锁（各出口本应
+                    # 已放，此处兜底），新认领开始前清掉，免得新持有人被
+                    # 自己任务的残锁挡住。
+                    _desktop_release_for_task(conn, task_id, me["name"], "orphan_on_claim")
             conn.commit()
         t = conn.execute("SELECT status, assignee, next_claim_at FROM tasks WHERE id=?", (task_id,)).fetchone()
         conn.close()
@@ -3878,19 +3891,33 @@ def build_server():
             # UPDATE 带持有人守卫 + rowcount 复核：_holder 是先检后写，两步之间
             # 租约可能被 sweeper 回收并被他人重认领，无守卫 UPDATE 会覆盖新认领
             # （staging14 复检 C6 语句级实证）。complete/block 同此修。
-            cur = conn.execute(
-                "UPDATE tasks SET status='working', lease_expires=?, updated_at=? "
-                "WHERE id=? AND assignee=? AND claim_token=? AND status IN ('claimed','working')",
-                (now + LEASE_SECONDS, now, task_id, me["id"], claim_token))
-            if cur.rowcount != 1:
-                conn.close()
-                raise ValueError("not the current holder (claim_token mismatch)")
-            if note:
-                t = conn.execute("SELECT room_id FROM tasks WHERE id=?", (task_id,)).fetchone()
-                conn.execute(
-                    "INSERT INTO messages(room_id,author_id,kind,body,task_id,created_at) VALUES(?,?,'report',?,?,?)",
-                    (t["room_id"], me["id"], note, task_id, now))
-            conn.commit()
+            from collaboration_task_adapter import is_linked_task, mark_linked_working
+            if is_linked_task(conn, task_id):
+                from collaboration_store import write_transaction
+                with write_transaction(conn):
+                    updated = mark_linked_working(
+                        conn, task_id, member_id=me["id"], claim_token=claim_token,
+                        now=now, lease_expires=now + LEASE_SECONDS)
+                    if updated and note:
+                        conn.execute(
+                            "INSERT INTO messages(room_id,author_id,kind,body,task_id,created_at) "
+                            "VALUES(?,?,'report',?,?,?)",
+                            (t["room_id"], me["id"], note, task_id, now))
+                if not updated:
+                    raise ValueError("not the current collaboration task holder")
+            else:
+                cur = conn.execute(
+                    "UPDATE tasks SET status='working', lease_expires=?, updated_at=? "
+                    "WHERE id=? AND assignee=? AND claim_token=? AND status IN ('claimed','working')",
+                    (now + LEASE_SECONDS, now, task_id, me["id"], claim_token))
+                if cur.rowcount != 1:
+                    conn.close()
+                    raise ValueError("not the current holder (claim_token mismatch)")
+                if note:
+                    conn.execute(
+                        "INSERT INTO messages(room_id,author_id,kind,body,task_id,created_at) VALUES(?,?,'report',?,?,?)",
+                        (t["room_id"], me["id"], note, task_id, now))
+                conn.commit()
             conn.close()
             return {"task_id": task_id, "status": "working", "lease_expires": now + LEASE_SECONDS}
         finally:
