@@ -11,6 +11,7 @@ struct RoomItem: Identifiable {
 enum AgentHubBindingOperationError: LocalizedError {
     case hubUnavailable
     case memberNameAlreadyExists(String)
+    case registrationOutcomeUncertain(String)
     case invalidRegistration
     case rollbackFailed(String)
     case differentHub
@@ -22,6 +23,8 @@ enum AgentHubBindingOperationError: LocalizedError {
             return "Hub 未连接或地址不在 Pack 允许范围内。"
         case .memberNameAlreadyExists(let name):
             return "Hub 成员名 \(name) 已被占用；未自动删除现有成员。请核对该成员后再重试。"
+        case .registrationOutcomeUncertain(let name):
+            return "Hub 登记结果不确定，未自动重试。请先在 Hub 成员列表核对 \(name)；确认不存在后再重试。"
         case .invalidRegistration:
             return "Hub 登记结果缺少有效成员 ID 或成员令牌。"
         case .rollbackFailed(let name):
@@ -1108,10 +1111,17 @@ final class AppState: ObservableObject {
             throw AgentHubBindingOperationError.memberNameAlreadyExists(memberName)
         }
 
-        let response = try await targetClient.call(name: "member_register", args: [
-            "name": memberName,
-            "profile": "Pack API Agent · \(profile.providerID)"
-        ])
+        let response: [String: Any]
+        do {
+            response = try await targetClient.call(name: "member_register", args: [
+                "name": memberName,
+                "profile": "Pack API Agent · \(profile.providerID)"
+            ])
+        } catch {
+            // A transport/tool error may arrive after the remote write committed.
+            // Do not retry or delete by name without a confirmed registration receipt.
+            throw AgentHubBindingOperationError.registrationOutcomeUncertain(memberName)
+        }
         let memberID = optIntVal(response["member_id"]) ?? 0
         guard memberID > 0, let token = response["token"] as? String, !token.isEmpty else {
             do {
