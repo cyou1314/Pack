@@ -12,6 +12,7 @@ enum AgentHubBindingOperationError: LocalizedError {
     case hubUnavailable
     case memberNameAlreadyExists(String)
     case registrationOutcomeUncertain(String)
+    case registrationRejected(String)
     case invalidRegistration
     case rollbackFailed(String)
     case differentHub
@@ -25,6 +26,8 @@ enum AgentHubBindingOperationError: LocalizedError {
             return "Hub 成员名 \(name) 已被占用；未自动删除现有成员。请核对该成员后再重试。"
         case .registrationOutcomeUncertain(let name):
             return "Hub 登记结果不确定，未自动重试。请先在 Hub 成员列表核对 \(name)；确认不存在后再重试。"
+        case .registrationRejected(let name):
+            return "Hub 明确拒绝登记 \(name)，本机未建立绑定。请检查当前调度员权限及 Hub 返回的成员规则。"
         case .invalidRegistration:
             return "Hub 登记结果缺少有效成员 ID 或成员令牌。"
         case .rollbackFailed(let name):
@@ -1125,8 +1128,16 @@ final class AppState: ObservableObject {
                 "name": memberName,
                 "profile": "Pack API Agent · \(profile.providerID)"
             ])
+        } catch HubError.toolError(let detail) {
+            // A structured MCP tool rejection is a definite non-commit. Keep
+            // it distinct from transport failures, which may follow a remote commit.
+            if detail.contains("member name already exists") ||
+               detail.contains("member name reserved") {
+                throw AgentHubBindingOperationError.memberNameAlreadyExists(memberName)
+            }
+            throw AgentHubBindingOperationError.registrationRejected(memberName)
         } catch {
-            // A transport/tool error may arrive after the remote write committed.
+            // A transport error may arrive after the remote write committed.
             // Do not retry or delete by name without a confirmed registration receipt.
             throw AgentHubBindingOperationError.registrationOutcomeUncertain(memberName)
         }
