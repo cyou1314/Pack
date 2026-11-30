@@ -28,6 +28,7 @@ struct AgentRoomPublishButton: View {
     let profile: AgentProfile
     let reply: String
     var actualModelID: String? = nil
+    var available = true
     @State private var review: AgentRoomReplyReview?
     @State private var attempted = false
     @State private var preparationError = ""
@@ -50,7 +51,7 @@ struct AgentRoomPublishButton: View {
                     preparationError = "回复或来源标记无效，未创建转发。"
                 }
             }
-            .disabled(attempted || review != nil)
+            .disabled(!available || attempted || review != nil)
             if attempted {
                 Text("本条回复已尝试发布；请在目标群聊核对，不会自动重发。")
                     .font(.system(size: 10)).foregroundStyle(.secondary)
