@@ -147,6 +147,30 @@ def _member_is_eligible(conn, member_id, room_id):
     return True
 
 
+def _has_task_link(conn, run_id, step_key):
+    table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' "
+        "AND name='collaboration_task_links'"
+    ).fetchone()
+    if not table:
+        return False
+    return conn.execute(
+        "SELECT 1 FROM collaboration_task_links WHERE run_id=? AND step_key=?",
+        (run_id, step_key),
+    ).fetchone() is not None
+
+
+def _sync_linked_task_cancellation(conn, run_id, now):
+    table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' "
+        "AND name='collaboration_task_links'"
+    ).fetchone()
+    if not table:
+        return 0
+    from collaboration_task_adapter import sync_terminal_tasks
+    return sync_terminal_tasks(conn, run_id, now=now)
+
+
 def _selected_ids(leader_id, worker_ids, reviewer_id):
     _positive_id(leader_id, "leader member ID")
     if not isinstance(worker_ids, tuple) or len(worker_ids) > 3:
@@ -326,6 +350,7 @@ def expire_due(conn, *, now):
     for row in due:
         status = "cancelled" if row[1] is not None else "expired"
         _stop(conn, row[0], status, now)
+        _sync_linked_task_cancellation(conn, row[0], now)
     return len(due)
 
 
@@ -341,6 +366,10 @@ def claim_step(conn, run_id, step_key, *, member_id, eligible_member_ids, now):
         raise ValueError("invalid run or step key")
     now = _timestamp(now)
     eligible = _id_set(eligible_member_ids, "eligible_member_ids")
+    # A linked native Hub task is held by the adapter. The ledger-only claim
+    # primitive must never bypass the task lifecycle or make that placeholder runnable.
+    if _has_task_link(conn, run_id, step_key):
+        return None
     if member_id not in eligible or not _active(conn, run_id, now):
         return None
     run = conn.execute(
@@ -386,6 +415,8 @@ def finish_step(conn, run_id, step_key, *, fence, succeeded, now):
     if type(succeeded) is not bool or not isinstance(fence, str) or not fence:
         raise ValueError("invalid completion")
     now = _timestamp(now)
+    if _has_task_link(conn, run_id, step_key):
+        return False
     if not _active(conn, run_id, now):
         return False
     row = conn.execute(
@@ -442,7 +473,9 @@ def cancel_run(conn, run_id, *, actor_id, actor_role, now):
         return False
     if row[0] != actor_id:
         raise PermissionError("only the run owner may cancel it")
-    return _active(conn, run_id, now) and _stop(conn, run_id, "cancelled", now)
+    changed = _active(conn, run_id, now) and _stop(conn, run_id, "cancelled", now)
+    _sync_linked_task_cancellation(conn, run_id, now)
+    return changed
 
 
 def snapshot(conn, run_id):
