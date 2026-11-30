@@ -1198,6 +1198,7 @@ private struct AgentOrphanRecoveryForm: View {
         } message: {
             Text("只有重新输入的 API Key 与本机现存凭证完全匹配时才会删除。此操作仅删除 Pack 本机钥匙串中的副本，不会撤销服务商侧密钥，也不会影响其他 Agent。")
         }
+        .onDisappear { apiKey = "" }
     }
 
     private func resolve(discard: Bool) {
