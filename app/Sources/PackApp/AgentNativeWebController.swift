@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import WebKit
 import PackCore
 
@@ -10,6 +11,7 @@ final class AgentNativeWebController: ObservableObject {
 
     private weak var webView: WKWebView?
     private var operation: Task<Void, Never>?
+    private var operationID: UUID?
 
     func attach(_ webView: WKWebView) {
         self.webView = webView
@@ -27,6 +29,20 @@ final class AgentNativeWebController: ObservableObject {
 
     func setProviderID(_ providerID: String) {
         currentProviderID = providerID
+        if let webView,
+           NativeAgentWebActionPolicy.permitsAutomation(providerID: providerID, url: webView.url) {
+            statusMessage = "页面已就绪；发送操作仍需本人确认"
+        }
+    }
+
+    func pageDidFinish(_ webView: WKWebView) {
+        guard self.webView === webView else { return }
+        if NativeAgentWebActionPolicy.permitsAutomation(
+            providerID: currentProviderID, url: webView.url) {
+            statusMessage = "页面已就绪；发送操作仍需本人确认"
+        } else {
+            statusMessage = "请在服务商账号页面完成登录"
+        }
     }
 
     func detach(_ view: WKWebView) {
@@ -38,6 +54,7 @@ final class AgentNativeWebController: ObservableObject {
     func cancel() {
         operation?.cancel()
         operation = nil
+        operationID = nil
         isSending = false
         statusMessage = "已停止等待；服务商页面中的生成可能仍在继续"
     }
@@ -60,12 +77,17 @@ final class AgentNativeWebController: ObservableObject {
         latestReply = ""
         isSending = true
         statusMessage = "正在检查服务商页面…"
+        let currentOperationID = UUID()
+        operationID = currentOperationID
 
         operation = Task { [weak self] in
             guard let self else { return }
             defer {
-                self.operation = nil
-                self.isSending = false
+                if self.operationID == currentOperationID {
+                    self.operation = nil
+                    self.operationID = nil
+                    self.isSending = false
+                }
             }
             do {
                 let preflight = try await self.evaluate(
