@@ -21,7 +21,9 @@ The schema stores only:
 It does not store message bodies, prompts, Provider output, private memories,
 credentials, API keys, context packages or raw collaboration request bodies.
 The source message is referenced by ID and must be an active owner-authored
-chat in the same room when a new run is created.
+chat in the same room when a new run is created. Its edit revision timestamp is
+pinned as metadata; editing or deleting the source invalidates the run on the
+next ledger transition, without copying the message body into the ledger.
 
 ## Consistency and safety
 
@@ -36,8 +38,9 @@ chat in the same room when a new run is created.
 - Only the run owner can logically cancel it.
 - Removed members, read-only members, disabled external members and external
   members bound to another room cannot claim or complete a step.
-- Archiving a room logically cancels its active runs on the next ledger
-  transition; archived rooms cannot start new runs.
+- Editing/deleting the source chat or archiving its room logically cancels an
+  active run on the next ledger transition; the expiry sweep also cancels runs
+  in archived rooms. Archived rooms cannot start new runs.
 - Expiry is logical bookkeeping only; it does not prove that external work has
   stopped. A future Hub adapter must reconcile and cancel linked tasks and
   leases in the same transaction.
