@@ -130,8 +130,9 @@ private final class AgentManagementModel: ObservableObject {
             statusMessage = "\(name) 已添加，API Key 已写入本机钥匙串"
             return profileID
         } catch {
-            errorMessage = Self.describe(error)
+            let message = Self.describe(error)
             await refresh()
+            errorMessage = message
             return nil
         }
     }
@@ -185,8 +186,9 @@ private final class AgentManagementModel: ObservableObject {
             statusMessage = "API Key 已更新到本机钥匙串"
             return true
         } catch {
-            errorMessage = Self.describe(error)
+            let message = Self.describe(error)
             await refresh()
+            errorMessage = message
             return false
         }
     }
@@ -200,8 +202,9 @@ private final class AgentManagementModel: ObservableObject {
             statusMessage = "本机 API Key 已断开；服务商控制台中的密钥不会被撤销"
             return true
         } catch {
-            errorMessage = Self.describe(error)
+            let message = Self.describe(error)
             await refresh()
+            errorMessage = message
             return false
         }
     }
@@ -215,8 +218,9 @@ private final class AgentManagementModel: ObservableObject {
             statusMessage = "Agent 配置已删除"
             return true
         } catch {
-            errorMessage = Self.describe(error)
+            let message = Self.describe(error)
             await refresh()
+            errorMessage = message
             return false
         }
     }
@@ -326,6 +330,7 @@ struct AgentManagementView: View {
     @State private var isDisconnecting = false
     @State private var isDeleting = false
     @State private var isSendingTest = false
+    @State private var testConversationGeneration = 0
     @State private var showSendConfirmation = false
     @State private var showDisconnectConfirmation = false
     @State private var showDeleteConfirmation = false
@@ -382,6 +387,13 @@ struct AgentManagementView: View {
         }
         .onChange(of: selectedProfileID) { _, _ in
             syncEditorFromSelection()
+        }
+        .onChange(of: model.profiles) { _, profiles in
+            if let selectedProfileID,
+               !profiles.contains(where: { $0.id == selectedProfileID }) {
+                self.selectedProfileID = nil
+                syncEditorFromSelection()
+            }
         }
     }
 
@@ -564,7 +576,7 @@ struct AgentManagementView: View {
                     Button("断开本机密钥", role: .destructive) {
                         showDisconnectConfirmation = true
                     }
-                    .disabled(isDisconnecting ||
+                    .disabled(isDisconnecting || isSendingTest ||
                               model.credentialAvailability[profile.id] != .available ||
                               model.pendingRecoveryState != nil)
 
@@ -680,6 +692,8 @@ struct AgentManagementView: View {
     private func sendTestMessage(profile: AgentProfile) async {
         let prompt = testInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return }
+        let requestGeneration = testConversationGeneration
+        let requestProfileID = profile.id
         isSendingTest = true
         testError = ""
         let nextMessages = Array((testMessages + [
@@ -687,7 +701,9 @@ struct AgentManagementView: View {
         ]).suffix(40))
         do {
             let response = try await model.sendTestMessage(
-                profileID: profile.id, messages: nextMessages)
+                profileID: requestProfileID, messages: nextMessages)
+            guard selectedProfileID == requestProfileID,
+                  testConversationGeneration == requestGeneration else { return }
             testMessages = nextMessages + [
                 AgentChatMessage(role: .assistant, text: response.text)
             ]
@@ -696,12 +712,19 @@ struct AgentManagementView: View {
             let output = response.usage.outputTokens.map { String($0) } ?? "—"
             testUsage = "请求成功 · \(response.modelID) · 输入 \(input) Token · 输出 \(output) Token"
         } catch {
+            guard selectedProfileID == requestProfileID,
+                  testConversationGeneration == requestGeneration else { return }
             testError = AgentManagementModel.describe(error)
         }
-        isSendingTest = false
+        if selectedProfileID == requestProfileID,
+           testConversationGeneration == requestGeneration {
+            isSendingTest = false
+        }
     }
 
     private func syncEditorFromSelection() {
+        testConversationGeneration += 1
+        isSendingTest = false
         guard let profile = selectedProfile else {
             editDisplayName = ""
             editModelID = ""
