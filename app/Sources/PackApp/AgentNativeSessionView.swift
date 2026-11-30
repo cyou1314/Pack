@@ -152,8 +152,11 @@ struct AgentNativeSessionSheet: View {
     @State private var navigationError = ""
     @State private var promptDraft = ""
     @State private var showWebActions = false
-    @State private var showSendConfirmation = false
-    @State private var showUnsentUnlockConfirmation = false
+    private enum ConfirmationAction: Equatable {
+        case send
+        case unlockUnsent
+    }
+    @State private var confirmationAction: ConfirmationAction?
 
     private var startURL: URL? {
         switch profile.providerID {
@@ -263,7 +266,7 @@ struct AgentNativeSessionSheet: View {
                                     .buttonStyle(.bordered)
                             }
                             Button("发送到\(providerName)") {
-                                showSendConfirmation = true
+                                confirmationAction = .send
                             }
                             .buttonStyle(.borderedProminent)
                             .disabled(webController.isSending || webController.isClearingDraft || webController.hasPreparedDraft ||
@@ -278,7 +281,7 @@ struct AgentNativeSessionSheet: View {
                                     .foregroundStyle(.secondary)
                                 if webController.dispatchOutcomeUncertain {
                                     Button("我已检查，确认本次未发送…") {
-                                        showUnsentUnlockConfirmation = true
+                                        confirmationAction = .unlockUnsent
                                     }
                                     .font(.system(size: 10))
                                     .disabled(webController.isSending || webController.isClearingDraft)
@@ -317,25 +320,32 @@ struct AgentNativeSessionSheet: View {
                 }
                 .padding(.top, 8)
             }
-            .confirmationDialog("确认发送到\(providerName)？", isPresented: $showSendConfirmation,
-                                titleVisibility: .visible) {
-                Button("确认发送", role: .destructive) {
-                    webController.send(prompt: promptDraft, providerID: profile.providerID)
+            .confirmationDialog(
+                confirmationAction == .send ? "确认发送到\(providerName)？" : "确认解除发送锁？",
+                isPresented: Binding(
+                    get: { confirmationAction != nil },
+                    set: { if !$0 { confirmationAction = nil } }),
+                titleVisibility: .visible) {
+                    if confirmationAction == .send {
+                        Button("确认发送", role: .destructive) {
+                            confirmationAction = nil
+                            webController.send(prompt: promptDraft, providerID: profile.providerID)
+                        }
+                    } else if confirmationAction == .unlockUnsent {
+                        Button("确认未发送并解除锁", role: .destructive) {
+                            confirmationAction = nil
+                            webController.confirmUnsentAfterManualCheck()
+                        }
+                    }
+                    Button("取消", role: .cancel) { confirmationAction = nil }
+                } message: {
+                    if confirmationAction == .send {
+                        let preview = String(promptDraft.prefix(400))
+                        Text(preview + (promptDraft.count > 400 ? "…" : ""))
+                    } else {
+                        Text("请先检查服务商当前会话，确认本次 Prompt 没有出现在消息列表且没有正在生成。此操作只解除 Pack 本机重试锁，不会修改网页内容；如果判断错误，可能造成重复发送。")
+                    }
                 }
-                Button("取消", role: .cancel) {}
-            } message: {
-                let preview = String(promptDraft.prefix(400))
-                Text(preview + (promptDraft.count > 400 ? "…" : ""))
-            }
-            .confirmationDialog("确认解除发送锁？", isPresented: $showUnsentUnlockConfirmation,
-                                titleVisibility: .visible) {
-                Button("确认未发送并解除锁", role: .destructive) {
-                    webController.confirmUnsentAfterManualCheck()
-                }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("请先检查服务商当前会话，确认本次 Prompt 没有出现在消息列表且没有正在生成。此操作只解除 Pack 本机重试锁，不会修改网页内容；如果判断错误，可能造成重复发送。")
-            }
 
             Text("若服务商限制嵌入式浏览器登录，可能需要等待后续独立浏览器接入；Pack 不会绕过服务商的登录或安全检查。当前网页对话仅支持本人确认后发送文本，不能自动调用账号工具、历史或记忆。")
                 .font(.system(size: 10))
