@@ -38,7 +38,8 @@ class CollaborationStoreTests(unittest.TestCase):
     def seed_base_schema(conn):
         conn.executescript("""
             CREATE TABLE members(
-                id INTEGER PRIMARY KEY, role TEXT NOT NULL, removed_at REAL,
+                id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL,
+                role TEXT NOT NULL, removed_at REAL,
                 kind TEXT, bound_room_id INTEGER, access_mode TEXT);
             CREATE TABLE rooms(id INTEGER PRIMARY KEY, archived_at REAL);
             CREATE TABLE messages(
@@ -47,11 +48,11 @@ class CollaborationStoreTests(unittest.TestCase):
                 edited_at REAL);
             CREATE TABLE hub_settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
             INSERT INTO members VALUES
-                (1,'dispatcher',NULL,NULL,NULL,NULL),
-                (2,'member',NULL,NULL,NULL,NULL),
-                (3,'member',NULL,NULL,NULL,NULL),
-                (4,'member',NULL,NULL,NULL,NULL),
-                (5,'member',NULL,NULL,NULL,NULL);
+                (1,'owner','member',NULL,NULL,NULL,NULL),
+                (2,'agent-a','member',NULL,NULL,NULL,NULL),
+                (3,'agent-b','member',NULL,NULL,NULL,NULL),
+                (4,'agent-c','member',NULL,NULL,NULL,NULL),
+                (5,'agent-d','member',NULL,NULL,NULL,NULL);
             INSERT INTO rooms VALUES(10,NULL);
             INSERT INTO hub_settings VALUES('external_enabled','1');
             INSERT INTO messages VALUES(20,10,1,'chat',NULL,NULL);
@@ -215,8 +216,8 @@ class CollaborationStoreTests(unittest.TestCase):
                 self.conn, run_id, "work-0", member_id=3,
                 eligible_member_ids=self.eligible, now=11))
             self.conn.execute(
-                "INSERT INTO members(id,role,removed_at,kind,bound_room_id,access_mode) "
-                "VALUES(6,'member',NULL,'external',10,'full')")
+                "INSERT INTO members(id,name,role,removed_at,kind,bound_room_id,access_mode) "
+                "VALUES(6,'external-a','member',NULL,'external',10,'full')")
             self.conn.execute(
                 "UPDATE hub_settings SET value='0' WHERE key='external_enabled'")
             with self.assertRaises(ValueError):
@@ -227,16 +228,16 @@ class CollaborationStoreTests(unittest.TestCase):
             self.conn.execute(
                 "UPDATE hub_settings SET value='1' WHERE key='external_enabled'")
             self.conn.execute(
-                "INSERT INTO members(id,role,removed_at,kind,bound_room_id,access_mode) "
-                "VALUES(7,'member',NULL,'external',999,'full')")
+                "INSERT INTO members(id,name,role,removed_at,kind,bound_room_id,access_mode) "
+                "VALUES(7,'external-b','member',NULL,'external',999,'full')")
             with self.assertRaises(ValueError):
                 self.create(
                     source_message_id=23, mode="focus", worker_ids=(),
                     reviewer_id=None, leader_id=7,
                     eligible_member_ids=self.eligible | {7}, max_calls=1)
             self.conn.execute(
-                "INSERT INTO members(id,role,removed_at,kind,bound_room_id,access_mode) "
-                "VALUES(8,'member',NULL,NULL,NULL,'readonly')")
+                "INSERT INTO members(id,name,role,removed_at,kind,bound_room_id,access_mode) "
+                "VALUES(8,'readonly-agent','member',NULL,NULL,NULL,'readonly')")
             with self.assertRaises(ValueError):
                 self.create(
                     source_message_id=24, mode="focus", worker_ids=(),
