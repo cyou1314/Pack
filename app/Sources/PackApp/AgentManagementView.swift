@@ -117,6 +117,7 @@ private final class AgentManagementModel: ObservableObject {
             return true
         } catch {
             let message = Self.describe(error)
+            await state.refresh()
             await refresh()
             errorMessage = message
             return false
@@ -137,6 +138,7 @@ private final class AgentManagementModel: ObservableObject {
             return true
         } catch {
             let message = Self.describe(error)
+            await state.refresh()
             await refresh()
             errorMessage = message
             return false
