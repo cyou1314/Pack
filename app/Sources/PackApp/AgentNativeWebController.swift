@@ -68,7 +68,7 @@ final class AgentNativeWebController: ObservableObject {
         isSending = false
         if hadOperation {
             if preparedDraft != nil {
-                statusMessage = "已停止等待发送按钮；网页输入框保留本次草稿，尚未点击发送"
+                statusMessage = "已停止等待；网页输入框可能保留草稿，或刚刚已提交，请检查服务商页面"
             } else {
                 statusMessage = "已停止等待；服务商页面中的生成可能仍在继续"
             }
