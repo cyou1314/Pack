@@ -59,7 +59,7 @@ def check_hub_program_manifest():
     # Every local Python import reachable from hub.py / room_watch.py or an
     # allowlisted module must itself be in the packaged program allowlist.
     local_modules = {path.stem for path in hub_dir.glob("*.py")}
-    packaged_modules = {Path(name).stem for name in names if name.endswith(".py")}
+    packaged_modules = {pathlib.Path(name).stem for name in names if name.endswith(".py")}
     for filename in ("hub.py", "room_watch.py", *(n for n in names if n.endswith(".py"))):
         tree = ast.parse((hub_dir / filename).read_text(encoding="utf-8"))
         missing = set()
