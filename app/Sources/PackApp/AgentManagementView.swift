@@ -437,6 +437,7 @@ private final class AgentManagementModel: ObservableObject {
 }
 
 struct AgentManagementView: View {
+    @ObservedObject var state: AppState
     @StateObject private var model = AgentManagementModel.shared
 
     @State private var providerID = "openai"
@@ -458,6 +459,9 @@ struct AgentManagementView: View {
     @State private var testMessages: [AgentChatMessage] = []
     @State private var testError = ""
     @State private var testUsage = ""
+    @State private var testReplyProfile: AgentProfile?
+    @State private var testReplyModelID: String?
+    @State private var testReplyRevision = UUID()
     @State private var isAdding = false
     @State private var isSavingProfile = false
     @State private var isSavingKey = false
@@ -534,6 +538,7 @@ struct AgentManagementView: View {
             activeNativeProfileID = nil
         }) { profile in
             AgentNativeSessionSheet(
+                state: state,
                 profile: profile,
                 isConfirmed: model.nativeSessionConfirmed[profile.id] ?? false,
                 onConfirm: { model.confirmNativeSession(id: profile.id) },
@@ -894,7 +899,7 @@ struct AgentManagementView: View {
     private func testChatSection(_ profile: AgentProfile) -> some View {
         GroupBox("独立测试对话") {
             VStack(alignment: .leading, spacing: 9) {
-                Text("测试消息只保留在当前窗口内存。每次发送都会真实调用 API，可能产生费用；Pack 不保存服务商远端响应，但这不等同于服务商零数据保留。")
+                Text("测试消息默认只保留在当前窗口内存；经单独审阅确认的回复可转发到群聊并由 Hub 保存。每次发送都会真实调用 API，可能产生费用；这不等同于服务商零数据保留。")
                     .font(.system(size: 10)).foregroundStyle(.secondary)
 
                 if testMessages.isEmpty {
@@ -935,6 +940,13 @@ struct AgentManagementView: View {
                               model.pendingRecoveryState != nil)
                 }
 
+                if let source = testReplyProfile, source.id == profile.id,
+                   let reply = testMessages.last, reply.role == .assistant {
+                    AgentRoomPublishButton(state: state, profile: source, reply: reply.text,
+                                           actualModelID: testReplyModelID, available: !isSendingTest)
+                        .id(testReplyRevision)
+                }
+
                 if !testError.isEmpty {
                     Text(testError).font(.system(size: 10)).foregroundStyle(.red)
                 }
@@ -971,6 +983,9 @@ struct AgentManagementView: View {
             testMessages = nextMessages + [
                 AgentChatMessage(role: .assistant, text: response.text)
             ]
+            testReplyProfile = profile
+            testReplyModelID = response.modelID
+            testReplyRevision = UUID()
             testInput = ""
             let input = response.usage.inputTokens.map { String($0) } ?? "—"
             let output = response.usage.outputTokens.map { String($0) } ?? "—"
@@ -988,6 +1003,8 @@ struct AgentManagementView: View {
 
     private func syncEditorFromSelection() {
         testConversationGeneration += 1
+        testReplyProfile = nil
+        testReplyModelID = nil
         isSendingTest = false
         guard let profile = selectedProfile else {
             editDisplayName = ""

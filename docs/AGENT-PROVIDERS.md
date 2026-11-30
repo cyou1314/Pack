@@ -19,7 +19,7 @@ Google 文档：[Gemini Apps](https://support.google.com/gemini/answer/13275745)
 
 设置页的 Agent 管理区当前支持 OpenAI 与 Gemini 官方 API Profile：添加配置、手动填写模型 ID、更新显示名称/模型 ID、轮换或恢复本机 API Key、显式断开本机密钥、在确认密钥缺失后删除 Profile，以及独立文本测试对话。Provider 选择和模型 ID 由用户确认；本阶段不调用模型列表接口、不自动猜测模型名称。
 
-Agent Registry 元数据存放于 `~/Library/Application Support/Pack/Agents/`，专用目录创建时设置 0700 权限；发现目录为符号链接或权限不满足要求时拒绝读写，不自动 chmod 或迁移现有数据。API Key 仅写入 Data Protection Keychain。测试对话只存在当前设置窗口的内存中；每次真实请求前显示费用确认，成功后显示 token 用量。测试请求使用统一 AgentProviderClient，不接入 Pack 主群聊，不共享 Muse 或原生账号的上下文和记忆。
+Agent Registry 元数据存放于 `~/Library/Application Support/Pack/Agents/`，专用目录创建时设置 0700 权限；发现目录为符号链接或权限不满足要求时拒绝读写，不自动 chmod 或迁移现有数据。API Key 仅写入 Data Protection Keychain。测试对话默认只存在当前设置窗口的内存中；经群主另行审阅确认的单条助手回复可以发布至 Hub 群聊；每次真实请求前显示费用确认，成功后显示 token 用量。测试请求使用统一 AgentProviderClient，不读取 Pack 主群聊上下文，不共享 Muse 或原生账号的上下文和记忆。
 
 UI 的“本机密钥已保存”只表示 Keychain 中存在，不代表服务商已认证。断开只删除本机密钥副本，不撤销服务商侧 Key；删除 Profile 必须先断开且确认凭证缺失。安全恢复 UI 只允许用户确认 credentialAbsent / registeredCredentialAvailable / registeredCredentialMissing 状态；orphanCredentialPresent 和 identityConflict 保留并阻止写操作，不会自动接管或删除。
 
@@ -33,15 +33,23 @@ UI 的“本机密钥已保存”只表示 Keychain 中存在，不代表服务�
 
 每个 Agent 使用以 Profile UUID 为标识的独立持久化 `WKWebsiteDataStore`。WebKit 管理该分区的站点数据；Pack 不读取密码、验证码、Cookie 或网页历史；发送前仅检查当前消息输入框是否为空，不导出 Cookie 到 Muse Engine、Browser Driver、Hub 或其他进程。用户可单独清除某个 Profile 的本机 WebKit 分区并保留配置，便于退出或切换账号；删除 Profile 前要求关闭对应会话窗口，显式删除会先清除本机 WebKit 分区，再删除 Registry 元数据。以上操作均不注销或删除服务商云端账号，也不删除服务商云端历史。用户确认登录状态只保存在本机偏好中，是用户自报状态，不是服务商认证或连通性验证。
 
-本阶段的原生会话由用户在独立网页窗口中登录和交互；Profile 当前不启用任何 Pack Agent capability，仍不能被后台调度为聊天 Agent。服务商账号自己的历史、记忆、Gems/工具等能力仍由服务商网页及账号资格决定。Pack 不导入历史或记忆，不把这些能力暴露为 Pack Agent 工具，也不接入主群聊或任务调度。
+本阶段的原生会话由用户在独立网页窗口中登录和交互；Profile 当前不启用任何 Pack Agent capability，仍不能被后台调度为聊天 Agent。服务商账号自己的历史、记忆、Gems/工具等能力仍由服务商网页及账号资格决定。Pack 不导入历史或记忆，不把这些能力暴露为 Pack Agent 工具，也不参与主群聊自动调度；仅支持用户审阅后的单条回复转发。
+
+### 群聊回复转发（第一阶段）
+
+官方 API 独立测试对话以及 ChatGPT/Gemini 原生会话的最新助手回复使用同一审阅窗口。用户点击“审阅并转发到群聊”，会冻结当前已加载的房间 ID、名称、Hub 地址和连接/房间代数，预览完整消息（包含群主转发标记、Agent 显示名、provider ID、连接模式；API 使用本次响应报告的模型 ID）。再次明确确认后才发送。群聊作者仍为真实的 owner，标记不代表经过服务商认证的 Agent 成员身份。
+
+新 Hub 工具 `room_publish_agent_reply` 仅允许 owner，复用访问模式和外部成员闸门；写入时原子校验房间 ID/名称/未归档状态及 owner 当前凭证与访问模式。以普通 chat 写入，审计只记录房间和消息 ID，不记录回复内容。正文与来源标记合计最多 20,000 Unicode scalar（与 Python 字符长度一致），超长直接拒绝，不截断、不分拆。Pack 不附带请求 Prompt、账户标签、凭证引用、Cookie、其他历史或工具输出；回复本身可能包含敏感信息，仍需用户完整审阅。普通群聊消息遵循现有成员可见性和处理规则。
+
+目标或连接在确认前变化则不发送；提交使用单次调用，不重试可能已写入的请求。没有可靠回执时提示结果不确定，必须到目标房间核对。该机制不是跨重启幂等协议，也不授予 Agent Hub token、成员身份、任务认领或自动广播能力；旧 Hub 缺少新工具时不会回退到其他写接口。仍需真实 Mac 验证两个入口的确认、取消和回执体验。
 
 ### 本机网页对话控制（受限实验）
 
 Agent 会话窗口为 ChatGPT 与 Gemini 提供一条用户主动触发的文本操作路径：用户在 Pack 中编辑 Prompt，查看二次确认，再由固定的 WebKit 页面适配器填写输入框并点击发送；Pack 只等待并读取本次新出现的最后一条助手回复。基线只统计回复容器数量，不提取既有历史文本。操作只允许精确的 HTTPS 主聊天 Origin（`https://chatgpt.com` 或 `https://gemini.google.com`）；遇到页面控件缺失、重复、输入框已有非空草稿、Origin 不符或回复超限时失败关闭。发送分为预填、有限等待发送按钮启用、再次校验后点击三个阶段；等待最多 5 秒，超时不点击，保留一个明确标记的待处理草稿，并提供只在会话/输入内容仍匹配时才生效的清除动作。取消发生在预填操作期间时，会先收回等待并记录网页草稿；发送点击的执行结果若无法确认，会保留重试锁，直到在同一会话中识别到本次用户消息，避免盲目重复发送；新会话发送后会暂时屏蔽页面交互，并先用消息节点数量绑定服务商新分配的路由；绑定前不读取任何消息文本。绑定后每次快照及草稿清理都会先验证精确会话路由，再读取本次消息文本；无法绑定时失败关闭，要求用户人工检查并通过明确的二次确认解除本机草稿锁（不会修改网页内容）。确认点击成功后，取消只停止 Pack 本机等待，不保证终止服务商网页中已经开始的生成。Prompt 上限 16 KiB，回复上限 64 KiB。
 
-这不是任意浏览器控制 API，不接受模型生成的 JavaScript、CSS Selector、URL 或点击指令；不读取 Cookie、密码、验证码、历史消息、页面快照或工具清单，不上传页面内容。回复仅显示在本机窗口，可由用户手动复制；不会自动发布到 Hub/群聊，也不启用 `chat`、`browserAutomation` 或其他 Agent capability。ChatGPT 与 Gemini 页面 DOM 会变化，选择器不匹配时必须停止，不得猜测控件。豆包暂时只支持用户手动浏览。该功能不承诺可调用账号内的文件、Gems、扩展或其他工具；这些仍由服务商页面和账号资格控制。
+这不是任意浏览器控制 API，不接受模型生成的 JavaScript、CSS Selector、URL 或点击指令；不读取 Cookie、密码、验证码、历史消息、页面快照或工具清单，不上传页面内容。回复默认显示在本机窗口，可由用户手动复制或另行确认转发；不会自动发布到 Hub/群聊，也不启用 `chat`、`browserAutomation` 或其他 Agent capability。ChatGPT 与 Gemini 页面 DOM 会变化，选择器不匹配时必须停止，不得猜测控件。豆包暂时只支持用户手动浏览。该功能不承诺可调用账号内的文件、Gems、扩展或其他工具；这些仍由服务商页面和账号资格控制。
 
-CI 可以验证 Swift 编译、策略单测和包构建，但不能证明真实账号登录、WKWebView 兼容性、页面选择器或服务商响应流程。需要在真实 Mac 上分别验证 ChatGPT/Gemini 登录和文本往返；Google 登录若拒绝 WKWebView，不能伪造浏览器身份或绕过安全检查。后续要接入群聊，必须另设每次任务授权、可见执行、取消/超时、结果审阅和显式发布步骤。
+CI 可以验证 Swift 编译、策略单测和包构建，但不能证明真实账号登录、WKWebView 兼容性、页面选择器或服务商响应流程。需要在真实 Mac 上分别验证 ChatGPT/Gemini 登录和文本往返；Google 登录若拒绝 WKWebView，不能伪造浏览器身份或绕过安全检查。后续要接入自动群聊调度，必须另设每次任务授权、可见执行、取消/超时和结果审阅步骤。
 
 **嵌入式登录限制：** Google 当前列出的 Gemini 网页支持浏览器包括 Chrome、Safari、Firefox、Opera 和 Edge；其帮助文档没有明确承诺 WKWebView 内嵌登录可用。若服务商拒绝嵌入式浏览器或要求额外安全检查，Pack 不尝试伪造 User-Agent、注入 Cookie 或绕过登录检查；须在真实 Mac 上验证，必要时再设计独立浏览器配置接入。登录状态按钮只表示用户手动确认，不自动判断登录成功。
 

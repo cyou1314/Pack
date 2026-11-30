@@ -2861,6 +2861,42 @@ def build_server():
                                reply_to_id, payload)
 
     @mcp.tool
+    def room_publish_agent_reply(room_id: int, room: str, body: str) -> dict:
+        """Publish an explicitly owner-forwarded Agent reply as ordinary chat.
+        The authenticated author stays owner; the body is a user-reviewed quote,
+        not a verified Agent identity. Room ID and name must both match an
+        active room at insertion time. No tasks or approvals are created."""
+        me = authenticate()
+        require(me)
+        if me["name"] != "owner" or _is_external(me):
+            raise ValueError("forbidden: owner-only Agent reply publication")
+        if room_id <= 0 or not room or not body.strip() or len(body) > 20000:
+            raise ValueError("invalid Agent reply publication")
+        conn = db()
+        try:
+            # Resolve the room and recheck identity atomically with insertion.
+            # A stale name, rename or archive cannot redirect this publication.
+            cur = conn.execute(
+                """INSERT INTO messages(room_id,author_id,kind,body,created_at)
+                   SELECT id, ?, 'chat', ?, ? FROM rooms
+                   WHERE id=? AND name=? AND archived_at IS NULL
+                     AND EXISTS(SELECT 1 FROM members WHERE id=? AND name='owner'
+                                AND token_hash=? AND removed_at IS NULL
+                                AND COALESCE(kind,'')<>'external'
+                                AND COALESCE(access_mode,'full')<>'readonly')""",
+                (me["id"], body, time.time(), room_id, room,
+                 me["id"], me["token_hash"]))
+            if cur.rowcount != 1:
+                raise ValueError("Agent reply target or owner identity changed")
+            mid = cur.lastrowid
+            audit(conn, me["name"], "agent_reply_publish",
+                  f"room_id={room_id} message_id={mid}")
+            conn.commit()
+            return {"message_id": mid, "room_id": room_id}
+        finally:
+            conn.close()
+
+    @mcp.tool
     def room_create(name: str) -> dict:
         """调度员新建房间。name 校验：非空、长度 ≤40、不含空白与斜杠、
         与现有房间不重名（重名拒绝）。房间只是消息/任务的分区，成员与

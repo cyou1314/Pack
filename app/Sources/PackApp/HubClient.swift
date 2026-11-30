@@ -195,6 +195,12 @@ actor HubClient {
         return [:]
     }
 
+    // Explicit owner publication must not retry a potentially committed write.
+    func publishAgentReply(roomID: Int, room: String, body: String) async throws -> [String: Any] {
+        try await callOnce(name: "room_publish_agent_reply",
+                           args: ["room_id": roomID, "room": room, "body": body])
+    }
+
     func call(name: String, args: [String: Any] = [:]) async throws -> [String: Any] {
         do {
             return try await callOnce(name: name, args: args)
