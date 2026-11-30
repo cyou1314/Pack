@@ -10,12 +10,14 @@ final class AgentNativeWebController: ObservableObject {
     @Published private(set) var isSending = false
     @Published private(set) var hasPreparedDraft = false
     @Published private(set) var isClearingDraft = false
+    @Published private(set) var dispatchOutcomeUncertain = false
 
     private struct PreparedDraft {
         let prompt: String
         let providerID: String
         let conversationKey: String
         let beforeUserCount: Int
+        let dispatchMayHaveOccurred: Bool
     }
 
     private var preparedDraft: PreparedDraft?
@@ -66,7 +68,9 @@ final class AgentNativeWebController: ObservableObject {
         // Keep the operation owned until its in-flight WebKit evaluation returns.
         // This prevents a second send from racing a composer mutation whose result
         // has not yet been reconciled into preparedDraft.
-        if preparedDraft != nil {
+        if preparedDraft?.dispatchMayHaveOccurred == true {
+            statusMessage = "正在停止；发送动作可能已提交，请检查网页，不要重复发送"
+        } else if preparedDraft != nil {
             statusMessage = "正在停止；网页输入框保留本次草稿，尚未自动发送"
         } else {
             statusMessage = "正在停止并确认网页操作是否已完成…"
@@ -96,6 +100,7 @@ final class AgentNativeWebController: ObservableObject {
 
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         latestReply = ""
+        dispatchOutcomeUncertain = false
         isSending = true
         statusMessage = "正在检查服务商页面…"
         let currentOperationID = UUID()
@@ -103,6 +108,8 @@ final class AgentNativeWebController: ObservableObject {
 
         operation = Task { [weak self] in
             guard let self else { return }
+            var dispatchMayHaveOccurred = false
+            var dispatchWasConfirmed = false
             defer {
                 if self.operationID == currentOperationID {
                     self.operation = nil
@@ -158,7 +165,8 @@ final class AgentNativeWebController: ObservableObject {
                     prompt: trimmedPrompt,
                     providerID: providerID,
                     conversationKey: conversationKey,
-                    beforeUserCount: beforeUserCount)
+                    beforeUserCount: beforeUserCount,
+                    dispatchMayHaveOccurred: false)
                 self.hasPreparedDraft = true
                 self.statusMessage = "已填入网页输入框；正在等待发送按钮启用…"
                 // The prepare script may have changed the page even if cancellation
@@ -214,18 +222,40 @@ final class AgentNativeWebController: ObservableObject {
                     providerID: providerID, url: webView.url) else {
                     throw NativeAgentWebActionError.providerOriginMismatch
                 }
+                dispatchMayHaveOccurred = true
+                self.dispatchOutcomeUncertain = true
+                self.preparedDraft = PreparedDraft(
+                    prompt: trimmedPrompt,
+                    providerID: providerID,
+                    conversationKey: conversationKey,
+                    beforeUserCount: beforeUserCount,
+                    dispatchMayHaveOccurred: true)
                 let dispatched = try await self.evaluate(
                     self.script(operation: "dispatch",
                                 providerID: providerID,
                                 prompt: trimmedPrompt,
                                 beforeUserCount: beforeUserCount,
                                 expectedConversationKey: conversationKey),
-                    in: webView)
+                    in: webView,
+                    checkCancellationAfter: false)
                 guard dispatched["ok"] as? Bool == true else {
+                    dispatchMayHaveOccurred = false
+                    self.dispatchOutcomeUncertain = false
+                    self.preparedDraft = PreparedDraft(
+                        prompt: trimmedPrompt,
+                        providerID: providerID,
+                        conversationKey: conversationKey,
+                        beforeUserCount: beforeUserCount,
+                        dispatchMayHaveOccurred: false)
+                    if Task.isCancelled { throw CancellationError() }
                     throw Self.pageError(dispatched["code"] as? String)
                 }
+                dispatchMayHaveOccurred = false
+                dispatchWasConfirmed = true
+                self.dispatchOutcomeUncertain = false
                 self.preparedDraft = nil
                 self.hasPreparedDraft = false
+                try Task.checkCancellation()
                 var boundConversationKey = conversationKey
                 var allowNewConversation = conversationKey.hasPrefix("new:")
                 var responseIdentity: String?
@@ -300,17 +330,29 @@ final class AgentNativeWebController: ObservableObject {
                               userInfo: [NSLocalizedDescriptionKey: "等待当前会话回复超时；请检查服务商页面"])
             } catch is CancellationError {
                 if self.operationID == currentOperationID {
-                    self.statusMessage = self.preparedDraft != nil
-                        ? "已停止等待；网页输入框保留本次草稿，尚未自动发送"
-                        : "已停止等待；请检查服务商页面是否完成了输入操作"
+                    if dispatchWasConfirmed {
+                        self.statusMessage = "消息已发送；已停止 Pack 本机等待，服务商生成可能仍在继续"
+                    } else if dispatchMayHaveOccurred {
+                        self.statusMessage = "发送动作结果暂不可确认；请检查服务商页面，不要重复发送"
+                    } else if self.preparedDraft != nil {
+                        self.statusMessage = "已停止等待；网页输入框保留本次草稿，尚未自动发送"
+                    } else {
+                        self.statusMessage = "已停止等待；请检查服务商页面是否完成了输入操作"
+                    }
                 }
             } catch {
                 if self.operationID == currentOperationID {
-                    self.statusMessage = Task.isCancelled
-                        ? (self.preparedDraft != nil
+                    if dispatchMayHaveOccurred {
+                        self.statusMessage = "发送动作结果暂不可确认；请检查服务商页面，不要重复发送"
+                    } else if dispatchWasConfirmed {
+                        self.statusMessage = "消息已发送，但等待回复失败：\\(Self.describe(error))"
+                    } else if Task.isCancelled {
+                        self.statusMessage = self.preparedDraft != nil
                             ? "已停止等待；网页输入框保留本次草稿，尚未自动发送"
-                            : "已停止等待；请检查服务商页面是否完成了输入操作")
-                        : Self.describe(error)
+                            : "已停止等待；请检查服务商页面是否完成了输入操作"
+                    } else {
+                        self.statusMessage = Self.describe(error)
+                    }
                 }
             }
         }
@@ -329,13 +371,15 @@ final class AgentNativeWebController: ObservableObject {
                                 providerID: draft.providerID,
                                 prompt: draft.prompt,
                                 beforeUserCount: draft.beforeUserCount,
-                                expectedConversationKey: draft.conversationKey),
+                                expectedConversationKey: draft.conversationKey,
+                                dispatchMayHaveOccurred: draft.dispatchMayHaveOccurred),
                     in: webView)
                 guard result["ok"] as? Bool == true else {
                     throw Self.pageError(result["code"] as? String)
                 }
                 self.preparedDraft = nil
                 self.hasPreparedDraft = false
+                self.dispatchOutcomeUncertain = false
                 if result["alreadySent"] as? Bool == true {
                     self.statusMessage = "检测到本次消息已在服务商页面提交；未清除页面内容"
                 } else if result["alreadyCleared"] as? Bool == true {
@@ -371,7 +415,8 @@ final class AgentNativeWebController: ObservableObject {
                         beforeCount: Int? = nil,
                         expectedConversationKey: String? = nil,
                         allowNewConversation: Bool = false,
-                        expectedResponseIdentity: String? = nil) throws -> String {
+                        expectedResponseIdentity: String? = nil,
+                        dispatchMayHaveOccurred: Bool = false) throws -> String {
         let config: [String: Any]
         switch providerID {
         case "chatgpt":
@@ -414,7 +459,10 @@ final class AgentNativeWebController: ObservableObject {
         } else {
             promptLiteral = "null"
         }
-        var expected: [String: Any] = ["allowNewConversation": allowNewConversation]
+        var expected: [String: Any] = [
+            "allowNewConversation": allowNewConversation,
+            "dispatchMayHaveOccurred": dispatchMayHaveOccurred
+        ]
         if let beforeUserCount { expected["beforeUserCount"] = beforeUserCount }
         if let beforeCount { expected["beforeCount"] = beforeCount }
         if let expectedConversationKey { expected["conversationKey"] = expectedConversationKey }
@@ -715,6 +763,7 @@ final class AgentNativeWebController: ObservableObject {
         case "composer_not_empty": message = "服务商输入框已有草稿；为避免覆盖，请先手动清空"
         case "composer_changed": message = "服务商输入框内容已变化；为避免误发送，已停止"
         case "composer_clear_failed": message = "无法可靠地清除网页草稿，请在服务商页面手动清除"
+        case "dispatch_uncertain": message = "发送动作结果暂不可确认；请检查服务商页面，稍后重试检查，不要重复发送"
         case "composer_fill_failed": message = "无法可靠地填写输入框，未发送消息"
         case "empty_prompt": message = "发送内容为空"
         default: message = "服务商页面结构不符合当前适配器要求，未继续操作"
