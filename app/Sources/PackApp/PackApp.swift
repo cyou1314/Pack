@@ -8,6 +8,32 @@ struct RoomItem: Identifiable {
     let lastMessageId: Int
 }
 
+enum AgentHubBindingOperationError: LocalizedError {
+    case hubUnavailable
+    case memberNameAlreadyExists
+    case invalidRegistration
+    case rollbackFailed(String)
+    case differentHub
+    case staleMemberIdentity
+
+    var errorDescription: String? {
+        switch self {
+        case .hubUnavailable:
+            return "Hub 未连接或地址不在 Pack 允许范围内。"
+        case .memberNameAlreadyExists:
+            return "该 Agent 的 Hub 成员名称已被占用；未自动删除现有成员。"
+        case .invalidRegistration:
+            return "Hub 登记结果缺少有效成员 ID 或成员令牌。"
+        case .rollbackFailed(let name):
+            return "本机绑定失败，且无法自动清理 Hub 成员 \(name)。请在 Hub 成员列表中核对后手动移除。"
+        case .differentHub:
+            return "当前 Hub 与此绑定记录的 Hub 不一致；未执行移除。"
+        case .staleMemberIdentity:
+            return "Hub 成员名称对应的 ID 已变化；为避免误删，已停止操作。"
+        }
+    }
+}
+
 @MainActor
 final class AppState: ObservableObject {
     @Published var messages: [RoomMessage] = []
@@ -1044,6 +1070,122 @@ final class AppState: ObservableObject {
         return AgentRoomReplyTarget(roomID: room.id, room: room.name,
                                     hubURL: storedHubURL, clientGeneration: clientGeneration,
                                     roomGeneration: roomGeneration)
+    }
+
+    /// Current Hub endpoint used to scope device-local Agent bindings.
+    var agentBindingHubURL: String { storedHubURL }
+
+    func registerAgentHubMember(
+        profile: AgentProfile,
+        bindingStore: AgentHubMemberBindingStore,
+        tokenVault: AgentHubMemberTokenVault
+    ) async throws -> AgentHubMemberBinding {
+        guard profile.mode == .officialAPI,
+              profile.enabledCapabilities.contains(.chat) else {
+            throw AgentHubBindingError.unsupportedProfile
+        }
+        guard connected, let targetClient = client else {
+            throw AgentHubBindingOperationError.hubUnavailable
+        }
+        let targetGeneration = clientGeneration
+        let targetHubURL = try AgentHubMemberBindingStore.canonicalHubURL(storedHubURL)
+        if try await bindingStore.binding(profileID: profile.id, hubURL: targetHubURL) != nil {
+            throw AgentHubBindingError.duplicateProfile
+        }
+
+        let memberName = "pack-agent-" + profile.id.uuidString
+            .replacingOccurrences(of: "-", with: "").lowercased()
+        let memberList = try await targetClient.call(name: "member_list")
+        let existingMembers = memberList["members"] as? [[String: Any]] ?? []
+        if existingMembers.contains(where: { ($0["name"] as? String) == memberName }) {
+            throw AgentHubBindingOperationError.memberNameAlreadyExists
+        }
+
+        let response = try await targetClient.call(name: "member_register", args: [
+            "name": memberName,
+            "profile": "Pack API Agent · \(profile.providerID)"
+        ])
+        let memberID = optIntVal(response["member_id"]) ?? 0
+        guard memberID > 0, let token = response["token"] as? String, !token.isEmpty else {
+            do {
+                _ = try await targetClient.call(name: "member_remove", args: ["name": memberName])
+            } catch {
+                throw AgentHubBindingOperationError.rollbackFailed(memberName)
+            }
+            throw AgentHubBindingOperationError.invalidRegistration
+        }
+
+        let binding = AgentHubMemberBinding(
+            profileID: profile.id,
+            hubURL: targetHubURL,
+            memberID: memberID,
+            memberName: memberName)
+        do {
+            try await tokenVault.insert(token, for: binding)
+            try await bindingStore.insert(binding, profile: profile)
+        } catch {
+            do {
+                do {
+                    try await tokenVault.remove(for: binding)
+                } catch AgentVaultError.missing {
+                    // A failed Keychain insert leaves nothing to clean.
+                }
+                _ = try await targetClient.call(name: "member_remove", args: ["name": memberName])
+            } catch {
+                throw AgentHubBindingOperationError.rollbackFailed(memberName)
+            }
+            throw error
+        }
+
+        guard targetGeneration == clientGeneration,
+              (try? AgentHubMemberBindingStore.canonicalHubURL(storedHubURL)) == targetHubURL else {
+            // The Hub changed while registration was in flight. Remove the
+            // just-created identity from the original endpoint, not the new one.
+            do {
+                _ = try await targetClient.call(name: "member_remove", args: ["name": memberName])
+                try await tokenVault.remove(for: binding)
+                _ = try await bindingStore.remove(profileID: profile.id, hubURL: targetHubURL)
+            } catch {
+                throw AgentHubBindingOperationError.rollbackFailed(memberName)
+            }
+            throw AgentHubBindingOperationError.differentHub
+        }
+
+        await refresh()
+        return binding
+    }
+
+    func removeAgentHubMember(
+        _ binding: AgentHubMemberBinding,
+        bindingStore: AgentHubMemberBindingStore,
+        tokenVault: AgentHubMemberTokenVault
+    ) async throws {
+        guard let targetClient = client else {
+            throw AgentHubBindingOperationError.hubUnavailable
+        }
+        let targetHubURL = try AgentHubMemberBindingStore.canonicalHubURL(storedHubURL)
+        guard targetHubURL == binding.hubURL else {
+            throw AgentHubBindingOperationError.differentHub
+        }
+
+        let memberList = try await targetClient.call(name: "member_list")
+        let rows = memberList["members"] as? [[String: Any]] ?? []
+        if let sameName = rows.first(where: { ($0["name"] as? String) == binding.memberName }) {
+            guard optIntVal(sameName["id"]) == binding.memberID else {
+                throw AgentHubBindingOperationError.staleMemberIdentity
+            }
+            _ = try await targetClient.call(
+                name: "member_remove", args: ["name": binding.memberName])
+        }
+
+        do {
+            try await tokenVault.remove(for: binding)
+        } catch AgentVaultError.missing {
+            // Remote member may have been removed before a previous cleanup attempt.
+        }
+        _ = try await bindingStore.remove(
+            profileID: binding.profileID, hubURL: binding.hubURL)
+        await refresh()
     }
 
     func publishAgentReply(_ publication: AgentReplyPublication,
