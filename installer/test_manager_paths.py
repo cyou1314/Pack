@@ -46,17 +46,103 @@ def check_hub_program_manifest():
                        for x in node.targets)]
     assert len(matches) == 1
     names = ast.literal_eval(matches[0].value)
-    expected = {"hub.py", "room_watch.py", "backup-db.sh", "verify-backup.sh",
-                "collaboration_policy.py", "collaboration_store.py",
-                "collaboration_dispatch.py", "collaboration_guard.py", "collaboration_context.py",
-                "collaboration_migrate.py"}
+    expected = {"hub.py", "room_watch.py", "backup-db.sh", "verify-backup.sh", "collaboration_policy.py", "collaboration_store.py", "collaboration_dispatch.py", "collaboration_guard.py", "collaboration_context.py", "collaboration_migrate.py", "collaboration_connection_binding.py", "collaboration_identity_inventory.py", "collaboration_compact_handoff.py", "collaboration_handoff_migration.py", "agent_execution_control.py", "registry_binding_migration.py", "registry_claim_capacity.py", "agent_registry_shadow.py", "registry_offline_chain.py", "registry_v1_port.py", "registry_v2_v3_port.py", "registry_task_refs.py", "registry_ddl_compare.py", "registry_event_v4_v5_port.py", "registry_consumer_v6_port.py", "registry_session_v7_port.py"}
     assert set(names) == expected and len(names) == len(expected), names
     shell = (HERE / "build-dmg.sh").read_text(encoding="utf-8")
     match = re.search(r"^HUB_PROGRAM_FILES=\(([^\n]*)\)$", shell, re.MULTILINE)
     assert match and tuple(shlex.split(match.group(1))) == names, match
+    hub_dir = HERE.parent / "hub"
     for name in names:
-        path = HERE.parent / "hub" / name
+        path = hub_dir / name
         assert path.is_file() and not path.is_symlink(), path
+
+    # Every local Python import reachable from hub.py / room_watch.py or an
+    # allowlisted module must itself be in the packaged program allowlist.
+    local_modules = {path.stem for path in hub_dir.glob("*.py")}
+    packaged_modules = {Path(name).stem for name in names if name.endswith(".py")}
+    for filename in ("hub.py", "room_watch.py", *(n for n in names if n.endswith(".py"))):
+        tree = ast.parse((hub_dir / filename).read_text(encoding="utf-8"))
+        missing = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                module = node.module.split(".")[0]
+                if module in local_modules and module not in packaged_modules:
+                    missing.add(module)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    module = alias.name.split(".")[0]
+                    if module in local_modules and module not in packaged_modules:
+                        missing.add(module)
+        assert not missing, f"{filename} has unbundled local imports: {sorted(missing)}"
+
+    # Exercise real collaboration ledger operations using only the staged
+    # program payload. This catches transitive imports that source-tree tests
+    # can accidentally satisfy from files absent from the DMG.
+    import shutil
+    with tempfile.TemporaryDirectory(prefix="pack-staged-hub-payload-") as tmp:
+        staged = pathlib.Path(tmp) / "hub"
+        staged.mkdir()
+        for name in names:
+            if name.endswith(".py"):
+                shutil.copy2(hub_dir / name, staged / name)
+        script = r"""
+import importlib, pathlib, sqlite3
+import hub
+for module in (
+    "agent_execution_control", "agent_registry_shadow",
+    "collaboration_compact_handoff", "collaboration_connection_binding",
+    "collaboration_context", "collaboration_dispatch", "collaboration_guard",
+    "collaboration_handoff_migration", "collaboration_identity_inventory",
+    "collaboration_migrate", "collaboration_policy", "collaboration_store",
+    "registry_binding_migration", "registry_claim_capacity",
+    "registry_consumer_v6_port", "registry_ddl_compare",
+    "registry_event_v4_v5_port", "registry_offline_chain",
+    "registry_session_v7_port", "registry_task_refs",
+    "registry_v1_port", "registry_v2_v3_port",
+):
+    importlib.import_module(module)
+import collaboration_store
+from collaboration_compact_handoff import inspect_handoff
+from collaboration_handoff_migration import validate_handoff_extension
+from registry_binding_migration import validate_binding_extension
+from agent_execution_control import require_execution
+
+assert pathlib.Path(hub.__file__).resolve().parent == pathlib.Path(__import__("os").environ["PACK_STAGED_HUB"]).resolve()
+conn = sqlite3.connect(":memory:")
+collaboration_store.initialize(conn)
+with collaboration_store.write_transaction(conn):
+    run_id = collaboration_store.create_run(
+        conn, room_id=1, source_message_id=1, deadline=100.0, now=1.0,
+        actor_role="owner", mode="focus", eligible={"executor-a"},
+        leader="executor-a", max_calls=1)
+    fence = collaboration_store.claim_step(
+        conn, run_id, "answer", member="executor-a",
+        eligible={"executor-a"}, now=2.0)
+    assert fence
+    assert collaboration_store.finish_step(
+        conn, run_id, "answer", fence=fence, succeeded=True, now=3.0)
+assert collaboration_store.snapshot(conn, run_id)["status"] == "succeeded"
+assert inspect_handoff(conn, task_id=1, owner_id=1) is None
+assert validate_handoff_extension(conn) is False
+assert validate_binding_extension(conn) is False
+try:
+    require_execution(conn, member_id=1, account_ref="opaque-ref", feature_enabled=False)
+except PermissionError as exc:
+    assert str(exc) == "agent_execution_feature_disabled"
+else:
+    raise AssertionError("default-off Agent execution unexpectedly enabled")
+conn.close()
+"""
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(staged)
+        env["PACK_STAGED_HUB"] = str(staged)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["PYTHONNOUSERSITE"] = "1"
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", script], cwd=tmp, env=env,
+            text=True, capture_output=True)
+        assert result.returncode == 0, result.stderr
+
     return names
 
 
