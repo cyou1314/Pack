@@ -1,6 +1,6 @@
 import Foundation
 
-/// Candidate catalog only: a listed mode is not an implemented connector.
+/// Provider catalog. A listed mode does not imply that a complete adapter exists.
 public struct AgentProvider: Equatable, Sendable {
     public let id: String
     public let displayName: String

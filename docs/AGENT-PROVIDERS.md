@@ -13,7 +13,26 @@ Google 文档：[Gemini Apps](https://support.google.com/gemini/answer/13275745)
 
 新增 AgentCredentialVault，API Profile 使用 AgentCredentialReference.forProfile 生成 UUID 引用。Keychain generic-password service 为 com.cyou.pack.agent-api.v1，account 为 providerID:profileUUID。使用 Data Protection Keychain、非同步、WhenUnlockedThisDeviceOnly。不得以明文 JSON、命令行参数、环境变量或日志传输 API key。Native Profile 只使用独立浏览器会话存储，不把 Cookie/Google 密码录入 Vault。
 
-插入不覆盖已有值；轮换和删除为独立显式操作。旧任意字符串引用不自动迁移，Vault 拒绝访问，Registry 兼容读取仍保留。后续 UI 必须使用 UUID 工厂和受信任的内部 Adapter；尚未实现 UI 接入与完整生命周期事务、实际 API 请求、浏览器 IPC、账号登录。Keychain backend 实际访问受签名及系统权限影响；CI 只验证编译和内存 backend，不声称签名 App 的实机 Keychain 已验证。失败时不降级到文件。
+插入不覆盖已有值；轮换和删除为独立显式操作。旧任意字符串引用不自动迁移，Vault 拒绝访问，Registry 兼容读取仍保留。UI 尚未接入，完整生命周期事务、浏览器 IPC、原生账号登录及签名 App 的实机 Keychain 验收仍待完成。API Key 不降级到文件、命令行参数或日志。
+
+## Provider Adapter 第一阶段
+
+统一入口为 AgentProviderClient.send(request, profileID:)。调用前必须从 AgentRegistryStore 读取已登记 Profile，验证 officialAPI 模式、chat capability、模型 ID，并阻止同一 Profile 存在未解决的凭证恢复日志；随后从 AgentCredentialVault 读取 API Key。未实现 Adapter 的 Provider 在读取密钥前拒绝，不进行网络请求。
+
+| Profile providerID | Adapter | HTTP API | 状态 |
+|---|---|---|---|
+| openai | OpenAIResponsesAdapter | POST https://api.openai.com/v1/responses | 第一阶段文本请求已实现 |
+| gemini-api | GeminiInteractionsAdapter | POST https://generativelanguage.googleapis.com/v1/interactions | 第一阶段文本请求已实现 |
+| volcengine | — | — | 仅登记候选，尚无 Adapter |
+| 其他 | — | — | 不允许通过 API Client |
+
+OpenAI 使用 Responses API 的 Bearer Header、role/content input 和 max_output_tokens，并显式设置 store=false。Gemini 新项目使用官方推荐的 Interactions API（稳定 v1），API Key 通过 x-goog-api-key Header 传递；system_instruction、user_input/model_output 历史步骤及 generation_config.max_output_tokens 按官方协议映射，并显式设置 store=false。两个 Adapter 都由 Pack 提供完整消息历史，不依赖服务商保存的远端会话。store=false 仅关闭响应存储/后续检索功能，不等同于服务商的 Zero Data Retention；仍须遵守服务商关于安全监控、滥用检测和数据保留的适用政策。Gemini GenerateContent 仍有官方文档；Pack 新接入优先采用 Google 当前推荐的 Interactions API，第一阶段暂不实现 GenerateContent Adapter。
+
+公共消息协议当前只支持 system/user/assistant 纯文本。统一响应包含 provider/model/text/token usage/request ID。HTTP 401/403、429、重定向、其他非成功状态、传输失败、无文本和不完整响应被分类；不会自动重试，避免未知幂等性导致重复计费。请求使用 HTTPS 固定官方 Host、无 URL 查询密钥、无 Cookie 的临时 URLSession；重定向被拒绝。请求和响应体不写日志，API Key 不进入请求 Body；OpenAI 与 Gemini 的服务端响应存储均关闭，避免默认保留服务商侧的对话响应。
+
+当前不支持 streaming、tool/function calling、MCP、图像/音频/视频输入输出、JSON Schema、Provider 原生长期对话状态或远端会话恢复。Responses/Interactions API 虽具备更多能力，Pack 暂不开放工具执行权限；后续工具调用必须由 Pack 的独立授权/审批层接管，不能把模型输出的工具请求直接执行。API 调用仍需用户配置有效 Key、模型 ID 和账户额度；CI 的模拟 HTTP 测试不代表真实 API Key、账单或在线连通性已验证。
+
+官方接口依据：[OpenAI Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create)、[Gemini Interactions API](https://ai.google.dev/api/interactions)。Google 当前文档推荐 Interactions API 用于新项目，且说明稳定 v1 可用。
 
 ## API Profile 创建流程
 
