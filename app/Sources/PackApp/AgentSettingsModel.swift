@@ -162,6 +162,28 @@ final class AgentSettingsModel: ObservableObject {
         }
     }
 
+    func resolveOrphan(intent: AgentProvisioningIntent, key: String,
+                       name: String, model: String, discard: Bool) {
+        guard !busy, !key.isEmpty, pending == intent else { return }
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard discard || Self.validFields(name: name, model: model) else { return }
+        let resolution: AgentOrphanResolution
+        if discard {
+            resolution = .discard
+        } else {
+            let profile = AgentProfile(id: intent.profileID, providerID: intent.providerID,
+                                       displayName: name, mode: .officialAPI, modelID: model,
+                                       credentialReference: .forProfile(id: intent.profileID, mode: .officialAPI),
+                                       contextBoundary: .packWorkspace, memoryBoundary: .packManaged)
+            resolution = .adopt(profile)
+        }
+        run(success: discard ? "已删除核验匹配的本地孤立凭证。" : "已恢复 Agent 配置，原密钥未被替换。") { store in
+            try await store.resolveOrphanedProvisioning(operationID: intent.operationID,
+                                                       apiKey: key, resolution: resolution, vault: self.vault)
+        }
+    }
+
     func test(id: UUID) {
         run(test: true, success: "服务商已返回测试响应。") { store in
             let client = AgentProviderClient(registry: store, vault: self.vault)
@@ -213,6 +235,8 @@ final class AgentSettingsModel: ObservableObject {
         if let error = error as? AgentProvisioningError {
             switch error {
             case .credentialStillPresent: return "请先显式断开凭证，再删除 Agent。"
+            case .recoveryCredentialMismatch: return "输入的密钥与待恢复凭证不匹配，未处置。"
+            case .recoveryIdentityMismatch, .orphanRecoveryNotApplicable: return "恢复身份或状态已改变，请刷新核对。"
             case .recoveryPending, .credentialCleanupRequired, .recoveryJournalCleanupRequired:
                 return "存在待核验的恢复记录；请先刷新检查，不要重复创建。"
             default: return "恢复操作未完成；原有数据不会被自动重置。"
