@@ -178,6 +178,31 @@ class CollaborationTaskAdapterTests(unittest.TestCase):
             "blocked",
         )
 
+    def test_linked_claim_after_source_edit_cancels_and_syncs_tasks(self):
+        with write_transaction(self.conn):
+            run_id, task_ids = self.create()
+            self.conn.execute(
+                "UPDATE messages SET edited_at=2 WHERE id=20"
+            )
+        with write_transaction(self.conn):
+            self.assertIsNone(claim_step(
+                self.conn, run_id, "work-0", member_id=3,
+                eligible_member_ids=self.eligible, now=3,
+            ))
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT status FROM collaboration_runs WHERE id=?", (run_id,)
+            ).fetchone()[0],
+            "cancelled",
+        )
+        self.assertTrue(all(
+            row[0] == "cancelled" for row in self.conn.execute(
+                "SELECT status FROM tasks WHERE id IN (%s)" %
+                ",".join("?" for _ in task_ids),
+                tuple(task_ids.values()),
+            )
+        ))
+
     def test_owner_cancel_and_task_cancellation_are_atomic(self):
         with write_transaction(self.conn):
             run_id, task_ids = self.create()
