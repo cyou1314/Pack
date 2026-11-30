@@ -9,7 +9,6 @@ provenance, resolve current room members and Provider readiness, and bind any
 legacy task creation in the same SQLite transaction before live dispatch.
 """
 from contextlib import contextmanager
-from dataclasses import asdict
 import json
 import math
 import uuid
@@ -319,13 +318,13 @@ def expire_due(conn, *, now):
     _require_write(conn)
     now = _timestamp(now)
     due = conn.execute(
-        "SELECT r.id,r.deadline,rm.archived_at FROM collaboration_runs r "
+        "SELECT r.id,rm.archived_at FROM collaboration_runs r "
         "JOIN rooms rm ON rm.id=r.room_id "
         "WHERE r.status='active' AND (r.deadline<=? OR rm.archived_at IS NOT NULL)",
         (now,),
     ).fetchall()
     for row in due:
-        status = "cancelled" if row[2] is not None else "expired"
+        status = "cancelled" if row[1] is not None else "expired"
         _stop(conn, row[0], status, now)
     return len(due)
 
