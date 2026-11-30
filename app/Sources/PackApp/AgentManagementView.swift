@@ -844,6 +844,9 @@ struct AgentManagementView: View {
         let otherBindings = model.hubBindings.filter {
             $0.profileID == profile.id && $0.hubURL != currentHubURL
         }
+        let otherPending = model.pendingHubRegistrations.filter {
+            $0.profileID == profile.id && $0.hubURL != currentHubURL
+        }
         let pending = model.pendingHubRegistrations.first {
             $0.profileID == profile.id && $0.hubURL == currentHubURL
         }
@@ -896,8 +899,10 @@ struct AgentManagementView: View {
                                   model.credentialAvailability[profile.id] != .available)
                     }
                 }
-                if !otherBindings.isEmpty {
-                    Text("此 Agent 还绑定到其他 Hub：\(otherBindings.map(\.hubURL).joined(separator: "、"))。切换到对应 Hub 后才能解除旧绑定。")
+                if !otherBindings.isEmpty || !otherPending.isEmpty {
+                    let endpoints = Set(
+                        otherBindings.map(\.hubURL) + otherPending.map(\.hubURL))
+                    Text("此 Agent 在其他 Hub 仍有绑定或待核对登记：\(endpoints.sorted().joined(separator: "、"))。切换到对应 Hub 后才能解除或核对。")
                         .font(.system(size: 10))
                         .foregroundStyle(.orange)
                         .textSelection(.enabled)
