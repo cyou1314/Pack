@@ -389,9 +389,11 @@ public actor AgentHubMemberBindingStore {
         try Self.validateMetadata(binding)
         if let pending = pendingItems.first(where: {
             $0.profileID == binding.profileID && $0.hubURL == binding.hubURL
-        }), pending.memberName != binding.memberName ||
-            (pending.memberID != nil && pending.memberID != binding.memberID) {
-            throw AgentHubBindingError.invalidMemberName
+        }) {
+            guard pending.memberName == binding.memberName,
+                  pending.memberID == nil || pending.memberID == binding.memberID else {
+                throw AgentHubBindingError.invalidMemberName
+            }
         }
         let hubProfile = "\(binding.hubURL)|\(binding.profileID.uuidString.lowercased())"
         let hubMember = "\(binding.hubURL)|\(binding.memberID)"
