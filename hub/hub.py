@@ -2905,6 +2905,172 @@ def build_server():
             conn.close()
 
     @mcp.tool
+    def collaboration_run_create(room: str, source_message_id: int, mode: str,
+                                 leader_name: str, worker_names: list[str] = [],
+                                 reviewer_name: str = "", max_calls: int = 5,
+                                 deadline_seconds: int = 900) -> dict:
+        """Owner-only: reserve a bounded collaboration DAG as blocked Hub task cards.
+
+        This creates metadata-only placeholders. It does not call Providers,
+        claim tasks, grant tools, or share private memory/context. The source
+        must be an active chat message authored by the authenticated owner.
+        """
+        me = authenticate()
+        require(me)
+        if (me["name"] != "owner" or me["role"] != "member"
+                or _is_external(me)
+                or (me.get("access_mode") or "full") == "readonly"):
+            raise ValueError("forbidden: active full-access owner required")
+        if (not isinstance(room, str) or not room
+                or type(source_message_id) is not int or source_message_id <= 0
+                or not isinstance(mode, str)
+                or not isinstance(leader_name, str) or not leader_name
+                or not isinstance(worker_names, list)
+                or any(not isinstance(name, str) or not name for name in worker_names)
+                or not isinstance(reviewer_name, str)
+                or type(max_calls) is not int or not 1 <= max_calls <= 8
+                or type(deadline_seconds) is not int
+                or not 60 <= deadline_seconds <= 3600):
+            raise ValueError("invalid collaboration reservation arguments")
+        if len(worker_names) > 3 or len(set([leader_name] + worker_names
+                                           + ([reviewer_name] if reviewer_name else []))) != (
+                1 + len(worker_names) + (1 if reviewer_name else 0)):
+            raise ValueError("collaboration roles require distinct member names")
+        conn = db()
+        try:
+            from collaboration_store import _member_is_eligible, write_transaction
+            from collaboration_task_adapter import create_run_with_tasks, task_links_snapshot
+            now = time.time()
+            with write_transaction(conn):
+                owner_ok = conn.execute(
+                    """SELECT 1 FROM members WHERE id=? AND name='owner'
+                       AND role='member' AND token_hash=? AND removed_at IS NULL
+                       AND COALESCE(kind,'')<>'external'
+                       AND COALESCE(access_mode,'full')<>'readonly'""",
+                    (me["id"], me["token_hash"]),
+                ).fetchone()
+                if not owner_ok:
+                    raise ValueError("owner identity or access mode changed")
+                room_row = conn.execute(
+                    "SELECT id FROM rooms WHERE name=? AND archived_at IS NULL",
+                    (room,),
+                ).fetchone()
+                if not room_row:
+                    raise ValueError("active room required")
+                room_id = room_row["id"]
+                selected_names = [leader_name] + worker_names + (
+                    [reviewer_name] if reviewer_name else [])
+                selected_ids = {}
+                for name in selected_names:
+                    member = conn.execute(
+                        "SELECT id FROM members WHERE name=? AND removed_at IS NULL",
+                        (name,),
+                    ).fetchone()
+                    if not member or not _member_is_eligible(conn, member["id"], room_id):
+                        raise ValueError(f"collaboration member is not eligible: {name}")
+                    selected_ids[name] = member["id"]
+                eligible_ids = {
+                    row["id"] for row in conn.execute(
+                        "SELECT id FROM members WHERE removed_at IS NULL"
+                    ).fetchall()
+                    if _member_is_eligible(conn, row["id"], room_id)
+                }
+                # Preserve the first deadline on idempotent retries of the same
+                # source message; the ledger still rejects any changed plan.
+                existing = conn.execute(
+                    "SELECT deadline FROM collaboration_runs "
+                    "WHERE room_id=? AND source_message_id=?",
+                    (room_id, source_message_id),
+                ).fetchone()
+                deadline = (existing["deadline"] if existing
+                            else now + deadline_seconds)
+                run_id, task_ids = create_run_with_tasks(
+                    conn, now=now, room_id=room_id,
+                    source_message_id=source_message_id, owner_id=me["id"],
+                    actor_role="owner", mode=mode,
+                    eligible_member_ids=eligible_ids,
+                    leader_id=selected_ids[leader_name],
+                    worker_ids=tuple(selected_ids[name] for name in worker_names),
+                    reviewer_id=selected_ids[reviewer_name] if reviewer_name else None,
+                    max_calls=max_calls, deadline=deadline,
+                )
+                audit(conn, me["name"], "collaboration_run_reserve",
+                      f"run {run_id} room {room_id} source {source_message_id} "
+                      f"steps={len(task_ids)} mode={mode}")
+            snapshot = task_links_snapshot(conn, run_id)
+            return {"run": snapshot, "task_ids": task_ids,
+                    "execution_enabled": False}
+        finally:
+            conn.close()
+
+    @mcp.tool
+    def collaboration_run_get(run_id: str) -> dict:
+        """Read a collaboration run and its task IDs within the caller's room scope."""
+        me = authenticate()
+        require(me)
+        if not isinstance(run_id, str) or len(run_id) != 32:
+            raise ValueError("invalid collaboration run ID")
+        conn = db()
+        try:
+            from collaboration_task_adapter import task_links_snapshot
+            row = conn.execute(
+                "SELECT room_id FROM collaboration_runs WHERE id=?", (run_id,)
+            ).fetchone()
+            if not row:
+                raise ValueError("collaboration run not found")
+            if _is_external(me) and row["room_id"] != me["bound_room_id"]:
+                raise ValueError("forbidden: external member room boundary")
+            if me["role"] != "dispatcher" and not conn.execute(
+                "SELECT 1 FROM members WHERE id=? AND removed_at IS NULL",
+                (me["id"],),
+            ).fetchone():
+                raise ValueError("forbidden: active room member required")
+            snapshot = task_links_snapshot(conn, run_id)
+            return {"run": snapshot, "execution_enabled": False}
+        finally:
+            conn.close()
+
+    @mcp.tool
+    def collaboration_run_cancel(run_id: str) -> dict:
+        """Owner-only cancellation of a reserved collaboration run and held task cards."""
+        me = authenticate()
+        require(me)
+        if (me["name"] != "owner" or me["role"] != "member"
+                or _is_external(me)
+                or (me.get("access_mode") or "full") == "readonly"):
+            raise ValueError("forbidden: active full-access owner required")
+        if not isinstance(run_id, str) or len(run_id) != 32:
+            raise ValueError("invalid collaboration run ID")
+        conn = db()
+        try:
+            from collaboration_store import write_transaction
+            from collaboration_task_adapter import cancel_run_with_tasks
+            now = time.time()
+            with write_transaction(conn):
+                owner_ok = conn.execute(
+                    """SELECT 1 FROM members WHERE id=? AND name='owner'
+                       AND role='member' AND token_hash=? AND removed_at IS NULL
+                       AND COALESCE(kind,'')<>'external'
+                       AND COALESCE(access_mode,'full')<>'readonly'""",
+                    (me["id"], me["token_hash"]),
+                ).fetchone()
+                if not owner_ok:
+                    raise ValueError("owner identity or access mode changed")
+                changed = cancel_run_with_tasks(
+                    conn, run_id, actor_id=me["id"], actor_role="owner", now=now)
+                if changed:
+                    audit(conn, me["name"], "collaboration_run_cancel",
+                          f"run {run_id}")
+            from collaboration_task_adapter import task_links_snapshot
+            snapshot = task_links_snapshot(conn, run_id)
+            if snapshot is None:
+                raise ValueError("collaboration run not found")
+            return {"run": snapshot, "changed": bool(changed),
+                    "execution_enabled": False}
+        finally:
+            conn.close()
+
+    @mcp.tool
     def room_create(name: str) -> dict:
         """调度员新建房间。name 校验：非空、长度 ≤40、不含空白与斜杠、
         与现有房间不重名（重名拒绝）。房间只是消息/任务的分区，成员与
