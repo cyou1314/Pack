@@ -132,7 +132,7 @@ struct AgentNativeSessionSheet: View {
         case "chatgpt":
             return URL(string: "https://chatgpt.com/")
         case "gemini":
-            return URL(string: "https://gemini.google.com/app")
+            return URL(string: "https://gemini.google.com/")
         case "doubao":
             return URL(string: "https://www.doubao.com/chat/")
         default:
