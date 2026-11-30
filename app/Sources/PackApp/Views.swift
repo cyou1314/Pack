@@ -1276,6 +1276,7 @@ private struct SettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: DesignTokens.settingsGap) {
                 Text("设置").font(DesignTokens.fontTitle)
+                AgentSettingsSection()
                 GroupBox("中枢地址") {
                     VStack(alignment: .leading, spacing: DesignTokens.settingsGap) {
                         HStack { TextField("中枢地址", text: $state.settingsHubURL).textFieldStyle(.roundedBorder); Button("保存") { state.saveHubURL() } }
