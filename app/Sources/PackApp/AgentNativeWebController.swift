@@ -547,8 +547,11 @@ final class AgentNativeWebController: ObservableObject {
           if (operation === "clearPrepared") {
             const users = userNodes();
             const beforeUserCount = expected.beforeUserCount || 0;
+            const currentKey = getConversationKey();
             const submittedPromptIsLatest = users.length === beforeUserCount + 1 &&
-              normalizeText(textOf(users.at(-1))) === normalizeText(suppliedPrompt);
+              normalizeText(textOf(users.at(-1))) === normalizeText(suppliedPrompt) &&
+              (currentKey === expected.conversationKey ||
+               String(expected.conversationKey || "").startsWith("new:"));
             if (submittedPromptIsLatest) return {ok:true, alreadySent:true};
             if (getConversationKey() !== expected.conversationKey) {
               return {ok:false, code:"conversation_changed"};
