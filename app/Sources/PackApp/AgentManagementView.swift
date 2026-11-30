@@ -3,6 +3,10 @@ import PackCore
 
 @MainActor
 private final class AgentManagementModel: ObservableObject {
+    static let shared = AgentManagementModel()
+
+    private init() {}
+
     @Published private(set) var profiles: [AgentProfile] = []
     @Published private(set) var credentialAvailability: [UUID: AgentCredentialAvailability] = [:]
     @Published private(set) var pendingRecoveryState: AgentProvisioningRecoveryState?
@@ -142,7 +146,8 @@ private final class AgentManagementModel: ObservableObject {
         }
         do {
             let (store, _) = try services()
-            guard var profile = profiles.first(where: { $0.id == id }) else {
+            let currentProfiles = await store.list()
+            guard var profile = currentProfiles.first(where: { $0.id == id }) else {
                 errorMessage = "找不到所选 Agent"
                 return false
             }
@@ -301,7 +306,7 @@ private final class AgentManagementModel: ObservableObject {
 }
 
 struct AgentManagementView: View {
-    @StateObject private var model = AgentManagementModel()
+    @StateObject private var model = AgentManagementModel.shared
 
     @State private var providerID = "openai"
     @State private var newDisplayName = "OpenAI API"
