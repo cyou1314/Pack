@@ -55,7 +55,7 @@ rsync -a --exclude='site-packages' --exclude='__pycache__' "$PYROOT/lib/python3.
 rsync -a "$PYROOT/bin/python3.12" "$STAGE/python/bin/"
 ln -s python3.12 "$STAGE/python/bin/python3"
 rsync -a --exclude='pip' --exclude='pip-*' --exclude='__pycache__' "$VENV/lib/python3.12/site-packages/" "$STAGE/python/lib/python3.12/site-packages/"
-for f in hub.py room_watch.py backup-db.sh verify-backup.sh; do cp "$ROOT/hub/$f" "$STAGE/hub/$f"; done
+for f in hub.py room_watch.py backup-db.sh verify-backup.sh collaboration_policy.py collaboration_store.py; do cp "$ROOT/hub/$f" "$STAGE/hub/$f"; done
 for f in headless.cjs gateway-page.js package.json; do cp "$ENGINE/app/$f" "$STAGE/engine/app/$f"; done
 ditto "$ENGINE/Electron.app" "$STAGE/engine/Electron.app"
 "$PYROOT/bin/python3" "$ROOT/installer/engine-lock.py" verify --engine "$STAGE/engine" --lock "$STAGE/engine.lock.json" >/dev/null
