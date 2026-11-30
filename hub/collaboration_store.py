@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS collaboration_runs (
     status TEXT NOT NULL CHECK(status IN ('active','succeeded','failed','cancelled','expired')),
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
-    UNIQUE(room_id, source_message_id)
+    UNIQUE(room_id, source_message_id),
+    UNIQUE(source_message_id)
 );
 CREATE TABLE IF NOT EXISTS collaboration_steps (
     run_id TEXT NOT NULL REFERENCES collaboration_runs(id) ON DELETE CASCADE,
@@ -119,13 +120,20 @@ def _id_set(values, label):
 
 def _member_is_eligible(conn, member_id, room_id):
     row = conn.execute(
-        "SELECT role,removed_at,COALESCE(kind,''),bound_room_id "
-        "FROM members WHERE id=?", (member_id,)
+        "SELECT role,removed_at,COALESCE(kind,''),bound_room_id,"
+        "COALESCE(access_mode,'full') FROM members WHERE id=?", (member_id,)
     ).fetchone()
-    return bool(
-        row and row[0] == "member" and row[1] is None
-        and (row[2] != "external" or row[3] == room_id)
-    )
+    if not row or row[0] != "member" or row[1] is not None or row[4] == "readonly":
+        return False
+    if row[2] == "external":
+        if row[3] != room_id:
+            return False
+        setting = conn.execute(
+            "SELECT value FROM hub_settings WHERE key='external_enabled'"
+        ).fetchone()
+        if not setting or setting[0] != "1":
+            return False
+    return True
 
 
 def _selected_ids(leader_id, worker_ids, reviewer_id):
@@ -265,12 +273,18 @@ def _stop(conn, run_id, status, now):
 
 def _active(conn, run_id, now):
     row = conn.execute(
-        "SELECT status,deadline FROM collaboration_runs WHERE id=?", (run_id,)
+        "SELECT status,deadline,room_id FROM collaboration_runs WHERE id=?", (run_id,)
     ).fetchone()
     if not row or row[0] != "active":
         return False
     if row[1] <= now:
         _stop(conn, run_id, "expired", now)
+        return False
+    room = conn.execute(
+        "SELECT archived_at FROM rooms WHERE id=?", (row[2],)
+    ).fetchone()
+    if not room or room[0] is not None:
+        _stop(conn, run_id, "cancelled", now)
         return False
     return True
 
