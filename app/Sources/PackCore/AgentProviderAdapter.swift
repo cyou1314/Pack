@@ -379,12 +379,17 @@ private enum OpenAIResponsesAdapter {
             throw AgentProviderError.incompleteResponse(
                 "openai", status: decoded.status ?? "unknown")
         }
-        let text = (decoded.output ?? [])
-            .filter { $0.type == "message" }
-            .flatMap { $0.content ?? [] }
-            .filter { $0.type == "output_text" || $0.type == "refusal" }
-            .compactMap { $0.type == "refusal" ? $0.refusal : $0.text }
-            .joined()
+        var text = ""
+        for item in decoded.output ?? [] {
+            guard item.type == "message" else { continue }
+            for content in item.content ?? [] {
+                if content.type == "output_text", let value = content.text {
+                    text += value
+                } else if content.type == "refusal", let refusal = content.refusal {
+                    text += refusal
+                }
+            }
+        }
         guard !text.isEmpty else {
             throw AgentProviderError.emptyResponse("openai")
         }
@@ -506,12 +511,15 @@ private enum GeminiInteractionsAdapter {
             throw AgentProviderError.incompleteResponse(
                 "gemini-api", status: decoded.status ?? "unknown")
         }
-        let outputSteps = (decoded.steps ?? []).filter { $0.type == "model_output" }
-        let text = outputSteps
-            .flatMap { $0.content ?? [] }
-            .filter { $0.type == "text" }
-            .compactMap(\.text)
-            .joined()
+        var text = ""
+        for step in decoded.steps ?? [] {
+            guard step.type == "model_output" else { continue }
+            for content in step.content ?? [] {
+                if content.type == "text", let value = content.text {
+                    text += value
+                }
+            }
+        }
         guard !text.isEmpty else {
             throw AgentProviderError.emptyResponse("gemini-api")
         }
