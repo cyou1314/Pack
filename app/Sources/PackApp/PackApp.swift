@@ -1107,7 +1107,7 @@ final class AppState: ObservableObject {
 
         let response = try await targetClient.call(name: "member_register", args: [
             "name": memberName,
-            "profile": "Pack API Agent · \(profile.displayName) · \(profile.providerID)"
+            "profile": "Pack API Agent · \(profile.providerID)"
         ])
         let memberID = optIntVal(response["member_id"]) ?? 0
         guard memberID > 0, let token = response["token"] as? String, !token.isEmpty else {
