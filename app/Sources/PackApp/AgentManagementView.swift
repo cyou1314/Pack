@@ -941,9 +941,9 @@ struct AgentManagementView: View {
                 }
 
                 if let source = testReplyProfile, source.id == profile.id,
-                   let reply = testMessages.last, reply.role == .assistant, !isSendingTest {
+                   let reply = testMessages.last, reply.role == .assistant {
                     AgentRoomPublishButton(state: state, profile: source, reply: reply.text,
-                                           actualModelID: testReplyModelID)
+                                           actualModelID: testReplyModelID, available: !isSendingTest)
                         .id(testReplyRevision)
                 }
 
