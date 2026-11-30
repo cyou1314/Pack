@@ -439,6 +439,17 @@ private final class AgentManagementModel: ObservableObject {
         errorMessage = ""
         do {
             let (store, _) = try services()
+            let bindingStore = try bindingServices()
+            let bindings = await bindingStore.list()
+            if bindings.contains(where: { $0.profileID == id }) {
+                errorMessage = "请先解除此 Agent 的 Hub 成员绑定，再断开 API Key。"
+                return false
+            }
+            let pending = try await bindingStore.pendingRegistrations()
+            if pending.contains(where: { $0.profileID == id }) {
+                errorMessage = "请先核对并清理此 Agent 的 Hub 待处理登记，再断开 API Key。"
+                return false
+            }
             try await store.disconnectAPICredential(id: id, vault: vault)
             await refresh()
             statusMessage = "本机 API Key 已断开；服务商控制台中的密钥不会被撤销"
@@ -1154,7 +1165,9 @@ struct AgentManagementView: View {
                     }
                     .disabled(isDisconnecting || isSendingTest || isBindingAgent ||
                               model.credentialAvailability[profile.id] != .available ||
-                              model.pendingRecoveryState != nil)
+                              model.pendingRecoveryState != nil ||
+                              model.hubBindings.contains(where: { $0.profileID == profile.id }) ||
+                              model.pendingHubRegistrations.contains(where: { $0.profileID == profile.id }))
 
                     Spacer()
 
@@ -1163,9 +1176,11 @@ struct AgentManagementView: View {
                     }
                     .disabled(isDeleting ||
                               model.credentialAvailability[profile.id] != .missing ||
-                              model.pendingRecoveryState != nil)
+                              model.pendingRecoveryState != nil ||
+                              model.hubBindings.contains(where: { $0.profileID == profile.id }) ||
+                              model.pendingHubRegistrations.contains(where: { $0.profileID == profile.id }))
                 }
-                Text("断开只删除本机钥匙串中的副本，不会撤销服务商控制台中的 API Key。必须先断开，才能删除配置。")
+                Text("断开只删除本机钥匙串中的副本，不会撤销服务商控制台中的 API Key。存在 Hub 绑定或待核对登记时，必须先解除或核对；断开后才能删除配置。")
                     .font(.system(size: 10)).foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
