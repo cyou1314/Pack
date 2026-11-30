@@ -47,7 +47,9 @@ public enum NativeAgentWebActionPolicy {
         guard trimmed.utf8.count <= maximumPromptBytes else {
             throw NativeAgentWebActionError.promptTooLarge
         }
-        guard trimmed.unicodeScalars.allSatisfy({ $0.value != 0 }) else {
+        let allowedWhitespaceControls = CharacterSet(charactersIn: "\\t\\n\\r")
+        let forbiddenControls = CharacterSet.controlCharacters.subtracting(allowedWhitespaceControls)
+        guard trimmed.unicodeScalars.allSatisfy({ !forbiddenControls.contains($0) }) else {
             throw NativeAgentWebActionError.promptContainsControlCharacters
         }
     }
