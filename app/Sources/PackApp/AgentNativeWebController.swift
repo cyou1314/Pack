@@ -673,7 +673,7 @@ final class AgentNativeWebController: ObservableObject {
             if (!readySend.node) return {ok:false, code:"send_control_not_found"};
             if (isDisabled(readySend.node)) return {ok:false, code:"send_control_disabled"};
             readySend.node.click();
-            return {ok:true};
+            return {ok:true, conversationKey:getConversationKey()};
           }
 
           if (operation === "clearPrepared") {
