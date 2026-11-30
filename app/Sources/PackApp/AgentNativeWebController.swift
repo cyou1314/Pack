@@ -80,6 +80,10 @@ final class AgentNativeWebController: ObservableObject {
             statusMessage = "网页会话尚未准备好"
             return
         }
+        guard preparedDraft == nil else {
+            statusMessage = "网页输入框已有未发送草稿；请清除或手动处理后再重试"
+            return
+        }
         do {
             try NativeAgentWebActionPolicy.validate(prompt: prompt)
         } catch {
@@ -116,8 +120,6 @@ final class AgentNativeWebController: ObservableObject {
                     throw Self.pageError(preflight["code"] as? String)
                 }
 
-                // A sheet may close while WebKit is evaluating the preflight.
-                // Re-check both cancellation and ownership before dispatching.
                 try Task.checkCancellation()
                 guard self.operationID == currentOperationID else {
                     throw CancellationError()
@@ -128,19 +130,84 @@ final class AgentNativeWebController: ObservableObject {
                 }
 
                 let expectedConversationKey = preflight["conversationKey"] as? String
-                let sent = try await self.evaluate(
-                    self.script(operation: "send",
+                let prepared = try await self.evaluate(
+                    self.script(operation: "prepare",
                                 providerID: providerID,
                                 prompt: trimmedPrompt,
                                 expectedConversationKey: expectedConversationKey),
                     in: webView)
-                guard sent["ok"] as? Bool == true else {
-                    throw Self.pageError(sent["code"] as? String)
+                guard prepared["ok"] as? Bool == true else {
+                    throw Self.pageError(prepared["code"] as? String)
                 }
-                let beforeUserCount = sent["beforeUserCount"] as? Int ?? 0
-                let beforeResponseCount = sent["beforeCount"] as? Int ?? 0
-                var conversationKey = sent["conversationKey"] as? String ?? ""
-                var allowNewConversation = sent["isNewConversation"] as? Bool ?? false
+                guard let conversationKey = prepared["conversationKey"] as? String else {
+                    throw NSError(domain: "Pack.NativeAgentWeb", code: 4,
+                                  userInfo: [NSLocalizedDescriptionKey: "无法绑定服务商会话"])
+                }
+                let beforeUserCount = prepared["beforeUserCount"] as? Int ?? 0
+                let beforeResponseCount = prepared["beforeCount"] as? Int ?? 0
+                self.preparedDraft = PreparedDraft(
+                    prompt: trimmedPrompt,
+                    providerID: providerID,
+                    conversationKey: conversationKey,
+                    beforeUserCount: beforeUserCount)
+                self.hasPreparedDraft = true
+                self.statusMessage = "已填入网页输入框；正在等待发送按钮启用…"
+
+                var sendReady = false
+                for _ in 0..<20 {
+                    try Task.checkCancellation()
+                    guard self.operationID == currentOperationID else {
+                        throw CancellationError()
+                    }
+                    guard NativeAgentWebActionPolicy.permitsAutomation(
+                        providerID: providerID, url: webView.url) else {
+                        throw NativeAgentWebActionError.providerOriginMismatch
+                    }
+                    let readiness = try await self.evaluate(
+                        self.script(operation: "ready",
+                                    providerID: providerID,
+                                    prompt: trimmedPrompt,
+                                    beforeUserCount: beforeUserCount,
+                                    expectedConversationKey: conversationKey),
+                        in: webView)
+                    guard readiness["ok"] as? Bool == true else {
+                        throw Self.pageError(readiness["code"] as? String)
+                    }
+                    if readiness["ready"] as? Bool == true {
+                        sendReady = true
+                        break
+                    }
+                    try await Task.sleep(nanoseconds: 250_000_000)
+                }
+                guard sendReady else {
+                    self.statusMessage = "网页输入框已填入，但发送按钮未就绪；尚未发送。可手动发送，或清除网页草稿后重试"
+                    return
+                }
+
+                // Re-check cancellation, operation ownership, origin, route,
+                // composer contents and button readiness immediately before click.
+                try Task.checkCancellation()
+                guard self.operationID == currentOperationID else {
+                    throw CancellationError()
+                }
+                guard NativeAgentWebActionPolicy.permitsAutomation(
+                    providerID: providerID, url: webView.url) else {
+                    throw NativeAgentWebActionError.providerOriginMismatch
+                }
+                let dispatched = try await self.evaluate(
+                    self.script(operation: "dispatch",
+                                providerID: providerID,
+                                prompt: trimmedPrompt,
+                                beforeUserCount: beforeUserCount,
+                                expectedConversationKey: conversationKey),
+                    in: webView)
+                guard dispatched["ok"] as? Bool == true else {
+                    throw Self.pageError(dispatched["code"] as? String)
+                }
+                self.preparedDraft = nil
+                self.hasPreparedDraft = false
+                var boundConversationKey = conversationKey
+                var allowNewConversation = conversationKey.hasPrefix("new:")
                 var responseIdentity: String?
                 self.statusMessage = "已发送；正在等待当前会话的新回复…"
 
@@ -164,7 +231,7 @@ final class AgentNativeWebController: ObservableObject {
                                     prompt: trimmedPrompt,
                                     beforeUserCount: beforeUserCount,
                                     beforeCount: beforeResponseCount,
-                                    expectedConversationKey: conversationKey,
+                                    expectedConversationKey: boundConversationKey,
                                     allowNewConversation: allowNewConversation,
                                     expectedResponseIdentity: responseIdentity),
                         in: webView)
@@ -174,7 +241,7 @@ final class AgentNativeWebController: ObservableObject {
 
                     if let boundKey = snapshot["conversationKey"] as? String,
                        !boundKey.isEmpty {
-                        conversationKey = boundKey
+                        boundConversationKey = boundKey
                     }
                     if snapshot["conversationBound"] as? Bool == true {
                         allowNewConversation = false
@@ -217,6 +284,35 @@ final class AgentNativeWebController: ObservableObject {
                 if !Task.isCancelled && self.operationID == currentOperationID {
                     self.statusMessage = Self.describe(error)
                 }
+            }
+        }
+    }
+
+    func clearPreparedDraft() {
+        guard operation == nil, !isClearingDraft,
+              let draft = preparedDraft, let webView else { return }
+        isClearingDraft = true
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.isClearingDraft = false }
+            do {
+                let result = try await self.evaluate(
+                    self.script(operation: "clearPrepared",
+                                providerID: draft.providerID,
+                                prompt: draft.prompt,
+                                beforeUserCount: draft.beforeUserCount,
+                                expectedConversationKey: draft.conversationKey),
+                    in: webView)
+                guard result["ok"] as? Bool == true else {
+                    throw Self.pageError(result["code"] as? String)
+                }
+                self.preparedDraft = nil
+                self.hasPreparedDraft = false
+                self.statusMessage = result["alreadySent"] as? Bool == true
+                    ? "检测到本次消息已在服务商页面提交；未清除页面内容"
+                    : "已清除未发送的网页草稿"
+            } catch {
+                self.statusMessage = Self.describe(error)
             }
         }
     }
