@@ -556,6 +556,10 @@ final class AgentNativeWebController: ObservableObject {
             const users = userNodes();
             const beforeUserCount = expected.beforeUserCount || 0;
             const currentKey = getConversationKey();
+            if ((currentKey === expected.conversationKey ||
+                 String(expected.conversationKey || "").startsWith("new:")) && isGenerating()) {
+              return {ok:true, alreadySent:true};
+            }
             const submittedPromptIsLatest = users.length === beforeUserCount + 1 &&
               normalizeText(textOf(users.at(-1))) === normalizeText(suppliedPrompt) &&
               (currentKey === expected.conversationKey ||
