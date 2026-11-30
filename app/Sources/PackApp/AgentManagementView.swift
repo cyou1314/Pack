@@ -238,7 +238,7 @@ private final class AgentManagementModel: ObservableObject {
             profileID: profileID)
     }
 
-    private static func describe(_ error: Error) -> String {
+    static func describe(_ error: Error) -> String {
         if let error = error as? AgentVaultError {
             switch error {
             case .invalidReference: return "凭证引用无效"
@@ -431,6 +431,42 @@ struct AgentManagementView: View {
         }
     }
 
+    private func recoverySection(_ recovery: AgentProvisioningRecoveryState) -> some View {
+        GroupBox("凭证恢复保护") {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(recoveryDescription(recovery))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                switch recovery {
+                case .credentialAbsent, .registeredCredentialAvailable, .registeredCredentialMissing:
+                    Button("确认恢复状态并清理事务记录") {
+                        Task { await model.acknowledgeResolvedRecovery() }
+                    }
+                case .orphanCredentialPresent, .identityConflict:
+                    Text("为避免误删或接管凭证，Pack 不会自动处理此状态。请保留现状，完成身份核验后再执行恢复。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.orange)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func recoveryDescription(_ recovery: AgentProvisioningRecoveryState) -> String {
+        switch recovery {
+        case .credentialAbsent:
+            return "检测到一次未完成的添加操作，当前没有对应的钥匙串凭证。确认后可以清理恢复记录。"
+        case .orphanCredentialPresent:
+            return "检测到未登记到 Agent 列表的孤立凭证。需要人工核验原始身份，不会自动接管或删除。"
+        case .registeredCredentialAvailable:
+            return "Agent 配置已登记且钥匙串凭证存在，但上次操作的恢复记录尚未清理。"
+        case .registeredCredentialMissing:
+            return "Agent 配置已登记，但钥匙串凭证缺失。可以确认状态并清理恢复记录，之后重新添加密钥。"
+        case .identityConflict:
+            return "恢复日志与当前 Agent 身份发生冲突。所有相关凭证操作均应暂停，不能自动修复。"
+        }
+    }
+
     private var profileListSection: some View {
         GroupBox("已配置 Agent") {
             VStack(alignment: .leading, spacing: 8) {
@@ -585,11 +621,12 @@ struct AgentManagementView: View {
                 } else {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 8) {
-                            ForEach(Array(testMessages.enumerated()), id: \.offset) { _, message in
+                            ForEach(testMessages.indices, id: \.self) { index in
+                                let message = testMessages[index]
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(message.role == .user ? "你" : "Agent")
                                         .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(message.role == .user ? .tint : .secondary)
+                                        .foregroundStyle(message.role == .user ? Color.accentColor : Color.gray)
                                     Text(message.text)
                                         .font(.system(size: 12))
                                         .textSelection(.enabled)
@@ -653,7 +690,7 @@ struct AgentManagementView: View {
             let output = response.usage.outputTokens.map(String.init) ?? "—"
             testUsage = "请求成功 · \(response.modelID) · 输入 \(input) Token · 输出 \(output) Token"
         } catch {
-            testError = AgentManagementModelErrorText.describe(error)
+            testError = AgentManagementModel.describe(error)
         }
         isSendingTest = false
     }
@@ -703,8 +740,3 @@ struct AgentManagementView: View {
     }
 }
 
-private enum AgentManagementModelErrorText {
-    static func describe(_ error: Error) -> String {
-        AgentManagementModel.describeForView(error)
-    }
-}
