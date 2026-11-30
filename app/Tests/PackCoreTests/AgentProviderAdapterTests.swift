@@ -119,7 +119,8 @@ final class AgentProviderAdapterTests: XCTestCase {
         XCTAssertEqual(result.usage, AgentTokenUsage(inputTokens: 12, outputTokens: 7))
         XCTAssertEqual(result.requestID, "resp_fixture_1")
 
-        let request = try XCTUnwrap(await transport.lastRequest())
+        let recordedRequest = await transport.lastRequest()
+        let request = try XCTUnwrap(recordedRequest)
         XCTAssertEqual(request.url.absoluteString, "https://api.openai.com/v1/responses")
         XCTAssertEqual(request.headers["Authorization"], "Bearer " + fixtureKey)
         XCTAssertEqual(request.headers["Content-Type"], "application/json")
