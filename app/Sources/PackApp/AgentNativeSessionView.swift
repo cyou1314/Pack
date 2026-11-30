@@ -206,8 +206,29 @@ struct AgentNativeSessionSheet: View {
                     controller: webController,
                     onError: { navigationError = $0 }
                 )
+                .allowsHitTesting(!webController.isBindingConversation)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipShape(RoundedRectangle(cornerRadius: 9))
+                .overlay {
+                    if webController.isBindingConversation {
+                        ZStack {
+                            Color.black.opacity(0.12)
+                            VStack(spacing: 8) {
+                                ProgressView()
+                                Text("正在绑定本次新会话")
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text("为避免读取其他会话，请暂时不要切换页面")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(16)
+                            .background(.regularMaterial)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture {}
+                    }
+                }
             } else {
                 Text("该服务商暂未配置原生登录入口。")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
