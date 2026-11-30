@@ -5,6 +5,8 @@ does not dispatch Providers, expose task claims, or copy source-message content.
 Every linked task is immutable through legacy Hub task APIs until a future
 collaboration-aware execution adapter authorizes a specific transition.
 """
+import math
+
 import collaboration_store
 
 
@@ -279,6 +281,8 @@ def cancel_run_with_tasks(conn, run_id, *, actor_id, actor_role, now):
 def expire_due_with_tasks(conn, *, now):
     """Expire/stop stale runs and synchronize their held task placeholders."""
     _require_write(conn)
+    if type(now) not in (int, float) or not math.isfinite(now):
+        raise ValueError("invalid timestamp")
     now = float(now)
     due = conn.execute(
         "SELECT r.id,r.deadline,rm.archived_at,m.id AS message_id,m.deleted_at,"
