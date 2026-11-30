@@ -269,7 +269,7 @@ struct AgentNativeSessionSheet: View {
             DisclosureGroup("网页对话（实验功能，发送前二次确认）", isExpanded: $showWebActions) {
                 VStack(alignment: .leading, spacing: 8) {
                     if NativeAgentWebActionPolicy.supports(providerID: profile.providerID) {
-                        Text("只在 ChatGPT / Gemini 主聊天域名执行固定文本操作。发送前会显示确认；仅读取本次新回复，不读取历史记录，不导出 Cookie。回复留在本机，不自动发送到 Hub 或群聊。")
+                        Text("只在 ChatGPT / Gemini 主聊天域名执行固定文本操作。发送前会显示确认；仅读取本次新回复，不读取历史记录，不导出 Cookie。回复默认留在本机；可由用户二次确认发布到当前房间，并保留 Agent 来源标记；不会自动发送到 Hub 或群聊。")
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                         TextEditor(text: $promptDraft)
