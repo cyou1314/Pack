@@ -435,14 +435,14 @@ final class AgentNativeWebController: ObservableObject {
               return {ok:true, ready:false, conversationKey:boundConversationKey};
             }
             const latestNode = items.at(-1);
-            const latestText = textOf(latestNode);
-            if (!latestText) {
-              return {ok:true, ready:false, conversationKey:boundConversationKey};
-            }
             const responseIdentity = latestNode.getAttribute("data-message-id") ||
               latestNode.getAttribute("data-id") || latestNode.id || "index:" + (items.length - 1);
             if (expected.responseIdentity && responseIdentity !== expected.responseIdentity) {
               return {ok:false, code:"response_changed"};
+            }
+            const latestText = textOf(latestNode);
+            if (!latestText) {
+              return {ok:true, ready:false, conversationKey:boundConversationKey};
             }
             return {
               ok:true,
