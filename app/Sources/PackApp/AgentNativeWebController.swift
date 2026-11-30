@@ -8,7 +8,17 @@ final class AgentNativeWebController: ObservableObject {
     @Published private(set) var statusMessage = "等待服务商页面加载"
     @Published private(set) var latestReply = ""
     @Published private(set) var isSending = false
+    @Published private(set) var hasPreparedDraft = false
+    @Published private(set) var isClearingDraft = false
 
+    private struct PreparedDraft {
+        let prompt: String
+        let providerID: String
+        let conversationKey: String
+        let beforeUserCount: Int
+    }
+
+    private var preparedDraft: PreparedDraft?
     private weak var webView: WKWebView?
     private var operation: Task<Void, Never>?
     private var operationID: UUID?
@@ -57,7 +67,11 @@ final class AgentNativeWebController: ObservableObject {
         operationID = nil
         isSending = false
         if hadOperation {
-            statusMessage = "已停止等待；服务商页面中的生成可能仍在继续"
+            if preparedDraft != nil {
+                statusMessage = "已停止等待发送按钮；网页输入框保留本次草稿，尚未点击发送"
+            } else {
+                statusMessage = "已停止等待；服务商页面中的生成可能仍在继续"
+            }
         }
     }
 
