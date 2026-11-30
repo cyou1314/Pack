@@ -968,7 +968,7 @@ struct AgentManagementView: View {
 
     private func credentialLabel(_ profile: AgentProfile) -> String {
         if profile.mode == .nativeAccount {
-            return model.nativeSessionConfirmed[profile.id] == true ? "用户已确认登录" : "等待本人登录"
+            return model.nativeSessionConfirmed[profile.id] == true ? "已手动确认（未验证）" : "等待本人登录"
         }
         switch model.credentialAvailability[profile.id] {
         case .available: return "本机密钥已保存"
@@ -979,7 +979,7 @@ struct AgentManagementView: View {
 
     private func credentialColor(_ profile: AgentProfile) -> Color {
         if profile.mode == .nativeAccount {
-            return model.nativeSessionConfirmed[profile.id] == true ? .green : .orange
+            return model.nativeSessionConfirmed[profile.id] == true ? .secondary : .orange
         }
         switch model.credentialAvailability[profile.id] {
         case .available: return .green
