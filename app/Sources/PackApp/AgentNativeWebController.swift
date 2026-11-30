@@ -428,6 +428,8 @@ final class AgentNativeWebController: ObservableObject {
           const normalizeText = value => String(value || "")
             .replace(/\\u00a0/g, " ").replace(/\\r\\n?/g, "\\n").trim();
           const textOf = node => normalizeText(rawTextOf(node));
+          const isDisabled = node => node?.disabled === true ||
+            node?.getAttribute("aria-disabled") === "true";
           const outermostVisibleNodes = selectors => {
             const candidates = Array.from(new Set(
               selectors.flatMap(s => deepQuery(s)).filter(visible)
@@ -528,7 +530,7 @@ final class AgentNativeWebController: ObservableObject {
             const readySend = uniqueVisible(cfg.sendSelectors);
             if (readySend.ambiguous) return {ok:false, code:"ambiguous_controls"};
             if (!readySend.node) return {ok:false, code:"send_control_not_found"};
-            return {ok:true, ready:!readySend.node.disabled};
+            return {ok:true, ready:!isDisabled(readySend.node)};
           }
 
           if (operation === "dispatch") {
@@ -547,7 +549,7 @@ final class AgentNativeWebController: ObservableObject {
             const readySend = uniqueVisible(cfg.sendSelectors);
             if (readySend.ambiguous) return {ok:false, code:"ambiguous_controls"};
             if (!readySend.node) return {ok:false, code:"send_control_not_found"};
-            if (readySend.node.disabled) return {ok:false, code:"send_control_disabled"};
+            if (isDisabled(readySend.node)) return {ok:false, code:"send_control_disabled"};
             readySend.node.click();
             return {ok:true};
           }
