@@ -13,7 +13,7 @@ Google 文档：[Gemini Apps](https://support.google.com/gemini/answer/13275745)
 
 新增 AgentCredentialVault，API Profile 使用 AgentCredentialReference.forProfile 生成 UUID 引用。Keychain generic-password service 为 com.cyou.pack.agent-api.v1，account 为 providerID:profileUUID。使用 Data Protection Keychain、非同步、WhenUnlockedThisDeviceOnly。不得以明文 JSON、命令行参数、环境变量或日志传输 API key。Native Profile 只使用独立浏览器会话存储，不把 Cookie/Google 密码录入 Vault。
 
-插入不覆盖已有值；轮换和删除为独立显式操作。旧任意字符串引用不自动迁移，Vault 拒绝访问，Registry 兼容读取仍保留。UI 尚未接入，完整生命周期事务、浏览器 IPC、原生账号登录及签名 App 的实机 Keychain 验收仍待完成。API Key 不降级到文件、命令行参数或日志。
+插入不覆盖已有值；轮换和删除为独立显式操作。旧任意字符串引用不自动迁移，Vault 拒绝访问，Registry 兼容读取仍保留。本机 API Agent 管理 UI 已接入；完整生命周期事务、群聊/Runtime 调度、浏览器 IPC、原生账号登录及签名 App 的实机 Keychain 验收仍待完成。API Key 不降级到文件、命令行参数或日志。
 
 ## Provider Adapter 第一阶段
 
@@ -68,7 +68,7 @@ AgentRegistryStore 在私有 Registry 目录使用单条版本化 agent-provisio
 
 acknowledgeResolvedProvisioning 必须匹配 operationID 并重新检查状态，仅在凭证确认不存在或对应 Profile 已登记时清理日志。疑似孤立凭证与身份冲突保留日志，等待用户核验；仅疑似孤立凭证可进入下述显式处置。待处理日志阻止新的 API 创建以及同一身份的生命周期修改，其他身份仍可执行允许的操作。
 
-这是中断检测和安全恢复入口，不是完整的跨存储事务。尚未提供孤立凭证的 UI 处置、跨进程锁、断电持久性保证或扫描未知来源的历史孤立凭证；真实 Keychain 及进程终止测试待 Mac 验收。新增测试使用内存 backend 和模拟重启状态，不操作真实密钥。
+这是中断检测和安全恢复入口，不是完整的跨存储事务。尚未提供跨进程锁、断电持久性保证或扫描未知来源的历史孤立凭证；真实 Keychain 及进程终止测试待 Mac 验收。新增测试使用内存 backend 和模拟重启状态，不操作真实密钥。
 
 ### 孤立凭证显式处置
 
@@ -76,4 +76,23 @@ resolveOrphanedProvisioning 只允许当前待处理 operationID 对应的 orpha
 
 adopt 必须匹配日志中的 Provider、Profile UUID、officialAPI 模式和规范化凭证引用，并通过 Registry 校验；成功后保存元数据，不重写原密钥。保存失败时保留密钥及日志。discard 必须由用户明确确认，仅删除匹配的本地孤立密钥，不撤销服务商密钥，不影响其他 Agent。完成后清理意图日志；清理失败不得回滚已经成功的操作。
 
-该机制以单一 Store 和受信任的 Vault 为前提；不提供跨进程原子性或证明日志本身的来源。不能重新提供匹配密钥时保留待核验状态，不能自动接管或删除。UI 与实机验收待完成。后续 Provider Adapter 只能使用已登记、模式一致、未被恢复流程阻塞的身份，且须独立实施调用授权。
+该机制以单一 Store 和受信任的 Vault 为前提；不提供跨进程原子性或证明日志本身的来源。不能重新提供匹配密钥时保留待核验状态，不能自动接管或删除。恢复 UI 已接入，实机验收待完成。Provider Adapter 只能使用已登记、模式一致、未被恢复流程阻塞的身份，且须独立实施调用授权。
+
+## Mac App 本机 Agent 管理（第一版）
+
+入口：设置 → Agent 管理 · 本机。AgentSettingsModel.shared 在一个 App 进程内统一持有 Registry、Vault 和操作状态；配置目录为当前用户 Application Support/com.cyou.pack.agent-profiles（新建目录权限 0700），不修改 ~/.pack/config.json 或已有存储权限。目录或快照异常时停止并提示，不自动重置。尚未实现跨进程互斥，勿同时运行多个独立 Pack 实例操作同一目录。
+
+支持 OpenAI、Gemini 官方 API Profile 添加（名称、账户实际可用的模型 ID、SecureField 密钥）、编辑名称及模型、查看本地凭证状态、恢复缺失密钥、显式轮换、断开及断开后的永久配置删除。密钥不写入 UserDefaults、Registry、Hub 或日志，操作输入清理；SecureField 不是内存清零保证。凭证读取失败不等同于缺失，永久删除必须由 Store 再次验证不存在。孤立凭证仅在当前操作身份及原密钥匹配时恢复或经用户确认删除；身份冲突不自动修复。
+
+在线测试明确确认后才发出一次固定合成文本 Reply with OK.，最大输出 128 tokens、请求超时参数 60 秒，不发送群聊、历史、文件或记忆，不自动重试，不承诺停止远端处理或费用。成功仅表示服务商返回文本；响应仅保留在当前 App 进程内。API 账户额度、签名与系统 Keychain 权限需在 Mac 验证。原生账号显示但不由本页配置；火山引擎未实现调用；该界面不会自动注册 Hub 成员或绑定 Runtime。
+
+### Mac 实机验收清单（未执行）
+
+1. 打开设置，确认空存储提示；添加两个 API Profile，重启 App 后列表与模型仍在。
+2. 同进程两个窗口查看同一状态，禁止操作期间重复写入；取消确认不发出网络请求、不删除凭证。
+3. 使用专用测试账号密钥，检查钥匙串保存、轮换、断开、恢复和删除；检查配置中没有明文密钥。拒绝系统访问或锁定钥匙串时不显示为缺失，不允许永久删除。
+4. 显式确认固定文本测试，分别验证 OpenAI/Gemini 的成功、无效密钥、无效模型、额度限制、取消和超时；确认无自动重试、不发送群聊内容。
+5. 使用合成恢复记录验证安全清理、密钥不匹配、孤立恢复、确认删除和身份冲突。不要使用生产凭证制造故障。
+6. 检查设置页窗口尺寸、键盘输入、中文名称、深色模式及重复打开；确认 Muse、成员、群聊和现有 Hub 设置不受影响。
+
+CI 的 PackCore 单元测试覆盖已有 Registry/Vault/Adapter 契约，App 构建验证 SwiftUI 编译；不替代以上 GUI、签名 Keychain 或真实服务商验收。
