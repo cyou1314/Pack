@@ -1082,7 +1082,10 @@ final class AppState: ObservableObject {
     ) async throws -> AgentHubMemberBinding {
         try profile.validate()
         guard profile.mode == .officialAPI,
-              profile.enabledCapabilities.contains(.chat) else {
+              profile.enabledCapabilities.contains(.chat),
+              AgentProviderCatalog.candidates.contains(where: {
+                  $0.id == profile.providerID && $0.modes.contains(.officialAPI)
+              }) else {
             throw AgentHubBindingError.unsupportedProfile
         }
         guard connected, let targetClient = client else {
