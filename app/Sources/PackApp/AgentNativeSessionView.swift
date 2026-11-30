@@ -250,7 +250,8 @@ struct AgentNativeSessionSheet: View {
                                 .lineLimit(2)
                             Spacer()
                             if webController.hasPreparedDraft {
-                                Button(webController.isClearingDraft ? "清除中…" : "清除网页草稿") {
+                                Button(webController.isClearingDraft ? "检查中…" :
+                                       (webController.dispatchOutcomeUncertain ? "检查发送状态" : "清除网页草稿")) {
                                     webController.clearPreparedDraft()
                                 }
                                 .buttonStyle(.bordered)
@@ -268,7 +269,9 @@ struct AgentNativeSessionSheet: View {
                                       promptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
                         if webController.hasPreparedDraft {
-                            Text("本次 Prompt 已填入服务商输入框，但尚未确认发送。可在网页中手动发送，或清除草稿后重试。")
+                            Text(webController.dispatchOutcomeUncertain
+                                 ? "发送操作结果暂不可确认。请检查服务商页面；不要重复发送。Pack 会在确认本次消息已提交后解除重试锁。"
+                                 : "本次 Prompt 已填入服务商输入框，但尚未确认发送。可在网页中手动发送，或清除草稿后重试。")
                                 .font(.system(size: 10))
                                 .foregroundStyle(.secondary)
                         }
