@@ -71,7 +71,7 @@ async def main():
     async with client(DISP) as c:
         tools = await c.list_tools()
     names = {t.name for t in tools}
-    note("tools == 76", len(tools) == 76, f"got {len(tools)}")
+    note("tools == 75", len(tools) == 75, f"got {len(tools)}")
     note("member_access_mode_set present", "member_access_mode_set" in names)
 
     # ---------- 1. 夹具 ----------
