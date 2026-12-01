@@ -3081,11 +3081,12 @@ def build_server():
             conn.close()
 
     @mcp.tool
-    def collaboration_step_claim(run_id: str, step_key: str) -> dict:
-        """Assigned Agent member atomically claims one enabled, dependency-ready DAG step.
+    def collaboration_step_claim(run_id: str, step_key: str, claim_id: str) -> dict:
+        """Assigned Agent member claims one step with a caller-generated idempotency key.
 
-        The returned fence is an internal concurrency token for the local Pack
-        runner. No Provider output, prompt, credential or private context is stored.
+        Repeating the same claim_id for the same assigned member returns the
+        original fence after a lost response. No Provider output, prompt,
+        credential or private context is stored.
         """
         me = authenticate()
         require(me)
@@ -3093,7 +3094,9 @@ def build_server():
             raise ValueError("forbidden: active internal Agent member required")
         if (not isinstance(run_id, str) or len(run_id) != 32
                 or any(char not in "0123456789abcdef" for char in run_id)
-                or not isinstance(step_key, str) or not step_key or len(step_key) > 32):
+                or not isinstance(step_key, str) or not step_key or len(step_key) > 32
+                or not isinstance(claim_id, str) or len(claim_id) != 32
+                or any(char not in "0123456789abcdef" for char in claim_id)):
             raise ValueError("invalid collaboration step reference")
         conn = db()
         try:
@@ -3117,7 +3120,7 @@ def build_server():
                 }
                 fence = claim_linked_step(
                     conn, run_id, step_key, member_id=me["id"],
-                    eligible_member_ids=eligible_ids, now=now)
+                    eligible_member_ids=eligible_ids, now=now, claim_id=claim_id)
                 if not fence:
                     snapshot = task_links_snapshot(conn, run_id)
                     return {"claimed": False, "run": snapshot}
