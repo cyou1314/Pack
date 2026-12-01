@@ -201,6 +201,59 @@ actor HubClient {
                            args: ["room_id": roomID, "room": room, "body": body])
     }
 
+    // These calls deliberately bypass the generic session retry and error
+    // logging. A claim with a lost reply is ambiguous; never resend it blindly.
+    // Hub independently authenticates the owner Bearer and the device signature.
+    func pairCollaborationExecutor(executorID: UUID, publicKey: String,
+                                   hubURL: String) async throws {
+        guard try AgentHubMemberBindingStore.canonicalHubURL(cfg.hubUrl) == hubURL else {
+            throw HubError.badResponse("executor hub identity changed")
+        }
+        let wireID = executorID.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let reply = try await callOnce(name: "collaboration_executor_pair",
+            args: ["executor_id": wireID, "public_key": publicKey])
+        guard reply["paired"] as? Bool == true else {
+            throw HubError.badResponse("executor pairing not accepted")
+        }
+    }
+
+    func revokeCollaborationExecutor(executorID: UUID, hubURL: String) async throws -> Bool {
+        guard try AgentHubMemberBindingStore.canonicalHubURL(cfg.hubUrl) == hubURL else {
+            throw HubError.badResponse("executor hub identity changed")
+        }
+        let wireID = executorID.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let reply = try await callOnce(name: "collaboration_executor_revoke",
+                                       args: ["executor_id": wireID])
+        guard let revoked = reply["revoked"] as? Bool else {
+            throw HubError.badResponse("invalid executor revocation response")
+        }
+        return revoked
+    }
+
+    struct CollaborationCommandReply: Sendable {
+        let accepted: Bool
+        let fence: String?
+    }
+
+    func collaborationExecutorCommand(_ command: AgentSignedExecutorCommand) async throws
+        -> CollaborationCommandReply {
+        guard try AgentHubMemberBindingStore.canonicalHubURL(cfg.hubUrl) == command.hubURL else {
+            throw HubError.badResponse("executor hub identity changed")
+        }
+        let reply = try await callOnce(name: "collaboration_executor_command", args: [
+            "executor_id": command.executorID, "issued_at": command.issuedAt,
+            "nonce": command.nonce, "payload": command.payload, "signature": command.signature
+        ])
+        guard let accepted = reply["accepted"] as? Bool else {
+            throw HubError.badResponse("invalid executor command response")
+        }
+        let fence = reply["fence"] as? String
+        if let fence, !accepted || !AgentExecutorCommand.validFence(fence) {
+            throw HubError.badResponse("invalid executor claim receipt")
+        }
+        return .init(accepted: accepted, fence: fence)
+    }
+
     func call(name: String, args: [String: Any] = [:]) async throws -> [String: Any] {
         do {
             return try await callOnce(name: name, args: args)
