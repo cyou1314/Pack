@@ -57,6 +57,62 @@ private actor ThrowingAgentHTTPTransport: AgentHTTPTransport {
     func requestCount() -> Int { calls }
 }
 
+private actor DelayedAgentHTTPTransport: AgentHTTPTransport {
+    private let response: AgentHTTPResponse
+    private let delayNanoseconds: UInt64
+    private var calls = 0
+    private var active = 0
+    private var maximumActive = 0
+    private var recorded: [AgentHTTPRequest] = []
+
+    init(response: AgentHTTPResponse, delayNanoseconds: UInt64 = 50_000_000) {
+        self.response = response
+        self.delayNanoseconds = delayNanoseconds
+    }
+
+    func send(_ request: AgentHTTPRequest) async throws -> AgentHTTPResponse {
+        calls += 1
+        active += 1
+        maximumActive = max(maximumActive, active)
+        recorded.append(request)
+        do {
+            try await Task.sleep(nanoseconds: delayNanoseconds)
+            active -= 1
+            return response
+        } catch {
+            active -= 1
+            throw error
+        }
+    }
+
+    func metrics() -> (calls: Int, maximumActive: Int, requests: [AgentHTTPRequest]) {
+        (calls, maximumActive, recorded)
+    }
+}
+
+private actor ConditionalAgentHTTPTransport: AgentHTTPTransport {
+    private let success: AgentHTTPResponse
+    private let rejection: AgentHTTPResponse
+    private var calls = 0
+    private var recordedBodies: [String] = []
+
+    init(success: AgentHTTPResponse, rejection: AgentHTTPResponse) {
+        self.success = success
+        self.rejection = rejection
+    }
+
+    func send(_ request: AgentHTTPRequest) async throws -> AgentHTTPResponse {
+        calls += 1
+        let body = String(data: request.body, encoding: .utf8) ?? ""
+        recordedBodies.append(body)
+        return body.contains("FAIL_STEP") ? rejection : success
+    }
+
+    func metrics() -> (calls: Int, bodies: [String]) {
+        (calls, recordedBodies)
+    }
+}
+
 final class AgentProviderAdapterTests: XCTestCase {
     private let fixtureKey = "fixture-provider-api-key"
 
@@ -638,6 +694,203 @@ final class AgentProviderAdapterTests: XCTestCase {
         }
         let calls = await transport.requestCount()
         XCTAssertEqual(calls, 1)
+    }
+
+    func testSchedulerRunsIndependentStepsInParallelAndResumesFromJournal() async throws {
+        let successPayload = """
+        {
+          "id": "resp_scheduler_fixture",
+          "status": "completed",
+          "model": "test-model",
+          "output": [{"type": "message", "content": [
+            {"type": "output_text", "text": "scheduler-output"}
+          ]}]
+        }
+        """
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let vault = AgentCredentialVault(backend: ProviderTestSecretBackend())
+        let registry = try AgentRegistryStore(directory: directory)
+        let profiles = [
+            profile(providerID: "openai", modelID: "test-model"),
+            profile(providerID: "openai", modelID: "test-model"),
+            profile(providerID: "openai", modelID: "test-model")
+        ]
+        for item in profiles {
+            try await registry.provisionAPIProfile(item, apiKey: fixtureKey, vault: vault)
+        }
+        let journal = try AgentExecutionJournal(directory: directory)
+        let transport = DelayedAgentHTTPTransport(
+            response: AgentHTTPResponse(
+                statusCode: 200, headers: [:], body: Data(successPayload.utf8)))
+        let client = AgentProviderClient(
+            registry: registry, vault: vault, journal: journal, transport: transport)
+        let scheduler = AgentExecutionScheduler(client: client)
+        let plan = AgentExecutionPlan(
+            id: UUID(),
+            sourcePrompt: "Compare the options and produce a concise recommendation.",
+            steps: [
+                AgentExecutionPlanStep(
+                    id: "worker-a", profileID: profiles[0].id,
+                    instructions: "Analyze option A independently."),
+                AgentExecutionPlanStep(
+                    id: "worker-b", profileID: profiles[1].id,
+                    instructions: "Analyze option B independently."),
+                AgentExecutionPlanStep(
+                    id: "synthesis", profileID: profiles[2].id,
+                    instructions: "Synthesize the two independent analyses.",
+                    dependencies: ["worker-a", "worker-b"])
+            ],
+            finalStepID: "synthesis",
+            maxParallelism: 2)
+
+        let result = try await scheduler.execute(plan)
+        XCTAssertEqual(result.finalResponse?.text, "scheduler-output")
+        let firstMetrics = await transport.metrics()
+        XCTAssertEqual(firstMetrics.calls, 3)
+        XCTAssertEqual(firstMetrics.maximumActive, 2)
+        let synthesisBody = String(data: try XCTUnwrap(firstMetrics.requests.last?.body), encoding: .utf8) ?? ""
+        XCTAssertTrue(synthesisBody.contains("worker-a"))
+        XCTAssertTrue(synthesisBody.contains("worker-b"))
+        XCTAssertTrue(synthesisBody.contains("scheduler-output"))
+
+        let replay = try await scheduler.execute(plan)
+        XCTAssertEqual(replay.finalResponse?.text, "scheduler-output")
+        let replayMetrics = await transport.metrics()
+        XCTAssertEqual(replayMetrics.calls, 3)
+    }
+
+    func testSchedulerSerializesIndependentStepsAssignedToSameProfile() async throws {
+        let successPayload = """
+        {
+          "id": "resp_scheduler_serial",
+          "status": "completed",
+          "model": "test-model",
+          "output": [{"type": "message", "content": [
+            {"type": "output_text", "text": "serial-output"}
+          ]}]
+        }
+        """
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let vault = AgentCredentialVault(backend: ProviderTestSecretBackend())
+        let registry = try AgentRegistryStore(directory: directory)
+        let onlyProfile = profile(providerID: "openai", modelID: "test-model")
+        try await registry.provisionAPIProfile(onlyProfile, apiKey: fixtureKey, vault: vault)
+        let journal = try AgentExecutionJournal(directory: directory)
+        let transport = DelayedAgentHTTPTransport(
+            response: AgentHTTPResponse(
+                statusCode: 200, headers: [:], body: Data(successPayload.utf8)))
+        let client = AgentProviderClient(
+            registry: registry, vault: vault, journal: journal, transport: transport)
+        let scheduler = AgentExecutionScheduler(client: client)
+        let plan = AgentExecutionPlan(
+            sourcePrompt: "Perform two independent checks.",
+            steps: [
+                AgentExecutionPlanStep(
+                    id: "check-a", profileID: onlyProfile.id,
+                    instructions: "Perform check A."),
+                AgentExecutionPlanStep(
+                    id: "check-b", profileID: onlyProfile.id,
+                    instructions: "Perform check B.")
+            ],
+            finalStepID: "check-b",
+            maxParallelism: 4)
+
+        _ = try await scheduler.execute(plan)
+        let metrics = await transport.metrics()
+        XCTAssertEqual(metrics.calls, 2)
+        XCTAssertEqual(metrics.maximumActive, 1)
+    }
+
+    func testSchedulerStopsDependentStepsAfterFailure() async throws {
+        let successPayload = """
+        {
+          "id": "resp_scheduler_success",
+          "status": "completed",
+          "model": "test-model",
+          "output": [{"type": "message", "content": [
+            {"type": "output_text", "text": "completed"}
+          ]}]
+        }
+        """
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let vault = AgentCredentialVault(backend: ProviderTestSecretBackend())
+        let registry = try AgentRegistryStore(directory: directory)
+        let profiles = [
+            profile(providerID: "openai", modelID: "test-model"),
+            profile(providerID: "openai", modelID: "test-model"),
+            profile(providerID: "openai", modelID: "test-model")
+        ]
+        for item in profiles {
+            try await registry.provisionAPIProfile(item, apiKey: fixtureKey, vault: vault)
+        }
+        let journal = try AgentExecutionJournal(directory: directory)
+        let transport = ConditionalAgentHTTPTransport(
+            success: AgentHTTPResponse(
+                statusCode: 200, headers: [:], body: Data(successPayload.utf8)),
+            rejection: AgentHTTPResponse(statusCode: 401, headers: [:], body: Data()))
+        let client = AgentProviderClient(
+            registry: registry, vault: vault, journal: journal, transport: transport)
+        let scheduler = AgentExecutionScheduler(client: client)
+        let plan = AgentExecutionPlan(
+            sourcePrompt: "Run two checks and then synthesize.",
+            steps: [
+                AgentExecutionPlanStep(
+                    id: "check-a", profileID: profiles[0].id,
+                    instructions: "Perform check A."),
+                AgentExecutionPlanStep(
+                    id: "check-b", profileID: profiles[1].id,
+                    instructions: "FAIL_STEP: simulate an authentication rejection."),
+                AgentExecutionPlanStep(
+                    id: "synthesis", profileID: profiles[2].id,
+                    instructions: "Synthesize both checks.",
+                    dependencies: ["check-a", "check-b"])
+            ],
+            finalStepID: "synthesis",
+            maxParallelism: 2)
+
+        do {
+            _ = try await scheduler.execute(plan)
+            XCTFail("the scheduler must stop after a failed dependency wave")
+        } catch let error as AgentExecutionSchedulerError {
+            guard case .stepFailed(let stepID, _) = error else {
+                return XCTFail("expected a step failure, received \(error)")
+            }
+            XCTAssertEqual(stepID, "check-b")
+        }
+        let metrics = await transport.metrics()
+        XCTAssertEqual(metrics.calls, 2)
+        XCTAssertFalse(metrics.bodies.contains { $0.contains("Synthesize both checks") })
+    }
+
+    func testSchedulerRejectsDependencyCyclesBeforeDispatch() async throws {
+        let (directory, profile, _, _, transport, client) = try await fixture(
+            providerID: "openai", modelID: "test-model",
+            response: AgentHTTPResponse(statusCode: 200, headers: [:], body: Data()))
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let scheduler = AgentExecutionScheduler(client: client)
+        let plan = AgentExecutionPlan(
+            sourcePrompt: "This plan is cyclic.",
+            steps: [
+                AgentExecutionPlanStep(
+                    id: "cycle-a", profileID: profile.id,
+                    instructions: "Step A.", dependencies: ["cycle-b"]),
+                AgentExecutionPlanStep(
+                    id: "cycle-b", profileID: profile.id,
+                    instructions: "Step B.", dependencies: ["cycle-a"])
+            ],
+            finalStepID: "cycle-b")
+
+        do {
+            _ = try await scheduler.execute(plan)
+            XCTFail("a dependency cycle must be rejected before any call")
+        } catch {
+            XCTAssertEqual(error as? AgentExecutionSchedulerError, .dependencyCycle)
+        }
+        let calls = await transport.requestCount()
+        XCTAssertEqual(calls, 0)
     }
 
     func testRedirectResponsesAreRejectedWithoutFollowingThem() async throws {

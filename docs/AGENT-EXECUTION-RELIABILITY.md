@@ -51,21 +51,33 @@ require a deliberate new operation ID after the user checks Provider history.
 
 ## P1 — Multi-Agent scheduler and dependency execution
 
-Next implementation:
+Core scheduler implemented for local official-API Agent profiles:
 
-- Convert the existing collaboration DAG into a local executable plan only after
-  every Agent profile, Hub member binding, capability, access mode and credential
-  readiness has been revalidated.
-- Keep the DAG and dependency state locally authoritative. A step becomes runnable
-  only when all predecessors succeeded and the run remains active.
-- Use bounded parallelism with per-profile concurrency limits and a global worker cap.
-  Independent steps may run concurrently; dependent steps may not.
-- Give each step a stable operation ID and connect it to the P0 execution journal.
-- Use fencing tokens for step ownership. Late responses from cancelled or superseded
-  workers cannot overwrite a newer step state.
-- Preserve the current Hub collaboration placeholders as blocked until the new
+- AgentExecutionPlan validates unique step IDs, dependency references, cycles,
+  step count, output limits and global parallelism before any Provider call.
+- Independent steps run in bounded parallel waves. A profile runs at most one step
+  at a time; dependent steps wait until every predecessor succeeded.
+- Each run/step pair receives a deterministic operation ID. Replaying the same plan
+  restores successful outputs from the P0 journal without another Provider call.
+- Dependency outputs are passed directly from local journal-backed responses to
+  downstream steps. They are not sent to Hub.
+- A failed step stops later dependent waves. Successful peers in the same wave remain
+  recoverable from the local journal.
+
+Still pending before Hub collaboration can execute:
+
+- Convert Hub collaboration snapshots into local plans only after every Agent profile,
+  Hub member binding, capability, access mode and credential readiness is revalidated.
+- Add owner-authorized claim/finish tools with fencing tokens. Late responses from
+  cancelled or superseded workers must not overwrite newer step state.
+- Add local run coordination, source-message recovery and explicit final-result
+  publication UI.
+- Preserve current Hub collaboration placeholders as blocked until the new
   collaboration-aware claim/execute adapter and recovery transitions are complete.
   Do not enable legacy task mutation paths as a shortcut.
+
+The scheduler core is not yet connected to Hub collaboration runs or exposed as a
+user-facing group execution command.
 
 ## P2 — Budget, timeout, cancellation and recovery
 
