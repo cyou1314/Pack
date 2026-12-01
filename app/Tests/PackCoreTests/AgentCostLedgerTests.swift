@@ -71,6 +71,32 @@ final class AgentCostLedgerTests: XCTestCase {
         XCTAssertEqual(rows.first?.actualMicrosUSD, 40_000)
     }
 
+    func testAnotherProfileCannotIncreasePersistedScopeCeiling() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let scope = UUID()
+        let strict = try AgentBudgetPolicy(
+            maxRequestMicrosUSD: 100_000, maxRunMicrosUSD: 120_000)
+        let generous = try AgentBudgetPolicy(
+            maxRequestMicrosUSD: 200_000, maxRunMicrosUSD: 500_000)
+        let first = try AgentCostLedger(directory: directory)
+        let execution = UUID()
+        try await first.reserve(executionID: execution, scopeID: scope, profileID: UUID(),
+                                estimate: estimate(100_000), policy: strict)
+        try await first.markUnknown(executionID: execution)
+        let reopened = try AgentCostLedger(directory: directory)
+        do {
+            try await reopened.reserve(executionID: UUID(), scopeID: scope, profileID: UUID(),
+                                       estimate: estimate(30_000), policy: generous)
+            XCTFail("another profile must not increase the run ceiling")
+        } catch {
+            XCTAssertEqual(error as? AgentCostLedgerError,
+                           .runBudgetExceeded(reservedMicrosUSD: 100_000,
+                                              requestedMicrosUSD: 30_000,
+                                              limitMicrosUSD: 120_000))
+        }
+    }
+
     func testKnownPreDispatchFailureCanReleaseReservation() async throws {
         let directory = try privateDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
