@@ -3095,6 +3095,17 @@ def build_server():
                 raise ValueError("forbidden: active owner write access required")
 
         @mcp.tool
+        def collaboration_executor_status() -> dict:
+            """Owner-only capability probe; no keys or private execution metadata."""
+            me = authenticate()
+            conn = db()
+            try:
+                _executor_owner(conn, me)
+                return {"available": True, "owner_id": me["id"]}
+            finally:
+                conn.close()
+
+        @mcp.tool
         def collaboration_executor_pair(executor_id: str, public_key: str) -> dict:
             """Explicit owner-only pairing of an Ed25519 public key. No private key accepted."""
             me = authenticate()
