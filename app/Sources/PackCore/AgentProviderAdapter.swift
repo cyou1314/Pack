@@ -283,7 +283,9 @@ public struct AgentProviderClient: Sendable {
         }
         if let providerError = error as? AgentProviderError {
             switch providerError {
-            case .transportFailure, .requestTimedOut:
+            case .transportFailure, .requestTimedOut, .invalidHTTPResponse,
+                 .responseTooLarge, .malformedResponse, .emptyResponse,
+                 .incompleteResponse, .remoteFailure:
                 try? await journal.markOutcomeUnknown(
                     executionID, code: "transport_or_timeout_outcome_unknown")
             default:
@@ -306,6 +308,22 @@ public struct AgentProviderClient: Sendable {
                      profileID: UUID,
                      executionID: UUID,
                      budgetScopeID: UUID? = nil) async throws -> AgentChatResponse {
+        try await journal.claimInvocation(executionID)
+        do {
+            let response = try await sendClaimed(request, profileID: profileID,
+                                                executionID: executionID,
+                                                budgetScopeID: budgetScopeID)
+            await journal.releaseInvocation(executionID)
+            return response
+        } catch {
+            await journal.releaseInvocation(executionID)
+            throw error
+        }
+    }
+
+    private func sendClaimed(_ request: AgentChatRequest,
+                             profileID: UUID, executionID: UUID,
+                             budgetScopeID: UUID?) async throws -> AgentChatResponse {
         try request.validate()
         let profiles = await registry.list()
         guard let profile = profiles.first(where: { $0.id == profileID }) else {
@@ -329,31 +347,6 @@ public struct AgentProviderClient: Sendable {
         guard profile.providerID == "openai" || profile.providerID == "gemini-api" else {
             throw AgentProviderError.unsupportedProvider(profile.providerID)
         }
-
-        let policy = profile.budgetPolicy ?? AgentBudgetPolicy.conservativeDefault
-        let pricing: AgentModelPricing?
-        let estimate: AgentCostEstimate?
-        if costLedger != nil {
-            try policy.validate()
-            guard let resolved = AgentModelPricingCatalog.lookup(
-                providerID: profile.providerID, modelID: modelID) else {
-                throw AgentCostBudgetError.pricingUnavailable(
-                    providerID: profile.providerID, modelID: modelID)
-            }
-            pricing = resolved
-            let inputUpperBound = try AgentCostCalculator.inputTokenUpperBound(
-                messages: request.messages)
-            estimate = try AgentCostCalculator.estimate(
-                inputTokenUpperBound: inputUpperBound,
-                maxOutputTokens: Int64(request.maxOutputTokens),
-                pricing: resolved,
-                policy: policy)
-        } else {
-            // Test/custom clients without a local ledger retain adapter-only behavior.
-            pricing = nil
-            estimate = nil
-        }
-        let scopeID = budgetScopeID ?? executionID
 
         try Task.checkCancellation()
         let fingerprint = try requestFingerprint(
@@ -380,6 +373,31 @@ public struct AgentProviderClient: Sendable {
             try? await journal.cancelBeforeDispatch(executionID)
             throw error
         }
+
+        let policy = profile.budgetPolicy ?? AgentBudgetPolicy.conservativeDefault
+        let pricing: AgentModelPricing?
+        let estimate: AgentCostEstimate?
+        if costLedger != nil {
+            try policy.validate()
+            guard let resolved = AgentModelPricingCatalog.lookup(
+                providerID: profile.providerID, modelID: modelID) else {
+                throw AgentCostBudgetError.pricingUnavailable(
+                    providerID: profile.providerID, modelID: modelID)
+            }
+            pricing = resolved
+            let inputUpperBound = try AgentCostCalculator.inputTokenUpperBound(
+                messages: request.messages)
+            estimate = try AgentCostCalculator.estimate(
+                inputTokenUpperBound: inputUpperBound,
+                maxOutputTokens: Int64(request.maxOutputTokens),
+                pricing: resolved,
+                policy: policy)
+        } else {
+            // Test/custom clients without a local ledger retain adapter-only behavior.
+            pricing = nil
+            estimate = nil
+        }
+        let scopeID = budgetScopeID ?? executionID
 
         // Credential lookup is local. Keep the record prepared if the local
         // credential is unavailable so the same invocation can be resumed safely.
@@ -421,6 +439,7 @@ public struct AgentProviderClient: Sendable {
         }
 
         do {
+            try Task.checkCancellation()
             let response: AgentChatResponse
             switch profile.providerID {
             case "openai":
@@ -451,6 +470,7 @@ public struct AgentProviderClient: Sendable {
                 } catch {
                     // The provider response is already durably stored. Preserve it;
                     // an unresolved reservation remains visible for reconciliation.
+                    try? await costLedger.markUnknown(executionID: executionID)
                 }
             }
             return response
