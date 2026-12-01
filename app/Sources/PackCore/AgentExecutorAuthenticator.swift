@@ -69,6 +69,19 @@ public struct AgentSignedExecutorCommand: Sendable {
     public let signature: String
 }
 
+/// Strictly metadata-only response from the authenticated transport.
+public struct AgentExecutorCommandReply: Sendable {
+    public let accepted: Bool
+    public let fence: String?
+    public let stepStatus: String?
+
+    public init(accepted: Bool, fence: String? = nil, stepStatus: String? = nil) {
+        self.accepted = accepted
+        self.fence = fence
+        self.stepStatus = stepStatus
+    }
+}
+
 /// Device-only signing key, distinct from provider credentials. Creation is an
 /// explicit pairing operation; an ordinary sign operation never creates a key.
 /// The private key remains in the local Keychain, not in Hub or request JSON.
