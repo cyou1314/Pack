@@ -19,6 +19,32 @@ final class AgentCostLedgerTests: XCTestCase {
                           pricingVersion: version)
     }
 
+    func testFailedLedgerWriteBlocksFurtherSpendUntilReopen() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let scope = UUID(), execution = UUID(), profile = UUID()
+        let policy = AgentBudgetPolicy.conservativeDefault
+        let ledger = try AgentCostLedger(directory: directory)
+        try await ledger.reserve(executionID: execution, scopeID: scope, profileID: profile,
+                                 estimate: estimate(50_000), policy: policy)
+        let file = directory.appendingPathComponent("agent-cost-ledger.json")
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+        do {
+            try await ledger.settle(executionID: execution, actualMicrosUSD: 10_000)
+            XCTFail("unsafe write must fail")
+        } catch { XCTAssertEqual(error as? AgentCostLedgerError, .unsafeStorage) }
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        do {
+            try await ledger.reserve(executionID: UUID(), scopeID: scope, profileID: profile,
+                                     estimate: estimate(10_000), policy: policy)
+            XCTFail("no new spending after ambiguous persistence failure")
+        } catch { XCTAssertEqual(error as? AgentCostLedgerError, .unsafeStorage) }
+        let reopened = try AgentCostLedger(directory: directory)
+        let rows = await reopened.snapshot(scopeID: scope)
+        XCTAssertEqual(rows.first?.state, .reserved)
+        XCTAssertEqual(rows.first?.reservedMicrosUSD, 50_000)
+    }
+
     func testReservationSurvivesRestartAndCountsAgainstRunBudget() async throws {
         let directory = try privateDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
