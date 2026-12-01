@@ -9,6 +9,8 @@ private final class AgentManagementModel: ObservableObject {
 
     @Published private(set) var profiles: [AgentProfile] = []
     @Published private(set) var credentialAvailability: [UUID: AgentCredentialAvailability] = [:]
+    @Published private(set) var hubBindings: [AgentHubMemberBinding] = []
+    @Published private(set) var pendingHubRegistrations: [AgentHubPendingRegistration] = []
     @Published private(set) var nativeSessionConfirmed: [UUID: Bool] = [:]
     @Published private(set) var activeNativeSessionIDs: Set<UUID> = []
     @Published private(set) var pendingRecoveryState: AgentProvisioningRecoveryState?
@@ -19,7 +21,10 @@ private final class AgentManagementModel: ObservableObject {
 
     private var registry: AgentRegistryStore?
     private var providerClient: AgentProviderClient?
+    private var agentDirectory: URL?
+    private var hubBindingStore: AgentHubMemberBindingStore?
     private let vault = AgentCredentialVault()
+    private let hubTokenVault = AgentHubMemberTokenVault()
 
     private func validateDirectory(_ url: URL, requirePrivate: Bool) throws {
         let values = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
@@ -65,9 +70,106 @@ private final class AgentManagementModel: ObservableObject {
 
         let store = try AgentRegistryStore(directory: agentDirectory)
         let client = AgentProviderClient(registry: store, vault: vault)
+        self.agentDirectory = agentDirectory
         registry = store
         providerClient = client
         return (store, client)
+    }
+
+    private func bindingServices() throws -> AgentHubMemberBindingStore {
+        if let hubBindingStore { return hubBindingStore }
+        if agentDirectory == nil { _ = try services() }
+        guard let agentDirectory else { throw AgentHubBindingError.unsafeStorage }
+        let store = try AgentHubMemberBindingStore(directory: agentDirectory)
+        hubBindingStore = store
+        return store
+    }
+
+    func hubBinding(profileID: UUID, hubURL: String) -> AgentHubMemberBinding? {
+        guard let canonical = try? AgentHubMemberBindingStore.canonicalHubURL(hubURL) else {
+            return nil
+        }
+        return hubBindings.first {
+            $0.profileID == profileID && $0.hubURL == canonical
+        }
+    }
+
+    func registerWithHub(profileID: UUID, state: AppState) async -> Bool {
+        errorMessage = ""
+        guard let profile = profiles.first(where: { $0.id == profileID }),
+              profile.mode == .officialAPI else {
+            errorMessage = AgentHubBindingError.unsupportedProfile.localizedDescription
+            return false
+        }
+        guard pendingRecoveryState == nil else {
+            errorMessage = "请先完成凭证恢复核对，再登记 Hub Agent。"
+            return false
+        }
+        guard credentialAvailability[profileID] == .available else {
+            errorMessage = "请先恢复本机 API Key；凭证不可用时不能完成 Hub 身份绑定。"
+            return false
+        }
+        do {
+            let store = try bindingServices()
+            let binding = try await state.registerAgentHubMember(
+                profile: profile, bindingStore: store, tokenVault: hubTokenVault)
+            hubBindings = await store.list()
+            pendingHubRegistrations = (try? await store.pendingRegistrations()) ?? []
+            statusMessage = "\(profile.displayName) 已绑定到 Hub 成员 \(binding.memberName)。当前只完成身份绑定，自动执行仍关闭。"
+            return true
+        } catch {
+            let message = Self.describe(error)
+            await state.refresh()
+            await refresh()
+            errorMessage = message
+            return false
+        }
+    }
+
+    func unbindFromHub(profileID: UUID, hubURL: String, state: AppState) async -> Bool {
+        errorMessage = ""
+        do {
+            let store = try bindingServices()
+            guard let binding = try await store.binding(profileID: profileID, hubURL: hubURL) else {
+                throw AgentHubBindingError.unknownBinding
+            }
+            try await state.removeAgentHubMember(
+                binding, bindingStore: store, tokenVault: hubTokenVault)
+            hubBindings = await store.list()
+            statusMessage = "已从当前 Hub 移除该 Agent 成员身份；API Key 保持不变。"
+            return true
+        } catch {
+            let message = Self.describe(error)
+            await state.refresh()
+            await refresh()
+            errorMessage = message
+            return false
+        }
+    }
+
+    func reconcilePendingHubRegistration(
+        profileID: UUID, hubURL: String, state: AppState
+    ) async -> Bool {
+        errorMessage = ""
+        do {
+            let store = try bindingServices()
+            guard let pending = try await store.pendingRegistration(
+                profileID: profileID, hubURL: hubURL) else {
+                throw AgentHubBindingError.unknownPendingRegistration
+            }
+            try await state.reconcilePendingAgentHubRegistration(
+                pending, bindingStore: store, tokenVault: hubTokenVault)
+            hubBindings = await store.list()
+            pendingHubRegistrations = (try? await store.pendingRegistrations()) ?? []
+            statusMessage = "已核对并清理未完成的 Hub 登记；现在可以重新登记该 Agent。"
+            return true
+        } catch {
+            let message = Self.describe(error)
+            await state.refresh()
+            await refresh()
+            errorMessage = message
+            return false
+        }
     }
 
     func refresh() async {
@@ -75,6 +177,20 @@ private final class AgentManagementModel: ObservableObject {
         do {
             let (store, _) = try services()
             profiles = await store.list()
+            do {
+                let bindingStore = try bindingServices()
+                hubBindings = await bindingStore.list()
+            } catch {
+                hubBindings = []
+                errorMessage = "Hub 绑定记录读取失败：\(Self.describe(error))"
+            }
+            do {
+                let bindingStore = try bindingServices()
+                pendingHubRegistrations = try await bindingStore.pendingRegistrations()
+            } catch {
+                pendingHubRegistrations = []
+                errorMessage = "Hub 待处理登记读取失败：\(Self.describe(error))"
+            }
             nativeSessionConfirmed = Dictionary(uniqueKeysWithValues: profiles
                 .filter { $0.mode == .nativeAccount }
                 .map { ($0.id, AgentNativeSessionStore.isConfirmed(profileID: $0.id)) })
@@ -328,6 +444,17 @@ private final class AgentManagementModel: ObservableObject {
         errorMessage = ""
         do {
             let (store, _) = try services()
+            let bindingStore = try bindingServices()
+            let bindings = await bindingStore.list()
+            if bindings.contains(where: { $0.profileID == id }) {
+                errorMessage = "请先解除此 Agent 的 Hub 成员绑定，再断开 API Key。"
+                return false
+            }
+            let pending = try await bindingStore.pendingRegistrations()
+            if pending.contains(where: { $0.profileID == id }) {
+                errorMessage = "请先核对并清理此 Agent 的 Hub 待处理登记，再断开 API Key。"
+                return false
+            }
             try await store.disconnectAPICredential(id: id, vault: vault)
             await refresh()
             statusMessage = "本机 API Key 已断开；服务商控制台中的密钥不会被撤销"
@@ -344,6 +471,17 @@ private final class AgentManagementModel: ObservableObject {
         errorMessage = ""
         do {
             let (store, _) = try services()
+            let bindingStore = try bindingServices()
+            let bindings = await bindingStore.list()
+            if bindings.contains(where: { $0.profileID == id }) {
+                errorMessage = "请先解除此 Agent 的 Hub 成员绑定，再删除配置。"
+                return false
+            }
+            let pending = try await bindingStore.pendingRegistrations()
+            if pending.contains(where: { $0.profileID == id }) {
+                errorMessage = "请先核对并清理此 Agent 的 Hub 待处理登记，再删除配置。"
+                return false
+            }
             try await store.removeDisconnectedAPIProfile(id: id, vault: vault)
             await refresh()
             statusMessage = "Agent 配置已删除"
@@ -437,6 +575,18 @@ private final class AgentManagementModel: ObservableObject {
     }
 
     static func describe(_ error: Error) -> String {
+        if let error = error as? AgentHubBindingError {
+            return error.localizedDescription
+        }
+        if let error = error as? AgentHubBindingOperationError {
+            return error.localizedDescription
+        }
+        if let error = error as? HubError {
+            switch error {
+            case .badResponse(let detail): return "Hub 响应无效：\(detail)"
+            case .toolError(let detail): return "Hub 拒绝了操作：\(detail)"
+            }
+        }
         if let error = error as? AgentVaultError {
             switch error {
             case .invalidReference: return "凭证引用无效"
@@ -534,6 +684,11 @@ struct AgentManagementView: View {
     @State private var showSendConfirmation = false
     @State private var showDisconnectConfirmation = false
     @State private var showDeleteConfirmation = false
+    @State private var isBindingAgent = false
+    @State private var isUnbindingAgent = false
+    @State private var showUnbindAgentConfirmation = false
+    @State private var isReconcilingHubRegistration = false
+    @State private var showPendingHubRegistrationConfirmation = false
 
     private var selectedProfile: AgentProfile? {
         model.profiles.first(where: { $0.id == selectedProfileID })
@@ -569,6 +724,7 @@ struct AgentManagementView: View {
             if let profile = selectedProfile {
                 if profile.mode == .officialAPI {
                     apiProfileSection(profile)
+                    hubBindingSection(profile)
                     testChatSection(profile)
                 } else {
                     nativeProfileSection(profile)
@@ -711,6 +867,114 @@ struct AgentManagementView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func hubBindingSection(_ profile: AgentProfile) -> some View {
+        let currentHubURL = try? AgentHubMemberBindingStore.canonicalHubURL(
+            state.agentBindingHubURL)
+        let binding = model.hubBinding(
+            profileID: profile.id, hubURL: state.agentBindingHubURL)
+        let otherBindings = model.hubBindings.filter {
+            $0.profileID == profile.id && $0.hubURL != currentHubURL
+        }
+        let otherPending = model.pendingHubRegistrations.filter {
+            $0.profileID == profile.id && $0.hubURL != currentHubURL
+        }
+        let pending = model.pendingHubRegistrations.first {
+            $0.profileID == profile.id && $0.hubURL == currentHubURL
+        }
+        return GroupBox("Hub 群聊身份绑定") {
+            VStack(alignment: .leading, spacing: 8) {
+                if let binding {
+                    Text("已登记：\(binding.memberName) · Hub 成员 #\(binding.memberID)")
+                        .font(.system(size: 11, weight: .medium))
+                    Text("Hub 只保存成员身份与任务元数据。Hub 成员令牌保存在此 Mac 的独立钥匙串命名空间，不包含 Agent API Key。当前仍未开放自动派活。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    HStack {
+                        Spacer()
+                        Button(isUnbindingAgent ? "解除中…" : "解除 Hub 绑定", role: .destructive) {
+                            showUnbindAgentConfirmation = true
+                        }
+                        .disabled(isUnbindingAgent || isBindingAgent || !state.connected)
+                    }
+                } else if let pending {
+                    Text("存在一笔未完成登记：\(pending.memberName)")
+                        .font(.system(size: 11, weight: .medium))
+                    Text("上次登记可能已在 Hub 创建成员，但本机没有收到完整回执。先核对并清理这笔登记，避免重复创建成员。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.orange)
+                    HStack {
+                        Spacer()
+                        Button(isReconcilingHubRegistration ? "核对中…" : "核对并清理未完成登记",
+                               role: .destructive) {
+                            showPendingHubRegistrationConfirmation = true
+                        }
+                        .disabled(isReconcilingHubRegistration || isBindingAgent ||
+                                  isUnbindingAgent || !state.connected)
+                    }
+                } else {
+                    Text("将此官方 API Agent 登记为当前 Hub 的独立成员。此操作只建立本机身份映射，不会把 API Key、Prompt、聊天记录或 Pack 记忆发送到 Hub。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    HStack {
+                        Spacer()
+                        Button(isBindingAgent ? "登记中…" : "登记为 Hub Agent") {
+                            isBindingAgent = true
+                            Task {
+                                _ = await model.registerWithHub(profileID: profile.id, state: state)
+                                isBindingAgent = false
+                            }
+                        }
+                        .disabled(isBindingAgent || isUnbindingAgent ||
+                                  !state.connected || model.pendingRecoveryState != nil ||
+                                  !PackHubURLPolicy.isAllowed(state.agentBindingHubURL) ||
+                                  model.credentialAvailability[profile.id] != .available)
+                    }
+                }
+                if !otherBindings.isEmpty || !otherPending.isEmpty {
+                    let endpoints = Set(
+                        otherBindings.map(\.hubURL) + otherPending.map(\.hubURL))
+                    Text("此 Agent 在其他 Hub 仍有绑定或待核对登记：\(endpoints.sorted().joined(separator: "、"))。切换到对应 Hub 后才能解除或核对。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.orange)
+                        .textSelection(.enabled)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .confirmationDialog("核对未完成的 Hub 登记？",
+                            isPresented: $showPendingHubRegistrationConfirmation) {
+            Button("核对并清理登记", role: .destructive) {
+                isReconcilingHubRegistration = true
+                Task {
+                    _ = await model.reconcilePendingHubRegistration(
+                        profileID: profile.id,
+                        hubURL: state.agentBindingHubURL,
+                        state: state)
+                    isReconcilingHubRegistration = false
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("读取当前 Hub 成员列表。如果找到该成员，将执行 Hub 成员移除；该成员未完成的任务会按 Hub 规则回收。如果未找到，则只清除本机待处理记录。不会删除 Agent API Key。")
+        }
+        .confirmationDialog("解除 Hub Agent 绑定？",
+                            isPresented: $showUnbindAgentConfirmation) {
+            Button("解除并移除 Hub 成员", role: .destructive) {
+                isUnbindingAgent = true
+                Task {
+                    _ = await model.unbindFromHub(
+                        profileID: profile.id,
+                        hubURL: state.agentBindingHubURL,
+                        state: state)
+                    isUnbindingAgent = false
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将从当前 Hub 移除该成员，并删除此 Mac 上对应的 Hub 成员令牌和绑定记录。该成员未完成的任务会按 Hub 规则回收；不会删除 Agent API Key 或服务商账号。")
         }
     }
 
@@ -916,9 +1180,11 @@ struct AgentManagementView: View {
                     Button("断开本机密钥", role: .destructive) {
                         showDisconnectConfirmation = true
                     }
-                    .disabled(isDisconnecting || isSendingTest ||
+                    .disabled(isDisconnecting || isSendingTest || isBindingAgent ||
                               model.credentialAvailability[profile.id] != .available ||
-                              model.pendingRecoveryState != nil)
+                              model.pendingRecoveryState != nil ||
+                              model.hubBindings.contains(where: { $0.profileID == profile.id }) ||
+                              model.pendingHubRegistrations.contains(where: { $0.profileID == profile.id }))
 
                     Spacer()
 
@@ -927,9 +1193,11 @@ struct AgentManagementView: View {
                     }
                     .disabled(isDeleting ||
                               model.credentialAvailability[profile.id] != .missing ||
-                              model.pendingRecoveryState != nil)
+                              model.pendingRecoveryState != nil ||
+                              model.hubBindings.contains(where: { $0.profileID == profile.id }) ||
+                              model.pendingHubRegistrations.contains(where: { $0.profileID == profile.id }))
                 }
-                Text("断开只删除本机钥匙串中的副本，不会撤销服务商控制台中的 API Key。必须先断开，才能删除配置。")
+                Text("断开只删除本机钥匙串中的副本，不会撤销服务商控制台中的 API Key。存在 Hub 绑定或待核对登记时，必须先解除或核对；断开后才能删除配置。")
                     .font(.system(size: 10)).foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
