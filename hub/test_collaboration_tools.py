@@ -192,6 +192,13 @@ def main():
                     "claim_id": "a" * 32})
             assert claim_replay.get("claimed") is True, claim_replay
             assert claim_replay.get("fence") == fence, claim_replay
+            with sqlite3.connect(hub.DB_PATH) as conn:
+                claim_audits = conn.execute(
+                    "SELECT COUNT(*) FROM audit WHERE action='collaboration_step_claim' "
+                    "AND detail=?",
+                    (f"run {execution_run['id']} step answer",),
+                ).fetchone()[0]
+                assert claim_audits == 1, claim_audits
 
             stolen_finish = await call(
                 port, peer["token"], "collaboration_step_finish", {
