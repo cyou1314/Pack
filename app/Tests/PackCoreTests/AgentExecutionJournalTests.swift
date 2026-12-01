@@ -15,6 +15,32 @@ final class AgentExecutionJournalTests: XCTestCase {
 
     private let fingerprint = String(repeating: "a", count: 64)
 
+    func testJournalFileIsPrivateAndDoesNotPersistPromptText() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let journal = try AgentExecutionJournal(directory: directory)
+        let executionID = UUID()
+        let prompt = "private prompt that must not be stored in the journal"
+
+        _ = try await journal.prepare(
+            executionID: executionID,
+            profileID: UUID(),
+            providerID: "openai",
+            modelID: "test-model",
+            requestFingerprint: fingerprint)
+
+        let file = directory.appendingPathComponent("agent-execution-journal.json")
+        let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+        let permissions = try XCTUnwrap(attributes[.posixPermissions] as? NSNumber)
+        XCTAssertEqual(permissions.intValue & 0o077, 0)
+
+        let stored = String(decoding: try Data(contentsOf: file), as: UTF8.self)
+        XCTAssertFalse(stored.contains(prompt))
+        XCTAssertTrue(stored.contains(fingerprint))
+        let unresolved = await journal.unresolvedRecords()
+        XCTAssertEqual(unresolved.map(\.executionID), [executionID])
+    }
+
     func testPreparedInvocationSurvivesRestartAndCanBeDispatched() async throws {
         let directory = try privateDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
