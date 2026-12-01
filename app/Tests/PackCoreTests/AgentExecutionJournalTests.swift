@@ -15,6 +15,30 @@ final class AgentExecutionJournalTests: XCTestCase {
 
     private let fingerprint = String(repeating: "a", count: 64)
 
+    func testAmbiguousPersistenceFailureStopsFurtherAdmissionsUntilReopen() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let journal = try AgentExecutionJournal(directory: directory)
+        let id = UUID(), profile = UUID()
+        _ = try await journal.prepare(executionID: id, profileID: profile,
+            providerID: "openai", modelID: "test-model", requestFingerprint: fingerprint)
+        let file = directory.appendingPathComponent("agent-execution-journal.json")
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+        do {
+            try await journal.markDispatching(id)
+            XCTFail("unsafe journal write must fail")
+        } catch { XCTAssertEqual(error as? AgentExecutionJournalError, .unsafeStorage) }
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        do {
+            _ = try await journal.prepare(executionID: UUID(), profileID: profile,
+                providerID: "openai", modelID: "test-model", requestFingerprint: fingerprint)
+            XCTFail("the current journal must remain blocked")
+        } catch { XCTAssertEqual(error as? AgentExecutionJournalError, .unsafeStorage) }
+        let reopened = try AgentExecutionJournal(directory: directory)
+        let record = await reopened.record(id)
+        XCTAssertEqual(record?.state, .prepared)
+    }
+
     func testJournalFileIsPrivateAndDoesNotPersistPromptText() async throws {
         let directory = try privateDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
