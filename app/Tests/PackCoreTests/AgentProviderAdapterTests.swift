@@ -132,6 +132,68 @@ final class AgentProviderAdapterTests: XCTestCase {
         return (directory, providerProfile, registry, vault, transport, client)
     }
 
+    func testWorkspacePreviewAndExplicitApprovalUseSharedLocalJournal() async throws {
+        let dir = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let p = profile(providerID: "openai", modelID: "gpt-6.2-sol")
+        let secrets = ProviderTestSecretBackend()
+        let vault = AgentCredentialVault(backend: secrets)
+        let registry = try AgentRegistryStore(directory: dir)
+        try await registry.provisionAPIProfile(p, apiKey: fixtureKey, vault: vault)
+        let links = try AgentHubMemberBindingStore(directory: dir)
+        let hub = "http://127.0.0.1:8794/mcp"
+        try await links.insert(.init(profileID: p.id, hubURL: hub, memberID: 5,
+                                     memberName: "fixture"), profile: p)
+        let journal = try AgentExecutionJournal(directory: dir)
+        let ledger = try AgentCostLedger(directory: dir)
+        let response = """
+        {"id":"resp_workspace","status":"completed","model":"gpt-6.2-sol","output":[{"type":"message","content":[{"type":"output_text","text":"local workspace result"}]}],"usage":{"input_tokens":12,"output_tokens":7}}
+        """
+        let provider = StubAgentHTTPTransport(response: .init(statusCode: 200, headers: [:],
+                                                               body: Data(response.utf8)))
+        let client = AgentProviderClient(registry: registry, vault: vault, journal: journal,
+                                         costLedger: ledger, transport: provider)
+        let workspace = try AgentCollaborationWorkspace(directory: dir, registry: registry,
+            memberBindings: links, vault: vault, journal: journal, client: client,
+            secretBackend: secrets)
+        let runID = UUID()
+        let step: [String: Any] = ["key": "answer", "task_id": 4, "member_id": 5,
+            "role": "answer", "after": [String](), "status": "pending"]
+        var wire: [String: Any] = ["id": runID.uuidString.replacingOccurrences(of: "-", with: "").lowercased(),
+            "room_id": 1, "source_message_id": 2, "owner_id": 3, "max_calls": 1,
+            "calls_used": 0, "deadline": Date().addingTimeInterval(300).timeIntervalSince1970,
+            "status": "active", "mode": "focus", "steps": [step]]
+        let preview = try AgentCollaborationPreview(hubURL: hub,
+            data: JSONSerialization.data(withJSONObject: wire))
+        XCTAssertEqual(preview.runID, runID)
+        wire["steps"] = [step, step]
+        XCTAssertThrowsError(try AgentCollaborationPreview(hubURL: hub,
+            data: JSONSerialization.data(withJSONObject: wire)))
+        let request = AgentChatRequest(messages: [.init(role: .user, text: "reviewed locally")])
+        let review = try await workspace.review(preview, requests: ["answer": request],
+            grants: [:], maxRunMicrosUSD: 500_000)
+        XCTAssertEqual(review.steps.first?.profileID, p.id)
+        XCTAssertEqual(review.steps.first?.request, request)
+        let before = try await workspace.localRuns(hubURL: hub)
+        let beforeCalls = await provider.callCount()
+        XCTAssertTrue(before.isEmpty)
+        XCTAssertEqual(beforeCalls, 0)
+        let fakeHub = CoordinatorHubFixture()
+        do {
+            _ = try await workspace.executeApproved(review, pair: { _, _ in },
+                transport: { try await fakeHub.send($0) })
+            XCTFail("fixture loses completion")
+        } catch { XCTAssertEqual((error as? URLError)?.code, .networkConnectionLost) }
+        let local = try await workspace.localRuns(hubURL: hub)
+        XCTAssertEqual(local.first?.id, runID)
+        XCTAssertEqual(local.first?.steps.first?.state, .completed)
+        XCTAssertEqual(local.first?.steps.first?.response?.text, "local workspace result")
+        _ = try await workspace.executeApproved(review, pair: { _, _ in },
+            transport: { try await fakeHub.send($0) })
+        let calls = await provider.callCount()
+        XCTAssertEqual(calls, 1)
+    }
+
     func testCoordinatorRecoversLostCompletionWithoutRepeatingModelCall() async throws {
         try await exerciseCoordinator(allowDispatch: true)
     }
