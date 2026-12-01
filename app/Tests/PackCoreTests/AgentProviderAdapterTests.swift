@@ -336,9 +336,10 @@ final class AgentProviderAdapterTests: XCTestCase {
         let recoveredRegistry = try AgentRegistryStore(directory: directory)
         let transport = StubAgentHTTPTransport(
             response: AgentHTTPResponse(statusCode: 200, headers: [:], body: Data()))
-        let journal = try AgentExecutionJournal(directory: directory)
+        let executionJournal = try AgentExecutionJournal(directory: directory)
         let client = AgentProviderClient(
-            registry: recoveredRegistry, vault: vault, journal: journal, transport: transport)
+            registry: recoveredRegistry, vault: vault,
+            journal: executionJournal, transport: transport)
 
         do {
             _ = try await client.send(
