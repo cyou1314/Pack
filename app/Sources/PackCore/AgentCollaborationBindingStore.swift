@@ -107,6 +107,7 @@ actor AgentCollaborationBindingStore {
     private let file: URL
     private var snapshot: Snapshot
     private var storageFailed = false
+    private var activeRuns: Set<String> = []
     private static let maxBytes = 4 * 1024 * 1024
 
     init(directory: URL) throws {
@@ -215,6 +216,22 @@ actor AgentCollaborationBindingStore {
     func binding(hubURL: String, runID: UUID) throws -> AgentLocalCollaborationBinding? {
         guard !storageFailed else { throw AgentCollaborationBindingError.unsafeStorage }
         return snapshot.runs.first { $0.plan.hubURL == hubURL && $0.plan.runID == runID }
+    }
+
+    /// Prevent two coordinators sharing this store from driving one plan.
+    func acquireRun(hubURL: String, runID: UUID) throws -> AgentLocalCollaborationBinding {
+        guard let binding = try binding(hubURL: hubURL, runID: runID) else {
+            throw AgentCollaborationBindingError.missingBinding
+        }
+        let key = hubURL + "|" + runID.uuidString
+        guard activeRuns.insert(key).inserted else {
+            throw AgentCollaborationBindingError.conflict
+        }
+        return binding
+    }
+
+    func releaseRun(hubURL: String, runID: UUID) {
+        activeRuns.remove(hubURL + "|" + runID.uuidString)
     }
 
     private static func validHex(_ value: String, count: Int) -> Bool {
