@@ -11,6 +11,8 @@ private final class AgentManagementModel: ObservableObject {
     @Published private(set) var credentialAvailability: [UUID: AgentCredentialAvailability] = [:]
     @Published private(set) var hubBindings: [AgentHubMemberBinding] = []
     @Published private(set) var pendingHubRegistrations: [AgentHubPendingRegistration] = []
+    @Published private(set) var executionRecords: [AgentExecutionRecord] = []
+    @Published private(set) var profilesWithUncertainExecutions: Set<UUID> = []
     @Published private(set) var nativeSessionConfirmed: [UUID: Bool] = [:]
     @Published private(set) var activeNativeSessionIDs: Set<UUID> = []
     @Published private(set) var pendingRecoveryState: AgentProvisioningRecoveryState?
@@ -21,10 +23,13 @@ private final class AgentManagementModel: ObservableObject {
 
     private var registry: AgentRegistryStore?
     private var providerClient: AgentProviderClient?
+    private var executionJournal: AgentExecutionJournal?
     private var agentDirectory: URL?
     private var hubBindingStore: AgentHubMemberBindingStore?
     private let vault = AgentCredentialVault()
     private let hubTokenVault = AgentHubMemberTokenVault()
+
+    var localExecutionJournal: AgentExecutionJournal? { executionJournal }
 
     private func validateDirectory(_ url: URL, requirePrivate: Bool) throws {
         let values = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
@@ -69,9 +74,11 @@ private final class AgentManagementModel: ObservableObject {
         try validateDirectory(agentDirectory, requirePrivate: true)
 
         let store = try AgentRegistryStore(directory: agentDirectory)
-        let client = AgentProviderClient(registry: store, vault: vault)
+        let journal = try AgentExecutionJournal(directory: agentDirectory)
+        let client = AgentProviderClient(registry: store, vault: vault, journal: journal)
         self.agentDirectory = agentDirectory
         registry = store
+        executionJournal = journal
         providerClient = client
         return (store, client)
     }
@@ -177,6 +184,16 @@ private final class AgentManagementModel: ObservableObject {
         do {
             let (store, _) = try services()
             profiles = await store.list()
+            if let executionJournal {
+                executionRecords = try await executionJournal.list(limit: 50)
+                var uncertainProfiles = Set<UUID>()
+                for profile in profiles {
+                    if try await executionJournal.hasUncertainExecution(profileID: profile.id) {
+                        uncertainProfiles.insert(profile.id)
+                    }
+                }
+                profilesWithUncertainExecutions = uncertainProfiles
+            }
             do {
                 let bindingStore = try bindingServices()
                 hubBindings = await bindingStore.list()
@@ -567,14 +584,45 @@ private final class AgentManagementModel: ObservableObject {
     }
 
     func sendTestMessage(profileID: UUID,
-                         messages: [AgentChatMessage]) async throws -> AgentChatResponse {
+                         messages: [AgentChatMessage],
+                         operationID: UUID,
+                         allowUncertainRetry: Bool = false) async throws -> AgentChatResponse {
         let (_, client) = try services()
-        return try await client.send(
-            AgentChatRequest(messages: messages, maxOutputTokens: 1024),
-            profileID: profileID)
+        do {
+            let response = try await client.send(
+                AgentChatRequest(messages: messages, maxOutputTokens: 1024),
+                profileID: profileID,
+                operationID: operationID,
+                allowUncertainRetry: allowUncertainRetry)
+            if let executionJournal {
+                executionRecords = try await executionJournal.list(limit: 50)
+                let uncertain = try await executionJournal.hasUncertainExecution(profileID: profileID)
+                if uncertain {
+                    profilesWithUncertainExecutions.insert(profileID)
+                } else {
+                    profilesWithUncertainExecutions.remove(profileID)
+                }
+            }
+            return response
+        } catch {
+            if let executionJournal {
+                executionRecords = (try? await executionJournal.list(limit: 50)) ?? executionRecords
+                if let uncertain = try? await executionJournal.hasUncertainExecution(profileID: profileID) {
+                    if uncertain {
+                        profilesWithUncertainExecutions.insert(profileID)
+                    } else {
+                        profilesWithUncertainExecutions.remove(profileID)
+                    }
+                }
+            }
+            throw error
+        }
     }
 
     static func describe(_ error: Error) -> String {
+        if let error = error as? AgentExecutionJournalError {
+            return error.localizedDescription
+        }
         if let error = error as? AgentHubBindingError {
             return error.localizedDescription
         }
@@ -668,6 +716,8 @@ struct AgentManagementView: View {
     @State private var editModelID = ""
     @State private var replacementAPIKey = ""
     @State private var testInput = ""
+    @State private var testOperationID: UUID?
+    @State private var acknowledgedUncertainExecution = false
     @State private var testMessages: [AgentChatMessage] = []
     @State private var testError = ""
     @State private var testUsage = ""
@@ -692,6 +742,11 @@ struct AgentManagementView: View {
 
     private var selectedProfile: AgentProfile? {
         model.profiles.first(where: { $0.id == selectedProfileID })
+    }
+
+    private var hasUncertainExecutionForSelectedProfile: Bool {
+        guard let selectedProfile else { return false }
+        return model.profilesWithUncertainExecutions.contains(selectedProfile.id)
     }
 
     var body: some View {
@@ -758,6 +813,7 @@ struct AgentManagementView: View {
             AgentNativeSessionSheet(
                 state: state,
                 profile: profile,
+                executionJournal: model.localExecutionJournal,
                 isConfirmed: model.nativeSessionConfirmed[profile.id] ?? false,
                 onConfirm: { model.confirmNativeSession(id: profile.id) },
                 onResetConfirmation: { model.resetNativeSessionConfirmation(id: profile.id) },
@@ -1238,7 +1294,7 @@ struct AgentManagementView: View {
     private func testChatSection(_ profile: AgentProfile) -> some View {
         GroupBox("独立测试对话") {
             VStack(alignment: .leading, spacing: 9) {
-                Text("测试消息默认只保留在当前窗口内存；经单独审阅确认的回复可转发到群聊并由 Hub 保存。每次发送都会真实调用 API，可能产生费用；这不等同于服务商零数据保留。")
+                Text("测试请求和结果会持久保存在本机私有执行记录中，不会自动上传 Hub；只有经单独审阅确认的回复才可转发到群聊。每次发送都会真实调用 API，可能产生费用；这不等同于服务商零数据保留。")
                     .font(.system(size: 10)).foregroundStyle(.secondary)
 
                 if testMessages.isEmpty {
@@ -1276,7 +1332,8 @@ struct AgentManagementView: View {
                     }
                     .disabled(isSendingTest || testInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
                               model.credentialAvailability[profile.id] != .available ||
-                              model.pendingRecoveryState != nil)
+                              model.pendingRecoveryState != nil ||
+                              (hasUncertainExecutionForSelectedProfile && !acknowledgedUncertainExecution))
                 }
 
                 if let source = testReplyProfile, source.id == profile.id,
@@ -1291,6 +1348,53 @@ struct AgentManagementView: View {
                 }
                 if !testUsage.isEmpty {
                     Text(testUsage).font(.system(size: 10)).foregroundStyle(.secondary)
+                }
+
+                let recentExecutions = Array(model.executionRecords
+                    .filter { $0.profileID == profile.id }
+                    .prefix(5))
+                if !recentExecutions.isEmpty {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("本机执行记录")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        ForEach(recentExecutions) { record in
+                            HStack(spacing: 6) {
+                                Text(executionStatusLabel(record.status))
+                                    .font(.system(size: 10, weight: .medium))
+                                Text(record.modelID)
+                                    .font(.system(size: 10))
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                Text(record.updatedAt.formatted(date: .abbreviated, time: .shortened))
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(.secondary)
+                                if record.status == .succeeded && record.response != nil {
+                                    Button("恢复结果") {
+                                        restoreExecution(record, profile: profile)
+                                    }
+                                    .font(.system(size: 10))
+                                    .buttonStyle(.borderless)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+
+                if hasUncertainExecutionForSelectedProfile {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("有请求的服务商执行结果尚未确认。Pack 不会自动重发；请先核对服务商侧会话或账单。")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.orange)
+                        Button("我已核对，允许创建新的调用") {
+                            testOperationID = nil
+                            acknowledgedUncertainExecution = true
+                            testError = "已准备新的执行编号；再次发送会产生一笔新的 API 调用。"
+                        }
+                        .font(.system(size: 10))
+                        .buttonStyle(.borderless)
+                    }
                 }
             }
         }
@@ -1307,8 +1411,14 @@ struct AgentManagementView: View {
     private func sendTestMessage(profile: AgentProfile) async {
         let prompt = testInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return }
+        if hasUncertainExecutionForSelectedProfile && !acknowledgedUncertainExecution {
+            testError = "存在结果待核对的调用。请先检查服务商侧记录，再明确允许创建新调用。"
+            return
+        }
         let requestGeneration = testConversationGeneration
         let requestProfileID = profile.id
+        let operationID = testOperationID ?? UUID()
+        testOperationID = operationID
         isSendingTest = true
         testError = ""
         let nextMessages = Array((testMessages + [
@@ -1316,7 +1426,10 @@ struct AgentManagementView: View {
         ]).suffix(40))
         do {
             let response = try await model.sendTestMessage(
-                profileID: requestProfileID, messages: nextMessages)
+                profileID: requestProfileID,
+                messages: nextMessages,
+                operationID: operationID,
+                allowUncertainRetry: acknowledgedUncertainExecution)
             guard selectedProfileID == requestProfileID,
                   testConversationGeneration == requestGeneration else { return }
             testMessages = nextMessages + [
@@ -1326,6 +1439,7 @@ struct AgentManagementView: View {
             testReplyModelID = response.modelID
             testReplyRevision = UUID()
             testInput = ""
+            testOperationID = nil
             let input = response.usage.inputTokens.map { String($0) } ?? "—"
             let output = response.usage.outputTokens.map { String($0) } ?? "—"
             testUsage = "请求成功 · \(response.modelID) · 输入 \(input) Token · 输出 \(output) Token"
@@ -1333,11 +1447,48 @@ struct AgentManagementView: View {
             guard selectedProfileID == requestProfileID,
                   testConversationGeneration == requestGeneration else { return }
             testError = AgentManagementModel.describe(error)
+            if let journalError = error as? AgentExecutionJournalError {
+                if case .outcomeUncertain = journalError {
+                    // Retain the operation ID so a second click cannot resend it.
+                    acknowledgedUncertainExecution = false
+                } else {
+                    testOperationID = nil
+                }
+            } else {
+                testOperationID = nil
+            }
         }
         if selectedProfileID == requestProfileID,
            testConversationGeneration == requestGeneration {
             isSendingTest = false
         }
+    }
+
+    private func executionStatusLabel(_ status: AgentExecutionStatus) -> String {
+        switch status {
+        case .prepared: return "已准备"
+        case .dispatching: return "调用中"
+        case .outcomeUnknown: return "结果待核对"
+        case .succeeded: return "已保存"
+        case .failed: return "失败"
+        case .cancelled: return "已取消"
+        }
+    }
+
+    private func restoreExecution(_ record: AgentExecutionRecord, profile: AgentProfile) {
+        guard let response = record.response else { return }
+        testMessages = record.request.messages + [
+            AgentChatMessage(role: .assistant, text: response.text)
+        ]
+        testReplyProfile = profile
+        testReplyModelID = response.modelID
+        testReplyRevision = UUID()
+        testInput = ""
+        testOperationID = nil
+        testError = ""
+        let input = response.usage.inputTokens.map { String($0) } ?? "—"
+        let output = response.usage.outputTokens.map { String($0) } ?? "—"
+        testUsage = "已从本机执行记录恢复 · \(response.modelID) · 输入 \(input) Token · 输出 \(output) Token"
     }
 
     private func syncEditorFromSelection() {
@@ -1350,6 +1501,8 @@ struct AgentManagementView: View {
             editModelID = ""
             replacementAPIKey = ""
             testInput = ""
+            testOperationID = nil
+            acknowledgedUncertainExecution = false
             testMessages = []
             return
         }
@@ -1357,6 +1510,8 @@ struct AgentManagementView: View {
         editModelID = profile.modelID ?? ""
         replacementAPIKey = ""
         testInput = ""
+        testOperationID = nil
+        acknowledgedUncertainExecution = false
         testMessages = []
         testError = ""
         testUsage = ""

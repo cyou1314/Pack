@@ -143,6 +143,7 @@ struct AgentNativeSessionWebView: NSViewRepresentable {
 struct AgentNativeSessionSheet: View {
     @ObservedObject var state: AppState
     let profile: AgentProfile
+    let executionJournal: AgentExecutionJournal?
     let isConfirmed: Bool
     let onConfirm: () -> Void
     let onResetConfirmation: () -> Void
@@ -262,9 +263,21 @@ struct AgentNativeSessionSheet: View {
             DisclosureGroup("网页对话（实验功能，发送前二次确认）", isExpanded: $showWebActions) {
                 VStack(alignment: .leading, spacing: 8) {
                     if NativeAgentWebActionPolicy.supports(providerID: profile.providerID) {
-                        Text("只在 ChatGPT / Gemini 主聊天域名执行固定文本操作。发送前会显示确认；仅读取本次新回复，不读取历史记录，不导出 Cookie。回复默认留在本机，仅在单独审阅确认后转发到群聊。")
+                        Text("只在 ChatGPT / Gemini 主聊天域名执行固定文本操作。发送前会显示确认；仅读取本次新回复，不读取历史记录，不导出 Cookie。请求和回复保存在本机执行账本中，仅在单独审阅确认后转发到群聊。")
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
+                        if webController.hasUncertainExecution {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text("检测到上次网页调用结果待核对。Pack 不会自动重发；请先检查服务商当前会话及历史记录。")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.orange)
+                                Button("我已核对服务商页面，允许新建调用") {
+                                    webController.acknowledgeUncertainExecutionAfterManualCheck()
+                                }
+                                .font(.system(size: 10))
+                                .buttonStyle(.borderless)
+                            }
+                        }
                         TextEditor(text: $promptDraft)
                             .font(.system(size: 12))
                             .frame(minHeight: 76, maxHeight: 112)
@@ -291,7 +304,9 @@ struct AgentNativeSessionSheet: View {
                                 confirmationAction = .send
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(webController.isSending || webController.isClearingDraft || webController.hasPreparedDraft ||
+                            .disabled(!webController.isExecutionJournalReady ||
+                                      webController.isBlockedByUncertainOutcome ||
+                                      webController.isSending || webController.isClearingDraft || webController.hasPreparedDraft ||
                                       promptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
                         if webController.hasPreparedDraft {
@@ -352,7 +367,10 @@ struct AgentNativeSessionSheet: View {
                     if confirmationAction == .send {
                         Button("确认发送", role: .destructive) {
                             confirmationAction = nil
-                            webController.send(prompt: promptDraft, providerID: profile.providerID)
+                            webController.send(
+                                prompt: promptDraft,
+                                providerID: profile.providerID,
+                                profileID: profile.id)
                         }
                     } else if confirmationAction == .unlockDraft {
                         Button("确认已检查并解除草稿锁", role: .destructive) {
@@ -376,7 +394,13 @@ struct AgentNativeSessionSheet: View {
         }
         .padding(14)
         .frame(minWidth: 860, minHeight: 720)
-        .onAppear { webController.setProviderID(profile.providerID) }
+        .onAppear {
+            webController.configure(
+                profileID: profile.id,
+                modelID: profile.modelID ?? "native-account",
+                journal: executionJournal)
+            webController.setProviderID(profile.providerID)
+        }
         .onDisappear {
             webController.cancel()
             onClose()
