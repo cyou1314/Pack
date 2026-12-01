@@ -688,7 +688,7 @@ private final class AgentManagementModel: ObservableObject {
             case .executionBlocked(let state):
                 switch state {
                 case .outcomeUnknown:
-                    return "上次请求已发出但未能确认结果。为避免重复计费，Pack 未自动重发；请核对服务商记录后再明确发起新请求。"
+                    return "上次请求已进入发送阶段，但未能确认服务商是否完成。为避免重复计费，Pack 未自动重发；请核对服务商记录后再明确发起新请求。"
                 case .dispatching:
                     return "该请求仍处于发送状态，暂不允许重复调用。"
                 case .rejected:
@@ -1445,7 +1445,7 @@ struct AgentManagementView: View {
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
             }
-            Text("请求发出后若 Pack 中断，结果未知的记录不会自动重发。核对服务商侧调用记录后，再决定是否新建请求。")
+            Text("请求进入发送阶段后若 Pack 中断，结果未知的记录不会自动重发。核对服务商侧调用记录后，再决定是否新建请求。")
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
         }
