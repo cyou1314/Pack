@@ -1438,7 +1438,7 @@ struct AgentManagementView: View {
                     Spacer()
                     Text(executionStateLabel(record.state))
                         .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(record.state == .outcomeUnknown ? .orange : .secondary)
+                        .foregroundStyle(record.state == .outcomeUnknown ? Color.orange : Color.gray)
                 }
                 Text(record.executionID.uuidString)
                     .font(.system(size: 9, design: .monospaced))
