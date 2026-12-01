@@ -151,10 +151,13 @@ class CollaborationTaskAdapterTests(unittest.TestCase):
     def test_ledger_only_claim_and_legacy_task_mutations_fail_closed(self):
         with write_transaction(self.conn):
             run_id, task_ids = self.create()
+            self.assertTrue(enable_run(
+                self.conn, run_id, actor_id=1, actor_role="owner", now=2))
         with write_transaction(self.conn):
+            # Even an enabled run cannot be claimed through the legacy ledger path.
             self.assertIsNone(claim_step(
                 self.conn, run_id, "work-0", member_id=3,
-                eligible_member_ids=self.eligible, now=2,
+                eligible_member_ids=self.eligible, now=3,
             ))
         task_id = next(iter(task_ids.values()))
         for sql in (
