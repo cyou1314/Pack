@@ -30,22 +30,28 @@ private actor ProviderTestSecretBackend: AgentSecretBackend {
 private actor StubAgentHTTPTransport: AgentHTTPTransport {
     private let response: AgentHTTPResponse?
     private let failure: AgentProviderError?
+    private let delayNanoseconds: UInt64
     private var recorded: AgentHTTPRequest?
     private var calls = 0
 
-    init(response: AgentHTTPResponse) {
+    init(response: AgentHTTPResponse, delayNanoseconds: UInt64 = 0) {
         self.response = response
         self.failure = nil
+        self.delayNanoseconds = delayNanoseconds
     }
 
     init(failure: AgentProviderError) {
         self.response = nil
         self.failure = failure
+        self.delayNanoseconds = 0
     }
 
     func send(_ request: AgentHTTPRequest) async throws -> AgentHTTPResponse {
         recorded = request
         calls += 1
+        if delayNanoseconds > 0 {
+            try await Task.sleep(nanoseconds: delayNanoseconds)
+        }
         if let failure { throw failure }
         guard let response else { throw AgentProviderError.invalidHTTPResponse }
         return response
@@ -196,7 +202,7 @@ final class AgentProviderAdapterTests: XCTestCase {
         let registry = try AgentRegistryStore(directory: directory)
         try await registry.provisionAPIProfile(profile, apiKey: fixtureKey, vault: vault)
         let firstTransport = StubAgentHTTPTransport(
-            failure: .transportFailure("openai"))
+            failure: .requestTimedOut)
         let firstJournal = try AgentExecutionJournal(directory: directory)
         let firstClient = AgentProviderClient(
             registry: registry, vault: vault,
@@ -210,7 +216,7 @@ final class AgentProviderAdapterTests: XCTestCase {
                 request, profileID: profile.id, executionID: executionID)
             XCTFail("transport failure must be surfaced")
         } catch {
-            XCTAssertEqual(error as? AgentProviderError, .transportFailure("openai"))
+            XCTAssertEqual(error as? AgentProviderError, .requestTimedOut)
         }
 
         let reopenedJournal = try AgentExecutionJournal(directory: directory)
@@ -232,6 +238,61 @@ final class AgentProviderAdapterTests: XCTestCase {
         let secondCalls = await secondTransport.callCount()
         XCTAssertEqual(firstCalls, 1)
         XCTAssertEqual(secondCalls, 0)
+    }
+
+    func testCancellationAfterDispatchLeavesUnknownOutcomeAndBlocksReplay() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let profile = profile(providerID: "openai", modelID: "test-model")
+        let vault = AgentCredentialVault(backend: ProviderTestSecretBackend())
+        let registry = try AgentRegistryStore(directory: directory)
+        try await registry.provisionAPIProfile(profile, apiKey: fixtureKey, vault: vault)
+        let slowTransport = StubAgentHTTPTransport(
+            response: AgentHTTPResponse(statusCode: 200, headers: [:], body: Data()),
+            delayNanoseconds: 5_000_000_000)
+        let journal = try AgentExecutionJournal(directory: directory)
+        let client = AgentProviderClient(
+            registry: registry, vault: vault, journal: journal,
+            transport: slowTransport)
+        let executionID = UUID()
+        let request = AgentChatRequest(
+            messages: [AgentChatMessage(role: .user, text: "Cancel after dispatch")])
+
+        let invocation = Task {
+            try await client.send(
+                request, profileID: profile.id, executionID: executionID)
+        }
+        for _ in 0..<20 {
+            if await slowTransport.callCount() > 0 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let dispatchedCalls = await slowTransport.callCount()
+        XCTAssertEqual(dispatchedCalls, 1)
+        invocation.cancel()
+        do {
+            _ = try await invocation.value
+            XCTFail("cancelled provider call must not return a response")
+        } catch is CancellationError {
+            // Expected: the transport observes task cancellation.
+        }
+
+        let reopenedJournal = try AgentExecutionJournal(directory: directory)
+        let retryTransport = StubAgentHTTPTransport(
+            response: AgentHTTPResponse(statusCode: 200, headers: [:], body: Data()))
+        let retryClient = AgentProviderClient(
+            registry: registry, vault: vault,
+            journal: reopenedJournal, transport: retryTransport)
+        do {
+            _ = try await retryClient.send(
+                request, profileID: profile.id, executionID: executionID)
+            XCTFail("a cancelled post-dispatch invocation must not be replayed")
+        } catch {
+            XCTAssertEqual(
+                error as? AgentProviderError,
+                .executionBlocked(.outcomeUnknown))
+        }
+        let retryCalls = await retryTransport.callCount()
+        XCTAssertEqual(retryCalls, 0)
     }
 
     func testGeminiInteractionsRequestAndResponseMapping() async throws {
