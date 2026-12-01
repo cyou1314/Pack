@@ -55,7 +55,7 @@ CI 可以验证 Swift 编译、策略单测和包构建，但不能证明真实�
 
 ## Provider Adapter 第一阶段
 
-统一入口为 AgentProviderClient.send(request, profileID:)。调用前必须从 AgentRegistryStore 读取已登记 Profile，验证 officialAPI 模式、chat capability、模型 ID，并阻止同一 Profile 存在未解决的凭证恢复日志；随后从 AgentCredentialVault 读取 API Key。未实现 Adapter 的 Provider 在读取密钥前拒绝，不进行网络请求。
+统一入口为 `AgentProviderClient.send(request, profileID:, executionID:)`，调用方必须为每次逻辑请求提供稳定的执行 ID，不再由 Provider Client 隐式生成。调用前读取已登记 Profile，验证 officialAPI 模式、chat capability 和模型 ID；然后通过本机 `AgentExecutionJournal` 持久化请求指纹与状态。发送前先写入 `dispatching`，成功响应先落本机再返回；相同执行 ID 和相同请求会读取本机完成结果，指纹冲突会被拒绝。进程重启后遗留的 `dispatching` 和发送后的不确定传输错误会进入 `outcomeUnknown`，绝不自动重发。未实现 Adapter 的 Provider 在读取密钥前拒绝，不进行网络请求。
 
 | Profile providerID | Adapter | HTTP API | 状态 |
 |---|---|---|---|
