@@ -177,6 +177,20 @@ final class AgentProviderAdapterTests: XCTestCase {
         let coordinator = AgentCollaborationCoordinator(store: store, journal: journal, client: client,
             authenticator: auth, transport: { try await fakeHub.send($0) })
 
+        // Changed content must fail before even the metadata bind is sent.
+        do {
+            let changed = AgentChatRequest(messages: [.init(role: .user, text: "unapproved request")])
+            _ = try await coordinator.run(hubURL: hubURL, runID: plan.runID,
+                                          requests: ["answer": changed])
+            XCTFail("changed content cannot reuse the owner approval")
+        } catch {
+            XCTAssertEqual(error as? AgentCollaborationCoordinatorError, .approvalMissingOrChanged)
+        }
+        let beforeCommands = await fakeHub.history()
+        let beforeCalls = await transport.callCount()
+        XCTAssertTrue(beforeCommands.isEmpty)
+        XCTAssertEqual(beforeCalls, 0)
+
         do {
             _ = try await coordinator.run(hubURL: hubURL, runID: plan.runID,
                                           requests: ["answer": request])
