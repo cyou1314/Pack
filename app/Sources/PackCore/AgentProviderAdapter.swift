@@ -293,7 +293,7 @@ public struct AgentProviderClient: Sendable {
     /// invocation. A fresh ID is generated for a new logical invocation.
     public func send(_ request: AgentChatRequest,
                      profileID: UUID,
-                     executionID: UUID = UUID()) async throws -> AgentChatResponse {
+                     executionID: UUID) async throws -> AgentChatResponse {
         try request.validate()
         let profiles = await registry.list()
         guard let profile = profiles.first(where: { $0.id == profileID }) else {
