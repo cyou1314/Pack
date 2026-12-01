@@ -58,6 +58,16 @@ public enum AgentExecutionJournalError: Error, Equatable, Sendable {
     case invalidTransition
     case responseTooLarge
     case recordNotFound
+    case resultStorageFull
+}
+
+package struct AgentResultStorageStatus: Sendable {
+    package let bytes: Int64
+    package let byteLimit: Int64
+    package let fileCount: Int
+    package let fileLimit: Int
+    package let uncommittedCount: Int
+    package let missingCommittedCount: Int
 }
 
 /// Local-only invocation journal. A record left in dispatching after process
@@ -242,6 +252,17 @@ public actor AgentExecutionJournal {
     }
 
     public func markDispatching(_ executionID: UUID, now: Date = Date()) throws {
+        guard !storageFailed else { throw AgentExecutionJournalError.unsafeStorage }
+        guard records[executionID]?.state == .prepared else {
+            throw AgentExecutionJournalError.invalidTransition
+        }
+        let inventory = try resultStore.inventory()
+        // A prepared ID must not already have an uncommitted result.
+        guard !inventory.resultIDs.contains(executionID) else {
+            throw AgentExecutionJournalError.invalidTransition
+        }
+        let dispatching = records.values.filter { $0.state == .dispatching }.count
+        try resultStore.checkAdmission(inventory: inventory, dispatching: dispatching)
         try transition(executionID, from: .prepared, to: .dispatching, now: now)
     }
 
@@ -312,6 +333,41 @@ public actor AgentExecutionJournal {
             }
             return $0.updatedAt > $1.updatedAt
         }.prefix(max(0, min(limit, 200))))
+    }
+
+    package func resultStorageStatus() throws -> AgentResultStorageStatus {
+        let inventory = try resultStore.inventory()
+        let committed = Set(resultDigests.keys)
+        return AgentResultStorageStatus(bytes: inventory.bytes,
+            byteLimit: AgentExecutionResultStore.maximumTotalBytes,
+            fileCount: inventory.fileCount, fileLimit: AgentExecutionResultStore.maximumFiles,
+            uncommittedCount: inventory.resultIDs.subtracting(committed).count,
+            missingCommittedCount: committed.subtracting(inventory.resultIDs).count)
+    }
+
+    /// Only show results associated with a known unknown-outcome invocation.
+    /// Files with no known journal record are counted but not trusted.
+    package func uncommittedResultRecords(limit: Int = 100) throws -> [AgentExecutionRecord] {
+        let inventory = try resultStore.inventory()
+        return Array(unresolvedRecords().filter {
+            $0.state == .outcomeUnknown && inventory.resultIDs.contains($0.executionID)
+                && resultDigests[$0.executionID] == nil
+        }.prefix(max(0, min(limit, 200))))
+    }
+
+    /// A crash between writing the object and committing its hash may leave
+    /// readable bytes. They are explicitly unverified, never a replay source.
+    package func inspectUncommittedResult(_ id: UUID) throws -> AgentExecutionStoredResponse {
+        guard let record = records[id], record.state == .outcomeUnknown,
+              resultDigests[id] == nil else {
+            throw AgentExecutionJournalError.recordNotFound
+        }
+        let response = try resultStore.inspectUncommitted(executionID: id)
+        guard response.providerID == record.providerID, !response.modelID.isEmpty,
+              response.text.utf8.count <= Self.maximumResponseBytes else {
+            throw AgentExecutionJournalError.corruptJournal
+        }
+        return response
     }
 
     /// Explicit local read with integrity validation, no provider or Hub access.

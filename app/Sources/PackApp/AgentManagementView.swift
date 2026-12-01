@@ -259,6 +259,24 @@ final class AgentManagementModel: ObservableObject {
         return await executionJournal.completedRecords()
     }
 
+    func executionStorageStatus() async throws -> AgentResultStorageStatus {
+        _ = try services()
+        guard let executionJournal else { throw AgentExecutionJournalError.unsafeStorage }
+        return try await executionJournal.resultStorageStatus()
+    }
+
+    func uncommittedExecutionHistory() async throws -> [AgentExecutionRecord] {
+        _ = try services()
+        guard let executionJournal else { throw AgentExecutionJournalError.unsafeStorage }
+        return try await executionJournal.uncommittedResultRecords()
+    }
+
+    func inspectUncommittedExecutionResult(_ id: UUID) async throws -> AgentExecutionStoredResponse {
+        _ = try services()
+        guard let executionJournal else { throw AgentExecutionJournalError.unsafeStorage }
+        return try await executionJournal.inspectUncommittedResult(id)
+    }
+
     func readExecutionResult(_ id: UUID) async throws -> AgentExecutionStoredResponse {
         _ = try services()
         guard let executionJournal else { throw AgentExecutionJournalError.unsafeStorage }
@@ -721,6 +739,8 @@ final class AgentManagementModel: ObservableObject {
                 return "模型响应超过本机日志容量限制，结果需要人工核对"
             case .recordNotFound:
                 return "找不到对应的本机执行记录"
+            case .resultStorageFull:
+                return "本机结果存储达到容量保护上限；未发送模型请求。请先备份并处理本机工作区。"
             }
         }
         if let error = error as? AgentProviderError {

@@ -39,6 +39,76 @@ final class AgentExecutionJournalTests: XCTestCase {
         XCTAssertEqual(record?.state, .prepared)
     }
 
+    func testStorageCapBlocksDispatchAndPreservesExistingResults() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let journal = try AgentExecutionJournal(directory: directory)
+        let id = UUID()
+        let profile = UUID()
+        _ = try await journal.prepare(executionID: id, profileID: profile,
+            providerID: "openai", modelID: "test-model", requestFingerprint: fingerprint)
+        let results = directory.appendingPathComponent("ExecutionResults")
+        try FileManager.default.createDirectory(at: results, withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700])
+        let existing = results.appendingPathComponent("existing.bin")
+        XCTAssertTrue(FileManager.default.createFile(atPath: existing.path, contents: Data(),
+            attributes: [.posixPermissions: 0o600]))
+        let handle = try FileHandle(forWritingTo: existing)
+        // Sparse file: exercise logical-byte limits without allocating 512 MiB.
+        try handle.truncate(atOffset: UInt64(AgentExecutionResultStore.maximumTotalBytes))
+        try handle.close()
+        do {
+            try await journal.markDispatching(id)
+            XCTFail("capacity must block before dispatch")
+        } catch { XCTAssertEqual(error as? AgentExecutionJournalError, .resultStorageFull) }
+        let record = await journal.record(id)
+        XCTAssertEqual(record?.state, .prepared)
+        let status = try await journal.resultStorageStatus()
+        XCTAssertEqual(status.bytes, AgentExecutionResultStore.maximumTotalBytes)
+        XCTAssertEqual(status.fileCount, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: existing.path))
+    }
+
+    func testCapacityAccountsForConcurrentDispatchReservations() throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = AgentExecutionResultStore(directory: directory)
+        let inventory = AgentExecutionResultStore.Inventory()
+        let slots = Int(AgentExecutionResultStore.maximumTotalBytes / AgentExecutionResultStore.maximumFileBytes)
+        XCTAssertNoThrow(try store.checkAdmission(inventory: inventory, dispatching: slots - 1))
+        XCTAssertThrowsError(try store.checkAdmission(inventory: inventory, dispatching: slots)) {
+            XCTAssertEqual($0 as? AgentExecutionJournalError, .resultStorageFull)
+        }
+    }
+
+    func testInterruptedResultIsInspectableButNeverReplayable() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let id = UUID(), profile = UUID()
+        let journal = try AgentExecutionJournal(directory: directory)
+        _ = try await journal.prepare(executionID: id, profileID: profile,
+            providerID: "openai", modelID: "test-model", requestFingerprint: fingerprint)
+        try await journal.markDispatching(id)
+        let response = AgentExecutionStoredResponse(providerID: "openai", modelID: "test-model",
+            text: "local response", inputTokens: nil, outputTokens: nil, requestID: nil)
+        let store = AgentExecutionResultStore(directory: directory)
+        // Simulate a crash after writing the object, before its hash is committed.
+        _ = try store.write(response, executionID: id)
+        let reopened = try AgentExecutionJournal(directory: directory)
+        let candidates = try await reopened.uncommittedResultRecords()
+        XCTAssertEqual(candidates.map(\.executionID), [id])
+        let inspected = try await reopened.inspectUncommittedResult(id)
+        XCTAssertEqual(inspected, response)
+        let status = try await reopened.resultStorageStatus()
+        XCTAssertEqual(status.uncommittedCount, 1)
+        let admission = try await reopened.prepare(executionID: id, profileID: profile,
+            providerID: "openai", modelID: "test-model", requestFingerprint: fingerprint)
+        XCTAssertEqual(admission, .blocked(.outcomeUnknown))
+        let record = await reopened.record(id)
+        XCTAssertEqual(record?.state, .outcomeUnknown)
+        XCTAssertNil(record?.response)
+    }
+
     func testJournalFileIsPrivateAndDoesNotPersistPromptText() async throws {
         let directory = try privateDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
