@@ -110,7 +110,7 @@ def main():
 
             disabled_claim = await call(
                 port, agent["token"], "collaboration_step_claim",
-                {"run_id": run["id"], "step_key": "answer", "claim_id": "c" * 32})
+                {"run_id": run["id"], "step_key": "answer", "claim_request_id": "c" * 32})
             assert disabled_claim.get("claimed") is False, disabled_claim
             assert disabled_claim.get("reason") == "execution_disabled", disabled_claim
 
@@ -176,20 +176,20 @@ def main():
             wrong_member_claim = await call(
                 port, peer["token"], "collaboration_step_claim",
                 {"run_id": execution_run["id"], "step_key": "answer",
-                 "claim_id": "b" * 32})
+                 "claim_request_id": "b" * 32})
             assert wrong_member_claim.get("claimed") is False, wrong_member_claim
 
             claimed = await call(
                 port, agent["token"], "collaboration_step_claim",
                 {"run_id": execution_run["id"], "step_key": "answer",
-                 "claim_id": "a" * 32})
+                 "claim_request_id": "a" * 32})
             assert claimed.get("claimed") is True, claimed
             assert claimed.get("member_id") == execution_run["steps"][0]["member_id"], claimed
             fence = claimed["fence"]
             claim_replay = await call(
                 port, agent["token"], "collaboration_step_claim", {
                     "run_id": execution_run["id"], "step_key": "answer",
-                    "claim_id": "a" * 32})
+                    "claim_request_id": "a" * 32})
             assert claim_replay.get("claimed") is True, claim_replay
             assert claim_replay.get("fence") == fence, claim_replay
             with sqlite3.connect(hub.DB_PATH) as conn:
