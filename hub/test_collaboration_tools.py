@@ -168,6 +168,10 @@ def main():
                 {"run_id": execution_run["id"]})
             assert enabled.get("changed") is True, enabled
             assert enabled.get("execution_enabled") is True, enabled
+            enabled_replay = await call(
+                port, owner["token"], "collaboration_run_create", {
+                    **args, "source_message_id": success_source["message_id"]})
+            assert enabled_replay.get("execution_enabled") is True, enabled_replay
 
             wrong_member_claim = await call(
                 port, peer["token"], "collaboration_step_claim",
