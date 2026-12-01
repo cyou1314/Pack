@@ -29,6 +29,18 @@ final class AgentCostBudgetTests: XCTestCase {
         XCTAssertEqual(january?.outputMicrosUSDPerMillionTokens, 7_500_000)
     }
 
+    func testGeminiArgonPriceChangeIsAppliedOnDecemberFirst() {
+        let november = AgentModelPricingCatalog.lookup(
+            providerID: "gemini-api", modelID: "gemini-4-argon", on: "2026-11-30")
+        let december = AgentModelPricingCatalog.lookup(
+            providerID: "gemini-api", modelID: "gemini-4-argon", on: "2026-12-01")
+
+        XCTAssertEqual(november?.inputMicrosUSDPerMillionTokens, 2_000_000)
+        XCTAssertEqual(november?.outputMicrosUSDPerMillionTokens, 10_000_000)
+        XCTAssertEqual(december?.inputMicrosUSDPerMillionTokens, 4_000_000)
+        XCTAssertEqual(december?.outputMicrosUSDPerMillionTokens, 20_000_000)
+    }
+
     func testEstimateReservesSafetyMarginAndHonorsRequestLimit() throws {
         let pricing = try XCTUnwrap(AgentModelPricingCatalog.lookup(
             providerID: "openai", modelID: "gpt-6.2-astra", on: "2026-12-01"))
