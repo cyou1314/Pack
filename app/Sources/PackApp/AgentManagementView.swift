@@ -23,6 +23,7 @@ private final class AgentManagementModel: ObservableObject {
     private var registry: AgentRegistryStore?
     private var providerClient: AgentProviderClient?
     private var executionJournal: AgentExecutionJournal?
+    private var costLedger: AgentCostLedger?
     private var agentDirectory: URL?
     private var hubBindingStore: AgentHubMemberBindingStore?
     private let vault = AgentCredentialVault()
@@ -72,12 +73,15 @@ private final class AgentManagementModel: ObservableObject {
 
         let store = try AgentRegistryStore(directory: agentDirectory)
         let executionJournal = try AgentExecutionJournal(directory: agentDirectory)
+        let costLedger = try AgentCostLedger(directory: agentDirectory)
         let client = AgentProviderClient(
-            registry: store, vault: vault, journal: executionJournal)
+            registry: store, vault: vault, journal: executionJournal,
+            costLedger: costLedger)
         self.agentDirectory = agentDirectory
         registry = store
         providerClient = client
         self.executionJournal = executionJournal
+        self.costLedger = costLedger
         return (store, client)
     }
 
