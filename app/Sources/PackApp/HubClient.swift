@@ -230,13 +230,8 @@ actor HubClient {
         return revoked
     }
 
-    struct CollaborationCommandReply: Sendable {
-        let accepted: Bool
-        let fence: String?
-    }
-
     func collaborationExecutorCommand(_ command: AgentSignedExecutorCommand) async throws
-        -> CollaborationCommandReply {
+        -> AgentExecutorCommandReply {
         guard try AgentHubMemberBindingStore.canonicalHubURL(cfg.hubUrl) == command.hubURL else {
             throw HubError.badResponse("executor hub identity changed")
         }
@@ -251,7 +246,11 @@ actor HubClient {
         if let fence, !accepted || !AgentExecutorCommand.validFence(fence) {
             throw HubError.badResponse("invalid executor claim receipt")
         }
-        return .init(accepted: accepted, fence: fence)
+        let status = reply["step_status"] as? String
+        if let status, !["succeeded", "failed", "cancelled"].contains(status) {
+            throw HubError.badResponse("invalid executor step status")
+        }
+        return .init(accepted: accepted, fence: fence, stepStatus: status)
     }
 
     func call(name: String, args: [String: Any] = [:]) async throws -> [String: Any] {
