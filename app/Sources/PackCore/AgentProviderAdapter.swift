@@ -214,7 +214,8 @@ public struct AgentProviderClient: Sendable {
     /// API profile. Native sessions and unregistered profiles never enter this path.
     public func send(_ request: AgentChatRequest,
                      profileID: UUID,
-                     operationID: UUID) async throws -> AgentChatResponse {
+                     operationID: UUID,
+                     allowUncertainRetry: Bool = false) async throws -> AgentChatResponse {
         try request.validate()
         let profiles = await registry.list()
         guard let profile = profiles.first(where: { $0.id == profileID }) else {
@@ -245,7 +246,8 @@ public struct AgentProviderClient: Sendable {
             profileID: profileID,
             providerID: profile.providerID,
             modelID: modelID,
-            request: request) {
+            request: request,
+            allowUncertainRetry: allowUncertainRetry) {
         case .recovered(let response):
             return response
         case .dispatch:

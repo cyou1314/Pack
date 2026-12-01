@@ -508,6 +508,81 @@ final class AgentProviderAdapterTests: XCTestCase {
         XCTAssertEqual(record?.status, .outcomeUnknown)
     }
 
+    func testNewOperationIsBlockedByPriorUncertainOutcomeUntilExplicitOverride() async throws {
+        let payload = """
+        {
+          "id": "resp_explicit_override",
+          "status": "completed",
+          "model": "test-model",
+          "output": [{"type": "message", "content": [
+            {"type": "output_text", "text": "explicitly approved"}
+          ]}]
+        }
+        """
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let profile = profile(providerID: "openai", modelID: "test-model")
+        let vault = AgentCredentialVault(backend: ProviderTestSecretBackend())
+        let registry = try AgentRegistryStore(directory: directory)
+        try await registry.provisionAPIProfile(profile, apiKey: fixtureKey, vault: vault)
+        let journal = try AgentExecutionJournal(directory: directory)
+        let unknownOperationID = UUID()
+        let unknownRequest = AgentChatRequest(messages: [
+            AgentChatMessage(role: .user, text: "Prior request with uncertain result.")
+        ])
+        _ = try await journal.prepare(
+            operationID: unknownOperationID,
+            profileID: profile.id,
+            providerID: profile.providerID,
+            modelID: profile.modelID ?? "test-model",
+            request: unknownRequest)
+        try await journal.markDispatching(unknownOperationID)
+        try await journal.markOutcomeUnknown(unknownOperationID, code: "test_timeout")
+
+        let nextRequest = AgentChatRequest(messages: [
+            AgentChatMessage(role: .user, text: "New request after checking Provider history.")
+        ])
+        let nextOperationID = UUID()
+        let transport = StubAgentHTTPTransport(
+            response: AgentHTTPResponse(statusCode: 200, headers: [:], body: Data(payload.utf8)))
+        let client = AgentProviderClient(
+            registry: registry, vault: vault, journal: journal, transport: transport)
+
+        do {
+            _ = try await client.send(
+                nextRequest, profileID: profile.id, operationID: nextOperationID)
+            XCTFail("a new operation must be blocked while the prior result is uncertain")
+        } catch {
+            XCTAssertEqual(error as? AgentExecutionJournalError,
+                           .outcomeUncertain(unknownOperationID))
+        }
+        let blockedCalls = await transport.requestCount()
+        XCTAssertEqual(blockedCalls, 0)
+
+        let response = try await client.send(
+            nextRequest,
+            profileID: profile.id,
+            operationID: nextOperationID,
+            allowUncertainRetry: true)
+        XCTAssertEqual(response.text, "explicitly approved")
+        let allowedCalls = await transport.requestCount()
+        XCTAssertEqual(allowedCalls, 1)
+
+        do {
+            _ = try await client.send(
+                unknownRequest,
+                profileID: profile.id,
+                operationID: unknownOperationID,
+                allowUncertainRetry: true)
+            XCTFail("an uncertain operation ID itself must never be reused")
+        } catch {
+            XCTAssertEqual(error as? AgentExecutionJournalError,
+                           .outcomeUncertain(unknownOperationID))
+        }
+        let finalCalls = await transport.requestCount()
+        XCTAssertEqual(finalCalls, 1)
+    }
+
     func testRestartConvertsDispatchingRecordToOutcomeUnknown() async throws {
         let directory = try privateDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }

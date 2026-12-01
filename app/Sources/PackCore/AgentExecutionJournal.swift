@@ -263,7 +263,8 @@ public actor AgentExecutionJournal {
                         profileID: UUID,
                         providerID: String,
                         modelID: String,
-                        request: AgentChatRequest) throws -> AgentExecutionPreparation {
+                        request: AgentChatRequest,
+                        allowUncertainRetry: Bool = false) throws -> AgentExecutionPreparation {
         let fingerprint = try Self.fingerprint(request)
         if let existing = try read(operationID) {
             guard existing.profileID == profileID,
@@ -274,6 +275,11 @@ public actor AgentExecutionJournal {
             }
             switch existing.status {
             case .prepared:
+                if !allowUncertainRetry,
+                   let uncertainID = try firstUncertainExecutionID(
+                    profileID: profileID, excluding: operationID) {
+                    throw AgentExecutionJournalError.outcomeUncertain(uncertainID)
+                }
                 return .dispatch
             case .dispatching, .outcomeUnknown:
                 // Another in-process caller may still own the active request.
@@ -289,6 +295,11 @@ public actor AgentExecutionJournal {
             case .cancelled:
                 throw AgentExecutionJournalError.previouslyCancelled(operationID)
             }
+        }
+
+        if !allowUncertainRetry,
+           let uncertainID = try firstUncertainExecutionID(profileID: profileID) {
+            throw AgentExecutionJournalError.outcomeUncertain(uncertainID)
         }
 
         let now = Date()
@@ -401,7 +412,8 @@ public actor AgentExecutionJournal {
         try read(operationID)
     }
 
-    public func hasUncertainExecution(profileID: UUID) throws -> Bool {
+    private func firstUncertainExecutionID(profileID: UUID,
+                                           excluding excludedID: UUID? = nil) throws -> UUID? {
         let urls = try FileManager.default.contentsOfDirectory(
             at: directory,
             includingPropertiesForKeys: nil,
@@ -412,13 +424,18 @@ public actor AgentExecutionJournal {
                   id.uuidString.lowercased() == name else {
                 throw AgentExecutionJournalError.corruptedRecord
             }
+            if id == excludedID { continue }
             let record = try Self.readRecord(at: url, expectedID: id)
             if record.profileID == profileID &&
                 (record.status == .outcomeUnknown || record.status == .dispatching) {
-                return true
+                return id
             }
         }
-        return false
+        return nil
+    }
+
+    public func hasUncertainExecution(profileID: UUID) throws -> Bool {
+        try firstUncertainExecutionID(profileID: profileID) != nil
     }
 
     public func list(profileID: UUID? = nil, limit: Int = 50) throws -> [AgentExecutionRecord] {

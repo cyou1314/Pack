@@ -35,6 +35,8 @@ Implemented in this slice for official API chat calls and native-account browser
   dispatches are conservatively reconciled to outcome_unknown.
 - A repeated operation ID returns a saved success or blocks on an uncertain/terminal
   record. It does not issue a second Provider request.
+- A new operation for a profile with an unresolved prior dispatch is also blocked at
+  the journal layer unless the owner explicitly acknowledges the uncertainty.
 - Native browser sends use the same journal boundary: the request is persisted before
   the send action, a captured reply is persisted before display, and a timeout or
   cancellation after the click is treated as outcome_unknown.

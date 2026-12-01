@@ -185,6 +185,7 @@ final class AgentNativeWebController: ObservableObject {
             messages: [AgentChatMessage(role: .user, text: trimmedPrompt)],
             maxOutputTokens: 1024)
         let executionModelID = self.executionModelID
+        let allowUncertainRetry = self.acknowledgedUncertainExecution
 
         operation = Task { [weak self] in
             guard let self else { return }
@@ -204,7 +205,8 @@ final class AgentNativeWebController: ObservableObject {
                     profileID: profileID,
                     providerID: providerID,
                     modelID: executionModelID,
-                    request: request) {
+                    request: request,
+                    allowUncertainRetry: allowUncertainRetry) {
                 case .recovered(let response):
                     self.latestReply = response.text
                     self.statusMessage = "已从本机执行记录恢复上次回复"

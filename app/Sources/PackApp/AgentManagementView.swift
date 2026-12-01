@@ -585,13 +585,15 @@ private final class AgentManagementModel: ObservableObject {
 
     func sendTestMessage(profileID: UUID,
                          messages: [AgentChatMessage],
-                         operationID: UUID) async throws -> AgentChatResponse {
+                         operationID: UUID,
+                         allowUncertainRetry: Bool = false) async throws -> AgentChatResponse {
         let (_, client) = try services()
         do {
             let response = try await client.send(
                 AgentChatRequest(messages: messages, maxOutputTokens: 1024),
                 profileID: profileID,
-                operationID: operationID)
+                operationID: operationID,
+                allowUncertainRetry: allowUncertainRetry)
             if let executionJournal {
                 executionRecords = try await executionJournal.list(limit: 50)
                 let uncertain = try await executionJournal.hasUncertainExecution(profileID: profileID)
@@ -1426,7 +1428,8 @@ struct AgentManagementView: View {
             let response = try await model.sendTestMessage(
                 profileID: requestProfileID,
                 messages: nextMessages,
-                operationID: operationID)
+                operationID: operationID,
+                allowUncertainRetry: acknowledgedUncertainExecution)
             guard selectedProfileID == requestProfileID,
                   testConversationGeneration == requestGeneration else { return }
             testMessages = nextMessages + [
