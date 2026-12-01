@@ -133,7 +133,7 @@ def main():
                 ).fetchone()
                 assert task[0:2] == ("blocked", "collaboration_hold"), task
                 assert source not in task[2], task
-                assert "Execution is disabled" in task[2], task
+                assert "controlled by the collaboration ledger" in task[2], task
 
             cancelled = await call(
                 port, owner["token"], "collaboration_run_cancel", {"run_id": run["id"]})
