@@ -3009,7 +3009,7 @@ def build_server():
                       f"steps={len(task_ids)} mode={mode}")
             snapshot = task_links_snapshot(conn, run_id)
             return {"run": snapshot, "task_ids": task_ids,
-                    "execution_enabled": False}
+                    "execution_enabled": bool(snapshot["execution_enabled"])}
         finally:
             conn.close()
 
