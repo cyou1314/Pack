@@ -582,7 +582,7 @@ private final class AgentManagementModel: ObservableObject {
 
     func sendTestMessage(profileID: UUID,
                          messages: [AgentChatMessage],
-                         executionID: UUID = UUID()) async throws -> AgentChatResponse {
+                         executionID: UUID) async throws -> AgentChatResponse {
         let (_, client) = try services()
         do {
             let response = try await client.send(
