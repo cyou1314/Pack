@@ -1,0 +1,151 @@
+# Pack v2 Execution Reliability and Local-First Orchestration
+
+Status: implementation specification  
+Branch: `feat/local-execution-orchestration`  
+Baseline: `main` at `0f0d8170e196c015a3567f7d3156ee13c05adc75`
+
+## Goals
+
+This phase closes the gap between the existing collaboration metadata ledger and safe, real Agent execution. It covers four capabilities:
+
+1. Durable local execution journal and crash recovery.
+2. Dependency-aware multi-Agent scheduling with bounded parallelism.
+3. API cost budgets, deadlines, cancellation and classified failure recovery.
+4. Local-only intermediate artifacts with explicit, auditable egress authorization.
+
+The existing Hub collaboration ledger and blocked task placeholders remain the source of truth for plan metadata. Do not create a parallel task system and do not make placeholders executable as a shortcut.
+
+## Baseline findings
+
+- `hub/collaboration_store.py` persists run/step/dependency metadata, uses `BEGIN IMMEDIATE`, atomically reserves one step, applies a fencing token and increments a run-level call counter.
+- The ledger deliberately stores no prompt, request body, Provider output, context or credential. `claim_step` refuses steps linked to blocked native task placeholders.
+- `hub/collaboration_task_adapter.py` creates immutable blocked placeholders and protects them from legacy task mutations with SQLite triggers.
+- `collaboration_run_create/get/cancel` are owner/room scoped control tools. The API explicitly returns `execution_enabled: false`.
+- The existing Runtime stores Muse task delivery receipts in a local JSON file before retrying Hub completion. This protects a verified reply from being regenerated during delivery recovery, but it is not a general model-request journal.
+- `AgentProviderClient` supports OpenAI Responses and Gemini Interactions text requests, cancellation checks before transport, bounded request timeouts, and normalized errors. It does not yet have a durable invocation ID, request journal, token/currency budget reservation, or restart recovery protocol.
+- API and native-account test conversations are intentionally separate from group-chat context. Group publication already uses a human review/confirmation path; this must not be weakened.
+
+## Non-negotiable invariants
+
+### Exactly-once intent, at-most-once dispatch
+
+A local system cannot guarantee exactly-once execution across a process crash and a remote model API unless the provider offers a documented idempotency contract that Pack can rely on. Therefore:
+
+- Every logical model invocation has a stable Pack-generated `execution_id`.
+- The invocation intent and request fingerprint are durably recorded before network dispatch.
+- The journal transitions to `dispatching` and is flushed before bytes are sent.
+- A completed response is durably committed locally before it can be surfaced or published.
+- On restart, a record left in `dispatching` is treated as `outcome_unknown`, not as a failed request.
+- `outcome_unknown` is never automatically resent. The UI offers inspect / mark abandoned / explicit new invocation; a new invocation gets a new ID and may incur a second charge.
+- Replaying the same `execution_id` with a different request fingerprint is a hard conflict.
+- A completed record returns the saved response without calling the provider again.
+
+### Local-first data boundary
+
+- Prompts, intermediate results, provider responses, tool outputs and execution journals remain under the Pack local Application Support data root by default.
+- Files/directories are owner-only (directory 0700, files 0600); reject unsafe symlinks and unexpected file types.
+- Do not place private prompt/result content in Hub task cards, room messages, audit details, crash logs or telemetry.
+- Hub stores only opaque IDs, state transitions, hashes, token/cost aggregates and minimal execution metadata.
+- Group publication is a separate egress operation: preview the exact payload, identify the target room, require explicit owner confirmation, and submit once. Never auto-retry an uncertain publication.
+- Context grants are explicit, least-privilege, revocable and scoped to one run/step. A room membership is not a blanket grant to read a user's private workspace or another Agent's memory.
+
+## Target architecture
+
+### 1. Local Execution Journal
+
+Introduce a local durable journal independent of Hub message/task content. Each record contains:
+
+- execution ID, run ID/step key (optional for one-off chats), profile ID, provider ID and model ID;
+- request fingerprint (SHA-256 over canonical request envelope; never the API key);
+- lifecycle state: `prepared`, `dispatching`, `completed`, `rejected`, `outcome_unknown`, `cancelled_before_dispatch`;
+- created/updated timestamps, timeout, attempt number, provider request ID and token usage;
+- local result reference and integrity hash, not the full result in Hub;
+- error classification safe for local diagnostics (no prompt, response, API key or raw HTTP body).
+
+Persist state changes atomically and durably. The result file is written to a private local directory and synced before the journal marks the execution completed. Recovery must validate schema version, file type, permissions, result hash and request fingerprint. Corrupt records fail closed and remain inspectable; do not silently delete them.
+
+A journal record is not a remote provider idempotency key. Where a provider supports a documented idempotency mechanism, use it only after separately verifying the provider's current contract and retention window.
+
+### 2. Multi-Agent scheduler
+
+Keep the DAG in `collaboration_store.py`. Extend the ledger only with execution metadata needed for coordination; do not add prompt/result columns.
+
+- Ready steps are pending steps whose prerequisites are all succeeded.
+- Dispatch ready steps up to a configurable global and per-provider concurrency limit.
+- Use a single-winner atomic reservation and fencing token for each step.
+- Separate a step's logical state from its worker process state.
+- Persist execution ID before launching the provider call; link the ID to the step under the same SQLite transaction as reservation.
+- A stale worker cannot commit after lease expiry, cancellation, reassignment or a newer fence.
+- Independent worker steps may run concurrently; review and synthesis remain dependency-gated.
+- Detect cycles and unknown dependencies before run creation.
+- Stop scheduling immediately when the run is cancelled, expired, over budget or has a terminal failure.
+- Do not run linked placeholder tasks through legacy claim/update APIs.
+
+### 3. Budget, deadline and cancellation
+
+Budget has two independent dimensions:
+
+- hard request/call ceiling (existing `max_calls`);
+- currency ceiling (new per-run amount in a selected currency, with a configurable safety reserve).
+
+Cost calculation must use a versioned, explicit model pricing table. Unknown model pricing is not zero: require a user-set maximum request cost or block execution until a rate is configured. Record estimated cost before dispatch and actual cost after a response using provider-reported token usage. Do not claim actual cost where usage or pricing is unavailable.
+
+Reserve estimated cost atomically before dispatch; release unused reservation on known pre-dispatch failure; reconcile to actual cost after completion. An unknown outcome retains its reservation until the user resolves it or provider billing evidence is available. Budget exhaustion blocks new dispatches but still permits local recovery and cancellation.
+
+- Apply request timeout and whole-run deadline separately.
+- Propagate cancellation to URLSession/process AbortSignal and stop scheduling new steps.
+- Cancellation after dispatch does not imply the provider stopped generation or that no charge occurred.
+- Classify errors into pre-dispatch, known provider rejection, retryable transport-before-send (only when proven), rate limit, timeout-before-dispatch, timeout-after-dispatch/unknown, invalid response and local persistence failure.
+- Never automatically retry timeout-after-dispatch, connection loss after request transmission, malformed/incomplete responses or ambiguous provider outcomes.
+- Retry policy is explicit, bounded, backoff-based and reserves a new attempt only when safe.
+
+### 4. Egress authorization
+
+- Local step results are not copied into Hub tasks or room messages.
+- A run may create metadata-only task cards, but their text must never contain private context or results.
+- A reviewer sees only the result explicitly granted to that reviewer, through a local workspace view.
+- Publishing a final answer requires an owner-controlled preview and explicit confirmation bound to room ID, room generation and exact content hash.
+- If target room, connection generation or content changes before confirmation, discard the confirmation and require a new review.
+- Submit once. If acknowledgement is uncertain, show `publication_unknown` and require checking the target room; do not retry blindly.
+- Audit records contain IDs, actor, target and hashes only, never the content.
+
+## State model
+
+Run states: `planned` -> `running` -> `succeeded | failed | cancelled | expired | budget_blocked | recovery_required`.
+
+Step states: `pending` -> `reserved` -> `dispatching` -> `completed | rejected | outcome_unknown | cancelled`.
+
+Publication states: `not_requested` -> `awaiting_owner` -> `confirmed` -> `published | publication_unknown | rejected`.
+
+Terminal states are immutable except for explicit reconciliation metadata. A retry is a new attempt with a new execution ID, not a reset of a completed/unknown invocation.
+
+## Delivery sequence
+
+1. **Journal primitive**: implement atomic local persistence, stable execution IDs, request fingerprints, result integrity and crash recovery; test process-restart cases.
+2. **Provider client integration**: require execution IDs for durable sends; journal before dispatch and result before return; cancellation and timeout classification; no blind retries.
+3. **Cost ledger**: versioned pricing, reservation/reconciliation, unknown-outcome reservation retention, UI limits and warnings.
+4. **DAG dispatcher**: add execution links and a trusted dispatcher; parallel ready steps, per-provider limits, fencing, restart reconciliation and failure propagation.
+5. **Local artifact workspace**: result files, permission checks, explicit context grants and local review UI.
+6. **Egress gate**: exact-payload owner confirmation, one-shot publication and uncertain receipt reconciliation.
+7. **Integration and macOS acceptance**: crash injection at each state boundary, parallel DAG tests, budget races, cancellation races, offline/online recovery, room changes, private-data leakage scans, signed-app Keychain and file-permission checks.
+
+## Acceptance criteria
+
+- Killing Pack before dispatch never causes a provider request on restart until the user resumes.
+- Killing Pack after dispatch but before response never silently repeats the provider request.
+- Reopening a completed execution returns the locally persisted response and makes zero network calls.
+- Reusing an execution ID with a different request is rejected.
+- Two concurrent workers cannot reserve the same step or overspend the run budget.
+- Independent DAG steps overlap; dependent steps do not start early.
+- Cancellation stops future dispatch and terminates local work where possible; post-dispatch uncertainty remains visible.
+- Unknown model pricing or missing token usage never produces a false zero-cost display.
+- Private prompts/results are absent from Hub task cards, messages, audit records and logs.
+- No result is published to a room without a current, explicit owner confirmation for the exact payload and target.
+- CI covers state-machine and crash-recovery tests; a signed macOS build is separately tested on a real Mac.
+
+## Out of scope for this slice
+
+- Automatically importing provider-side private memories or account histories.
+- Treating Native Account web sessions as background API workers.
+- Automatically broadcasting intermediate thoughts or tool output to group chat.
+- Promising exactly-once remote model execution without provider-side support.
