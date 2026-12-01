@@ -85,6 +85,7 @@ public enum AgentProviderError: Error, Equatable, Sendable {
     case redirectRejected(String)
     case remoteFailure(String, statusCode: Int, requestID: String?)
     case transportFailure(String)
+    case requestTimedOut
     case invalidHTTPResponse
     case responseTooLarge
     case malformedResponse(String)
@@ -180,7 +181,13 @@ public final class AgentURLSessionTransport: AgentHTTPTransport, @unchecked Send
             urlRequest.setValue(value, forHTTPHeaderField: name)
         }
 
-        let (data, response) = try await session.data(for: urlRequest)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: urlRequest)
+        } catch let error as URLError where error.code == .timedOut {
+            throw AgentProviderError.requestTimedOut
+        }
         guard let http = response as? HTTPURLResponse else {
             throw AgentProviderError.invalidHTTPResponse
         }
@@ -272,10 +279,11 @@ public struct AgentProviderClient: Sendable {
             return
         }
         if let providerError = error as? AgentProviderError {
-            if case .transportFailure = providerError {
+            switch providerError {
+            case .transportFailure, .requestTimedOut:
                 try? await journal.markOutcomeUnknown(
-                    executionID, code: "transport_outcome_unknown")
-            } else {
+                    executionID, code: "transport_or_timeout_outcome_unknown")
+            default:
                 // An HTTP response or a local adapter rejection was received;
                 // this invocation is terminal and must not be silently resent.
                 try? await journal.markRejected(
