@@ -127,7 +127,7 @@ final class AgentCollaborationViewModel: ObservableObject {
                 note = "任务不属于当前已确认的群聊。"; return
             }
             install(result)
-            note = "已读取任务。恢复执行必须重新提供原授权文本、预算和依赖授权；不会自动重发。"
+            note = "已读取任务。已保存的预算及依赖授权将恢复；若修改过请求，须重新提供原授权文本。不会自动重发。"
         } catch { note = "读取任务失败；请检查连接和任务 ID。" }
     }
 
@@ -141,6 +141,7 @@ final class AgentCollaborationViewModel: ObservableObject {
         grants = [:]
         if let saved = localRuns.first(where: { $0.id == value.runID }) {
             budgetUSD = String(format: "%.6f", Double(saved.maxRunMicrosUSD) / 1_000_000)
+            grants = Dictionary(uniqueKeysWithValues: saved.steps.map { ($0.id, $0.allowedDependencyOutputs) })
         }
     }
 
@@ -181,7 +182,8 @@ final class AgentCollaborationViewModel: ObservableObject {
     func discardReview() { if !running { review = nil } }
 
     func execute() {
-        guard available, targetCurrent, !busy, !running, let review, let workspace, let client,
+        guard available, targetCurrent, !busy, !running, !cancelling,
+              preview?.status == "active", let review, let workspace, let client,
               sources.contains(where: { $0.id == review.preview.sourceMessageID }) else { return }
         running = true
         note = "执行中。结果仅保存在本机。"
@@ -247,6 +249,7 @@ final class AgentCollaborationViewModel: ObservableObject {
     }
 }
 
+@MainActor
 struct AgentCollaborationSheet: View {
     @ObservedObject var state: AppState
     @StateObject private var model: AgentCollaborationViewModel
@@ -296,6 +299,21 @@ struct AgentCollaborationSheet: View {
         }
     }
 
+    private var parsedRunID: UUID? {
+        let raw = runIDText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let id = UUID(uuidString: raw) { return id }
+        guard raw.utf8.count == 32, raw.utf8.allSatisfy({
+            (48...57).contains($0) || (97...102).contains($0) || (65...70).contains($0)
+        }) else { return nil }
+        var offset = raw.startIndex
+        let formatted = [8, 4, 4, 4, 12].map { length -> String in
+            let end = raw.index(offset, offsetBy: length)
+            defer { offset = end }
+            return String(raw[offset..<end])
+        }.joined(separator: "-")
+        return UUID(uuidString: formatted)
+    }
+
     private var setup: some View {
         GroupBox("任务预留与恢复") {
             VStack(alignment: .leading, spacing: 8) {
@@ -337,13 +355,13 @@ struct AgentCollaborationSheet: View {
                 HStack {
                     TextField("已预留任务的 UUID", text: $runIDText)
                     Button("读取任务") {
-                        if let id = UUID(uuidString: runIDText.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                        if let id = parsedRunID {
                             Task { await model.read(runID: id) }
                         }
-                    }.disabled(UUID(uuidString: runIDText.trimmingCharacters(in: .whitespacesAndNewlines)) == nil)
+                    }.disabled(parsedRunID == nil)
                 }
             }
-            .disabled(!model.available || !model.targetCurrent || model.busy || model.running || model.review != nil)
+            .disabled(!model.available || !model.targetCurrent || model.busy || model.running || model.cancelling || model.review != nil)
         }
     }
 
