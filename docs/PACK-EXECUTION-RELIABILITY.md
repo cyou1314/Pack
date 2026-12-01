@@ -4,6 +4,17 @@ Status: implementation specification
 Branch: `feat/local-execution-orchestration`  
 Baseline: `main` at `0f0d8170e196c015a3567f7d3156ee13c05adc75`
 
+## Implementation status
+
+- [x] Repository baseline audit and execution reliability specification.
+- [x] First local journal primitive: stable execution IDs, request-fingerprint conflict detection, durable state snapshots, local response replay, and restart conversion from dispatching to outcome-unknown.
+- [ ] Wire the journal into AgentProviderClient and persist the caller's execution ID before dispatch. Until this is complete, the new primitive does not yet prevent duplicate calls in the UI.
+- [ ] Add provider-aware timeout/cancellation classification and durable local request/result workspace.
+- [ ] Add currency budget reservation/reconciliation and integrate the existing collaboration DAG with a trusted dispatcher.
+- [ ] Add egress review UI and end-to-end acceptance.
+
+The Swift journal tests have been added but have not been executed in this environment. Do not treat the journal primitive as production-verified until CI and signed macOS tests pass.
+
 ## Goals
 
 This phase closes the gap between the existing collaboration metadata ledger and safe, real Agent execution. It covers four capabilities:
