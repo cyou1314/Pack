@@ -28,19 +28,31 @@ private actor ProviderTestSecretBackend: AgentSecretBackend {
 }
 
 private actor StubAgentHTTPTransport: AgentHTTPTransport {
-    private let response: AgentHTTPResponse
+    private let response: AgentHTTPResponse?
+    private let failure: AgentProviderError?
     private var recorded: AgentHTTPRequest?
+    private var calls = 0
 
     init(response: AgentHTTPResponse) {
         self.response = response
+        self.failure = nil
+    }
+
+    init(failure: AgentProviderError) {
+        self.response = nil
+        self.failure = failure
     }
 
     func send(_ request: AgentHTTPRequest) async throws -> AgentHTTPResponse {
         recorded = request
+        calls += 1
+        if let failure { throw failure }
+        guard let response else { throw AgentProviderError.invalidHTTPResponse }
         return response
     }
 
     func lastRequest() -> AgentHTTPRequest? { recorded }
+    func callCount() -> Int { calls }
 }
 
 final class AgentProviderAdapterTests: XCTestCase {
@@ -79,7 +91,9 @@ final class AgentProviderAdapterTests: XCTestCase {
         let registry = try AgentRegistryStore(directory: directory)
         try await registry.provisionAPIProfile(providerProfile, apiKey: fixtureKey, vault: vault)
         let transport = StubAgentHTTPTransport(response: response)
-        let client = AgentProviderClient(registry: registry, vault: vault, transport: transport)
+        let journal = try AgentExecutionJournal(directory: directory)
+        let client = AgentProviderClient(
+            registry: registry, vault: vault, journal: journal, transport: transport)
         return (directory, providerProfile, registry, vault, transport, client)
     }
 
@@ -134,6 +148,86 @@ final class AgentProviderAdapterTests: XCTestCase {
         XCTAssertEqual(input.compactMap { $0["role"] as? String }, ["system", "user"])
         let bodyText = String(decoding: request.body, as: UTF8.self)
         XCTAssertFalse(bodyText.contains(fixtureKey))
+    }
+
+    func testSameExecutionIDReplaysCompletedResponseWithoutSecondProviderCall() async throws {
+        let payload = """
+        {
+          "id": "resp_replay_fixture",
+          "status": "completed",
+          "model": "test-openai-model",
+          "output": [
+            {"type": "message", "content": [
+              {"type": "output_text", "text": "Persisted locally"}
+            ]}
+          ],
+          "usage": {"input_tokens": 5, "output_tokens": 3}
+        }
+        """
+        let (directory, profile, _, _, transport, client) = try await fixture(
+            providerID: "openai", modelID: "test-openai-model",
+            response: AgentHTTPResponse(statusCode: 200, headers: [:], body: Data(payload.utf8)))
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let executionID = UUID()
+        let request = AgentChatRequest(
+            messages: [AgentChatMessage(role: .user, text: "Persist this response")],
+            maxOutputTokens: 128)
+        let first = try await client.send(
+            request, profileID: profile.id, executionID: executionID)
+        let replay = try await client.send(
+            request, profileID: profile.id, executionID: executionID)
+
+        XCTAssertEqual(first, replay)
+        XCTAssertEqual(replay.text, "Persisted locally")
+        let calls = await transport.callCount()
+        XCTAssertEqual(calls, 1)
+    }
+
+    func testTransportOutcomeUnknownIsNotRetriedAfterJournalReopen() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let profile = profile(providerID: "openai", modelID: "test-model")
+        let vault = AgentCredentialVault(backend: ProviderTestSecretBackend())
+        let registry = try AgentRegistryStore(directory: directory)
+        try await registry.provisionAPIProfile(profile, apiKey: fixtureKey, vault: vault)
+        let firstTransport = StubAgentHTTPTransport(
+            failure: .transportFailure("openai"))
+        let firstJournal = try AgentExecutionJournal(directory: directory)
+        let firstClient = AgentProviderClient(
+            registry: registry, vault: vault,
+            journal: firstJournal, transport: firstTransport)
+        let executionID = UUID()
+        let request = AgentChatRequest(
+            messages: [AgentChatMessage(role: .user, text: "Do not duplicate me")])
+
+        do {
+            _ = try await firstClient.send(
+                request, profileID: profile.id, executionID: executionID)
+            XCTFail("transport failure must be surfaced")
+        } catch {
+            XCTAssertEqual(error as? AgentProviderError, .transportFailure("openai"))
+        }
+
+        let reopenedJournal = try AgentExecutionJournal(directory: directory)
+        let secondTransport = StubAgentHTTPTransport(
+            response: AgentHTTPResponse(statusCode: 200, headers: [:], body: Data()))
+        let secondClient = AgentProviderClient(
+            registry: registry, vault: vault,
+            journal: reopenedJournal, transport: secondTransport)
+        do {
+            _ = try await secondClient.send(
+                request, profileID: profile.id, executionID: executionID)
+            XCTFail("unknown outcome must never be resent automatically")
+        } catch {
+            XCTAssertEqual(
+                error as? AgentProviderError,
+                .executionBlocked(.outcomeUnknown))
+        }
+        let firstCalls = await firstTransport.callCount()
+        let secondCalls = await secondTransport.callCount()
+        XCTAssertEqual(firstCalls, 1)
+        XCTAssertEqual(secondCalls, 0)
     }
 
     func testGeminiInteractionsRequestAndResponseMapping() async throws {
@@ -206,7 +300,9 @@ final class AgentProviderAdapterTests: XCTestCase {
         let vault = AgentCredentialVault(backend: ProviderTestSecretBackend())
         let transport = StubAgentHTTPTransport(
             response: AgentHTTPResponse(statusCode: 200, headers: [:], body: Data()))
-        let client = AgentProviderClient(registry: registry, vault: vault, transport: transport)
+        let journal = try AgentExecutionJournal(directory: directory)
+        let client = AgentProviderClient(
+            registry: registry, vault: vault, journal: journal, transport: transport)
 
         do {
             _ = try await client.send(
@@ -240,7 +336,9 @@ final class AgentProviderAdapterTests: XCTestCase {
         let recoveredRegistry = try AgentRegistryStore(directory: directory)
         let transport = StubAgentHTTPTransport(
             response: AgentHTTPResponse(statusCode: 200, headers: [:], body: Data()))
-        let client = AgentProviderClient(registry: recoveredRegistry, vault: vault, transport: transport)
+        let journal = try AgentExecutionJournal(directory: directory)
+        let client = AgentProviderClient(
+            registry: recoveredRegistry, vault: vault, journal: journal, transport: transport)
 
         do {
             _ = try await client.send(
@@ -294,7 +392,9 @@ final class AgentProviderAdapterTests: XCTestCase {
         try await registry.provisionAPIProfile(providerProfile, apiKey: fixtureKey, vault: vault)
         let transport = StubAgentHTTPTransport(
             response: AgentHTTPResponse(statusCode: 200, headers: [:], body: Data()))
-        let client = AgentProviderClient(registry: registry, vault: vault, transport: transport)
+        let journal = try AgentExecutionJournal(directory: directory)
+        let client = AgentProviderClient(
+            registry: registry, vault: vault, journal: journal, transport: transport)
 
         do {
             _ = try await client.send(
@@ -355,7 +455,9 @@ final class AgentProviderAdapterTests: XCTestCase {
             response: AgentHTTPResponse(statusCode: 307,
                                         headers: ["Location": "https://attacker.invalid/collect"],
                                         body: Data()))
-        let client = AgentProviderClient(registry: registry, vault: vault, transport: transport)
+        let journal = try AgentExecutionJournal(directory: directory)
+        let client = AgentProviderClient(
+            registry: registry, vault: vault, journal: journal, transport: transport)
         do {
             _ = try await client.send(
                 AgentChatRequest(messages: [AgentChatMessage(role: .user, text: "Hi")]),
