@@ -207,13 +207,13 @@ public struct AgentProviderClient: Sendable {
     private let registry: AgentRegistryStore
     private let vault: AgentCredentialVault
     private let journal: AgentExecutionJournal
-    private let costLedger: AgentCostLedger
+    private let costLedger: AgentCostLedger?
     private let transport: any AgentHTTPTransport
 
     public init(registry: AgentRegistryStore,
                 vault: AgentCredentialVault,
                 journal: AgentExecutionJournal,
-                costLedger: AgentCostLedger,
+                costLedger: AgentCostLedger? = nil,
                 transport: any AgentHTTPTransport = AgentURLSessionTransport()) {
         self.registry = registry
         self.vault = vault
@@ -331,19 +331,28 @@ public struct AgentProviderClient: Sendable {
         }
 
         let policy = profile.budgetPolicy ?? AgentBudgetPolicy.conservativeDefault
-        try policy.validate()
-        guard let pricing = AgentModelPricingCatalog.lookup(
-            providerID: profile.providerID, modelID: modelID) else {
-            throw AgentCostBudgetError.pricingUnavailable(
-                providerID: profile.providerID, modelID: modelID)
+        let pricing: AgentModelPricing?
+        let estimate: AgentCostEstimate?
+        if costLedger != nil {
+            try policy.validate()
+            guard let resolved = AgentModelPricingCatalog.lookup(
+                providerID: profile.providerID, modelID: modelID) else {
+                throw AgentCostBudgetError.pricingUnavailable(
+                    providerID: profile.providerID, modelID: modelID)
+            }
+            pricing = resolved
+            let inputUpperBound = try AgentCostCalculator.inputTokenUpperBound(
+                messages: request.messages)
+            estimate = try AgentCostCalculator.estimate(
+                inputTokenUpperBound: inputUpperBound,
+                maxOutputTokens: Int64(request.maxOutputTokens),
+                pricing: resolved,
+                policy: policy)
+        } else {
+            // Test/custom clients without a local ledger retain adapter-only behavior.
+            pricing = nil
+            estimate = nil
         }
-        let inputUpperBound = try AgentCostCalculator.inputTokenUpperBound(
-            messages: request.messages)
-        let estimate = try AgentCostCalculator.estimate(
-            inputTokenUpperBound: inputUpperBound,
-            maxOutputTokens: Int64(request.maxOutputTokens),
-            pricing: pricing,
-            policy: policy)
         let scopeID = budgetScopeID ?? executionID
 
         try Task.checkCancellation()
@@ -384,14 +393,18 @@ public struct AgentProviderClient: Sendable {
         }
 
         // Reserve estimated spend before crossing the remote dispatch boundary.
-        try await costLedger.reserve(
-            executionID: executionID, scopeID: scopeID, profileID: profileID,
-            estimate: estimate, policy: policy)
+        if let costLedger, let estimate {
+            try await costLedger.reserve(
+                executionID: executionID, scopeID: scopeID, profileID: profileID,
+                estimate: estimate, policy: policy)
+        }
 
         do {
             try Task.checkCancellation()
         } catch {
-            try? await costLedger.releaseBeforeDispatch(executionID: executionID)
+            if let costLedger, estimate != nil {
+                try? await costLedger.releaseBeforeDispatch(executionID: executionID)
+            }
             try? await journal.cancelBeforeDispatch(executionID)
             throw error
         }
@@ -401,7 +414,9 @@ public struct AgentProviderClient: Sendable {
         do {
             try await journal.markDispatching(executionID)
         } catch {
-            try? await costLedger.releaseBeforeDispatch(executionID: executionID)
+            if let costLedger, estimate != nil {
+                try? await costLedger.releaseBeforeDispatch(executionID: executionID)
+            }
             throw error
         }
 
@@ -419,22 +434,31 @@ public struct AgentProviderClient: Sendable {
             }
             try await journal.markCompleted(
                 executionID, response: storedResponse(response))
-            if let inputTokens = response.usage.inputTokens,
-               let outputTokens = response.usage.outputTokens {
-                let actual = try AgentCostCalculator.actualCost(
-                    inputTokens: Int64(inputTokens),
-                    outputTokens: Int64(outputTokens),
-                    pricing: pricing)
-                try await costLedger.settle(
-                    executionID: executionID, actualMicrosUSD: actual)
-            } else {
-                // Missing usage is unknown spend, not a zero-cost request.
-                try await costLedger.markUnknown(executionID: executionID)
+            if let costLedger, let pricing {
+                do {
+                    if let inputTokens = response.usage.inputTokens,
+                       let outputTokens = response.usage.outputTokens {
+                        let actual = try AgentCostCalculator.actualCost(
+                            inputTokens: Int64(inputTokens),
+                            outputTokens: Int64(outputTokens),
+                            pricing: pricing)
+                        try await costLedger.settle(
+                            executionID: executionID, actualMicrosUSD: actual)
+                    } else {
+                        // Missing usage is unknown spend, not a zero-cost request.
+                        try await costLedger.markUnknown(executionID: executionID)
+                    }
+                } catch {
+                    // The provider response is already durably stored. Preserve it;
+                    // an unresolved reservation remains visible for reconciliation.
+                }
             }
             return response
         } catch {
             await recordPostDispatchFailure(error, executionID: executionID)
-            try? await costLedger.markUnknown(executionID: executionID)
+            if let costLedger, estimate != nil {
+                try? await costLedger.markUnknown(executionID: executionID)
+            }
             throw error
         }
     }
