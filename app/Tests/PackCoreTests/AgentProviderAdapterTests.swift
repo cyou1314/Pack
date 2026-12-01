@@ -585,6 +585,54 @@ final class AgentProviderAdapterTests: XCTestCase {
         XCTAssertEqual(rows.first?.reservedMicrosUSD, 1107)
     }
 
+    func testLocalDispatcherUsesOneBudgetScopeAcrossSteps() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let agent = profile(providerID: "openai", modelID: "gpt-6.2-sol")
+        let vault = AgentCredentialVault(backend: ProviderTestSecretBackend())
+        let registry = try AgentRegistryStore(directory: directory)
+        try await registry.provisionAPIProfile(agent, apiKey: fixtureKey, vault: vault)
+        let payload = """
+        {"id":"dispatch-fixture","status":"completed","model":"gpt-6.2-sol",
+         "output":[{"type":"message","content":[{"type":"output_text","text":"local"}]}],
+         "usage":{"input_tokens":12,"output_tokens":7}}
+        """
+        let transport = StubAgentHTTPTransport(response: .init(
+            statusCode: 200, headers: [:], body: Data(payload.utf8)))
+        let journal = try AgentExecutionJournal(directory: directory)
+        let ledger = try AgentCostLedger(directory: directory)
+        let client = AgentProviderClient(registry: registry, vault: vault,
+                                        journal: journal, costLedger: ledger, transport: transport)
+        let a = UUID(), b = UUID(), scope = UUID()
+        let request = AgentChatRequest(messages: [.init(role: .user, text: "x")],
+                                       maxOutputTokens: 16)
+        let plan = AgentLocalDispatchPlan(
+            scopeID: scope, maxRunMicrosUSD: 1_200,
+            maxParallel: 2, deadline: Date().addingTimeInterval(10),
+            steps: [
+                .init(executionID: a, profileID: agent.id, request: request,
+                      dependencies: [], allowedDependencyOutputs: []),
+                .init(executionID: b, profileID: agent.id, request: request,
+                      dependencies: [a], allowedDependencyOutputs: [])
+            ])
+        do {
+            _ = try await AgentLocalDispatcher(client: client).run(plan)
+            XCTFail("the second step must not exceed the shared run budget")
+        } catch {
+            XCTAssertEqual(error as? AgentCostLedgerError,
+                           .runBudgetExceeded(reservedMicrosUSD: 94,
+                                              requestedMicrosUSD: 1107,
+                                              limitMicrosUSD: 1200))
+        }
+        let calls = await transport.callCount()
+        XCTAssertEqual(calls, 1)
+        let saved = await journal.record(a)
+        XCTAssertEqual(saved?.state, .completed)
+        XCTAssertEqual(saved?.response?.text, "local")
+        let blocked = await journal.record(b)
+        XCTAssertEqual(blocked?.state, .prepared)
+    }
+
     func testIncompleteProviderResponseIsNotReportedAsSuccess() async throws {
         let payload = """
         {
