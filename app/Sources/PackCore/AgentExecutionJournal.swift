@@ -74,6 +74,7 @@ public actor AgentExecutionJournal {
     private let file: URL
     private var records: [UUID: AgentExecutionRecord] = [:]
     private var activeInvocations: Set<UUID> = []
+    private var storageFailed = false
 
     private static func attributesIfPresent(_ url: URL) throws -> [FileAttributeKey: Any]? {
         do {
@@ -147,6 +148,7 @@ public actor AgentExecutionJournal {
     /// Single owner across all clients sharing this journal actor. The claim
     /// spans credential lookup, reservation, dispatch and settlement.
     func claimInvocation(_ executionID: UUID) throws {
+        guard !storageFailed else { throw AgentExecutionJournalError.unsafeStorage }
         guard activeInvocations.insert(executionID).inserted else {
             throw AgentExecutionJournalError.invalidTransition
         }
@@ -161,6 +163,7 @@ public actor AgentExecutionJournal {
                         requestFingerprint: String,
                         budgetScopeID: UUID? = nil,
                         now: Date = Date()) throws -> AgentExecutionAdmission {
+        guard !storageFailed else { throw AgentExecutionJournalError.unsafeStorage }
         guard Self.validIdentifier(providerID), Self.validIdentifier(modelID),
               requestFingerprint.count == 64,
               requestFingerprint.allSatisfy({ $0.isHexDigit }) else {
@@ -213,6 +216,7 @@ public actor AgentExecutionJournal {
     public func markCompleted(_ executionID: UUID,
                               response: AgentExecutionStoredResponse,
                               now: Date = Date()) throws {
+        guard !storageFailed else { throw AgentExecutionJournalError.unsafeStorage }
         guard response.text.utf8.count <= Self.maximumResponseBytes else {
             throw AgentExecutionJournalError.responseTooLarge
         }
@@ -273,6 +277,7 @@ public actor AgentExecutionJournal {
     private func finishWithoutResponse(_ executionID: UUID,
                                        state: AgentExecutionState,
                                        code: String, now: Date) throws {
+        guard !storageFailed else { throw AgentExecutionJournalError.unsafeStorage }
         guard Self.validIdentifier(code),
               var record = records[executionID],
               record.state == .dispatching else {
@@ -289,6 +294,7 @@ public actor AgentExecutionJournal {
                             from expected: AgentExecutionState,
                             to next: AgentExecutionState,
                             now: Date) throws {
+        guard !storageFailed else { throw AgentExecutionJournalError.unsafeStorage }
         guard var record = records[executionID], record.state == expected else {
             throw AgentExecutionJournalError.invalidTransition
         }
@@ -299,7 +305,14 @@ public actor AgentExecutionJournal {
     }
 
     private func persist() throws {
-        try Self.persist(file: file, records: records)
+        guard !storageFailed else { throw AgentExecutionJournalError.unsafeStorage }
+        do { try Self.persist(file: file, records: records) }
+        catch {
+            // Atomic replace or sync may have committed despite the error.
+            // Block all further admissions until the workspace is reopened.
+            storageFailed = true
+            throw error
+        }
     }
 
     private static func persist(file: URL,
