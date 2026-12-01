@@ -369,7 +369,7 @@ def expire_due_with_tasks(conn, *, now):
 
 
 def claim_linked_step(conn, run_id, step_key, *, member_id,
-                      eligible_member_ids, now):
+                      eligible_member_ids, now, claim_id=None):
     """Claim a linked step without making its native placeholder executable."""
     _require_write(conn)
     task_id = _task_ids(conn, run_id).get(step_key)
@@ -383,7 +383,7 @@ def claim_linked_step(conn, run_id, step_key, *, member_id,
     return collaboration_store.claim_step(
         conn, run_id, step_key, member_id=member_id,
         eligible_member_ids=eligible_member_ids, now=now,
-        allow_linked_task=True,
+        allow_linked_task=True, claim_id=claim_id,
     )
 
 
