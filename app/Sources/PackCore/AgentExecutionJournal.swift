@@ -85,8 +85,12 @@ public actor AgentExecutionJournal {
         guard directory.isFileURL else {
             throw AgentExecutionJournalError.unsafeStorage
         }
+        let directoryValues = try directory.resourceValues(
+            forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
         let attributes = try FileManager.default.attributesOfItem(atPath: directory.path)
-        guard attributes[.type] as? FileAttributeType == .typeDirectory,
+        guard directoryValues.isDirectory == true,
+              directoryValues.isSymbolicLink != true,
+              attributes[.type] as? FileAttributeType == .typeDirectory,
               let permissions = attributes[.posixPermissions] as? NSNumber,
               permissions.intValue & 0o077 == 0 else {
             throw AgentExecutionJournalError.unsafeStorage
@@ -97,7 +101,11 @@ public actor AgentExecutionJournal {
         guard let fileAttributes = try Self.attributesIfPresent(file) else {
             return
         }
-        guard fileAttributes[.type] as? FileAttributeType == .typeRegular,
+        let fileValues = try file.resourceValues(forKeys: [.isSymbolicLinkKey])
+        guard fileValues.isSymbolicLink != true,
+              fileAttributes[.type] as? FileAttributeType == .typeRegular,
+              let filePermissions = fileAttributes[.posixPermissions] as? NSNumber,
+              filePermissions.intValue & 0o077 == 0,
               let size = fileAttributes[.size] as? NSNumber,
               size.intValue <= Self.maximumJournalBytes else {
             throw AgentExecutionJournalError.unsafeStorage
@@ -278,9 +286,14 @@ public actor AgentExecutionJournal {
 
     private static func persist(file: URL,
                                 records: [UUID: AgentExecutionRecord]) throws {
-        if let attributes = try attributesIfPresent(file),
-           attributes[.type] as? FileAttributeType != .typeRegular {
-            throw AgentExecutionJournalError.unsafeStorage
+        if let attributes = try attributesIfPresent(file) {
+            let values = try file.resourceValues(forKeys: [.isSymbolicLinkKey])
+            guard values.isSymbolicLink != true,
+                  attributes[.type] as? FileAttributeType == .typeRegular,
+                  let permissions = attributes[.posixPermissions] as? NSNumber,
+                  permissions.intValue & 0o077 == 0 else {
+                throw AgentExecutionJournalError.unsafeStorage
+            }
         }
         let snapshot = Snapshot(
             schemaVersion: 1,
