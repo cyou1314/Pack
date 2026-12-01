@@ -36,7 +36,8 @@ CREATE TABLE IF NOT EXISTS collaboration_task_completions (
     FOREIGN KEY(run_id, step_key)
         REFERENCES collaboration_task_links(run_id, step_key) ON DELETE RESTRICT
 );
-CREATE TRIGGER IF NOT EXISTS collaboration_task_link_validate
+DROP TRIGGER IF EXISTS collaboration_task_link_validate;
+CREATE TRIGGER collaboration_task_link_validate
 BEFORE INSERT ON collaboration_task_links
 BEGIN
     SELECT CASE WHEN NOT EXISTS (
@@ -65,7 +66,7 @@ BEGIN
           AND t.urgent=0
           AND t.title=('[Collaboration reservation] ' || s.role || ' / ' || s.step_key)
           AND t.body=('Metadata-only placeholder for a Pack collaboration run. '
-              || 'Execution is disabled; do not claim or execute this task. '
+              || 'Execution is controlled by the collaboration ledger; do not claim or execute through legacy task APIs. '
               || 'Run ID: ' || r.id || '; Step: ' || s.step_key || '; Role: ' || s.role || '.')
     ) THEN RAISE(ABORT, 'invalid collaboration task link') END;
 END;
@@ -264,7 +265,7 @@ def create_run_with_tasks(conn, *, now, **run_args):
         title = f"[Collaboration reservation] {role} / {key}"
         body = (
             "Metadata-only placeholder for a Pack collaboration run. "
-            "Execution is disabled; do not claim or execute this task. "
+            "Execution is controlled by the collaboration ledger; do not claim or execute through legacy task APIs. "
             f"Run ID: {run_id}; Step: {key}; Role: {role}."
         )
         cur = conn.execute(
