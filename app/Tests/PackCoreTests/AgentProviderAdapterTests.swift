@@ -531,7 +531,7 @@ final class AgentProviderAdapterTests: XCTestCase {
             XCTFail("second request must be blocked by the shared run budget")
         } catch {
             guard case AgentCostBudgetError.runBudgetExceeded = error else {
-                return XCTFail("unexpected error: \\(error)")
+                return XCTFail("unexpected error: \(error)")
             }
         }
         let calls = await transport.callCount()
