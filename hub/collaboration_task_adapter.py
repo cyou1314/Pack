@@ -413,6 +413,13 @@ def bind_local_execution(conn, run_id, *, actor_id, actor_role, executor_id,
         step["status"] != "pending" for step in run["steps"]
     ):
         raise ValueError("run is not a complete pending held plan")
+    # Preflight conflicts before the first write, even if a trusted caller
+    # handles a validation error inside its encompassing transaction.
+    if any(conn.execute(
+        "SELECT 1 FROM collaboration_execution_bindings WHERE execution_id=?",
+        (execution_id,),
+    ).fetchone() for execution_id in execution_ids.values()):
+        raise ValueError("execution ID already bound to another step")
     conn.executemany(
         "INSERT INTO collaboration_execution_bindings"
         "(run_id,step_key,executor_id,execution_id,created_at) VALUES(?,?,?,?,?)",
