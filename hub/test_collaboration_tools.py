@@ -256,9 +256,27 @@ def main():
                 task = conn.execute("SELECT result,status FROM tasks WHERE id=?",
                                     (signed_run["task_ids"]["answer"],)).fetchone()
                 assert task == (None, "cancelled"), task
+            # Revocation stops active plans, not just future authentication.
+            another_source = await call(port, owner["token"], "room_post", {
+                "room": "pack-main", "body": "revocation fixture"})
+            another_run = await call(port, owner["token"], "collaboration_run_create", {
+                **args, "source_message_id": another_source["message_id"]})
+            another_id = another_run["run"]["id"]
+            another_execution = uuid.uuid4().hex
+            assert (await command({"action": "bind", "run_id": another_id,
+                                   "execution_ids": {"answer": another_execution}})).get("accepted") is True
+            another_claim = {"action": "claim", "run_id": another_id, "step_key": "answer",
+                             "execution_id": another_execution}
+            another_fence = (await command(another_claim)).get("fence")
+            assert another_fence
             revoked = await call(port, owner["token"], "collaboration_executor_revoke",
                                  {"executor_id": device})
             assert revoked.get("revoked") is True, revoked
+            cancelled_by_revocation = await call(port, owner["token"], "collaboration_run_get",
+                                                 {"run_id": another_id})
+            assert cancelled_by_revocation["run"]["status"] == "cancelled", cancelled_by_revocation
+            assert "error" in await command({**another_claim, "action": "finish",
+                                            "fence": another_fence, "succeeded": True})
             assert "error" in await command(finish)
             assert "error" in await call(port, owner["token"], "collaboration_executor_pair", pairing)
 
