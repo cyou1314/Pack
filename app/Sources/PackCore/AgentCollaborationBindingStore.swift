@@ -20,11 +20,50 @@ struct AgentHubCollaborationPlan: Codable, Equatable, Sendable {
     let steps: [AgentHubCollaborationStep]
 }
 
+/// Fingerprint of the exact base request and selected provider/model reviewed
+/// by the owner. Granted dependency outputs are a separate authorization.
+struct AgentCollaborationRequestApproval: Codable, Equatable, Sendable {
+    let profileID: UUID
+    let providerID: String
+    let modelID: String
+    let fingerprint: String
+
+    init(profileID: UUID, providerID: String, modelID: String,
+         request: AgentChatRequest) throws {
+        self.profileID = profileID
+        self.providerID = providerID
+        self.modelID = modelID
+        self.fingerprint = try AgentProviderClient.requestFingerprint(
+            request, providerID: providerID, modelID: modelID)
+        guard isValid else { throw AgentCollaborationBindingError.invalidPlan }
+    }
+
+    var isValid: Bool {
+        ["openai", "gemini-api"].contains(providerID) &&
+        !modelID.isEmpty && modelID.utf8.count <= 128 &&
+        modelID == modelID.trimmingCharacters(in: .whitespacesAndNewlines) &&
+        modelID.unicodeScalars.allSatisfy { $0.value >= 32 && $0.value != 127 } &&
+        fingerprint.utf8.count == 64 && fingerprint.utf8.allSatisfy {
+            (48...57).contains($0) || (97...102).contains($0)
+        }
+    }
+
+    func matches(_ request: AgentChatRequest, profileID: UUID,
+                 providerID: String, modelID: String) throws -> Bool {
+        guard self.profileID == profileID, self.providerID == providerID,
+              self.modelID == modelID else { return false }
+        return fingerprint == (try AgentProviderClient.requestFingerprint(
+            request, providerID: providerID, modelID: modelID))
+    }
+}
+
 struct AgentLocalCollaborationStepBinding: Codable, Equatable, Sendable {
     let key: String
     let profileID: UUID
     let executionID: UUID
     let allowedDependencyOutputs: Set<String>
+    // Nil for historical metadata-only bindings; these must not dispatch.
+    let requestApproval: AgentCollaborationRequestApproval?
     /// Private claim receipt; never include it in a room message or public snapshot.
     var fence: String?
 }
@@ -96,11 +135,13 @@ actor AgentCollaborationBindingStore {
     /// A repeat must match the approved plan, budget, profiles and grants.
     func prepare(_ plan: AgentHubCollaborationPlan, maxRunMicrosUSD: Int64,
                  memberBindings: [AgentHubMemberBinding],
-                 grants: [String: Set<String>] = [:]) throws -> AgentLocalCollaborationBinding {
+                 grants: [String: Set<String>] = [:],
+                 requestApprovals: [String: AgentCollaborationRequestApproval]? = nil) throws -> AgentLocalCollaborationBinding {
         guard !storageFailed else { throw AgentCollaborationBindingError.unsafeStorage }
         try Self.validatePlan(plan)
         guard maxRunMicrosUSD > 0,
-              Set(grants.keys).isSubset(of: Set(plan.steps.map(\.key))) else {
+              Set(grants.keys).isSubset(of: Set(plan.steps.map(\.key))),
+              requestApprovals.map({ Set($0.keys) == Set(plan.steps.map(\.key)) }) ?? true else {
             throw AgentCollaborationBindingError.invalidPlan
         }
         var steps: [AgentLocalCollaborationStepBinding] = []
@@ -115,9 +156,13 @@ actor AgentCollaborationBindingStore {
             guard allowed.isSubset(of: step.after) else {
                 throw AgentCollaborationBindingError.invalidPlan
             }
+            let approval = requestApprovals?[step.key]
+            guard approval.map({ $0.isValid && $0.profileID == member.profileID }) ?? true else {
+                throw AgentCollaborationBindingError.invalidPlan
+            }
             steps.append(.init(key: step.key, profileID: member.profileID,
                                executionID: UUID(), allowedDependencyOutputs: allowed,
-                               fence: nil))
+                               requestApproval: approval, fence: nil))
         }
         if let existing = snapshot.runs.first(where: {
             $0.plan.hubURL == plan.hubURL && $0.plan.runID == plan.runID
@@ -127,7 +172,8 @@ actor AgentCollaborationBindingStore {
                   existing.steps.count == steps.count,
                   zip(existing.steps, steps).allSatisfy({ pair in
                       pair.0.key == pair.1.key && pair.0.profileID == pair.1.profileID &&
-                      pair.0.allowedDependencyOutputs == pair.1.allowedDependencyOutputs
+                      pair.0.allowedDependencyOutputs == pair.1.allowedDependencyOutputs &&
+                      pair.0.requestApproval == pair.1.requestApproval
                   }) else { throw AgentCollaborationBindingError.conflict }
             return existing
         }
@@ -217,6 +263,7 @@ actor AgentCollaborationBindingStore {
                 guard let source = run.plan.steps.first(where: { $0.key == step.key }),
                       step.allowedDependencyOutputs.isSubset(of: source.after),
                       executions.insert(step.executionID).inserted,
+                      step.requestApproval.map({ $0.isValid && $0.profileID == step.profileID }) ?? true,
                       step.fence.map({ validHex($0, count: 32) }) ?? true else {
                     throw AgentCollaborationBindingError.unsafeStorage
                 }
