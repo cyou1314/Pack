@@ -364,7 +364,8 @@ public struct AgentProviderClient: Sendable {
             profileID: profileID,
             providerID: profile.providerID,
             modelID: modelID,
-            requestFingerprint: fingerprint)
+            requestFingerprint: fingerprint,
+            budgetScopeID: budgetScopeID)
 
         switch admission {
         case .replay(let saved):
