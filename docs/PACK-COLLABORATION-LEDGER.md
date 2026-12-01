@@ -46,8 +46,8 @@ next ledger transition, without copying the message body into the ledger.
   claim/update/review/retry/transfer/urgent/cancel/delete paths cannot mutate
   them. Only the collaboration adapter can claim a linked ledger step.
 - A step claim is single-winner, dependency-gated and bounded by the run's
-  call budget. The assigned member supplies a random 32-hex claim ID; retrying
-  the same claim ID after a lost response returns the same fence without
+  call budget. The assigned member supplies a random 32-hex claim request ID; retrying
+  the same claim request ID after a lost response returns the same fence without
   spending the call budget twice. The fence is returned only to that member.
 - Step completion requires both the current fence and the assigned member ID;
   another member cannot complete a step even if it obtains a stale fence.
@@ -102,7 +102,7 @@ placeholders cannot be claimed or mutated through legacy task APIs.
 - `collaboration_run_create`: owner-only; accepts a room, an owner-authored source chat ID, mode, distinct Agent member names, a bounded call budget and a 60–3600 second deadline. It atomically creates the ledger run and blocked native task cards. Repeating the same request for the same source message returns the original reservation; changing its plan is rejected.
 - `collaboration_run_get`: returns metadata, linked task IDs and the current execution gate to authenticated room members; external members are restricted to their bound room.
 - `collaboration_run_enable`: owner-only explicit opt-in. A new reservation remains disabled until this tool succeeds.
-- `collaboration_step_claim`: assigned internal member only; requires a caller-generated 32-hex `claim_id`, claims a dependency-ready linked step and returns its internal fence. Repeating the same claim ID is safe after a lost response.
+- `collaboration_step_claim`: assigned internal member only; requires a caller-generated 32-hex `claim_request_id`, claims a dependency-ready linked step and returns its internal fence. Repeating the same claim request ID is safe after a lost response.
 - `collaboration_step_finish`: assigned internal member only; requires the current fence and records success/failure without storing Provider output.
 - `collaboration_run_cancel`: owner-only; atomically cancels the run and its still-held task placeholders.
 
