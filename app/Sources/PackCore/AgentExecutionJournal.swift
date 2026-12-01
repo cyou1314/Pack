@@ -71,6 +71,7 @@ public actor AgentExecutionJournal {
 
     private let file: URL
     private var records: [UUID: AgentExecutionRecord] = [:]
+    private var activeInvocations: Set<UUID> = []
 
     private static func attributesIfPresent(_ url: URL) throws -> [FileAttributeKey: Any]? {
         do {
@@ -139,6 +140,18 @@ public actor AgentExecutionJournal {
         if recovered {
             try Self.persist(file: file, records: records)
         }
+    }
+
+    /// Single owner across all clients sharing this journal actor. The claim
+    /// spans credential lookup, reservation, dispatch and settlement.
+    func claimInvocation(_ executionID: UUID) throws {
+        guard activeInvocations.insert(executionID).inserted else {
+            throw AgentExecutionJournalError.invalidTransition
+        }
+    }
+
+    func releaseInvocation(_ executionID: UUID) {
+        activeInvocations.remove(executionID)
     }
 
     public func prepare(executionID: UUID, profileID: UUID,
