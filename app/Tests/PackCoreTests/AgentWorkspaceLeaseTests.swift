@@ -23,7 +23,7 @@ final class AgentWorkspaceLeaseTests: XCTestCase {
         }
         first = nil
         let next = try AgentWorkspaceLease(directory: url)
-        withExtendedLifetime(next) {
+        try withExtendedLifetime(next) {
             XCTAssertTrue(FileManager.default.fileExists(atPath: lock.path))
             XCTAssertThrowsError(try AgentWorkspaceLease(directory: url))
         }
