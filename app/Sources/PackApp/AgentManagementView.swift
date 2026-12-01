@@ -2,7 +2,7 @@ import SwiftUI
 import PackCore
 
 @MainActor
-private final class AgentManagementModel: ObservableObject {
+final class AgentManagementModel: ObservableObject {
     static let shared = AgentManagementModel()
 
     private init() {}
@@ -26,6 +26,7 @@ private final class AgentManagementModel: ObservableObject {
     private var costLedger: AgentCostLedger?
     private var agentDirectory: URL?
     private var hubBindingStore: AgentHubMemberBindingStore?
+    private var collaborationWorkspace: AgentCollaborationWorkspace?
     private let vault = AgentCredentialVault()
     private let hubTokenVault = AgentHubMemberTokenVault()
 
@@ -83,6 +84,20 @@ private final class AgentManagementModel: ObservableObject {
         self.executionJournal = executionJournal
         self.costLedger = costLedger
         return (store, client)
+    }
+
+    func collaborationServices() throws -> AgentCollaborationWorkspace {
+        if let collaborationWorkspace { return collaborationWorkspace }
+        let (registry, client) = try services()
+        let bindings = try bindingServices()
+        guard let agentDirectory, let executionJournal else {
+            throw AgentRegistryError.unsafeStorage
+        }
+        let workspace = try AgentCollaborationWorkspace(directory: agentDirectory,
+            registry: registry, memberBindings: bindings, vault: vault,
+            journal: executionJournal, client: client)
+        collaborationWorkspace = workspace
+        return workspace
     }
 
     private func bindingServices() throws -> AgentHubMemberBindingStore {
