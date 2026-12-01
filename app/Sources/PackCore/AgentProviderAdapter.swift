@@ -310,6 +310,34 @@ public struct AgentProviderClient: Sendable {
                      executionID: UUID,
                      budgetScopeID: UUID? = nil,
                      runBudgetLimitMicrosUSD: Int64? = nil) async throws -> AgentChatResponse {
+        try await sendOwned(request, profileID: profileID, executionID: executionID,
+                            budgetScopeID: budgetScopeID,
+                            runBudgetLimitMicrosUSD: runBudgetLimitMicrosUSD,
+                            approvedTarget: nil, beforeDispatch: nil)
+    }
+
+    // Internal collaboration entry point. A target is pinned to the reviewed
+    // provider/model; the gate runs after budget reservation and before the
+    // durable dispatch boundary. Cached replies never invoke the gate.
+    func sendApproved(_ request: AgentChatRequest, profileID: UUID,
+                      executionID: UUID, budgetScopeID: UUID,
+                      runBudgetLimitMicrosUSD: Int64,
+                      approvedTarget: AgentCollaborationRequestApproval,
+                      beforeDispatch: @escaping @Sendable () async throws -> Void) async throws -> AgentChatResponse {
+        guard approvedTarget.isValid, approvedTarget.profileID == profileID else {
+            throw AgentCollaborationBindingError.conflict
+        }
+        return try await sendOwned(request, profileID: profileID, executionID: executionID,
+                                   budgetScopeID: budgetScopeID,
+                                   runBudgetLimitMicrosUSD: runBudgetLimitMicrosUSD,
+                                   approvedTarget: approvedTarget, beforeDispatch: beforeDispatch)
+    }
+
+    private func sendOwned(_ request: AgentChatRequest, profileID: UUID,
+                           executionID: UUID, budgetScopeID: UUID?,
+                           runBudgetLimitMicrosUSD: Int64?,
+                           approvedTarget: AgentCollaborationRequestApproval?,
+                           beforeDispatch: (@Sendable () async throws -> Void)?) async throws -> AgentChatResponse {
         guard (budgetScopeID == nil || costLedger != nil),
               (runBudgetLimitMicrosUSD == nil || budgetScopeID != nil),
               runBudgetLimitMicrosUSD.map({ $0 > 0 }) ?? true else {
@@ -320,7 +348,9 @@ public struct AgentProviderClient: Sendable {
             let response = try await sendClaimed(request, profileID: profileID,
                                                 executionID: executionID,
                                                 budgetScopeID: budgetScopeID,
-                                                runBudgetLimitMicrosUSD: runBudgetLimitMicrosUSD)
+                                                runBudgetLimitMicrosUSD: runBudgetLimitMicrosUSD,
+                                                approvedTarget: approvedTarget,
+                                                beforeDispatch: beforeDispatch)
             await journal.releaseInvocation(executionID)
             return response
         } catch {
@@ -332,7 +362,9 @@ public struct AgentProviderClient: Sendable {
     private func sendClaimed(_ request: AgentChatRequest,
                              profileID: UUID, executionID: UUID,
                              budgetScopeID: UUID?,
-                             runBudgetLimitMicrosUSD: Int64?) async throws -> AgentChatResponse {
+                             runBudgetLimitMicrosUSD: Int64?,
+                             approvedTarget: AgentCollaborationRequestApproval?,
+                             beforeDispatch: (@Sendable () async throws -> Void)?) async throws -> AgentChatResponse {
         try request.validate()
         let profiles = await registry.list()
         guard let profile = profiles.first(where: { $0.id == profileID }) else {
@@ -357,6 +389,10 @@ public struct AgentProviderClient: Sendable {
             throw AgentProviderError.unsupportedProvider(profile.providerID)
         }
 
+        if let target = approvedTarget,
+           target.providerID != profile.providerID || target.modelID != modelID {
+            throw AgentCollaborationBindingError.conflict
+        }
         try Task.checkCancellation()
         let fingerprint = try Self.requestFingerprint(
             request, providerID: profile.providerID, modelID: modelID)
@@ -439,6 +475,19 @@ public struct AgentProviderClient: Sendable {
                 try? await costLedger.releaseBeforeDispatch(executionID: executionID)
             }
             try? await journal.cancelBeforeDispatch(executionID)
+            throw error
+        }
+
+        // A collaboration authorization failure is a known pre-dispatch
+        // failure. Preserve the prepared ID so an explicit recovery can
+        // revalidate it; release only this invocation's own reservation.
+        do {
+            if let beforeDispatch { try await beforeDispatch() }
+            try Task.checkCancellation()
+        } catch {
+            if let costLedger, estimate != nil {
+                try? await costLedger.releaseBeforeDispatch(executionID: executionID)
+            }
             throw error
         }
 
