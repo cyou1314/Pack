@@ -12,6 +12,8 @@ public struct AgentCostReservation: Codable, Equatable, Sendable {
     public let profileID: UUID
     public let reservedMicrosUSD: Int64
     public let pricingVersion: String
+    /// Optional for backward compatibility with existing version-1 ledgers.
+    public let scopeLimitMicrosUSD: Int64?
     public var state: AgentCostReservationState
     public var actualMicrosUSD: Int64?
     public var updatedAt: Date
@@ -89,6 +91,7 @@ public actor AgentCostLedger {
         for item in snapshot.reservations {
             guard item.reservedMicrosUSD > 0,
                   item.actualMicrosUSD.map({ $0 >= 0 }) ?? true,
+                  item.scopeLimitMicrosUSD.map({ $0 > 0 }) ?? true,
                   reservations[item.executionID] == nil,
                   (item.state == .settled) == (item.actualMicrosUSD != nil) else {
                 throw AgentCostLedgerError.corruptLedger
@@ -112,32 +115,36 @@ public actor AgentCostLedger {
             guard existing.scopeID == scopeID,
                   existing.profileID == profileID,
                   existing.reservedMicrosUSD == estimate.reservedMicrosUSD,
-                  existing.pricingVersion == estimate.pricingVersion else {
+                  existing.pricingVersion == estimate.pricingVersion,
+                  existing.state == .reserved else {
                 throw AgentCostLedgerError.reservationConflict
             }
             return
         }
 
-        let committed = reservations.values
-            .filter { $0.scopeID == scopeID }
-            .reduce(Int64(0)) { partial, item in
+        let scopeRows = reservations.values.filter { $0.scopeID == scopeID }
+        // A different profile must never raise an existing run's ceiling.
+        let scopeLimit = scopeRows.compactMap { $0.scopeLimitMicrosUSD }
+            .reduce(policy.maxRunMicrosUSD, min)
+        let committed = scopeRows.reduce(Int64(0)) { partial, item in
                 let amount = item.actualMicrosUSD ?? (
                     item.state == .settled ? 0 : item.reservedMicrosUSD)
                 let sum = partial.addingReportingOverflow(amount)
                 return sum.overflow ? Int64.max : sum.partialValue
             }
         let next = committed.addingReportingOverflow(estimate.reservedMicrosUSD)
-        guard !next.overflow, next.partialValue <= policy.maxRunMicrosUSD else {
+        guard !next.overflow, next.partialValue <= scopeLimit else {
             throw AgentCostLedgerError.runBudgetExceeded(
                 reservedMicrosUSD: committed,
                 requestedMicrosUSD: estimate.reservedMicrosUSD,
-                limitMicrosUSD: policy.maxRunMicrosUSD)
+                limitMicrosUSD: scopeLimit)
         }
 
         let item = AgentCostReservation(
             executionID: executionID, scopeID: scopeID, profileID: profileID,
             reservedMicrosUSD: estimate.reservedMicrosUSD,
-            pricingVersion: estimate.pricingVersion, state: .reserved,
+            pricingVersion: estimate.pricingVersion, scopeLimitMicrosUSD: scopeLimit,
+            state: .reserved,
             actualMicrosUSD: nil, updatedAt: now)
         reservations[executionID] = item
         do {
@@ -155,21 +162,29 @@ public actor AgentCostLedger {
               item.state == .reserved || item.state == .unknown else {
             throw AgentCostLedgerError.invalidTransition
         }
+        let previous = item
         item.state = .settled
         item.actualMicrosUSD = actualMicrosUSD
         item.updatedAt = now
         reservations[executionID] = item
-        try persist()
+        do { try persist() } catch {
+            reservations[executionID] = previous
+            throw error
+        }
     }
 
     public func markUnknown(executionID: UUID, now: Date = Date()) throws {
         guard var item = reservations[executionID], item.state == .reserved else {
             throw AgentCostLedgerError.invalidTransition
         }
+        let previous = item
         item.state = .unknown
         item.updatedAt = now
         reservations[executionID] = item
-        try persist()
+        do { try persist() } catch {
+            reservations[executionID] = previous
+            throw error
+        }
     }
 
     /// Only safe when the caller knows no provider request was dispatched.
