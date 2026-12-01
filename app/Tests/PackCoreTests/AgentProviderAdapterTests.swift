@@ -143,7 +143,7 @@ final class AgentProviderAdapterTests: XCTestCase {
     private func exerciseCoordinator(allowDispatch: Bool) async throws {
         let directory = try privateDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let providerProfile = profile(providerID: "openai", modelID: "gpt-5-mini")
+        let providerProfile = profile(providerID: "openai", modelID: "gpt-6.2-sol")
         let secrets = ProviderTestSecretBackend()
         let vault = AgentCredentialVault(backend: secrets)
         let registry = try AgentRegistryStore(directory: directory)
@@ -151,7 +151,7 @@ final class AgentProviderAdapterTests: XCTestCase {
         let journal = try AgentExecutionJournal(directory: directory)
         let cost = try AgentCostLedger(directory: directory)
         let response = """
-        {"id":"resp_coord","status":"completed","model":"gpt-5-mini","output":[{"type":"message","content":[{"type":"output_text","text":"private result"}]}],"usage":{"input_tokens":12,"output_tokens":7}}
+        {"id":"resp_coord","status":"completed","model":"gpt-6.2-sol","output":[{"type":"message","content":[{"type":"output_text","text":"private result"}]}],"usage":{"input_tokens":12,"output_tokens":7}}
         """
         let transport = StubAgentHTTPTransport(response: .init(statusCode: 200, headers: [:],
                                                                body: Data(response.utf8)))
@@ -164,7 +164,7 @@ final class AgentProviderAdapterTests: XCTestCase {
             steps: [.init(key: "answer", taskID: 4, memberID: 5, role: "answer", after: [])])
         let request = AgentChatRequest(messages: [.init(role: .user, text: "reviewed request")])
         let approval = try AgentCollaborationRequestApproval(profileID: providerProfile.id,
-            providerID: "openai", modelID: "gpt-5-mini", request: request)
+            providerID: "openai", modelID: "gpt-6.2-sol", request: request)
         let store = try AgentCollaborationBindingStore(directory: directory)
         let binding = try await store.prepare(plan, maxRunMicrosUSD: 500_000,
             memberBindings: [.init(profileID: providerProfile.id, hubURL: hubURL,
