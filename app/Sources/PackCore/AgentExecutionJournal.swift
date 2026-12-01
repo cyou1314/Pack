@@ -229,6 +229,21 @@ public actor AgentExecutionJournal {
         records[executionID]
     }
 
+    /// Metadata-only view for local recovery UI. Prompt and response content
+    /// are deliberately not exposed through this listing.
+    public func unresolvedRecords() -> [AgentExecutionRecord] {
+        records.values.filter {
+            $0.state == .prepared ||
+            $0.state == .dispatching ||
+            $0.state == .outcomeUnknown
+        }.sorted {
+            if $0.updatedAt == $1.updatedAt {
+                return $0.executionID.uuidString < $1.executionID.uuidString
+            }
+            return $0.updatedAt > $1.updatedAt
+        }
+    }
+
     private func finishWithoutResponse(_ executionID: UUID,
                                        state: AgentExecutionState,
                                        code: String, now: Date) throws {
