@@ -439,9 +439,15 @@ private struct CenterHeader: View {
 
 private struct RoomView: View {
     @ObservedObject var state: AppState
+    @State private var showCollaboration = false
     private var visibleMessages: [RoomMessage] { state.messages.filter { !["task_card", "report", "question_answer"].contains($0.kind) } }
     var body: some View {
         VStack(spacing: 0) {
+        HStack {
+            Spacer()
+            Button("Agent 协作…") { showCollaboration = true }
+                .disabled(state.agentReplyTarget() == nil)
+        }.padding(.horizontal, DesignTokens.chatInset).padding(.top, 6)
         if !state.roomLoading && !state.messages.isEmpty, let summary = state.roomSummary {
             SummaryCardView(summary: summary, expanded: state.summaryExpanded) {
                 withAnimation(DesignTokens.animFast) { state.summaryExpanded.toggle() }
@@ -492,6 +498,13 @@ private struct RoomView: View {
             if let id { withAnimation(DesignTokens.animStd) { proxy.scrollTo(id, anchor: .center) } }
         }
         }
+        }
+        .sheet(isPresented: $showCollaboration) {
+            if let target = state.agentReplyTarget() {
+                AgentCollaborationSheet(state: state, target: target)
+            } else {
+                Text("群聊或群主连接尚未就绪。").padding()
+            }
         }
     }
 }
