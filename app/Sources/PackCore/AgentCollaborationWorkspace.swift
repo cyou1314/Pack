@@ -78,6 +78,10 @@ package struct AgentCollaborationPreview: Equatable, Sendable {
         status = wire.status
         mode = wire.mode
         steps = wire.steps.sorted { $0.key < $1.key }
+        guard steps.allSatisfy({ Set($0.after).count == $0.after.count }) else {
+            throw AgentCollaborationWorkspaceError.invalidPreview
+        }
+        try AgentCollaborationBindingStore.validatePlan(plan)
     }
 
     var plan: AgentHubCollaborationPlan {
@@ -130,6 +134,7 @@ package struct AgentCollaborationLocalStep: Identifiable, Sendable {
     package let id: String
     package let profileID: UUID
     package let executionID: UUID
+    package let allowedDependencyOutputs: Set<String>
     package let state: AgentExecutionState?
     package let response: AgentExecutionStoredResponse?
 }
@@ -248,7 +253,8 @@ package actor AgentCollaborationWorkspace {
                 let matches = record?.profileID == step.profileID &&
                     record?.budgetScopeID == binding.budgetScopeID
                 steps.append(.init(id: step.key, profileID: step.profileID,
-                    executionID: step.executionID, state: matches ? record?.state : nil,
+                    executionID: step.executionID, allowedDependencyOutputs: step.allowedDependencyOutputs,
+                    state: matches ? record?.state : nil,
                     response: matches ? record?.response : nil))
             }
             runs.append(.init(id: binding.plan.runID, roomID: binding.plan.roomID,
