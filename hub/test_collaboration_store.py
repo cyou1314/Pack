@@ -138,7 +138,10 @@ class CollaborationStoreTests(unittest.TestCase):
                 self.conn, run_id, "work-0", member_id=3,
                 eligible_member_ids=self.eligible, now=2))
             self.assertFalse(finish_step(
-                self.conn, run_id, "work-0", member_id=3, fence="wrong",
+                self.conn, run_id, "work-0", member_id=3, fence="00000000000000000000000000000000",
+                succeeded=True, now=3))
+            self.assertFalse(finish_step(
+                self.conn, run_id, "work-0", member_id=4, fence=first,
                 succeeded=True, now=3))
             self.assertTrue(finish_step(
                 self.conn, run_id, "work-0", member_id=3, fence=first,
