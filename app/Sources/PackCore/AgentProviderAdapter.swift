@@ -297,8 +297,8 @@ public struct AgentProviderClient: Sendable {
     }
 
     /// Sends a text-only request through the registered official API adapter.
-    /// The caller may supply a stable ID to replay or inspect the same logical
-    /// invocation. A fresh ID is generated for a new logical invocation.
+    /// The caller must supply a stable ID to replay or inspect the same logical
+    /// invocation, and a new ID for each explicitly new invocation.
     public func send(_ request: AgentChatRequest,
                      profileID: UUID,
                      executionID: UUID) async throws -> AgentChatResponse {
