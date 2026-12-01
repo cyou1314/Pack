@@ -43,6 +43,7 @@ public actor AgentCostLedger {
     private static let maximumBytes = 16 * 1024 * 1024
     private let file: URL
     private var reservations: [UUID: AgentCostReservation] = [:]
+    private var storageFailed = false
 
     private static func attributesIfPresent(_ url: URL) throws -> [FileAttributeKey: Any]? {
         do {
@@ -105,6 +106,7 @@ public actor AgentCostLedger {
     public func reserve(executionID: UUID, scopeID: UUID, profileID: UUID,
                         estimate: AgentCostEstimate, policy: AgentBudgetPolicy,
                         now: Date = Date()) throws {
+        guard !storageFailed else { throw AgentCostLedgerError.unsafeStorage }
         try policy.validate()
         guard estimate.reservedMicrosUSD > 0,
               estimate.reservedMicrosUSD <= policy.maxRequestMicrosUSD,
@@ -157,6 +159,7 @@ public actor AgentCostLedger {
 
     public func settle(executionID: UUID, actualMicrosUSD: Int64,
                        now: Date = Date()) throws {
+        guard !storageFailed else { throw AgentCostLedgerError.unsafeStorage }
         guard actualMicrosUSD >= 0,
               var item = reservations[executionID],
               item.state == .reserved || item.state == .unknown else {
@@ -174,6 +177,7 @@ public actor AgentCostLedger {
     }
 
     public func markUnknown(executionID: UUID, now: Date = Date()) throws {
+        guard !storageFailed else { throw AgentCostLedgerError.unsafeStorage }
         guard var item = reservations[executionID], item.state == .reserved else {
             throw AgentCostLedgerError.invalidTransition
         }
@@ -189,6 +193,7 @@ public actor AgentCostLedger {
 
     /// Only safe when the caller knows no provider request was dispatched.
     public func releaseBeforeDispatch(executionID: UUID) throws {
+        guard !storageFailed else { throw AgentCostLedgerError.unsafeStorage }
         guard let item = reservations[executionID], item.state == .reserved else {
             throw AgentCostLedgerError.invalidTransition
         }
@@ -207,6 +212,16 @@ public actor AgentCostLedger {
     }
 
     private func persist() throws {
+        guard !storageFailed else { throw AgentCostLedgerError.unsafeStorage }
+        do { try writeSnapshot() }
+        catch {
+            // Do not admit further spending after an ambiguous disk write.
+            storageFailed = true
+            throw error
+        }
+    }
+
+    private func writeSnapshot() throws {
         if let attributes = try Self.attributesIfPresent(file) {
             let values = try file.resourceValues(forKeys: [.isSymbolicLinkKey])
             guard values.isSymbolicLink != true,
