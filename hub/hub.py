@@ -3034,7 +3034,139 @@ def build_server():
             ).fetchone():
                 raise ValueError("forbidden: active room member required")
             snapshot = task_links_snapshot(conn, run_id)
-            return {"run": snapshot, "execution_enabled": False}
+            return {"run": snapshot,
+                    "execution_enabled": bool(snapshot["execution_enabled"])}
+        finally:
+            conn.close()
+
+    @mcp.tool
+    def collaboration_run_enable(run_id: str) -> dict:
+        """Owner-only explicit opt-in that unlocks the reserved DAG for local execution."""
+        me = authenticate()
+        require(me)
+        if (me["name"] != "owner" or me["role"] != "member"
+                or _is_external(me)
+                or (me.get("access_mode") or "full") == "readonly"):
+            raise ValueError("forbidden: active full-access owner required")
+        if (not isinstance(run_id, str) or len(run_id) != 32
+                or any(char not in "0123456789abcdef" for char in run_id)):
+            raise ValueError("invalid collaboration run ID")
+        conn = db()
+        try:
+            from collaboration_store import enable_run, write_transaction
+            from collaboration_task_adapter import task_links_snapshot
+            now = time.time()
+            with write_transaction(conn):
+                owner_ok = conn.execute(
+                    """SELECT 1 FROM members WHERE id=? AND name='owner'
+                       AND role='member' AND token_hash=? AND removed_at IS NULL
+                       AND COALESCE(kind,'')<>'external'
+                       AND COALESCE(access_mode,'full')<>'readonly'""",
+                    (me["id"], me["token_hash"]),
+                ).fetchone()
+                if not owner_ok:
+                    raise ValueError("owner identity or access mode changed")
+                changed = enable_run(
+                    conn, run_id, actor_id=me["id"], actor_role="owner", now=now)
+                if changed:
+                    audit(conn, me["name"], "collaboration_run_enable", f"run {run_id}")
+            snapshot = task_links_snapshot(conn, run_id)
+            if snapshot is None:
+                raise ValueError("collaboration run not found")
+            return {"run": snapshot, "changed": bool(changed),
+                    "execution_enabled": bool(snapshot["execution_enabled"])}
+        finally:
+            conn.close()
+
+    @mcp.tool
+    def collaboration_step_claim(run_id: str, step_key: str) -> dict:
+        """Assigned Agent member atomically claims one enabled, dependency-ready DAG step.
+
+        The returned fence is an internal concurrency token for the local Pack
+        runner. No Provider output, prompt, credential or private context is stored.
+        """
+        me = authenticate()
+        require(me)
+        if me["role"] != "member" or _is_external(me):
+            raise ValueError("forbidden: active internal Agent member required")
+        if (not isinstance(run_id, str) or len(run_id) != 32
+                or any(char not in "0123456789abcdef" for char in run_id)
+                or not isinstance(step_key, str) or not step_key or len(step_key) > 32):
+            raise ValueError("invalid collaboration step reference")
+        conn = db()
+        try:
+            from collaboration_store import _member_is_eligible, write_transaction
+            from collaboration_task_adapter import claim_linked_step, task_links_snapshot
+            now = time.time()
+            with write_transaction(conn):
+                run = conn.execute(
+                    "SELECT room_id,execution_enabled FROM collaboration_runs WHERE id=?",
+                    (run_id,),
+                ).fetchone()
+                if not run:
+                    raise ValueError("collaboration run not found")
+                if not run["execution_enabled"]:
+                    return {"claimed": False, "reason": "execution_disabled"}
+                eligible_ids = {
+                    row["id"] for row in conn.execute(
+                        "SELECT id FROM members WHERE removed_at IS NULL"
+                    ).fetchall()
+                    if _member_is_eligible(conn, row["id"], run["room_id"])
+                }
+                fence = claim_linked_step(
+                    conn, run_id, step_key, member_id=me["id"],
+                    eligible_member_ids=eligible_ids, now=now)
+                if not fence:
+                    snapshot = task_links_snapshot(conn, run_id)
+                    return {"claimed": False, "run": snapshot}
+                audit(conn, me["name"], "collaboration_step_claim",
+                      f"run {run_id} step {step_key}")
+                snapshot = task_links_snapshot(conn, run_id)
+                step = next((item for item in snapshot["steps"]
+                             if item["key"] == step_key), None)
+                if not step:
+                    raise RuntimeError("claimed collaboration step disappeared")
+            return {"claimed": True, "run_id": run_id, "step_key": step_key,
+                    "member_id": me["id"], "task_id": step["task_id"],
+                    "fence": fence, "step": step}
+        finally:
+            conn.close()
+
+    @mcp.tool
+    def collaboration_step_finish(run_id: str, step_key: str,
+                                  fence: str, succeeded: bool) -> dict:
+        """Assigned Agent member closes its step with the current internal fence."""
+        me = authenticate()
+        require(me)
+        if me["role"] != "member" or _is_external(me):
+            raise ValueError("forbidden: active internal Agent member required")
+        if (not isinstance(run_id, str) or len(run_id) != 32
+                or any(char not in "0123456789abcdef" for char in run_id)
+                or not isinstance(step_key, str) or not step_key or len(step_key) > 32
+                or not isinstance(fence, str) or len(fence) != 32
+                or any(char not in "0123456789abcdef" for char in fence)
+                or type(succeeded) is not bool):
+            raise ValueError("invalid collaboration step completion")
+        conn = db()
+        try:
+            from collaboration_store import write_transaction
+            from collaboration_task_adapter import finish_linked_step, task_links_snapshot
+            now = time.time()
+            with write_transaction(conn):
+                run = conn.execute(
+                    "SELECT room_id FROM collaboration_runs WHERE id=?", (run_id,)
+                ).fetchone()
+                if not run:
+                    raise ValueError("collaboration run not found")
+                accepted = finish_linked_step(
+                    conn, run_id, step_key, member_id=me["id"],
+                    fence=fence, succeeded=succeeded, now=now)
+                if accepted:
+                    audit(conn, me["name"], "collaboration_step_finish",
+                          f"run {run_id} step {step_key} succeeded={int(succeeded)}")
+                snapshot = task_links_snapshot(conn, run_id)
+            return {"accepted": bool(accepted), "run": snapshot,
+                    "execution_enabled": bool(snapshot["execution_enabled"])}
         finally:
             conn.close()
 
@@ -3074,7 +3206,7 @@ def build_server():
             if snapshot is None:
                 raise ValueError("collaboration run not found")
             return {"run": snapshot, "changed": bool(changed),
-                    "execution_enabled": False}
+                    "execution_enabled": bool(snapshot["execution_enabled"])}
         finally:
             conn.close()
 
