@@ -129,6 +129,28 @@ class CollaborationStoreTests(unittest.TestCase):
                 self.conn, run_id, "work-0", member_id=3,
                 eligible_member_ids=self.eligible, now=4))
 
+    def test_step_claim_id_is_idempotent_without_spending_budget_twice(self):
+        with write_transaction(self.conn):
+            run_id = self.create(enabled=True)
+            claim_id = "a" * 32
+            first = claim_step(
+                self.conn, run_id, "work-0", member_id=3,
+                eligible_member_ids=self.eligible, now=2, claim_id=claim_id)
+            replay = claim_step(
+                self.conn, run_id, "work-0", member_id=3,
+                eligible_member_ids=self.eligible, now=3, claim_id=claim_id)
+            different = claim_step(
+                self.conn, run_id, "work-0", member_id=3,
+                eligible_member_ids=self.eligible, now=3, claim_id="b" * 32)
+            wrong_member = claim_step(
+                self.conn, run_id, "work-0", member_id=4,
+                eligible_member_ids=self.eligible, now=3, claim_id=claim_id)
+            self.assertEqual(first, claim_id)
+            self.assertEqual(replay, first)
+            self.assertIsNone(different)
+            self.assertIsNone(wrong_member)
+            self.assertEqual(snapshot(self.conn, run_id)["calls_used"], 1)
+
     def test_dependencies_budget_and_success(self):
         with write_transaction(self.conn):
             run_id = self.create(enabled=True)
