@@ -175,6 +175,8 @@ final class AgentProviderAdapterTests: XCTestCase {
         XCTAssertEqual(review.steps.first?.profileID, p.id)
         XCTAssertEqual(review.steps.first?.request, request)
         let before = try await workspace.localRuns(hubURL: hub)
+        let beforeArchive = try await workspace.savedRequests(for: preview)
+        XCTAssertNil(beforeArchive)
         let beforeCalls = await provider.callCount()
         XCTAssertTrue(before.isEmpty)
         XCTAssertEqual(beforeCalls, 0)
@@ -188,10 +190,35 @@ final class AgentProviderAdapterTests: XCTestCase {
         XCTAssertEqual(local.first?.id, runID)
         XCTAssertEqual(local.first?.steps.first?.state, .completed)
         XCTAssertEqual(local.first?.steps.first?.response?.text, "local workspace result")
-        _ = try await workspace.executeApproved(review, pair: { _, _ in },
+        let reopened = try AgentCollaborationWorkspace(directory: dir, registry: registry,
+            memberBindings: links, vault: vault, journal: journal, client: client, secretBackend: secrets)
+        let restored = try await reopened.savedRequests(for: preview)
+        XCTAssertEqual(restored, ["answer": request])
+        let restoredReview = try await reopened.review(preview, requests: try XCTUnwrap(restored),
+            grants: [:], maxRunMicrosUSD: 500_000)
+        _ = try await reopened.executeApproved(restoredReview, pair: { _, _ in },
             transport: { try await fakeHub.send($0) })
         let calls = await provider.callCount()
         XCTAssertEqual(calls, 1)
+        let archiveDirectory = dir.appendingPathComponent("ApprovedRequests")
+        let archives = try FileManager.default.contentsOfDirectory(at: archiveDirectory,
+            includingPropertiesForKeys: nil)
+        XCTAssertEqual(archives.count, 1)
+        let file = try XCTUnwrap(archives.first)
+        let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
+        XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        let text = String(decoding: try Data(contentsOf: file), as: UTF8.self)
+        XCTAssertFalse(text.contains(fixtureKey))
+        XCTAssertTrue(text.contains("reviewed locally"))
+        try Data(text.replacingOccurrences(of: "reviewed locally", with: "altered request").utf8).write(to: file)
+        do {
+            _ = try await reopened.savedRequests(for: preview)
+            XCTFail("changed archive must fail the persisted approval check")
+        } catch {
+            XCTAssertEqual(error as? AgentCollaborationWorkspaceError, .bindingChanged)
+        }
+        let afterTamper = await provider.callCount()
+        XCTAssertEqual(afterTamper, 1)
     }
 
     func testCoordinatorRecoversLostCompletionWithoutRepeatingModelCall() async throws {

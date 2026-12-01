@@ -54,6 +54,12 @@ The result directory has an admission ceiling of 512 MiB logical bytes and 4096 
 
 The preceding independent result storage revision 02c03cd passed all four CI jobs in run 46647880330 (117 Swift tests, zero failures). Capacity and inspection changes require fresh full CI.
 
+### Approved request recovery
+
+After explicit owner confirmation, the workspace stores exact base requests in a separate private `ApprovedRequests/<budget-scope-id>.json` archive before pairing or claiming a step. Each file is limited to 16 MiB, with 128 MiB and 1024 files across the archive. The binding's persisted request fingerprints, provider/model, profile, plan and dependency grants remain authoritative. The owner-facing UI restores the exact requests, locks the restored plan inputs, and requires another explicit confirmation. No automatic dispatch, Hub upload or key storage occurs. The archive contains locally readable prompt text (not encryption at rest); the confirmation discloses this. Legacy bindings without an archive still require exact manual reconstruction. An interrupted write leaves the binding safe and manual recovery available. No automatic deletion or archive promotion is introduced.
+
+Capacity and uncommitted result inspection passed all four CI jobs at 44842cb, run 46651244236 (120 Swift tests, zero failures). Request archive recovery requires its own full CI.
+
 ## Goals
 
 This phase closes the gap between the existing collaboration metadata ledger and safe, real Agent execution. It covers four capabilities:

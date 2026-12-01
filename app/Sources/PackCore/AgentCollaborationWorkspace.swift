@@ -101,6 +101,7 @@ package enum AgentCollaborationWorkspaceError: Error, Equatable {
     case bindingChanged
     case runNotActive
     case runBusy
+    case approvedRequestStorageFull
 }
 
 package struct AgentCollaborationReviewStep: Identifiable, Equatable, Sendable {
@@ -149,6 +150,7 @@ package actor AgentCollaborationWorkspace {
     private let journal: AgentExecutionJournal
     private let client: AgentProviderClient
     private let store: AgentCollaborationBindingStore
+    private let approvedRequests: AgentApprovedRequestStore
     private let secretBackend: any AgentSecretBackend
     private var active = false
 
@@ -162,7 +164,20 @@ package actor AgentCollaborationWorkspace {
         self.journal = journal
         self.client = client
         self.store = try AgentCollaborationBindingStore(directory: directory)
+        self.approvedRequests = AgentApprovedRequestStore(directory: directory)
         self.secretBackend = secretBackend
+    }
+
+    /// Only restore against the exact owner-scoped live plan; no execution,
+    /// pairing, credential access or network calls are performed here.
+    package func savedRequests(for preview: AgentCollaborationPreview) async throws
+        -> [String: AgentChatRequest]? {
+        guard let binding = try await store.binding(hubURL: preview.hubURL, runID: preview.runID)
+        else { return nil }
+        guard binding.plan == preview.plan else {
+            throw AgentCollaborationWorkspaceError.bindingChanged
+        }
+        return try approvedRequests.read(binding: binding)
     }
 
     /// No remote mutations or key creation. The returned review is the exact
@@ -205,6 +220,21 @@ package actor AgentCollaborationWorkspace {
                                   displayName: profile.displayName, providerID: profile.providerID,
                                   modelID: model, request: request, allowedDependencyOutputs: allowed))
         }
+        if let saved = try await store.binding(hubURL: preview.hubURL, runID: preview.runID) {
+            guard saved.plan == preview.plan, saved.maxRunMicrosUSD == maxRunMicrosUSD,
+                  saved.steps.count == reviewed.count else {
+                throw AgentCollaborationWorkspaceError.bindingChanged
+            }
+            for step in reviewed {
+                guard let original = saved.steps.first(where: { $0.key == step.key }),
+                      original.allowedDependencyOutputs == step.allowedDependencyOutputs,
+                      let approval = original.requestApproval,
+                      try approval.matches(step.request, profileID: step.profileID,
+                                           providerID: step.providerID, modelID: step.modelID) else {
+                    throw AgentCollaborationWorkspaceError.bindingChanged
+                }
+            }
+        }
         return .init(preview: preview, maxRunMicrosUSD: maxRunMicrosUSD, steps: reviewed)
     }
 
@@ -228,6 +258,10 @@ package actor AgentCollaborationWorkspace {
         let binding = try await store.prepare(review.preview.plan,
             maxRunMicrosUSD: review.maxRunMicrosUSD, memberBindings: await memberBindings.list(),
             grants: grants, requestApprovals: approvals)
+        // Save only after explicit approval and before pairing or claim.
+        // An interrupted save cannot cause a provider call.
+        try Task.checkCancellation()
+        try approvedRequests.save(requests, binding: binding)
         try Task.checkCancellation()
         let authenticator = try AgentExecutorAuthenticator(hubURL: binding.plan.hubURL,
             executorID: binding.executorID, backend: secretBackend)

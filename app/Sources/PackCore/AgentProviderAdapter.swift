@@ -1,13 +1,13 @@
 import Foundation
 import CryptoKit
 
-public enum AgentChatRole: String, Sendable {
+public enum AgentChatRole: String, Codable, Sendable {
     case system
     case user
     case assistant
 }
 
-public struct AgentChatMessage: Equatable, Sendable {
+public struct AgentChatMessage: Codable, Equatable, Sendable {
     public let role: AgentChatRole
     public let text: String
 
@@ -17,7 +17,7 @@ public struct AgentChatMessage: Equatable, Sendable {
     }
 }
 
-public struct AgentChatRequest: Equatable, Sendable {
+public struct AgentChatRequest: Codable, Equatable, Sendable {
     public let messages: [AgentChatMessage]
     public let maxOutputTokens: Int
     public let timeoutSeconds: TimeInterval

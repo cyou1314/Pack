@@ -28,6 +28,7 @@ final class AgentCollaborationViewModel: ObservableObject {
     @Published private(set) var cancelling = false
     @Published private(set) var note = ""
     @Published var prompts: [String: String] = [:]
+    @Published private(set) var restoredRequests: [String: AgentChatRequest]?
     @Published var grants: [String: Set<String>] = [:]
     @Published var budgetUSD = "0.50"
 
@@ -109,8 +110,8 @@ final class AgentCollaborationViewModel: ObservableObject {
                   result.status == "active" else {
                 note = "Hub 返回的任务与所选方案不一致，未调用模型。"; return
             }
-            install(result)
-            note = "已预留任务卡。请检查每一步将发给服务商的完整请求。"
+            try await install(result)
+            note = restoredRequests == nil ? "已预留任务卡。请检查每一步将发给服务商的完整请求。" : "已恢复本机原授权请求，请重新审阅确认。"
         } catch {
             note = "预留未获得可靠回执；请先核对群聊任务卡。未调用模型。"
         }
@@ -126,19 +127,35 @@ final class AgentCollaborationViewModel: ObservableObject {
                   result.runID == runID else {
                 note = "任务不属于当前已确认的群聊。"; return
             }
-            install(result)
-            note = "已读取任务。已保存的预算及依赖授权将恢复；若修改过请求，须重新提供原授权文本。不会自动重发。"
-        } catch { note = "读取任务失败；请检查连接和任务 ID。" }
+            try await install(result)
+            note = restoredRequests == nil ? "已读取任务。旧记录若没有本机请求档案，须重新提供原授权文本。不会自动重发。" : "已恢复原授权请求、预算及依赖授权。必须重新审阅确认，不会自动重发。"
+        } catch { note = "读取任务或本机原授权档案失败；请核对连接、任务 ID 和本机数据。未调用模型。" }
     }
 
-    private func install(_ value: AgentCollaborationPreview) {
-        preview = value
+    private func install(_ value: AgentCollaborationPreview) async throws {
+        // Clear the previous plan before a potentially failing restore.
+        preview = nil
         review = nil
+        restoredRequests = nil
+        guard let workspace else { throw AgentCollaborationWorkspaceError.bindingChanged }
+        await refreshLocal()
+        let restored = try await workspace.savedRequests(for: value)
+        guard targetCurrent else { throw CancellationError() }
+        preview = value
         let text = sources.first(where: { $0.id == value.sourceMessageID })?.body ?? ""
         prompts = Dictionary(uniqueKeysWithValues: value.steps.map { step in
             (step.key, Self.defaultPrompt(role: step.role, source: text))
         })
+        if let restored {
+            restoredRequests = restored
+            // Display all messages and their roles; execution uses the exact
+            // restored request, not this read-only presentation string.
+            prompts = restored.mapValues { request in
+                request.messages.map { "[\($0.role.rawValue)]\n\($0.text)" }.joined(separator: "\n\n")
+            }
+        }
         grants = [:]
+        budgetUSD = "0.50"
         if let saved = localRuns.first(where: { $0.id == value.runID }) {
             budgetUSD = String(format: "%.6f", Double(saved.maxRunMicrosUSD) / 1_000_000)
             grants = Dictionary(uniqueKeysWithValues: saved.steps.map { ($0.id, $0.allowedDependencyOutputs) })
@@ -168,7 +185,7 @@ final class AgentCollaborationViewModel: ObservableObject {
         busy = true
         defer { busy = false }
         do {
-            let requests = prompts.mapValues {
+            let requests = restoredRequests ?? prompts.mapValues {
                 AgentChatRequest(messages: [.init(role: .user, text: $0)])
             }
             let result = try await workspace.review(preview, requests: requests, grants: grants,
@@ -371,7 +388,7 @@ struct AgentCollaborationSheet: View {
                 Text("任务：\(plan.runID.uuidString)").font(.caption).textSelection(.enabled)
                 Text("Hub 状态：\(plan.status) · 已认领 \(plan.callsUsed)/\(plan.maxCalls)")
                 TextField("本次共享预算（美元，估算上限）", text: $model.budgetUSD)
-                    .disabled(model.review != nil || model.running || model.busy)
+                    .disabled(model.review != nil || model.running || model.busy || model.restoredRequests != nil)
                 ForEach(plan.steps) { step in
                     VStack(alignment: .leading, spacing: 4) {
                         Text("\(step.key) · \(step.role) · 成员 #\(step.memberID) · \(step.status)").font(.subheadline)
@@ -379,7 +396,7 @@ struct AgentCollaborationSheet: View {
                             set: { model.prompts[step.key] = $0 }))
                             .frame(minHeight: 80)
                             .border(Color.secondary.opacity(0.3))
-                            .disabled(model.review != nil || model.running || model.busy || plan.status != "active")
+                            .disabled(model.review != nil || model.running || model.busy || model.restoredRequests != nil || plan.status != "active")
                         ForEach(step.after, id: \.self) { dependency in
                             Toggle("允许向此 Agent 的服务商发送 \(dependency) 的本机结果", isOn: Binding(
                                 get: { model.grants[step.key]?.contains(dependency) ?? false },
@@ -388,7 +405,7 @@ struct AgentCollaborationSheet: View {
                                     if enabled { allowed.insert(dependency) } else { allowed.remove(dependency) }
                                     model.grants[step.key] = allowed
                                 }))
-                                .disabled(model.review != nil || model.running || model.busy || plan.status != "active")
+                                .disabled(model.review != nil || model.running || model.busy || model.restoredRequests != nil || plan.status != "active")
                         }
                     }
                 }
@@ -407,13 +424,15 @@ struct AgentCollaborationSheet: View {
     private func reviewSection(_ review: AgentCollaborationReview) -> some View {
         GroupBox("最终授权确认") {
             VStack(alignment: .leading, spacing: 8) {
-                Text("确认后将使用所选 Agent 的官方 API，可能产生费用。预算是本机估算限制，不是账单保证。")
+                Text("确认后将使用所选 Agent 的官方 API，可能产生费用。原授权请求正文会保存到本机私有目录，供异常恢复；不会上传 Hub。预算是本机估算限制，不是账单保证。")
                 Text(String(format: "共享预算：$%.6f", Double(review.maxRunMicrosUSD) / 1_000_000))
                 ForEach(review.steps) { step in
                     Text("\(step.key) · \(step.displayName) · \(step.providerID)/\(step.modelID)").bold()
                     ForEach(Array(step.request.messages.enumerated()), id: \.offset) { item in
+                        Text(item.element.role.rawValue).font(.caption).foregroundStyle(.secondary)
                         Text(verbatim: item.element.text).textSelection(.enabled)
                     }
+                    Text("输出上限：\(step.request.maxOutputTokens) tokens · 超时：\(step.request.timeoutSeconds, specifier: "%.0f") 秒").font(.caption)
                     Text("允许的依赖结果：" + (step.allowedDependencyOutputs.isEmpty
                          ? "无" : step.allowedDependencyOutputs.sorted().joined(separator: "、")))
                         .font(.caption)
