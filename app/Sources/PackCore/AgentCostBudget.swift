@@ -117,8 +117,13 @@ public enum AgentModelPricingCatalog {
             sourceURL: "https://ai.google.dev/gemini-api/docs/pricing")
     ]
 
+    public static func lookup(providerID: String,
+                              modelID: String) -> AgentModelPricing? {
+        lookup(providerID: providerID, modelID: modelID, on: currentDate())
+    }
+
     public static func lookup(providerID: String, modelID: String,
-                              on date: String = currentDate()) -> AgentModelPricing? {
+                              on date: String) -> AgentModelPricing? {
         standard
             .filter { $0.providerID == providerID && $0.modelID == modelID && $0.isEffective(on: date) }
             .max { $0.effectiveFrom < $1.effectiveFrom }
