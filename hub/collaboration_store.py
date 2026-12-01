@@ -368,6 +368,13 @@ def claim_step(conn, run_id, step_key, *, member_id, eligible_member_ids, now):
     This is a database reservation only. The caller must still revalidate
     Provider readiness, credentials, permissions and context before execution.
     """
+    return _claim_step(conn, run_id, step_key, member_id=member_id,
+                       eligible_member_ids=eligible_member_ids, now=now,
+                       linked=False)
+
+
+def _claim_step(conn, run_id, step_key, *, member_id, eligible_member_ids, now, linked):
+    """Private transition shared with the explicitly bound execution adapter."""
     _require_write(conn)
     member_id = _positive_id(member_id, "member ID")
     if not isinstance(run_id, str) or not run_id or not isinstance(step_key, str) or not step_key:
@@ -381,7 +388,7 @@ def claim_step(conn, run_id, step_key, *, member_id, eligible_member_ids, now):
         return None
     # A linked native Hub task is held by the adapter. The ledger-only claim
     # primitive must never bypass the task lifecycle or make that placeholder runnable.
-    if _has_task_link(conn, run_id, step_key):
+    if _has_task_link(conn, run_id, step_key) != linked:
         return None
     run = conn.execute(
         "SELECT room_id FROM collaboration_runs WHERE id=?", (run_id,)
@@ -422,6 +429,12 @@ def claim_step(conn, run_id, step_key, *, member_id, eligible_member_ids, now):
 
 def finish_step(conn, run_id, step_key, *, fence, succeeded, now):
     """Accept one matching completion; stale, duplicate and late results lose."""
+    return _finish_step(conn, run_id, step_key, fence=fence,
+                        succeeded=succeeded, now=now, linked=False)
+
+
+def _finish_step(conn, run_id, step_key, *, fence, succeeded, now, linked):
+    """Private transition; the bound adapter must authenticate its receipt."""
     _require_write(conn)
     if type(succeeded) is not bool or not isinstance(fence, str) or not fence:
         raise ValueError("invalid completion")
@@ -429,7 +442,7 @@ def finish_step(conn, run_id, step_key, *, fence, succeeded, now):
     if not _active(conn, run_id, now):
         _sync_linked_task_cancellation(conn, run_id, now)
         return False
-    if _has_task_link(conn, run_id, step_key):
+    if _has_task_link(conn, run_id, step_key) != linked:
         return False
     row = conn.execute(
         "SELECT r.room_id,s.member_id FROM collaboration_runs r "
