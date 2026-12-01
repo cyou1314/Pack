@@ -7,13 +7,18 @@ Baseline: `main` at `0f0d8170e196c015a3567f7d3156ee13c05adc75`
 ## Implementation status
 
 - [x] Repository baseline audit and execution reliability specification.
-- [x] First local journal primitive: stable execution IDs, request-fingerprint conflict detection, durable state snapshots, local response replay, and restart conversion from dispatching to outcome-unknown.
-- [ ] Wire the journal into AgentProviderClient and persist the caller's execution ID before dispatch. Until this is complete, the new primitive does not yet prevent duplicate calls in the UI.
-- [ ] Add provider-aware timeout/cancellation classification and durable local request/result workspace.
+- [x] Local journal primitive: stable execution IDs, SHA-256 request-fingerprint conflict detection, durable state snapshots, local response replay, and restart conversion from dispatching to outcome-unknown.
+- [x] Journal integrated into the OpenAI and Gemini API adapter path: the request intent is persisted before dispatch; completed responses are persisted before return; repeated use of the same execution ID replays locally; ambiguous transport failures become outcome-unknown and are not retried.
+- [x] Agent Management loads metadata-only unresolved execution records and warns the owner about requests whose outcomes need checking. Prompt and response content are not included in this list.
+- [ ] Add provider-aware timeout/cancellation classification and a separate bounded local artifact workspace.
 - [ ] Add currency budget reservation/reconciliation and integrate the existing collaboration DAG with a trusted dispatcher.
 - [ ] Add egress review UI and end-to-end acceptance.
 
-The Swift journal tests have been added but have not been executed in this environment. Do not treat the journal primitive as production-verified until CI and signed macOS tests pass.
+The Swift journal and provider-adapter tests have been added but have not been executed in this environment. CI is configured to run on pushes to `main` / `codex/**` and on pull requests targeting `main`; this feature branch does not trigger CI by push alone. Do not treat the change as production-verified until the macOS Swift test job passes.
+
+The current Agent Management test-chat action creates a fresh execution ID for each explicit send. The ID is accepted by the client and journal, so callers that retry the same logical invocation can reuse it; the app does not automatically retry an interrupted request. Unknown executions are surfaced in the local UI. An explicit new send is a new user-authorized invocation and may incur a new charge.
+
+The journal currently assumes one Pack process owns the private journal directory. Cross-process locking and bounded journal compaction are still required before supporting multiple simultaneous Pack instances.
 
 ## Goals
 
