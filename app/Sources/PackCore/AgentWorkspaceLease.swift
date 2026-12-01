@@ -27,8 +27,11 @@ package final class AgentWorkspaceLease: @unchecked Sendable {
         }
 
         let name = ".agent-workspace.lock"
-        let fd = Darwin.openat(dir, name, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
-                               mode_t(0o600))
+        // Darwin.open has a nonvariadic Swift overlay. Verify the opened
+        // inode against the already-open directory below before admitting it.
+        let fd = Darwin.open(directory.appendingPathComponent(name).path,
+                             O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+                             mode_t(0o600))
         guard fd >= 0 else { throw AgentWorkspaceLeaseError.systemFailure(errno) }
         var acquired = false
         defer { if !acquired { Darwin.close(fd) } }
