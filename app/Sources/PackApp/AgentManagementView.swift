@@ -20,6 +20,9 @@ final class AgentManagementModel: ObservableObject {
     @Published var statusMessage = ""
     @Published var errorMessage = ""
 
+    // Held for the lifetime of this shared workspace; never release while
+    // a registry, journal, ledger or coordinator can still write its files.
+    private var workspaceLease: AgentWorkspaceLease?
     private var registry: AgentRegistryStore?
     private var providerClient: AgentProviderClient?
     private var executionJournal: AgentExecutionJournal?
@@ -72,12 +75,14 @@ final class AgentManagementModel: ObservableObject {
             attributes: [.posixPermissions: 0o700])
         try validateDirectory(agentDirectory, requirePrivate: true)
 
+        let lease = try AgentWorkspaceLease(directory: agentDirectory)
         let store = try AgentRegistryStore(directory: agentDirectory)
         let executionJournal = try AgentExecutionJournal(directory: agentDirectory)
         let costLedger = try AgentCostLedger(directory: agentDirectory)
         let client = AgentProviderClient(
             registry: store, vault: vault, journal: executionJournal,
             costLedger: costLedger)
+        self.workspaceLease = lease
         self.agentDirectory = agentDirectory
         registry = store
         providerClient = client
@@ -633,6 +638,13 @@ final class AgentManagementModel: ObservableObject {
     }
 
     static func describe(_ error: Error) -> String {
+        if let error = error as? AgentWorkspaceLeaseError {
+            switch error {
+            case .alreadyOpen: return "另一 Pack 进程已打开 Agent 工作区。请关闭其他实例后重试；未读取或修改执行记录。"
+            case .unsafeStorage: return "Agent 工作区锁文件或目录不安全，已拒绝打开。"
+            case .systemFailure(let code): return "无法安全打开 Agent 工作区（errno \(code)）。"
+            }
+        }
         if let error = error as? AgentHubBindingError {
             return error.localizedDescription
         }
