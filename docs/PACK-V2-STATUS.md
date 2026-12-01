@@ -73,6 +73,8 @@ Native Adapter 与 API Adapter 必须是不同实现，不得用 API Key 冒充�
 
 ## 5. 下一阶段优先级
 
+当前新增执行可靠性阶段以 [PACK-EXECUTION-RELIABILITY.md](PACK-EXECUTION-RELIABILITY.md) 为实施规格，优先完成本机执行日志与崩溃恢复，再开放多 Agent 实际调度。现有协作账本仅是元数据账本，协作任务仍为 blocked 占位，不代表 Provider 执行已启用。
+
 1. **锁定 Engine 源码依赖**：将 `pack-headless-l2` 纳入组织仓库并固定 commit，或以受控 submodule/vendor 方式纳入；验证它实现的 IPC 协议与 App/L2 handoff 契约一致。
 2. **完成 App / Hub / Engine 端到端验收**：登录、会话交接、任务执行、取消、超时、崩溃恢复、卸载和安全重装。
 3. **Provider Registry**：先抽象 Provider Profile、账号身份和隔离存储，再添加 ChatGPT、豆包等原生登录入口。
