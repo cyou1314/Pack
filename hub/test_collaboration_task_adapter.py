@@ -369,6 +369,28 @@ class CollaborationTaskAdapterTests(unittest.TestCase):
         self.assertEqual(task_links_snapshot(self.conn, first)["status"], "succeeded")
         self.assertEqual(task_links_snapshot(self.conn, second)["calls_used"], 1)
 
+    def test_executor_parallel_limit_across_runs_and_collision_preflight(self):
+        with write_transaction(self.conn):
+            first, _ = self.create(mode="compare", leader_id=2,
+                                   worker_ids=(3, 4), reviewer_id=None, max_calls=4)
+            second, _ = self.create(source_message_id=21, mode="focus",
+                                    leader_id=5, worker_ids=(), reviewer_id=None, max_calls=1)
+            executor, ids = self.bind(first)
+            with self.assertRaisesRegex(ValueError, "already bound"):
+                bind_local_execution(
+                    self.conn, second, actor_id=1, actor_role="owner",
+                    executor_id=executor, execution_ids={"answer": ids["analysis-0"]}, now=2)
+            self.assertEqual(self.conn.execute(
+                "SELECT COUNT(*) FROM collaboration_execution_bindings WHERE run_id=?",
+                (second,)).fetchone()[0], 0)
+            _, other = self.bind(second, executor)
+            fences = [self.claim(first, f"analysis-{i}", executor, ids)
+                      for i in range(3)]
+            self.assertTrue(all(fences))
+            self.assertIsNone(self.claim(second, "answer", executor, other))
+            self.assertTrue(self.finish(first, "analysis-0", executor, ids, fences[0]))
+            self.assertIsNotNone(self.claim(second, "answer", executor, other, now=5))
+
     def test_failed_binding_rolls_back_run_tasks_messages_and_audit(self):
         with self.assertRaisesRegex(RuntimeError, "forced rollback"):
             with write_transaction(self.conn):
