@@ -115,7 +115,7 @@ final class AgentProviderAdapterTests: XCTestCase {
           "usage": {"input_tokens": 12, "output_tokens": 7}
         }
         """
-        let (directory, profile, _, _, transport, client) = try await fixture(
+        let (directory, profile, registry, vault, transport, client) = try await fixture(
             providerID: "openai", modelID: "test-openai-model",
             response: AgentHTTPResponse(statusCode: 200, headers: [:], body: Data(payload.utf8)))
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -175,7 +175,11 @@ final class AgentProviderAdapterTests: XCTestCase {
             maxOutputTokens: 128)
         let first = try await client.send(
             request, profileID: profile.id, executionID: executionID)
-        let replay = try await client.send(
+        let reopenedJournal = try AgentExecutionJournal(directory: directory)
+        let reopenedClient = AgentProviderClient(
+            registry: registry, vault: vault,
+            journal: reopenedJournal, transport: transport)
+        let replay = try await reopenedClient.send(
             request, profileID: profile.id, executionID: executionID)
 
         XCTAssertEqual(first, replay)
