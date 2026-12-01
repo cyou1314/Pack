@@ -245,7 +245,7 @@ class CollaborationStoreTests(unittest.TestCase):
 
     def test_owner_only_cancel_and_expiry(self):
         with write_transaction(self.conn):
-            run_id = self.create()
+            run_id = self.create(enabled=True)
             with self.assertRaises(ValueError):
                 cancel_run(self.conn, run_id, actor_id=1, actor_role="member", now=2)
             with self.assertRaises(PermissionError):
@@ -267,6 +267,7 @@ class CollaborationStoreTests(unittest.TestCase):
             self.assertEqual(snapshot(self.conn, archived_swept)["status"], "cancelled")
             self.assertEqual(expire_due(self.conn, now=100), 0)
         self.assertEqual(snapshot(self.conn, run_id)["status"], "cancelled")
+        self.assertFalse(snapshot(self.conn, run_id)["execution_enabled"])
         self.assertEqual(snapshot(self.conn, second)["status"], "cancelled")
         self.assertEqual(snapshot(self.conn, third)["status"], "cancelled")
 
