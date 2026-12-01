@@ -593,11 +593,22 @@ def revoke_executor(conn, *, actor_id, actor_role, executor_id, now):
     _active_owner(conn, actor_id, actor_role)
     _opaque_id(executor_id, "executor ID")
     now = collaboration_store._timestamp(now)
-    return bool(conn.execute(
+    changed = bool(conn.execute(
         "UPDATE collaboration_executor_keys SET revoked_at=? "
         "WHERE executor_id=? AND owner_id=? AND revoked_at IS NULL",
         (now, executor_id, actor_id),
     ).rowcount)
+    if changed:
+        runs = conn.execute(
+            "SELECT DISTINCT r.id FROM collaboration_runs r "
+            "JOIN collaboration_execution_bindings b ON b.run_id=r.id "
+            "WHERE b.executor_id=? AND r.owner_id=? AND r.status='active'",
+            (executor_id, actor_id),
+        ).fetchall()
+        for run in runs:
+            collaboration_store._stop(conn, run[0], "cancelled", now)
+            sync_terminal_tasks(conn, run[0], now=now)
+    return changed
 
 
 def _command_bytes(owner_id, executor_id, issued_at, nonce, payload):
