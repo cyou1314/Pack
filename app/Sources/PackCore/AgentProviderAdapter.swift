@@ -72,7 +72,7 @@ public struct AgentChatResponse: Equatable, Sendable {
     }
 }
 
-public enum AgentProviderError: Error, Equatable {
+public enum AgentProviderError: Error, Equatable, Sendable {
     case invalidRequest
     case profileNotFound
     case unsupportedMode
