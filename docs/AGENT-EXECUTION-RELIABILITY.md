@@ -20,7 +20,7 @@ the source of truth for whether a Provider request was sent or completed.
 
 ## P0 — Local execution journal
 
-Implemented in this slice for official API chat calls:
+Implemented in this slice for official API chat calls and native-account browser sends:
 
 - One JSON record per operation under
   ~/Library/Application Support/Pack/Agents/Executions.
@@ -35,8 +35,11 @@ Implemented in this slice for official API chat calls:
   dispatches are conservatively reconciled to outcome_unknown.
 - A repeated operation ID returns a saved success or blocks on an uncertain/terminal
   record. It does not issue a second Provider request.
-- The Agent UI exposes recent local records, can restore saved successful output, and
-  warns before a user deliberately creates a new request after an uncertain outcome.
+- Native browser sends use the same journal boundary: the request is persisted before
+  the send action, a captured reply is persisted before display, and a timeout or
+  cancellation after the click is treated as outcome_unknown.
+- Both API and native-session UIs restore saved successful output and require explicit
+  acknowledgement before a new call after an uncertain outcome.
 
 The guarantee is deliberately at-most-once automatic dispatch, not exactly-once
 Provider execution. If the process dies after the Provider accepts a request but

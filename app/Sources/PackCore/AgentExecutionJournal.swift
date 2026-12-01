@@ -54,7 +54,7 @@ public enum AgentExecutionPreparation: Equatable, Sendable {
     case recovered(AgentChatResponse)
 }
 
-public enum AgentExecutionJournalError: Error, Equatable {
+public enum AgentExecutionJournalError: Error, Equatable, Sendable {
     case unsafeStorage
     case unsupportedSchema
     case corruptedRecord
@@ -94,7 +94,7 @@ extension AgentExecutionJournalError: LocalizedError {
     }
 }
 
-/// Durable, device-local journal for official API calls. Each execution is an
+/// Durable, device-local journal for API and native-account calls. Each execution is an
 /// independently atomically-replaced file inside a private directory. The actor
 /// serializes state transitions; the dispatching state is persisted before the
 /// network request begins. A dispatching record found after restart is converted
@@ -310,6 +310,30 @@ public actor AgentExecutionJournal {
         return .dispatch
     }
 
+    public func markFailedBeforeDispatch(_ operationID: UUID, code: String) throws {
+        guard var record = try read(operationID) else {
+            throw AgentExecutionJournalError.missingExecution
+        }
+        guard record.status == .prepared else {
+            throw AgentExecutionJournalError.invalidTransition
+        }
+        record.failureCode = String(code.prefix(64))
+        append(.failed, code: code, to: &record)
+        try persist(record)
+    }
+
+    public func markCancelledBeforeDispatch(_ operationID: UUID) throws {
+        guard var record = try read(operationID) else {
+            throw AgentExecutionJournalError.missingExecution
+        }
+        guard record.status == .prepared else {
+            throw AgentExecutionJournalError.invalidTransition
+        }
+        record.failureCode = "cancelled_before_dispatch"
+        append(.cancelled, code: "cancelled_before_dispatch", to: &record)
+        try persist(record)
+    }
+
     public func markDispatching(_ operationID: UUID) throws {
         guard var record = try read(operationID) else {
             throw AgentExecutionJournalError.missingExecution
@@ -375,6 +399,26 @@ public actor AgentExecutionJournal {
 
     public func record(_ operationID: UUID) throws -> AgentExecutionRecord? {
         try read(operationID)
+    }
+
+    public func hasUncertainExecution(profileID: UUID) throws -> Bool {
+        let urls = try FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles])
+        for url in urls where url.pathExtension == "json" {
+            let name = url.deletingPathExtension().lastPathComponent
+            guard let id = UUID(uuidString: name),
+                  id.uuidString.lowercased() == name else {
+                throw AgentExecutionJournalError.corruptedRecord
+            }
+            let record = try Self.readRecord(at: url, expectedID: id)
+            if record.profileID == profileID &&
+                (record.status == .outcomeUnknown || record.status == .dispatching) {
+                return true
+            }
+        }
+        return false
     }
 
     public func list(profileID: UUID? = nil, limit: Int = 50) throws -> [AgentExecutionRecord] {

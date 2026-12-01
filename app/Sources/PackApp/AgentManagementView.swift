@@ -28,6 +28,8 @@ private final class AgentManagementModel: ObservableObject {
     private let vault = AgentCredentialVault()
     private let hubTokenVault = AgentHubMemberTokenVault()
 
+    var localExecutionJournal: AgentExecutionJournal? { executionJournal }
+
     private func validateDirectory(_ url: URL, requirePrivate: Bool) throws {
         let values = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
         guard values.isDirectory == true, values.isSymbolicLink != true else {
@@ -790,6 +792,7 @@ struct AgentManagementView: View {
             AgentNativeSessionSheet(
                 state: state,
                 profile: profile,
+                executionJournal: model.localExecutionJournal,
                 isConfirmed: model.nativeSessionConfirmed[profile.id] ?? false,
                 onConfirm: { model.confirmNativeSession(id: profile.id) },
                 onResetConfirmation: { model.resetNativeSessionConfirmation(id: profile.id) },

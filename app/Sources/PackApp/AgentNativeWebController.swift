@@ -13,6 +13,17 @@ final class AgentNativeWebController: ObservableObject {
     @Published private(set) var dispatchOutcomeUncertain = false
     @Published private(set) var dispatchConfirmed = false
     @Published private(set) var isBindingConversation = false
+    @Published private(set) var isExecutionJournalReady = false
+    @Published private(set) var hasUncertainExecution = false
+
+    var isBlockedByUncertainOutcome: Bool {
+        hasUncertainExecution && !acknowledgedUncertainExecution
+    }
+
+    private var executionJournal: AgentExecutionJournal?
+    private var executionProfileID: UUID?
+    private var executionModelID = "native-account"
+    private var acknowledgedUncertainExecution = false
 
     private struct PreparedDraft {
         let prompt: String
@@ -27,6 +38,46 @@ final class AgentNativeWebController: ObservableObject {
     private var operation: Task<Void, Never>?
     private var operationID: UUID?
     private var currentProviderID = ""
+
+    func configure(profileID: UUID, modelID: String, journal: AgentExecutionJournal?) {
+        executionProfileID = profileID
+        executionModelID = modelID
+        executionJournal = journal
+        isExecutionJournalReady = false
+        acknowledgedUncertainExecution = false
+        guard let journal else {
+            statusMessage = "本机执行账本不可用，已禁用网页自动发送"
+            return
+        }
+        statusMessage = "正在读取本机执行账本…"
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let records = try await journal.list(profileID: profileID, limit: 200)
+                if let saved = records.first(where: {
+                    $0.status == .succeeded && $0.response != nil
+                }), let response = saved.response {
+                    self.latestReply = response.text
+                }
+                self.hasUncertainExecution = try await journal.hasUncertainExecution(
+                    profileID: profileID)
+                self.isExecutionJournalReady = true
+                if let webView = self.webView {
+                    self.updateReadiness(for: webView)
+                }
+            } catch {
+                self.isExecutionJournalReady = false
+                self.statusMessage = "读取本机执行账本失败，已禁用网页自动发送：\(Self.describe(error))"
+            }
+        }
+    }
+
+    func acknowledgeUncertainExecutionAfterManualCheck() {
+        guard hasUncertainExecution, isExecutionJournalReady else { return }
+        acknowledgedUncertainExecution = true
+        statusMessage = "已确认服务商侧记录；下一次发送会创建新的本机执行编号"
+        if let webView { updateReadiness(for: webView) }
+    }
 
     func attach(_ webView: WKWebView) {
         guard self.webView !== webView else { return }
@@ -48,6 +99,11 @@ final class AgentNativeWebController: ObservableObject {
     }
 
     private func updateReadiness(for webView: WKWebView) {
+        guard isExecutionJournalReady else { return }
+        if hasUncertainExecution && !acknowledgedUncertainExecution {
+            statusMessage = "发现上次网页调用结果待核对；请检查服务商页面，不要自动重发"
+            return
+        }
         if webView.isLoading {
             statusMessage = "服务商页面正在加载"
         } else if NativeAgentWebActionPolicy.permitsAutomation(
@@ -83,7 +139,17 @@ final class AgentNativeWebController: ObservableObject {
         }
     }
 
-    func send(prompt: String, providerID: String) {
+    func send(prompt: String, providerID: String, profileID: UUID) {
+        guard isExecutionJournalReady,
+              let journal = executionJournal,
+              executionProfileID == profileID else {
+            statusMessage = "本机执行账本尚未就绪，已阻止网页发送"
+            return
+        }
+        guard !isBlockedByUncertainOutcome else {
+            statusMessage = "上次网页调用结果待核对；请先检查服务商页面并明确允许新调用"
+            return
+        }
         guard operation == nil, !isClearingDraft, let webView else {
             statusMessage = "网页会话尚未准备好"
             return
@@ -113,6 +179,10 @@ final class AgentNativeWebController: ObservableObject {
         statusMessage = "正在检查服务商页面…"
         let currentOperationID = UUID()
         operationID = currentOperationID
+        let request = AgentChatRequest(
+            messages: [AgentChatMessage(role: .user, text: trimmedPrompt)],
+            maxOutputTokens: 1024)
+        let executionModelID = self.executionModelID
 
         operation = Task { [weak self] in
             guard let self else { return }
@@ -127,6 +197,20 @@ final class AgentNativeWebController: ObservableObject {
                 }
             }
             do {
+                switch try await journal.prepare(
+                    operationID: currentOperationID,
+                    profileID: profileID,
+                    providerID: providerID,
+                    modelID: executionModelID,
+                    request: request) {
+                case .recovered(let response):
+                    self.latestReply = response.text
+                    self.statusMessage = "已从本机执行记录恢复上次回复"
+                    return
+                case .dispatch:
+                    break
+                }
+
                 let preflight = try await self.evaluate(
                     self.script(operation: "inspect", providerID: providerID),
                     in: webView)
@@ -217,6 +301,8 @@ final class AgentNativeWebController: ObservableObject {
                     throw CancellationError()
                 }
                 guard sendReady else {
+                    try? await journal.markFailedBeforeDispatch(
+                        currentOperationID, code: "native_send_not_ready")
                     self.statusMessage = "网页输入框已填入，但发送按钮未就绪；尚未发送。可手动发送，或清除网页草稿后重试"
                     return
                 }
@@ -231,6 +317,8 @@ final class AgentNativeWebController: ObservableObject {
                     providerID: providerID, url: webView.url) else {
                     throw NativeAgentWebActionError.providerOriginMismatch
                 }
+                try await journal.markDispatching(currentOperationID)
+                try Task.checkCancellation()
                 self.isBindingConversation = conversationKey.hasPrefix("new:")
                 dispatchMayHaveOccurred = true
                 self.dispatchOutcomeUncertain = true
@@ -251,6 +339,8 @@ final class AgentNativeWebController: ObservableObject {
                 guard dispatched["ok"] as? Bool == true else {
                     dispatchMayHaveOccurred = false
                     self.dispatchOutcomeUncertain = false
+                    try? await journal.markFailed(
+                        currentOperationID, code: "native_dispatch_rejected")
                     self.preparedDraft = PreparedDraft(
                         prompt: trimmedPrompt,
                         providerID: providerID,
@@ -359,14 +449,40 @@ final class AgentNativeWebController: ObservableObject {
                     previous = reply
 
                     if stableCount >= 2 {
-                        self.latestReply = try NativeAgentWebActionPolicy.boundedReply(reply)
-                        self.statusMessage = "已收到当前会话的新回复；内容仅保留在本机 Pack 窗口"
+                        let boundedReply = try NativeAgentWebActionPolicy.boundedReply(reply)
+                        let savedResponse = AgentChatResponse(
+                            providerID: providerID,
+                            modelID: executionModelID,
+                            text: boundedReply,
+                            usage: AgentTokenUsage(inputTokens: nil, outputTokens: nil),
+                            requestID: nil)
+                        try await journal.markSucceeded(
+                            currentOperationID, response: savedResponse)
+                        self.latestReply = boundedReply
+                        self.hasUncertainExecution = try await journal.hasUncertainExecution(
+                            profileID: profileID)
+                        if !self.hasUncertainExecution {
+                            self.acknowledgedUncertainExecution = false
+                        }
+                        self.statusMessage = "已收到当前会话的新回复；内容已保存到本机执行账本"
                         return
                     }
                 }
                 throw NSError(domain: "Pack.NativeAgentWeb", code: 1,
                               userInfo: [NSLocalizedDescriptionKey: "等待当前会话回复超时；请检查服务商页面"])
             } catch is CancellationError {
+                if let record = try? await journal.record(currentOperationID) {
+                    if dispatchMayHaveOccurred || dispatchWasConfirmed {
+                        try? await journal.markOutcomeUnknown(
+                            currentOperationID, code: "native_dispatch_cancelled_or_interrupted")
+                        self.hasUncertainExecution = true
+                        self.acknowledgedUncertainExecution = false
+                    } else if record.status == .dispatching {
+                        try? await journal.markCancelledBeforeTransport(currentOperationID)
+                    } else if record.status == .prepared {
+                        try? await journal.markCancelledBeforeDispatch(currentOperationID)
+                    }
+                }
                 if self.operationID == currentOperationID {
                     if dispatchWasConfirmed {
                         self.statusMessage = "消息已发送；已停止 Pack 本机等待，服务商生成可能仍在继续"
@@ -379,6 +495,20 @@ final class AgentNativeWebController: ObservableObject {
                     }
                 }
             } catch {
+                if let record = try? await journal.record(currentOperationID) {
+                    if dispatchMayHaveOccurred || dispatchWasConfirmed {
+                        try? await journal.markOutcomeUnknown(
+                            currentOperationID, code: "native_dispatch_outcome_unknown")
+                        self.hasUncertainExecution = true
+                        self.acknowledgedUncertainExecution = false
+                    } else if record.status == .dispatching {
+                        try? await journal.markFailed(
+                            currentOperationID, code: "native_pre_dispatch_error")
+                    } else if record.status == .prepared {
+                        try? await journal.markFailedBeforeDispatch(
+                            currentOperationID, code: "native_preflight_failed")
+                    }
+                }
                 if self.operationID == currentOperationID {
                     if dispatchMayHaveOccurred {
                         self.statusMessage = "发送动作结果暂不可确认；请检查服务商页面，不要重复发送"

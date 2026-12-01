@@ -461,6 +461,53 @@ final class AgentProviderAdapterTests: XCTestCase {
         XCTAssertEqual(record?.status, .outcomeUnknown)
     }
 
+    func testPreparedNativeExecutionCanBeCancelledWithoutDispatch() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let journal = try AgentExecutionJournal(directory: directory)
+        let profileID = UUID()
+        let operationID = UUID()
+        let request = AgentChatRequest(messages: [
+            AgentChatMessage(role: .user, text: "Native account request before browser dispatch.")
+        ])
+        _ = try await journal.prepare(
+            operationID: operationID,
+            profileID: profileID,
+            providerID: "chatgpt",
+            modelID: "native-account",
+            request: request)
+
+        try await journal.markCancelledBeforeDispatch(operationID)
+        let record = try await journal.record(operationID)
+        XCTAssertEqual(record?.status, .cancelled)
+        let uncertain = try await journal.hasUncertainExecution(profileID: profileID)
+        XCTAssertFalse(uncertain)
+    }
+
+    func testNativeDispatchIsReportedUncertainAfterTransportBoundary() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let journal = try AgentExecutionJournal(directory: directory)
+        let profileID = UUID()
+        let operationID = UUID()
+        let request = AgentChatRequest(messages: [
+            AgentChatMessage(role: .user, text: "Native account request after click.")
+        ])
+        _ = try await journal.prepare(
+            operationID: operationID,
+            profileID: profileID,
+            providerID: "gemini",
+            modelID: "native-account",
+            request: request)
+        try await journal.markDispatching(operationID)
+        try await journal.markOutcomeUnknown(operationID, code: "native_test_timeout")
+
+        let uncertain = try await journal.hasUncertainExecution(profileID: profileID)
+        XCTAssertTrue(uncertain)
+        let record = try await journal.record(operationID)
+        XCTAssertEqual(record?.status, .outcomeUnknown)
+    }
+
     func testRestartConvertsDispatchingRecordToOutcomeUnknown() async throws {
         let directory = try privateDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
