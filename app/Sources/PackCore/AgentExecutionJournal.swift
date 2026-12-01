@@ -129,7 +129,7 @@ public actor AgentExecutionJournal {
             recovered = true
         }
         if recovered {
-            try persist()
+            try Self.persist(file: file, records: records)
         }
     }
 
@@ -258,7 +258,12 @@ public actor AgentExecutionJournal {
     }
 
     private func persist() throws {
-        if let attributes = try Self.attributesIfPresent(file),
+        try Self.persist(file: file, records: records)
+    }
+
+    private static func persist(file: URL,
+                                records: [UUID: AgentExecutionRecord]) throws {
+        if let attributes = try attributesIfPresent(file),
            attributes[.type] as? FileAttributeType != .typeRegular {
             throw AgentExecutionJournalError.unsafeStorage
         }
@@ -270,7 +275,7 @@ public actor AgentExecutionJournal {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(snapshot)
-        guard data.count <= Self.maximumJournalBytes else {
+        guard data.count <= maximumJournalBytes else {
             throw AgentExecutionJournalError.responseTooLarge
         }
         do {
