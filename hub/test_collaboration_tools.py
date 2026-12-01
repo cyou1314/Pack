@@ -140,6 +140,7 @@ def main():
                 port, owner["token"], "collaboration_step_claim",
                 {"run_id": execution_run["id"], "step_key": execution_step_key})
             assert claim.get("claimed") is True, claim
+            assert claim.get("execution_enabled") is False, claim
             assert len(claim.get("fence", "")) == 32, claim
             assert claim["member_id"] == agent["member_id"], claim
             legacy_claim = await call(
@@ -163,6 +164,7 @@ def main():
                     "run_id": execution_run["id"], "step_key": execution_step_key,
                     "fence": claim["fence"], "succeeded": True})
             assert finished.get("changed") is True, finished
+            assert finished.get("execution_enabled") is False, finished
             assert finished["run"]["status"] == "succeeded", finished
             assert finished["run"]["steps"][0]["status"] == "succeeded", finished
             stale_finish = await call(

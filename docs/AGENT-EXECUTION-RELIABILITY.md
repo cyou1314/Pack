@@ -64,19 +64,29 @@ Core scheduler implemented for local official-API Agent profiles:
 - A failed step stops later dependent waves. Successful peers in the same wave remain
   recoverable from the local journal.
 
+Hub claim/finish backend primitives are now present, but execution remains disabled:
+
+- Added owner-only `collaboration_step_claim` and `collaboration_step_finish`
+  tools with fencing tokens. They accept only step metadata and a boolean outcome;
+  prompts, Provider outputs and private memory are never sent to Hub.
+- Linked task placeholders remain blocked through legacy `task_claim` and mutation
+  APIs. Terminal run transitions clean up the placeholders without uploading results.
+- The Hub continues to return `execution_enabled: false`; these tools do not dispatch
+  Providers and are not yet called by the Mac app.
+
 Still pending before Hub collaboration can execute:
 
 - Convert Hub collaboration snapshots into local plans only after every Agent profile,
   Hub member binding, capability, access mode and credential readiness is revalidated.
-- Add owner-authorized claim/finish tools with fencing tokens. Late responses from
-  cancelled or superseded workers must not overwrite newer step state.
-- Add local run coordination, source-message recovery and explicit final-result
-  publication UI.
-- Preserve current Hub collaboration placeholders as blocked until the new
-  collaboration-aware claim/execute adapter and recovery transitions are complete.
-  Do not enable legacy task mutation paths as a shortcut.
+- Add local run coordination, durable local fence storage, source-message recovery,
+  interrupted-run reconciliation and explicit final-result publication UI.
+- Add an owner-confirmed recovery path for a claimed step whose local process stopped;
+  never silently rotate a fence or retry an uncertain Provider call.
+- Preserve current Hub collaboration placeholders as blocked until the Mac app's
+  collaboration-aware execution adapter is complete. Do not enable legacy task
+  mutation paths as a shortcut.
 
-The scheduler core is not yet connected to Hub collaboration runs or exposed as a
+The scheduler core and Hub claim/finish primitives are not yet connected to a
 user-facing group execution command.
 
 ## P2 — Budget, timeout, cancellation and recovery
