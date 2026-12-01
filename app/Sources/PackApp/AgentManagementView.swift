@@ -644,6 +644,26 @@ private final class AgentManagementModel: ObservableObject {
             case .credentialCleanupRequired: return "配置提交失败且凭证清理未完成；请勿重复添加，先处理恢复状态"
             }
         }
+        if let error = error as? AgentExecutionJournalError {
+            switch error {
+            case .unsafeStorage:
+                return "本机执行日志存储权限或文件类型不安全，已阻止 API 调用"
+            case .unsupportedSchema:
+                return "本机执行日志版本不受支持，已阻止 API 调用"
+            case .corruptJournal:
+                return "本机执行日志损坏，已阻止 API 调用；请先备份并检查本机数据"
+            case .invalidRecord:
+                return "本机执行日志记录无效"
+            case .executionConflict:
+                return "执行 ID 已绑定其他请求，拒绝重复使用"
+            case .invalidTransition:
+                return "执行状态发生冲突，未发送重复请求"
+            case .responseTooLarge:
+                return "模型响应超过本机日志容量限制，结果需要人工核对"
+            case .recordNotFound:
+                return "找不到对应的本机执行记录"
+            }
+        }
         if let error = error as? AgentProviderError {
             switch error {
             case .invalidRequest: return "请求内容无效或超出限制"
