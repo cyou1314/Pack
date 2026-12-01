@@ -2,8 +2,9 @@
 
 This adapter creates metadata-only, blocked task placeholders. It deliberately
 does not dispatch Providers, expose task claims, or copy source-message content.
-Every linked task is immutable through legacy Hub task APIs until a future
-collaboration-aware execution adapter authorizes a specific transition.
+Every linked task is immutable through legacy Hub task APIs. Dedicated
+collaboration step methods may advance only the ledger; terminal transitions
+close the placeholder through narrowly authorized SQLite triggers.
 """
 import collaboration_store
 
@@ -24,6 +25,14 @@ CREATE TABLE IF NOT EXISTS collaboration_task_mutations (
     step_key TEXT NOT NULL,
     action TEXT NOT NULL CHECK(action='cancel'),
     created_at REAL NOT NULL,
+    FOREIGN KEY(run_id, step_key)
+        REFERENCES collaboration_task_links(run_id, step_key) ON DELETE RESTRICT
+);
+CREATE TABLE IF NOT EXISTS collaboration_task_completions (
+    task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE RESTRICT,
+    run_id TEXT NOT NULL,
+    step_key TEXT NOT NULL,
+    completed_at REAL NOT NULL,
     FOREIGN KEY(run_id, step_key)
         REFERENCES collaboration_task_links(run_id, step_key) ON DELETE RESTRICT
 );
@@ -91,36 +100,84 @@ BEFORE UPDATE ON collaboration_task_mutations
 BEGIN
     SELECT RAISE(ABORT, 'collaboration task mutation authorizations are immutable');
 END;
-CREATE TRIGGER IF NOT EXISTS collaboration_task_guard_update
+CREATE TRIGGER IF NOT EXISTS collaboration_task_completion_validate
+BEFORE INSERT ON collaboration_task_completions
+BEGIN
+    SELECT CASE WHEN NOT EXISTS (
+        SELECT 1
+        FROM collaboration_task_links l
+        JOIN collaboration_runs r ON r.id=l.run_id
+        JOIN tasks t ON t.id=l.task_id
+        WHERE l.run_id=NEW.run_id AND l.step_key=NEW.step_key
+          AND l.task_id=NEW.task_id
+          AND r.status='succeeded'
+          AND t.status='blocked'
+          AND t.fail_class='collaboration_hold'
+    ) THEN RAISE(ABORT, 'invalid collaboration task completion') END;
+END;
+CREATE TRIGGER IF NOT EXISTS collaboration_task_completion_immutable_update
+BEFORE UPDATE ON collaboration_task_completions
+BEGIN
+    SELECT RAISE(ABORT, 'collaboration task completion authorizations are immutable');
+END;
+DROP TRIGGER IF EXISTS collaboration_task_guard_update;
+CREATE TRIGGER collaboration_task_guard_update
 BEFORE UPDATE ON tasks
 WHEN EXISTS (
     SELECT 1 FROM collaboration_task_links WHERE task_id=OLD.id
 )
 BEGIN
-    SELECT CASE WHEN NOT EXISTS (
-        SELECT 1
-        FROM collaboration_task_mutations m
-        JOIN collaboration_task_links l
-          ON l.run_id=m.run_id AND l.step_key=m.step_key AND l.task_id=m.task_id
-        WHERE m.task_id=OLD.id AND m.action='cancel'
-          AND OLD.status='blocked' AND OLD.fail_class='collaboration_hold'
-          AND NEW.status='cancelled'
-          AND NEW.fail_class='collaboration_cancelled'
-          AND NEW.claim_token IS NULL AND NEW.lease_expires IS NULL
-          AND NEW.id=OLD.id
-          AND NEW.room_id=OLD.room_id
-          AND NEW.created_at=OLD.created_at
-          AND NEW.title=OLD.title
-          AND NEW.body=OLD.body
-          AND NEW.created_by=OLD.created_by
-          AND NEW.assignee IS OLD.assignee
-          AND NEW.attempts=OLD.attempts
-          AND NEW.result IS OLD.result
-          AND NEW.envelope IS OLD.envelope
-          AND NEW.review_note IS OLD.review_note
-          AND NEW.next_claim_at IS OLD.next_claim_at
-          AND NEW.sched_at IS OLD.sched_at
-          AND NEW.urgent IS OLD.urgent
+    SELECT CASE WHEN NOT (
+        EXISTS (
+            SELECT 1
+            FROM collaboration_task_mutations m
+            JOIN collaboration_task_links l
+              ON l.run_id=m.run_id AND l.step_key=m.step_key AND l.task_id=m.task_id
+            WHERE m.task_id=OLD.id AND m.action='cancel'
+              AND OLD.status='blocked' AND OLD.fail_class='collaboration_hold'
+              AND NEW.status='cancelled'
+              AND NEW.fail_class='collaboration_cancelled'
+              AND NEW.claim_token IS NULL AND NEW.lease_expires IS NULL
+              AND NEW.id=OLD.id
+              AND NEW.room_id=OLD.room_id
+              AND NEW.created_at=OLD.created_at
+              AND NEW.title=OLD.title
+              AND NEW.body=OLD.body
+              AND NEW.created_by=OLD.created_by
+              AND NEW.assignee IS OLD.assignee
+              AND NEW.attempts=OLD.attempts
+              AND NEW.result IS OLD.result
+              AND NEW.envelope IS OLD.envelope
+              AND NEW.review_note IS OLD.review_note
+              AND NEW.next_claim_at IS OLD.next_claim_at
+              AND NEW.sched_at IS OLD.sched_at
+              AND NEW.urgent IS OLD.urgent
+        )
+        OR EXISTS (
+            SELECT 1
+            FROM collaboration_task_completions c
+            JOIN collaboration_task_links l
+              ON l.run_id=c.run_id AND l.step_key=c.step_key AND l.task_id=c.task_id
+            WHERE c.task_id=OLD.id
+              AND OLD.status='blocked' AND OLD.fail_class='collaboration_hold'
+              AND NEW.status='done'
+              AND NEW.fail_class='collaboration_succeeded'
+              AND NEW.claim_token IS NULL AND NEW.lease_expires IS NULL
+              AND NEW.id=OLD.id
+              AND NEW.room_id=OLD.room_id
+              AND NEW.created_at=OLD.created_at
+              AND NEW.title=OLD.title
+              AND NEW.body=OLD.body
+              AND NEW.created_by=OLD.created_by
+              AND NEW.assignee IS OLD.assignee
+              AND NEW.attempts=OLD.attempts
+              AND NEW.result IS OLD.result
+              AND NEW.envelope IS OLD.envelope
+              AND NEW.review_note IS OLD.review_note
+              AND NEW.next_claim_at IS OLD.next_claim_at
+              AND NEW.sched_at IS OLD.sched_at
+              AND NEW.urgent IS OLD.urgent
+        )
     ) THEN RAISE(ABORT, 'collaboration-managed task; legacy mutation is disabled') END;
 END;
 CREATE TRIGGER IF NOT EXISTS collaboration_task_guard_delete
@@ -244,7 +301,7 @@ def create_run_with_tasks(conn, *, now, **run_args):
     return run_id, task_ids
 
 
-def _cancel_terminal_tasks(conn, run_id, now):
+def _sync_terminal_tasks(conn, run_id, now):
     run = conn.execute(
         "SELECT status FROM collaboration_runs WHERE id=?", (run_id,)
     ).fetchone()
@@ -259,21 +316,34 @@ def _cancel_terminal_tasks(conn, run_id, now):
     ).fetchall()
     changed = 0
     for row in rows:
-        conn.execute(
-            "INSERT INTO collaboration_task_mutations(task_id,run_id,step_key,action,created_at) "
-            "VALUES(?,?,?,'cancel',?)",
-            (row["task_id"], run_id, row["step_key"], float(now)),
-        )
-        cur = conn.execute(
-            "UPDATE tasks SET status='cancelled',fail_class='collaboration_cancelled',"
-            "claim_token=NULL,lease_expires=NULL,updated_at=? "
-            "WHERE id=? AND status='blocked' AND fail_class='collaboration_hold'",
-            (float(now), row["task_id"]),
-        )
-        conn.execute(
-            "DELETE FROM collaboration_task_mutations WHERE task_id=?",
-            (row["task_id"],),
-        )
+        if run["status"] == "succeeded":
+            conn.execute(
+                "INSERT INTO collaboration_task_completions(task_id,run_id,step_key,completed_at) "
+                "VALUES(?,?,?,?)",
+                (row["task_id"], run_id, row["step_key"], float(now)),
+            )
+            cur = conn.execute(
+                "UPDATE tasks SET status='done',fail_class='collaboration_succeeded',"
+                "claim_token=NULL,lease_expires=NULL,updated_at=? "
+                "WHERE id=? AND status='blocked' AND fail_class='collaboration_hold'",
+                (float(now), row["task_id"]),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO collaboration_task_mutations(task_id,run_id,step_key,action,created_at) "
+                "VALUES(?,?,?,'cancel',?)",
+                (row["task_id"], run_id, row["step_key"], float(now)),
+            )
+            cur = conn.execute(
+                "UPDATE tasks SET status='cancelled',fail_class='collaboration_cancelled',"
+                "claim_token=NULL,lease_expires=NULL,updated_at=? "
+                "WHERE id=? AND status='blocked' AND fail_class='collaboration_hold'",
+                (float(now), row["task_id"]),
+            )
+            conn.execute(
+                "DELETE FROM collaboration_task_mutations WHERE task_id=?",
+                (row["task_id"],),
+            )
         changed += cur.rowcount
     return changed
 
@@ -281,7 +351,7 @@ def _cancel_terminal_tasks(conn, run_id, now):
 def sync_terminal_tasks(conn, run_id, *, now):
     """Synchronize held task placeholders after any terminal ledger transition."""
     _require_write(conn)
-    return _cancel_terminal_tasks(conn, run_id, now)
+    return _sync_terminal_tasks(conn, run_id, now)
 
 
 def cancel_run_with_tasks(conn, run_id, *, actor_id, actor_role, now):
@@ -296,6 +366,43 @@ def expire_due_with_tasks(conn, *, now):
     """Expire stale runs and synchronize their held tasks in one transaction."""
     _require_write(conn)
     return collaboration_store.expire_due(conn, now=now)
+
+
+def claim_linked_step(conn, run_id, step_key, *, member_id,
+                      eligible_member_ids, now):
+    """Claim a linked step without making its native placeholder executable."""
+    _require_write(conn)
+    task_id = _task_ids(conn, run_id).get(step_key)
+    if task_id is None:
+        return None
+    task = conn.execute(
+        "SELECT status,fail_class FROM tasks WHERE id=?", (task_id,)
+    ).fetchone()
+    if not task or task["status"] != "blocked" or task["fail_class"] != "collaboration_hold":
+        return None
+    return collaboration_store.claim_step(
+        conn, run_id, step_key, member_id=member_id,
+        eligible_member_ids=eligible_member_ids, now=now,
+        allow_linked_task=True,
+    )
+
+
+def finish_linked_step(conn, run_id, step_key, *, member_id, fence,
+                       succeeded, now):
+    """Finish only the assigned member's linked step using its current fence."""
+    _require_write(conn)
+    task_id = _task_ids(conn, run_id).get(step_key)
+    if task_id is None:
+        return False
+    task = conn.execute(
+        "SELECT status,fail_class FROM tasks WHERE id=?", (task_id,)
+    ).fetchone()
+    if not task or task["status"] != "blocked" or task["fail_class"] != "collaboration_hold":
+        return False
+    return collaboration_store.finish_step(
+        conn, run_id, step_key, member_id=member_id, fence=fence,
+        succeeded=succeeded, now=now, allow_linked_task=True,
+    )
 
 
 def task_links_snapshot(conn, run_id):
