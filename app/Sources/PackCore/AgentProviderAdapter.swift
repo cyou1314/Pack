@@ -307,12 +307,19 @@ public struct AgentProviderClient: Sendable {
     public func send(_ request: AgentChatRequest,
                      profileID: UUID,
                      executionID: UUID,
-                     budgetScopeID: UUID? = nil) async throws -> AgentChatResponse {
+                     budgetScopeID: UUID? = nil,
+                     runBudgetLimitMicrosUSD: Int64? = nil) async throws -> AgentChatResponse {
+        guard (budgetScopeID == nil || costLedger != nil),
+              (runBudgetLimitMicrosUSD == nil || budgetScopeID != nil),
+              runBudgetLimitMicrosUSD.map({ $0 > 0 }) ?? true else {
+            throw AgentCostBudgetError.invalidPolicy
+        }
         try await journal.claimInvocation(executionID)
         do {
             let response = try await sendClaimed(request, profileID: profileID,
                                                 executionID: executionID,
-                                                budgetScopeID: budgetScopeID)
+                                                budgetScopeID: budgetScopeID,
+                                                runBudgetLimitMicrosUSD: runBudgetLimitMicrosUSD)
             await journal.releaseInvocation(executionID)
             return response
         } catch {
@@ -323,7 +330,8 @@ public struct AgentProviderClient: Sendable {
 
     private func sendClaimed(_ request: AgentChatRequest,
                              profileID: UUID, executionID: UUID,
-                             budgetScopeID: UUID?) async throws -> AgentChatResponse {
+                             budgetScopeID: UUID?,
+                             runBudgetLimitMicrosUSD: Int64?) async throws -> AgentChatResponse {
         try request.validate()
         let profiles = await registry.list()
         guard let profile = profiles.first(where: { $0.id == profileID }) else {
@@ -374,7 +382,12 @@ public struct AgentProviderClient: Sendable {
             throw error
         }
 
-        let policy = profile.budgetPolicy ?? AgentBudgetPolicy.conservativeDefault
+        let profilePolicy = profile.budgetPolicy ?? AgentBudgetPolicy.conservativeDefault
+        let policy = try AgentBudgetPolicy(
+            maxRequestMicrosUSD: profilePolicy.maxRequestMicrosUSD,
+            maxRunMicrosUSD: min(profilePolicy.maxRunMicrosUSD,
+                                 runBudgetLimitMicrosUSD ?? profilePolicy.maxRunMicrosUSD),
+            safetyMarginBasisPoints: profilePolicy.safetyMarginBasisPoints)
         let pricing: AgentModelPricing?
         let estimate: AgentCostEstimate?
         if costLedger != nil {
