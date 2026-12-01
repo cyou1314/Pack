@@ -130,6 +130,68 @@ final class AgentExecutionJournalTests: XCTestCase {
         XCTAssertEqual(admission, .replay(response))
     }
 
+    func testIndependentResultFilesArePrivateAndOfflineReadable() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let id = UUID(), profile = UUID()
+        let response = AgentExecutionStoredResponse(providerID: "openai", modelID: "test-model",
+            text: "private independent result", inputTokens: 2, outputTokens: 3, requestID: nil)
+        let journal = try AgentExecutionJournal(directory: directory)
+        _ = try await journal.prepare(executionID: id, profileID: profile, providerID: "openai",
+            modelID: "test-model", requestFingerprint: fingerprint)
+        try await journal.markDispatching(id)
+        try await journal.markCompleted(id, response: response)
+        let metadata = try Data(contentsOf: directory.appendingPathComponent("agent-execution-journal.json"))
+        XCTAssertFalse(String(decoding: metadata, as: UTF8.self).contains(response.text))
+        let file = directory.appendingPathComponent("ExecutionResults").appendingPathComponent(id.uuidString.lowercased() + ".json")
+        let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
+        XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        let reopened = try AgentExecutionJournal(directory: directory)
+        let history = await reopened.completedRecords()
+        XCTAssertEqual(history.map(\.executionID), [id])
+        XCTAssertNil(history.first?.response)
+        let saved = try await reopened.readCompletedResult(id)
+        XCTAssertEqual(saved, response)
+        // Changing a result is not permission to dispatch the model again.
+        try Data("tampered".utf8).write(to: file)
+        do {
+            _ = try await reopened.prepare(executionID: id, profileID: profile,
+                providerID: "openai", modelID: "test-model", requestFingerprint: fingerprint)
+            XCTFail("damaged result must not be replayed or dispatched")
+        } catch { XCTAssertEqual(error as? AgentExecutionJournalError, .corruptJournal) }
+        let record = await reopened.record(id)
+        XCTAssertEqual(record?.state, .completed)
+        XCTAssertNil(record?.response)
+    }
+
+    func testLegacyInlineResultMigrationPreservesExactResponse() async throws {
+        struct LegacySnapshot: Codable {
+            let schemaVersion: Int
+            let records: [AgentExecutionRecord]
+        }
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let id = UUID(), profile = UUID()
+        let response = AgentExecutionStoredResponse(providerID: "openai", modelID: "test-model",
+            text: "legacy local answer", inputTokens: 1, outputTokens: 2, requestID: "legacy")
+        let record = AgentExecutionRecord(executionID: id, profileID: profile, budgetScopeID: nil,
+            providerID: "openai", modelID: "test-model", requestFingerprint: fingerprint,
+            createdAt: Date(), updatedAt: Date(), state: .completed, response: response, failureCode: nil)
+        let file = directory.appendingPathComponent("agent-execution-journal.json")
+        let original = try JSONEncoder().encode(LegacySnapshot(schemaVersion: 1, records: [record]))
+        XCTAssertTrue(FileManager.default.createFile(atPath: file.path, contents: original,
+                                                       attributes: [.posixPermissions: 0o600]))
+        let reopened = try AgentExecutionJournal(directory: directory)
+        let restored = try await reopened.readCompletedResult(id)
+        XCTAssertEqual(restored, response)
+        let migrated = try Data(contentsOf: file)
+        XCTAssertFalse(String(decoding: migrated, as: UTF8.self).contains(response.text))
+        let next = try AgentExecutionJournal(directory: directory)
+        let admission = try await next.prepare(executionID: id, profileID: profile, providerID: "openai",
+            modelID: "test-model", requestFingerprint: fingerprint)
+        XCTAssertEqual(admission, .replay(response))
+    }
+
     func testExecutionIDCannotBeReusedForDifferentRequest() async throws {
         let directory = try privateDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }

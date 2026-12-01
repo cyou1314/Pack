@@ -66,12 +66,16 @@ public actor AgentExecutionJournal {
     private struct Snapshot: Codable {
         let schemaVersion: Int
         var records: [AgentExecutionRecord]
+        // Optional to decode the original inline-response schema.
+        var resultDigests: [UUID: String]?
     }
 
     private static let maximumJournalBytes = 32 * 1024 * 1024
     private static let maximumResponseBytes = 2 * 1024 * 1024
 
     private let file: URL
+    private let resultStore: AgentExecutionResultStore
+    private var resultDigests: [UUID: String] = [:]
     private var records: [UUID: AgentExecutionRecord] = [:]
     private var activeInvocations: Set<UUID> = []
     private var storageFailed = false
@@ -102,6 +106,7 @@ public actor AgentExecutionJournal {
 
         let file = directory.appendingPathComponent("agent-execution-journal.json")
         self.file = file
+        self.resultStore = AgentExecutionResultStore(directory: directory)
         guard let fileAttributes = try Self.attributesIfPresent(file) else {
             return
         }
@@ -121,17 +126,44 @@ public actor AgentExecutionJournal {
         } catch {
             throw AgentExecutionJournalError.corruptJournal
         }
-        guard snapshot.schemaVersion == 1 else {
+        guard [1, 2].contains(snapshot.schemaVersion) else {
             throw AgentExecutionJournalError.unsupportedSchema
         }
+        let legacy = snapshot.schemaVersion == 1
+        guard legacy ? (snapshot.resultDigests == nil) : (snapshot.resultDigests != nil) else {
+            throw AgentExecutionJournalError.corruptJournal
+        }
+        resultDigests = snapshot.resultDigests ?? [:]
+        var completedIDs = Set<UUID>()
         for record in snapshot.records {
-            guard records[record.executionID] == nil, Self.valid(record) else {
+            guard records[record.executionID] == nil,
+                  Self.valid(record, inlineResponse: legacy) else {
                 throw AgentExecutionJournalError.corruptJournal
             }
             records[record.executionID] = record
+            if record.state == .completed { completedIDs.insert(record.executionID) }
+        }
+        if !legacy {
+            guard Set(resultDigests.keys) == completedIDs,
+                  resultDigests.values.allSatisfy(AgentExecutionResultStore.validDigest) else {
+                throw AgentExecutionJournalError.corruptJournal
+            }
         }
 
-        var recovered = false
+        // Migration writes immutable files first. If interrupted, the original
+        // v1 journal still contains every result and the next open reuses
+        // already verified files; it never reissues a provider request.
+        if legacy {
+            for id in completedIDs {
+                guard var record = records[id], let response = record.response else {
+                    throw AgentExecutionJournalError.corruptJournal
+                }
+                resultDigests[id] = try resultStore.write(response, executionID: id)
+                record.response = nil
+                records[id] = record
+            }
+        }
+        var recovered = legacy
         for id in Array(records.keys) {
             guard var record = records[id], record.state == .dispatching else { continue }
             record.state = .outcomeUnknown
@@ -141,7 +173,7 @@ public actor AgentExecutionJournal {
             recovered = true
         }
         if recovered {
-            try Self.persist(file: file, records: records)
+            try Self.persist(file: file, records: records, resultDigests: resultDigests)
         }
     }
 
@@ -178,8 +210,8 @@ public actor AgentExecutionJournal {
                   existing.requestFingerprint.caseInsensitiveCompare(requestFingerprint) == .orderedSame else {
                 throw AgentExecutionJournalError.executionConflict
             }
-            if existing.state == .completed, let response = existing.response {
-                return .replay(response)
+            if existing.state == .completed {
+                return .replay(try completedResponse(existing))
             }
             if existing.state == .prepared {
                 return .dispatch
@@ -223,14 +255,21 @@ public actor AgentExecutionJournal {
         guard var record = records[executionID], record.state == .dispatching else {
             throw AgentExecutionJournalError.invalidTransition
         }
-        record.response = response
-        record.failureCode = nil
-        record.state = .completed
-        record.updatedAt = now
-        records[executionID] = record
+        guard response.providerID == record.providerID, !response.modelID.isEmpty else {
+            throw AgentExecutionJournalError.invalidRecord
+        }
         do {
+            let digest = try resultStore.write(response, executionID: executionID)
+            resultDigests[executionID] = digest
+            record.response = nil
+            record.failureCode = nil
+            record.state = .completed
+            record.updatedAt = now
+            records[executionID] = record
             try persist()
         } catch {
+            storageFailed = true
+            resultDigests.removeValue(forKey: executionID)
             record.response = nil
             record.state = .outcomeUnknown
             record.failureCode = "local_result_persistence_failed"
@@ -256,7 +295,43 @@ public actor AgentExecutionJournal {
     }
 
     public func record(_ executionID: UUID) -> AgentExecutionRecord? {
-        records[executionID]
+        guard var record = records[executionID] else { return nil }
+        if record.state == .completed {
+            // Retain the terminal state even when a result is unreadable.
+            // No caller may interpret a missing response as permission to retry.
+            record.response = try? completedResponse(record)
+        }
+        return record
+    }
+
+    /// Local-only, bounded metadata listing. Never loads every result into memory.
+    public func completedRecords(limit: Int = 100) -> [AgentExecutionRecord] {
+        Array(records.values.filter { $0.state == .completed }.sorted {
+            if $0.updatedAt == $1.updatedAt {
+                return $0.executionID.uuidString < $1.executionID.uuidString
+            }
+            return $0.updatedAt > $1.updatedAt
+        }.prefix(max(0, min(limit, 200))))
+    }
+
+    /// Explicit local read with integrity validation, no provider or Hub access.
+    public func readCompletedResult(_ executionID: UUID) throws -> AgentExecutionStoredResponse {
+        guard let record = records[executionID], record.state == .completed else {
+            throw AgentExecutionJournalError.recordNotFound
+        }
+        return try completedResponse(record)
+    }
+
+    private func completedResponse(_ record: AgentExecutionRecord) throws -> AgentExecutionStoredResponse {
+        guard let digest = resultDigests[record.executionID] else {
+            throw AgentExecutionJournalError.corruptJournal
+        }
+        let response = try resultStore.read(executionID: record.executionID, digest: digest)
+        guard response.providerID == record.providerID, !response.modelID.isEmpty,
+              response.text.utf8.count <= Self.maximumResponseBytes else {
+            throw AgentExecutionJournalError.corruptJournal
+        }
+        return response
     }
 
     /// Metadata-only view for local recovery UI. Prompt and response content
@@ -306,7 +381,7 @@ public actor AgentExecutionJournal {
 
     private func persist() throws {
         guard !storageFailed else { throw AgentExecutionJournalError.unsafeStorage }
-        do { try Self.persist(file: file, records: records) }
+        do { try Self.persist(file: file, records: records, resultDigests: resultDigests) }
         catch {
             // Atomic replace or sync may have committed despite the error.
             // Block all further admissions until the workspace is reopened.
@@ -316,7 +391,8 @@ public actor AgentExecutionJournal {
     }
 
     private static func persist(file: URL,
-                                records: [UUID: AgentExecutionRecord]) throws {
+                                records: [UUID: AgentExecutionRecord],
+                                resultDigests: [UUID: String]) throws {
         if let attributes = try attributesIfPresent(file) {
             let values = try file.resourceValues(forKeys: [.isSymbolicLinkKey])
             guard values.isSymbolicLink != true,
@@ -327,10 +403,11 @@ public actor AgentExecutionJournal {
             }
         }
         let snapshot = Snapshot(
-            schemaVersion: 1,
+            schemaVersion: 2,
             records: records.values.sorted {
                 $0.executionID.uuidString < $1.executionID.uuidString
-            })
+            },
+            resultDigests: resultDigests)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(snapshot)
@@ -344,18 +421,19 @@ public actor AgentExecutionJournal {
             let handle = try FileHandle(forWritingTo: file)
             try handle.synchronize()
             try handle.close()
+            try AgentExecutionResultStore.syncDirectory(file.deletingLastPathComponent())
         } catch {
             throw AgentExecutionJournalError.unsafeStorage
         }
     }
 
-    private static func valid(_ record: AgentExecutionRecord) -> Bool {
+    private static func valid(_ record: AgentExecutionRecord, inlineResponse: Bool) -> Bool {
         guard validIdentifier(record.providerID), validIdentifier(record.modelID),
               record.requestFingerprint.count == 64,
               record.requestFingerprint.allSatisfy({ $0.isHexDigit }) else {
             return false
         }
-        if record.state == .completed {
+        if record.state == .completed && inlineResponse {
             guard let response = record.response,
                   response.text.utf8.count <= maximumResponseBytes,
                   response.providerID == record.providerID,

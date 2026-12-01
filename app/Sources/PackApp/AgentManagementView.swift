@@ -253,6 +253,18 @@ final class AgentManagementModel: ObservableObject {
         }
     }
 
+    func executionHistory() async throws -> [AgentExecutionRecord] {
+        _ = try services()
+        guard let executionJournal else { throw AgentExecutionJournalError.unsafeStorage }
+        return await executionJournal.completedRecords()
+    }
+
+    func readExecutionResult(_ id: UUID) async throws -> AgentExecutionStoredResponse {
+        _ = try services()
+        guard let executionJournal else { throw AgentExecutionJournalError.unsafeStorage }
+        return try await executionJournal.readCompletedResult(id)
+    }
+
     func refreshExecutionJournal() async {
         guard let executionJournal else {
             unresolvedExecutions = []
@@ -789,6 +801,7 @@ struct AgentManagementView: View {
     @State private var isDeleting = false
     @State private var isSendingTest = false
     @State private var testConversationGeneration = 0
+    @State private var showExecutionHistory = false
     @State private var showSendConfirmation = false
     @State private var showDisconnectConfirmation = false
     @State private var showDeleteConfirmation = false
@@ -810,6 +823,8 @@ struct AgentManagementView: View {
 
             addProfileSection
             addNativeProfileSection
+            Button("查看本机已完成结果…") { showExecutionHistory = true }
+            .sheet(isPresented: $showExecutionHistory) { AgentExecutionHistoryView() }
 
             if let recovery = model.pendingRecoveryState {
                 recoverySection(recovery)
