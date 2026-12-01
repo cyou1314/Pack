@@ -339,8 +339,12 @@ class CollaborationTaskAdapterTests(unittest.TestCase):
 
             first = claim_linked_step(
                 self.conn, run_id, "work-0", member_id=3,
-                eligible_member_ids=self.eligible, now=3)
+                eligible_member_ids=self.eligible, now=3, claim_id="a" * 32)
+            replay = claim_linked_step(
+                self.conn, run_id, "work-0", member_id=3,
+                eligible_member_ids=self.eligible, now=3, claim_id="a" * 32)
             self.assertTrue(first)
+            self.assertEqual(replay, first)
             self.assertIsNone(claim_linked_step(
                 self.conn, run_id, "work-0", member_id=4,
                 eligible_member_ids=self.eligible, now=3))
