@@ -11,8 +11,10 @@ Baseline: `main` at `0f0d8170e196c015a3567f7d3156ee13c05adc75`
 - [x] Agent Management loads metadata-only unresolved execution records and warns the owner without exposing prompt or response content.
 - [x] Versioned OpenAI/Gemini standard text-token pricing, effective-date boundaries, per-profile request/run USD ceilings, persistent local cost reservations, unknown-outcome reservation retention and usage-based settlement.
 - [x] Agent Management exposes editable per-request and per-run USD budget limits. New API profiles receive conservative defaults of $0.50 per request and $5.00 per run.
-- [ ] Add provider-aware cancellation/timeout classification and a separate bounded local artifact workspace.
-- [ ] Integrate the existing collaboration DAG with a trusted parallel dispatcher, run-scoped budgets and explicit context grants.
+- [x] Serialize invocation ownership in the shared journal actor; persist execution scope, retain uncertain reservations, and prevent a later profile from raising a previously recorded scope ceiling.
+- [x] Add a local DAG dispatcher core with bounded parallelism (up to 8, one active invocation per profile within a plan), dependency gating, cycle validation, run deadline, cancellation propagation, and explicit dependency-output grants. It invokes the budgeted API adapter and has no Hub or group publication API.
+- [ ] Connect the dispatcher to the existing Hub collaboration ledger via a trusted plan projection, durable step/execution mapping, verified grants and claim/fence reconciliation. Existing blocked placeholders remain non-executable.
+- [ ] Complete provider-aware timeout/cancellation and recovery UI, durable run planning and separate bounded artifact storage.
 - [ ] Complete owner-controlled group egress review and crash-injection acceptance.
 
 Pricing is exact-model matched and uses the standard uncached text-token tier. Unknown model pricing blocks dispatch. Cached-token discounts, priority/fast tiers, regional uplifts and separate tool charges are not yet represented; do not present estimates as a complete invoice prediction.
@@ -20,6 +22,8 @@ Pricing is exact-model matched and uses the standard uncached text-token tier. U
 GitHub Actions run 46593830825: macOS Swift suite passed (93 tests, 0 failures), app bundle build passed, Runtime tests passed, and Browser isolation passed. Hub regression is still running. Production readiness still requires the complete workflow to pass and signed macOS acceptance.
 
 The current Agent Management test-chat action creates a fresh execution ID for each explicit send. Callers recovering the same logical invocation must reuse its ID; a new explicit send creates a new invocation and may incur a new charge. The journal and cost ledger currently assume one Pack process owns the private directory; cross-process locking and bounded compaction remain required before supporting multiple simultaneous Pack instances.
+
+The local dispatcher is an internal core, not an enabled group-chat feature. The trusted caller must persist the plan, execution IDs and scope before invocation and verify authorization. Dependencies are ordering only; their outputs are never forwarded unless explicitly granted for that step. Cancellation requests local transport cancellation, not guaranteed remote cancellation. Scoped replays of legacy records without a recorded scope fail closed; standalone records remain readable. Scope limits stored on reservations do not substitute for a durable owner-approved run policy; legacy ledger rows may lack the new limit. Parallelism is bounded per plan, not yet across multiple plans or processes.
 
 ## Goals
 
