@@ -120,6 +120,64 @@ def main():
                 port, agent["token"], "collaboration_run_cancel", {"run_id": run["id"]})
             assert "error" in denied_cancel, denied_cancel
 
+            # The owner-authorized local execution adapter may reserve and finish
+            # a linked DAG step, while the legacy task card remains blocked.
+            execution_source = await call(port, owner["token"], "room_post", {
+                "room": "pack-main", "body": "local-only execution payload"}) 
+            execution = await call(port, owner["token"], "collaboration_run_create", {
+                **args, "source_message_id": execution_source["message_id"]})
+            execution_run = execution["run"]
+            execution_step = execution_run["steps"][0]
+            execution_step_key = execution_step["key"]
+            execution_task_id = execution_step["task_id"]
+
+            denied_claim = await call(
+                port, agent["token"], "collaboration_step_claim",
+                {"run_id": execution_run["id"], "step_key": execution_step_key})
+            assert "error" in denied_claim, denied_claim
+
+            claim = await call(
+                port, owner["token"], "collaboration_step_claim",
+                {"run_id": execution_run["id"], "step_key": execution_step_key})
+            assert claim.get("claimed") is True, claim
+            assert len(claim.get("fence", "")) == 32, claim
+            assert claim["member_id"] == agent["member_id"], claim
+            legacy_claim = await call(
+                port, agent["token"], "task_claim", {"task_id": execution_task_id})
+            assert "error" in legacy_claim, legacy_claim
+            with sqlite3.connect(hub.DB_PATH) as conn:
+                held = conn.execute(
+                    "SELECT status,fail_class,body FROM tasks WHERE id=?",
+                    (execution_task_id,)).fetchone()
+                assert held[0:2] == ("blocked", "collaboration_hold"), held
+                assert "local-only execution payload" not in held[2], held
+
+            denied_finish = await call(
+                port, agent["token"], "collaboration_step_finish", {
+                    "run_id": execution_run["id"], "step_key": execution_step_key,
+                    "fence": claim["fence"], "succeeded": True})
+            assert "error" in denied_finish, denied_finish
+
+            finished = await call(
+                port, owner["token"], "collaboration_step_finish", {
+                    "run_id": execution_run["id"], "step_key": execution_step_key,
+                    "fence": claim["fence"], "succeeded": True})
+            assert finished.get("changed") is True, finished
+            assert finished["run"]["status"] == "succeeded", finished
+            assert finished["run"]["steps"][0]["status"] == "succeeded", finished
+            stale_finish = await call(
+                port, owner["token"], "collaboration_step_finish", {
+                    "run_id": execution_run["id"], "step_key": execution_step_key,
+                    "fence": claim["fence"], "succeeded": True})
+            assert stale_finish.get("changed") is False, stale_finish
+            with sqlite3.connect(hub.DB_PATH) as conn:
+                terminal_task = conn.execute(
+                    "SELECT status,fail_class,body FROM tasks WHERE id=?",
+                    (execution_task_id,)).fetchone()
+                assert terminal_task[0:2] == ("cancelled", "collaboration_cancelled"), terminal_task
+                assert "local-only execution payload" not in terminal_task[2], terminal_task
+
+
             with sqlite3.connect(hub.DB_PATH) as conn:
                 task = conn.execute(
                     "SELECT status,fail_class,body FROM tasks WHERE id=?", (task_id,)

@@ -1719,7 +1719,7 @@ READONLY_ALLOWED_TOOLS = frozenset({
 # 规则引擎本身。
 WORKSPACE_DENIED_TOOLS = frozenset({
     "egress_check", "skill_publish", "skill_assign", "skill_unassign",
-    "skill_rollback",
+    "skill_rollback", "collaboration_step_claim", "collaboration_step_finish",
 })
 
 
@@ -3035,6 +3035,155 @@ def build_server():
                 raise ValueError("forbidden: active room member required")
             snapshot = task_links_snapshot(conn, run_id)
             return {"run": snapshot, "execution_enabled": False}
+        finally:
+            conn.close()
+
+    @mcp.tool
+    def collaboration_step_claim(run_id: str, step_key: str) -> dict:
+        """Owner-only reservation of one dependency-ready collaboration step.
+
+        Returns a fencing token to the local Pack Runtime. No prompt, Provider
+        request, intermediate output or private memory is accepted or returned.
+        Legacy task_claim remains blocked for the linked placeholder.
+        """
+        me = authenticate()
+        require(me)
+        if (me["name"] != "owner" or me["role"] != "member"
+                or _is_external(me)
+                or (me.get("access_mode") or "full") == "readonly"):
+            raise ValueError("forbidden: active full-access owner required")
+        if (not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f]{32}", run_id)
+                or not isinstance(step_key, str) or not step_key or len(step_key) > 64):
+            raise ValueError("invalid collaboration step claim arguments")
+        conn = db()
+        try:
+            from collaboration_store import _member_is_eligible, claim_step, write_transaction
+            now = time.time()
+            with write_transaction(conn):
+                owner_ok = conn.execute(
+                    """SELECT 1 FROM members WHERE id=? AND name='owner'
+                       AND role='member' AND token_hash=? AND removed_at IS NULL
+                       AND COALESCE(kind,'')<>'external'
+                       AND COALESCE(access_mode,'full')<>'readonly'""",
+                    (me["id"], me["token_hash"]),
+                ).fetchone()
+                if not owner_ok:
+                    raise ValueError("owner identity or access mode changed")
+                run = conn.execute(
+                    "SELECT owner_id,room_id FROM collaboration_runs WHERE id=?",
+                    (run_id,),
+                ).fetchone()
+                if not run:
+                    raise ValueError("collaboration run not found")
+                if run["owner_id"] != me["id"]:
+                    raise ValueError("only the run owner may claim its steps")
+                step = conn.execute(
+                    "SELECT member_id,role FROM collaboration_steps "
+                    "WHERE run_id=? AND step_key=?",
+                    (run_id, step_key),
+                ).fetchone()
+                if not step:
+                    raise ValueError("collaboration step not found")
+                eligible_ids = {
+                    row["id"] for row in conn.execute(
+                        "SELECT id FROM members WHERE removed_at IS NULL"
+                    ).fetchall()
+                    if _member_is_eligible(conn, row["id"], run["room_id"])
+                }
+                fence = claim_step(
+                    conn, run_id, step_key,
+                    member_id=step["member_id"],
+                    eligible_member_ids=eligible_ids,
+                    now=now,
+                    allow_linked_task=True,
+                )
+                if not fence:
+                    return {
+                        "claimed": False,
+                        "run_id": run_id,
+                        "step_key": step_key,
+                        "reason": "not_ready_or_not_active",
+                        "execution_enabled": False,
+                    }
+                audit(
+                    conn, me["name"], "collaboration_step_claim",
+                    f"run {run_id} step {step_key} assigned_member {step['member_id']}",
+                )
+            return {
+                "claimed": True,
+                "run_id": run_id,
+                "step_key": step_key,
+                "member_id": step["member_id"],
+                "role": step["role"],
+                "fence": fence,
+                "execution_enabled": False,
+            }
+        finally:
+            conn.close()
+
+    @mcp.tool
+    def collaboration_step_finish(run_id: str, step_key: str,
+                                  fence: str, succeeded: bool) -> dict:
+        """Owner-only step completion using the matching fencing token.
+
+        Only a boolean outcome is accepted. Step prompts and Provider outputs stay
+        on the local Pack device; this tool never receives or stores them.
+        """
+        me = authenticate()
+        require(me)
+        if (me["name"] != "owner" or me["role"] != "member"
+                or _is_external(me)
+                or (me.get("access_mode") or "full") == "readonly"):
+            raise ValueError("forbidden: active full-access owner required")
+        if (not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f]{32}", run_id)
+                or not isinstance(step_key, str) or not step_key or len(step_key) > 64
+                or not isinstance(fence, str) or not re.fullmatch(r"[0-9a-f]{32}", fence)
+                or type(succeeded) is not bool):
+            raise ValueError("invalid collaboration step completion arguments")
+        conn = db()
+        try:
+            from collaboration_store import finish_step, write_transaction
+            from collaboration_task_adapter import sync_terminal_tasks, task_links_snapshot
+            now = time.time()
+            with write_transaction(conn):
+                owner_ok = conn.execute(
+                    """SELECT 1 FROM members WHERE id=? AND name='owner'
+                       AND role='member' AND token_hash=? AND removed_at IS NULL
+                       AND COALESCE(kind,'')<>'external'
+                       AND COALESCE(access_mode,'full')<>'readonly'""",
+                    (me["id"], me["token_hash"]),
+                ).fetchone()
+                if not owner_ok:
+                    raise ValueError("owner identity or access mode changed")
+                run = conn.execute(
+                    "SELECT owner_id FROM collaboration_runs WHERE id=?",
+                    (run_id,),
+                ).fetchone()
+                if not run:
+                    raise ValueError("collaboration run not found")
+                if run["owner_id"] != me["id"]:
+                    raise ValueError("only the run owner may finish its steps")
+                changed = finish_step(
+                    conn, run_id, step_key,
+                    fence=fence,
+                    succeeded=succeeded,
+                    now=now,
+                    allow_linked_task=True,
+                )
+                sync_terminal_tasks(conn, run_id, now=now)
+                if changed:
+                    audit(
+                        conn, me["name"], "collaboration_step_finish",
+                        f"run {run_id} step {step_key} succeeded={succeeded}",
+                    )
+            snapshot = task_links_snapshot(conn, run_id)
+            if snapshot is None:
+                raise ValueError("collaboration run not found")
+            return {
+                "run": snapshot,
+                "changed": bool(changed),
+                "execution_enabled": False,
+            }
         finally:
             conn.close()
 
