@@ -16,11 +16,13 @@ private final class AgentManagementModel: ObservableObject {
     @Published private(set) var pendingRecoveryState: AgentProvisioningRecoveryState?
     @Published private(set) var pendingRecoveryOperationID: UUID?
     @Published private(set) var pendingRecoveryIntent: AgentProvisioningIntent?
+    @Published private(set) var unresolvedExecutions: [AgentExecutionRecord] = []
     @Published var statusMessage = ""
     @Published var errorMessage = ""
 
     private var registry: AgentRegistryStore?
     private var providerClient: AgentProviderClient?
+    private var executionJournal: AgentExecutionJournal?
     private var agentDirectory: URL?
     private var hubBindingStore: AgentHubMemberBindingStore?
     private let vault = AgentCredentialVault()
@@ -75,6 +77,7 @@ private final class AgentManagementModel: ObservableObject {
         self.agentDirectory = agentDirectory
         registry = store
         providerClient = client
+        self.executionJournal = executionJournal
         return (store, client)
     }
 
@@ -179,6 +182,7 @@ private final class AgentManagementModel: ObservableObject {
         do {
             let (store, _) = try services()
             profiles = await store.list()
+            await refreshExecutionJournal()
             do {
                 let bindingStore = try bindingServices()
                 hubBindings = await bindingStore.list()
@@ -223,6 +227,14 @@ private final class AgentManagementModel: ObservableObject {
         } catch {
             errorMessage = Self.describe(error)
         }
+    }
+
+    func refreshExecutionJournal() async {
+        guard let executionJournal else {
+            unresolvedExecutions = []
+            return
+        }
+        unresolvedExecutions = await executionJournal.unresolvedRecords()
     }
 
     func addAPIProfile(providerID: String, displayName: String,
@@ -572,10 +584,17 @@ private final class AgentManagementModel: ObservableObject {
                          messages: [AgentChatMessage],
                          executionID: UUID = UUID()) async throws -> AgentChatResponse {
         let (_, client) = try services()
-        return try await client.send(
-            AgentChatRequest(messages: messages, maxOutputTokens: 1024),
-            profileID: profileID,
-            executionID: executionID)
+        do {
+            let response = try await client.send(
+                AgentChatRequest(messages: messages, maxOutputTokens: 1024),
+                profileID: profileID,
+                executionID: executionID)
+            await refreshExecutionJournal()
+            return response
+        } catch {
+            await refreshExecutionJournal()
+            throw error
+        }
     }
 
     static func describe(_ error: Error) -> String {
@@ -724,6 +743,10 @@ struct AgentManagementView: View {
 
             if let recovery = model.pendingRecoveryState {
                 recoverySection(recovery)
+            }
+
+            if !model.unresolvedExecutions.isEmpty {
+                executionRecoverySection
             }
 
             if !model.errorMessage.isEmpty {
@@ -1382,6 +1405,45 @@ struct AgentManagementView: View {
         testMessages = []
         testError = ""
         testUsage = ""
+    }
+
+    private var executionRecoverySection: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text("待核对的本机 API 执行")
+                .font(.system(size: 12, weight: .semibold))
+            ForEach(model.unresolvedExecutions, id: \.executionID) { record in
+                HStack(alignment: .firstTextBaseline) {
+                    Text("\(record.providerID) · \(record.modelID)")
+                        .font(.system(size: 11))
+                    Spacer()
+                    Text(executionStateLabel(record.state))
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(record.state == .outcomeUnknown ? .orange : .secondary)
+                }
+                Text(record.executionID.uuidString)
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+            Text("请求发出后若 Pack 中断，结果未知的记录不会自动重发。核对服务商侧调用记录后，再决定是否新建请求。")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.07))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func executionStateLabel(_ state: AgentExecutionState) -> String {
+        switch state {
+        case .prepared: return "尚未发送"
+        case .dispatching: return "发送中"
+        case .completed: return "已完成"
+        case .rejected: return "已终止"
+        case .outcomeUnknown: return "结果未知"
+        case .cancelledBeforeDispatch: return "发送前取消"
+        }
     }
 
     private func providerName(_ id: String) -> String {
