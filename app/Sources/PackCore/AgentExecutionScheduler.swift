@@ -19,7 +19,7 @@ public struct AgentExecutionPlanStep: Codable, Equatable, Identifiable, Sendable
 }
 
 public struct AgentExecutionPlan: Codable, Equatable, Sendable {
-    public let id: UUID
+    public let id: String
     public let sourcePrompt: String
     public let steps: [AgentExecutionPlanStep]
     public let finalStepID: String
@@ -27,7 +27,8 @@ public struct AgentExecutionPlan: Codable, Equatable, Sendable {
     public let maxOutputTokens: Int
     public let allowUncertainRetry: Bool
 
-    public init(id: UUID = UUID(),
+    public init(id: String = UUID().uuidString
+                    .replacingOccurrences(of: "-", with: "").lowercased(),
                 sourcePrompt: String,
                 steps: [AgentExecutionPlanStep],
                 finalStepID: String,
@@ -45,7 +46,7 @@ public struct AgentExecutionPlan: Codable, Equatable, Sendable {
 }
 
 public struct AgentExecutionPlanResult: Sendable {
-    public let runID: UUID
+    public let runID: String
     public let responses: [String: AgentChatResponse]
     public let finalStepID: String
 
@@ -189,8 +190,8 @@ public actor AgentExecutionScheduler {
 
     /// Deterministic UUID derived from a run and step key. Changing the plan while
     /// reusing its run ID is rejected by the journal's request fingerprint.
-    public static func operationID(runID: UUID, stepID: String) -> UUID {
-        let material = "pack.agent.execution.v1|\(runID.uuidString.lowercased())|\(stepID)"
+    public static func operationID(runID: String, stepID: String) -> UUID {
+        let material = "pack.agent.execution.v1|\(runID)|\(stepID)"
         var bytes = Array(SHA256.hash(data: Data(material.utf8)).prefix(16))
         bytes[6] = (bytes[6] & 0x0f) | 0x50
         bytes[8] = (bytes[8] & 0x3f) | 0x80
@@ -207,7 +208,8 @@ public actor AgentExecutionScheduler {
     }
 
     private static func validate(_ plan: AgentExecutionPlan) throws {
-        guard !plan.sourcePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        guard !plan.id.isEmpty, plan.id.count <= 64,
+              !plan.sourcePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               plan.sourcePrompt.count <= maximumSourceCharacters else {
             throw AgentExecutionSchedulerError.invalidPlan("源任务内容为空或超过长度限制")
         }

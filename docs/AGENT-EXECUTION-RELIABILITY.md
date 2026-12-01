@@ -26,8 +26,9 @@ Implemented in this slice for official API chat calls and native-account browser
   ~/Library/Application Support/Pack/Agents/Executions.
 - The parent and execution directories are private (0700); records are private
   (0600). API keys are never written to the journal.
-- Each record stores the request, request fingerprint, lifecycle events, Provider
-  request ID, token usage and response text on the local Mac.
+- Each record stores the request, request fingerprint, lifecycle events and response
+  text on the local Mac. Provider request IDs and token usage are recorded when the
+  Provider exposes them; native browser sessions leave unavailable usage unknown.
 - State transitions are prepared -> dispatching -> succeeded|failed|cancelled.
   A timeout, transport loss, cancellation after dispatch, incomplete response, or
   crash during dispatch is treated as outcome_unknown.
@@ -57,8 +58,8 @@ Core scheduler implemented for local official-API Agent profiles:
   step count, output limits and global parallelism before any Provider call.
 - Independent steps run in bounded parallel waves. A profile runs at most one step
   at a time; dependent steps wait until every predecessor succeeded.
-- Each run/step pair receives a deterministic operation ID. Replaying the same plan
-  restores successful outputs from the P0 journal without another Provider call.
+- Each Hub run ID/step-key pair receives a deterministic operation ID. Replaying the
+  same plan restores successful outputs from the P0 journal without another Provider call.
 - Dependency outputs are passed directly from local journal-backed responses to
   downstream steps. They are not sent to Hub.
 - A failed step stops later dependent waves. Successful peers in the same wave remain
@@ -125,14 +126,16 @@ Next implementation:
 
 ## Acceptance gates
 
-- Crash before dispatch: the prepared operation can resume without a duplicate call.
+- Crash before dispatch: replaying the same stable operation ID resumes the prepared
+  operation without a duplicate call; the UI never invents a replacement ID silently.
 - Crash during dispatch: restart marks the operation uncertain and does not call again.
 - Crash after response persistence: restart restores the saved response without a call.
 - Same operation ID and same request: returns saved output; Provider call count remains one.
 - Same operation ID and different request: rejected.
 - Timeout/cancellation after dispatch: no automatic retry.
-- Dependency failure/cancellation: dependent steps do not start; unrelated eligible
-  steps follow the run's configured failure policy.
+- Dependency failure/cancellation: dependent steps do not start. The current scheduler
+  lets already-running peers in the active wave settle, then stops later waves (including
+  unrelated steps); a configurable continue-independent policy remains future work.
 - Budget exhaustion: no new Provider request is dispatched.
 - Private intermediate data is absent from Hub messages, task cards, collaboration
   ledger rows and group publication until explicit approval.

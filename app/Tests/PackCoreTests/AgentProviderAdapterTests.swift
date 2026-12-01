@@ -727,7 +727,7 @@ final class AgentProviderAdapterTests: XCTestCase {
             registry: registry, vault: vault, journal: journal, transport: transport)
         let scheduler = AgentExecutionScheduler(client: client)
         let plan = AgentExecutionPlan(
-            id: UUID(),
+            id: UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(),
             sourcePrompt: "Compare the options and produce a concise recommendation.",
             steps: [
                 AgentExecutionPlanStep(
