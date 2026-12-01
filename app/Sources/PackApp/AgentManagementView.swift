@@ -692,6 +692,7 @@ struct AgentManagementView: View {
     @State private var replacementAPIKey = ""
     @State private var testInput = ""
     @State private var testOperationID: UUID?
+    @State private var acknowledgedUncertainExecution = false
     @State private var testMessages: [AgentChatMessage] = []
     @State private var testError = ""
     @State private var testUsage = ""
@@ -716,6 +717,13 @@ struct AgentManagementView: View {
 
     private var selectedProfile: AgentProfile? {
         model.profiles.first(where: { $0.id == selectedProfileID })
+    }
+
+    private var hasUncertainExecutionForSelectedProfile: Bool {
+        guard let selectedProfile else { return false }
+        return model.executionRecords.contains {
+            $0.profileID == selectedProfile.id && $0.status == .outcomeUnknown
+        }
     }
 
     var body: some View {
@@ -1300,7 +1308,8 @@ struct AgentManagementView: View {
                     }
                     .disabled(isSendingTest || testInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
                               model.credentialAvailability[profile.id] != .available ||
-                              model.pendingRecoveryState != nil)
+                              model.pendingRecoveryState != nil ||
+                              (hasUncertainExecutionForSelectedProfile && !acknowledgedUncertainExecution))
                 }
 
                 if let source = testReplyProfile, source.id == profile.id,
@@ -1356,6 +1365,7 @@ struct AgentManagementView: View {
                             .foregroundStyle(.orange)
                         Button("我已核对，允许创建新的调用") {
                             testOperationID = nil
+                            acknowledgedUncertainExecution = true
                             testError = "已准备新的执行编号；再次发送会产生一笔新的 API 调用。"
                         }
                         .font(.system(size: 10))
@@ -1377,6 +1387,10 @@ struct AgentManagementView: View {
     private func sendTestMessage(profile: AgentProfile) async {
         let prompt = testInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return }
+        if hasUncertainExecutionForSelectedProfile && !acknowledgedUncertainExecution {
+            testError = "存在结果待核对的调用。请先检查服务商侧记录，再明确允许创建新调用。"
+            return
+        }
         let requestGeneration = testConversationGeneration
         let requestProfileID = profile.id
         let operationID = testOperationID ?? UUID()
@@ -1411,6 +1425,7 @@ struct AgentManagementView: View {
             if let journalError = error as? AgentExecutionJournalError {
                 if case .outcomeUncertain = journalError {
                     // Retain the operation ID so a second click cannot resend it.
+                    acknowledgedUncertainExecution = false
                 } else {
                     testOperationID = nil
                 }
@@ -1462,6 +1477,7 @@ struct AgentManagementView: View {
             replacementAPIKey = ""
             testInput = ""
             testOperationID = nil
+            acknowledgedUncertainExecution = false
             testMessages = []
             return
         }
@@ -1470,6 +1486,7 @@ struct AgentManagementView: View {
         replacementAPIKey = ""
         testInput = ""
         testOperationID = nil
+        acknowledgedUncertainExecution = false
         testMessages = []
         testError = ""
         testUsage = ""

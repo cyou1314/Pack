@@ -125,7 +125,8 @@ final class AgentProviderAdapterTests: XCTestCase {
                 AgentChatMessage(role: .system, text: "Be concise."),
                 AgentChatMessage(role: .user, text: "Say hello.")
             ], maxOutputTokens: 256),
-            profileID: profile.id)
+            profileID: profile.id,
+            operationID: UUID()
 
         XCTAssertEqual(result.providerID, "openai")
         XCTAssertEqual(result.modelID, "test-openai-model")
@@ -178,7 +179,8 @@ final class AgentProviderAdapterTests: XCTestCase {
                 AgentChatMessage(role: .assistant, text: "你好！"),
                 AgentChatMessage(role: .user, text: "继续")
             ], maxOutputTokens: 512),
-            profileID: profile.id)
+            profileID: profile.id,
+            operationID: UUID()
 
         XCTAssertEqual(result.providerID, "gemini-api")
         XCTAssertEqual(result.modelID, "gemini-test-model")
@@ -225,7 +227,8 @@ final class AgentProviderAdapterTests: XCTestCase {
         do {
             _ = try await client.send(
                 AgentChatRequest(messages: [AgentChatMessage(role: .user, text: "Hi")]),
-                profileID: id)
+                profileID: id,
+                operationID: UUID()
             XCTFail("native account must not use API adapter")
         } catch {
             XCTAssertEqual(error as? AgentProviderError, .unsupportedMode)
@@ -259,7 +262,8 @@ final class AgentProviderAdapterTests: XCTestCase {
         do {
             _ = try await client.send(
                 AgentChatRequest(messages: [AgentChatMessage(role: .user, text: "Hi")]),
-                profileID: providerProfile.id)
+                profileID: providerProfile.id,
+                operationID: UUID()
             XCTFail("pending recovery must block outbound API calls")
         } catch {
             XCTAssertEqual(error as? AgentProviderError, .recoveryPending)
@@ -276,7 +280,8 @@ final class AgentProviderAdapterTests: XCTestCase {
         do {
             _ = try await authFixture.5.send(
                 AgentChatRequest(messages: [AgentChatMessage(role: .user, text: "Hi")]),
-                profileID: authFixture.1.id)
+                profileID: authFixture.1.id,
+                operationID: UUID()
             XCTFail("401 must fail")
         } catch {
             XCTAssertEqual(error as? AgentProviderError, .authenticationRejected("openai"))
@@ -291,7 +296,8 @@ final class AgentProviderAdapterTests: XCTestCase {
         do {
             _ = try await rateFixture.5.send(
                 AgentChatRequest(messages: [AgentChatMessage(role: .user, text: "Hi")]),
-                profileID: rateFixture.1.id)
+                profileID: rateFixture.1.id,
+                operationID: UUID()
             XCTFail("429 must fail")
         } catch {
             XCTAssertEqual(error as? AgentProviderError,
@@ -313,7 +319,8 @@ final class AgentProviderAdapterTests: XCTestCase {
         do {
             _ = try await client.send(
                 AgentChatRequest(messages: [AgentChatMessage(role: .user, text: "Hi")]),
-                profileID: providerProfile.id)
+                profileID: providerProfile.id,
+                operationID: UUID()
             XCTFail("provider without an adapter must be rejected")
         } catch {
             XCTAssertEqual(error as? AgentProviderError, .unsupportedProvider("volcengine"))
@@ -324,7 +331,8 @@ final class AgentProviderAdapterTests: XCTestCase {
         do {
             _ = try await client.send(
                 AgentChatRequest(messages: [AgentChatMessage(role: .assistant, text: "No user")]),
-                profileID: providerProfile.id)
+                profileID: providerProfile.id,
+                operationID: UUID()
             XCTFail("request without user content must be rejected")
         } catch {
             XCTAssertEqual(error as? AgentProviderError, .invalidRequest)
@@ -525,7 +533,8 @@ final class AgentProviderAdapterTests: XCTestCase {
         do {
             _ = try await client.send(
                 AgentChatRequest(messages: [AgentChatMessage(role: .user, text: "Hi")]),
-                profileID: providerProfile.id)
+                profileID: providerProfile.id,
+                operationID: UUID()
             XCTFail("redirect must be rejected")
         } catch {
             XCTAssertEqual(error as? AgentProviderError, .redirectRejected("openai"))

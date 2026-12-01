@@ -157,7 +157,9 @@ public actor AgentExecutionJournal {
     }
 
     private static func readRecord(at url: URL, expectedID: UUID) throws -> AgentExecutionRecord {
-        guard let attributes = try attributesIfPresent(url),
+        let values = try url.resourceValues(forKeys: [.isSymbolicLinkKey])
+        guard values.isSymbolicLink != true,
+              let attributes = try attributesIfPresent(url),
               attributes[.type] as? FileAttributeType == .typeRegular,
               let size = attributes[.size] as? NSNumber,
               size.intValue <= maximumRecordBytes,
@@ -188,7 +190,9 @@ public actor AgentExecutionJournal {
             throw AgentExecutionJournalError.corruptedRecord
         }
         if let attributes = try attributesIfPresent(url) {
-            guard attributes[.type] as? FileAttributeType == .typeRegular,
+            let values = try url.resourceValues(forKeys: [.isSymbolicLinkKey])
+            guard values.isSymbolicLink != true,
+                  attributes[.type] as? FileAttributeType == .typeRegular,
                   let mode = attributes[.posixPermissions] as? NSNumber,
                   mode.intValue & 0o077 == 0 else {
                 throw AgentExecutionJournalError.unsafeStorage
