@@ -246,7 +246,7 @@ actor AgentCollaborationBindingStore {
         }
     }
 
-    private static func validatePlan(_ plan: AgentHubCollaborationPlan) throws {
+    static func validatePlan(_ plan: AgentHubCollaborationPlan) throws {
         let keys = Set(plan.steps.map(\.key))
         guard try AgentHubMemberBindingStore.canonicalHubURL(plan.hubURL) == plan.hubURL,
               plan.roomID > 0, plan.sourceMessageID > 0, plan.ownerID > 0,
