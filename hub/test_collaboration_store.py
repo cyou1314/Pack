@@ -120,7 +120,7 @@ class CollaborationStoreTests(unittest.TestCase):
 
     def test_dependencies_budget_and_success(self):
         with write_transaction(self.conn):
-            run_id = self.create()
+            run_id = self.create(enabled=True)
             self.assertIsNone(claim_step(
                 self.conn, run_id, "review", member_id=5,
                 eligible_member_ids=self.eligible, now=2))
@@ -181,7 +181,7 @@ class CollaborationStoreTests(unittest.TestCase):
 
     def test_failure_stops_other_inflight_steps(self):
         with write_transaction(self.conn):
-            run_id = self.create()
+            run_id = self.create(enabled=True)
             first = claim_step(
                 self.conn, run_id, "work-0", member_id=3,
                 eligible_member_ids=self.eligible, now=2)
@@ -234,7 +234,7 @@ class CollaborationStoreTests(unittest.TestCase):
 
     def test_member_revocation_and_external_room_binding_fail_closed(self):
         with write_transaction(self.conn):
-            run_id = self.create(source_message_id=21)
+            run_id = self.create(enabled=True, source_message_id=21)
             self.conn.execute("UPDATE members SET removed_at=10 WHERE id=3")
             self.assertIsNone(claim_step(
                 self.conn, run_id, "work-0", member_id=3,
@@ -285,7 +285,7 @@ class CollaborationStoreTests(unittest.TestCase):
 
     def test_source_message_edit_cancels_run(self):
         with write_transaction(self.conn):
-            run_id = self.create(source_message_id=24)
+            run_id = self.create(enabled=True, source_message_id=24)
             self.conn.execute(
                 "UPDATE messages SET edited_at=11 WHERE id=24")
             self.assertIsNone(claim_step(
@@ -298,14 +298,14 @@ class CollaborationStoreTests(unittest.TestCase):
             self.create()
         with self.assertRaises(ValueError):
             with write_transaction(self.conn):
-                run_id = self.create()
+                run_id = self.create(enabled=True)
                 claim_step(
                     self.conn, run_id, "work-0", member_id=3,
                     eligible_member_ids=self.eligible, now=2)
                 raise ValueError("injected rollback")
         self.assertIsNone(snapshot(self.conn, run_id))
         with write_transaction(self.conn):
-            run_id = self.create()
+            run_id = self.create(enabled=True)
             self.assertTrue(claim_step(
                 self.conn, run_id, "work-0", member_id=3,
                 eligible_member_ids=self.eligible, now=2))
@@ -321,7 +321,7 @@ class CollaborationStoreTests(unittest.TestCase):
 
     def test_concurrent_claims_reserve_only_once(self):
         with write_transaction(self.conn):
-            run_id = self.create()
+            run_id = self.create(enabled=True)
 
         def worker():
             conn = self.connect()
