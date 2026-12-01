@@ -119,7 +119,8 @@ class CollaborationTaskAdapterTests(unittest.TestCase):
         self.assertTrue(all(row["fail_class"] == "collaboration_hold" for row in rows))
         self.assertTrue(all(row["created_by"] == 1 for row in rows))
         self.assertNotIn(PRIVATE_SOURCE, " ".join(row["body"] for row in rows))
-        self.assertTrue(all("Execution is disabled" in row["body"] for row in rows))
+        self.assertTrue(all(
+            "controlled by the collaboration ledger" in row["body"] for row in rows))
         self.assertEqual(
             self.conn.execute(
                 "SELECT COUNT(*) FROM messages WHERE kind='task_card'"
