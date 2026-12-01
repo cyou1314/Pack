@@ -2,6 +2,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+import uuid
 
 from collaboration_store import (
     claim_step,
@@ -10,6 +11,9 @@ from collaboration_store import (
     write_transaction,
 )
 from collaboration_task_adapter import (
+    bind_local_execution,
+    claim_bound_step,
+    finish_bound_step,
     cancel_run_with_tasks,
     create_run_with_tasks,
     expire_due_with_tasks,
@@ -273,6 +277,97 @@ class CollaborationTaskAdapterTests(unittest.TestCase):
                 tuple(edited_tasks.values()),
             )
         ))
+
+    def bind(self, run_id, executor=None):
+        executor = executor or uuid.uuid4().hex
+        ids = {step["key"]: uuid.uuid4().hex
+               for step in task_links_snapshot(self.conn, run_id)["steps"]}
+        self.assertTrue(bind_local_execution(
+            self.conn, run_id, actor_id=1, actor_role="owner",
+            executor_id=executor, execution_ids=ids, now=2))
+        return executor, ids
+
+    def claim(self, run, key, executor, ids, now=3):
+        return claim_bound_step(
+            self.conn, run, key, actor_id=1, actor_role="owner",
+            executor_id=executor, execution_id=ids[key],
+            eligible_member_ids=self.eligible, now=now)
+
+    def finish(self, run, key, executor, ids, fence, succeeded=True, now=4):
+        return finish_bound_step(
+            self.conn, run, key, actor_id=1, actor_role="owner",
+            executor_id=executor, execution_id=ids[key],
+            fence=fence, succeeded=succeeded, now=now)
+
+    def test_bound_claims_require_owner_mapping_dependencies_and_fence(self):
+        with write_transaction(self.conn):
+            run, tasks = self.create()
+            executor, ids = self.bind(run)
+            self.assertTrue(bind_local_execution(
+                self.conn, run, actor_id=1, actor_role="owner",
+                executor_id=executor, execution_ids=ids, now=2))
+            with self.assertRaises(PermissionError):
+                claim_bound_step(
+                    self.conn, run, "work-0", actor_id=3, actor_role="member",
+                    executor_id=executor, execution_id=ids["work-0"],
+                    eligible_member_ids=self.eligible, now=3)
+            with self.assertRaises(ValueError):
+                bind_local_execution(
+                    self.conn, run, actor_id=1, actor_role="owner",
+                    executor_id=uuid.uuid4().hex, execution_ids=ids, now=3)
+            self.assertIsNone(self.claim(run, "work-0", uuid.uuid4().hex, ids))
+            steps = task_links_snapshot(self.conn, run)["steps"]
+            dependent = next(s["key"] for s in steps if s["after"])
+            self.assertIsNone(self.claim(run, dependent, executor, ids))
+            fence = self.claim(run, "work-0", executor, ids)
+            self.assertIsNotNone(fence)
+            self.assertIsNone(self.claim(run, "work-0", executor, ids))
+            self.assertFalse(self.finish(run, "work-0", executor, ids, uuid.uuid4().hex))
+            self.assertIsNone(claim_step(
+                self.conn, run, "work-1", member_id=4,
+                eligible_member_ids=self.eligible, now=3))
+        # Reopen the database to exercise durable binding and completion receipt.
+        self.conn.close()
+        self.conn = sqlite3.connect(self.path)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys=ON")
+        with write_transaction(self.conn):
+            self.assertTrue(self.finish(run, "work-0", executor, ids, fence))
+            self.assertTrue(self.finish(run, "work-0", executor, ids, fence))
+            self.assertFalse(self.finish(run, "work-0", executor, ids, fence, False))
+        snapshot = task_links_snapshot(self.conn, run)
+        self.assertEqual(snapshot["calls_used"], 1)
+        self.assertNotIn(executor, str(snapshot))
+        self.assertNotIn(fence, str(snapshot))
+        self.assertTrue(all(r[0] == "blocked" and r[1] is None
+                            for r in self.conn.execute("SELECT status,result FROM tasks")))
+
+    def test_cancelled_run_rejects_late_bound_completion(self):
+        with write_transaction(self.conn):
+            run, _ = self.create()
+            executor, ids = self.bind(run)
+            fence = self.claim(run, "work-0", executor, ids)
+            self.assertTrue(cancel_run_with_tasks(
+                self.conn, run, actor_id=1, actor_role="owner", now=4))
+            self.assertFalse(self.finish(run, "work-0", executor, ids, fence, now=5))
+            self.assertIsNone(self.claim(run, "work-1", executor, ids, now=5))
+        self.assertEqual(task_links_snapshot(self.conn, run)["status"], "cancelled")
+
+    def test_bound_member_cannot_run_in_two_runs(self):
+        with write_transaction(self.conn):
+            first, _ = self.create(mode="focus", leader_id=2,
+                                   worker_ids=(), reviewer_id=None, max_calls=1)
+            second, _ = self.create(source_message_id=21, mode="focus", leader_id=2,
+                                    worker_ids=(), reviewer_id=None, max_calls=1)
+            executor, ids = self.bind(first)
+            other_executor, other_ids = self.bind(second)
+            fence = self.claim(first, "answer", executor, ids)
+            self.assertIsNotNone(fence)
+            self.assertIsNone(self.claim(second, "answer", other_executor, other_ids))
+            self.assertTrue(self.finish(first, "answer", executor, ids, fence))
+            self.assertIsNotNone(self.claim(second, "answer", other_executor, other_ids, now=5))
+        self.assertEqual(task_links_snapshot(self.conn, first)["status"], "succeeded")
+        self.assertEqual(task_links_snapshot(self.conn, second)["calls_used"], 1)
 
     def test_failed_binding_rolls_back_run_tasks_messages_and_audit(self):
         with self.assertRaisesRegex(RuntimeError, "forced rollback"):
