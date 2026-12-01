@@ -185,6 +185,13 @@ def main():
                 **args, "source_message_id": posted["message_id"] + 1000,
                 "max_calls": 0})
             assert "error" in invalid_budget, invalid_budget
+            # Capability is owner-only; does not reveal device metadata.
+            capability = await call(port, owner["token"], "collaboration_executor_status", {})
+            assert capability.get("available") is True, capability
+            assert capability["owner_id"] == run["owner_id"], capability
+            assert "error" in await call(port, agent["token"], "collaboration_executor_status", {})
+            assert "error" in await call(port, dispatcher_token, "collaboration_executor_status", {})
+
             # Paired device + owner authentication through the actual MCP path.
             signed_source = await call(port, owner["token"], "room_post", {
                 "room": "pack-main", "body": "signed execution fixture"})
