@@ -402,12 +402,27 @@ private final class AgentManagementModel: ObservableObject {
         }
     }
 
-    func updateProfile(id: UUID, displayName: String, modelID: String) async -> Bool {
+    func updateProfile(id: UUID, displayName: String, modelID: String,
+                       maxRequestUSD: String, maxRunUSD: String) async -> Bool {
         errorMessage = ""
         let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         let model = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, !model.isEmpty else {
-            errorMessage = "显示名称和模型 ID 不能为空"
+        guard !name.isEmpty, !model.isEmpty,
+              let requestUSD = Double(maxRequestUSD),
+              let runUSD = Double(maxRunUSD),
+              requestUSD.isFinite, runUSD.isFinite,
+              requestUSD > 0, runUSD > 0,
+              requestUSD <= 1_000, runUSD <= 10_000 else {
+            errorMessage = "显示名称、模型 ID 和预算必须有效；单次预算最高 $1,000，任务预算最高 $10,000"
+            return false
+        }
+        let budgetPolicy: AgentBudgetPolicy
+        do {
+            budgetPolicy = try AgentBudgetPolicy(
+                maxRequestMicrosUSD: Int64((requestUSD * 1_000_000).rounded()),
+                maxRunMicrosUSD: Int64((runUSD * 1_000_000).rounded()))
+        } catch {
+            errorMessage = "预算设置无效"
             return false
         }
         do {
@@ -423,6 +438,7 @@ private final class AgentManagementModel: ObservableObject {
             }
             profile.displayName = name
             profile.modelID = model
+            profile.budgetPolicy = budgetPolicy
             try await store.update(profile)
             await refresh()
             statusMessage = "Agent 配置已保存"
@@ -729,6 +745,8 @@ struct AgentManagementView: View {
     @State private var selectedProfileID: UUID?
     @State private var editDisplayName = ""
     @State private var editModelID = ""
+    @State private var editMaxRequestUSD = "0.50"
+    @State private var editMaxRunUSD = "5.00"
     @State private var replacementAPIKey = ""
     @State private var testInput = ""
     @State private var testMessages: [AgentChatMessage] = []
@@ -1215,7 +1233,9 @@ struct AgentManagementView: View {
                             _ = await model.updateProfile(
                                 id: profile.id,
                                 displayName: editDisplayName,
-                                modelID: editModelID)
+                                modelID: editModelID,
+                                maxRequestUSD: editMaxRequestUSD,
+                                maxRunUSD: editMaxRunUSD)
                             isSavingProfile = false
                         }
                     }
@@ -1425,6 +1445,9 @@ struct AgentManagementView: View {
         }
         editDisplayName = profile.displayName
         editModelID = profile.modelID ?? ""
+        let policy = profile.budgetPolicy ?? AgentBudgetPolicy.conservativeDefault
+        editMaxRequestUSD = String(format: "%.2f", Double(policy.maxRequestMicrosUSD) / 1_000_000)
+        editMaxRunUSD = String(format: "%.2f", Double(policy.maxRunMicrosUSD) / 1_000_000)
         replacementAPIKey = ""
         testInput = ""
         testMessages = []
