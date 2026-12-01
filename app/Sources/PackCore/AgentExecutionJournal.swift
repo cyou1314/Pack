@@ -31,6 +31,8 @@ public struct AgentExecutionStoredResponse: Codable, Equatable, Sendable {
 public struct AgentExecutionRecord: Codable, Equatable, Sendable {
     public let executionID: UUID
     public let profileID: UUID
+    /// Nil for standalone and legacy invocations. Scoped results cannot be replayed into another run.
+    public let budgetScopeID: UUID?
     public let providerID: String
     public let modelID: String
     public let requestFingerprint: String
@@ -157,6 +159,7 @@ public actor AgentExecutionJournal {
     public func prepare(executionID: UUID, profileID: UUID,
                         providerID: String, modelID: String,
                         requestFingerprint: String,
+                        budgetScopeID: UUID? = nil,
                         now: Date = Date()) throws -> AgentExecutionAdmission {
         guard Self.validIdentifier(providerID), Self.validIdentifier(modelID),
               requestFingerprint.count == 64,
@@ -166,6 +169,7 @@ public actor AgentExecutionJournal {
 
         if let existing = records[executionID] {
             guard existing.profileID == profileID,
+                  existing.budgetScopeID == budgetScopeID,
                   existing.providerID == providerID,
                   existing.modelID == modelID,
                   existing.requestFingerprint.caseInsensitiveCompare(requestFingerprint) == .orderedSame else {
@@ -183,6 +187,7 @@ public actor AgentExecutionJournal {
         let record = AgentExecutionRecord(
             executionID: executionID,
             profileID: profileID,
+            budgetScopeID: budgetScopeID,
             providerID: providerID,
             modelID: modelID,
             requestFingerprint: requestFingerprint.lowercased(),
