@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 public enum AgentChatRole: String, Sendable {
     case system
@@ -90,6 +91,7 @@ public enum AgentProviderError: Error, Equatable {
     case emptyResponse(String)
     case incompleteResponse(String, status: String)
     case contentBlocked(String)
+    case executionBlocked(AgentExecutionState)
 }
 
 public struct AgentHTTPRequest: Sendable {
@@ -197,20 +199,101 @@ public final class AgentURLSessionTransport: AgentHTTPTransport, @unchecked Send
 public struct AgentProviderClient: Sendable {
     private let registry: AgentRegistryStore
     private let vault: AgentCredentialVault
+    private let journal: AgentExecutionJournal
     private let transport: any AgentHTTPTransport
 
     public init(registry: AgentRegistryStore,
                 vault: AgentCredentialVault,
+                journal: AgentExecutionJournal,
                 transport: any AgentHTTPTransport = AgentURLSessionTransport()) {
         self.registry = registry
         self.vault = vault
+        self.journal = journal
         self.transport = transport
     }
 
-    /// Sends a text-only request through the adapter selected by the registered
-    /// API profile. Native sessions and unregistered profiles never enter this path.
+    private struct FingerprintMessage: Encodable {
+        let role: String
+        let text: String
+    }
+
+    private struct FingerprintEnvelope: Encodable {
+        let adapterVersion: Int
+        let providerID: String
+        let modelID: String
+        let messages: [FingerprintMessage]
+        let maxOutputTokens: Int
+        let timeoutSeconds: TimeInterval
+    }
+
+    private func requestFingerprint(_ request: AgentChatRequest,
+                                    providerID: String,
+                                    modelID: String) throws -> String {
+        let envelope = FingerprintEnvelope(
+            adapterVersion: 1,
+            providerID: providerID,
+            modelID: modelID,
+            messages: request.messages.map {
+                FingerprintMessage(role: $0.role.rawValue, text: $0.text)
+            },
+            maxOutputTokens: request.maxOutputTokens,
+            timeoutSeconds: request.timeoutSeconds)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let digest = SHA256.hash(data: try encoder.encode(envelope))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func storedResponse(_ response: AgentChatResponse) -> AgentExecutionStoredResponse {
+        AgentExecutionStoredResponse(
+            providerID: response.providerID,
+            modelID: response.modelID,
+            text: response.text,
+            inputTokens: response.usage.inputTokens,
+            outputTokens: response.usage.outputTokens,
+            requestID: response.requestID)
+    }
+
+    private func chatResponse(_ response: AgentExecutionStoredResponse) -> AgentChatResponse {
+        AgentChatResponse(
+            providerID: response.providerID,
+            modelID: response.modelID,
+            text: response.text,
+            usage: AgentTokenUsage(inputTokens: response.inputTokens,
+                                   outputTokens: response.outputTokens),
+            requestID: response.requestID)
+    }
+
+    private func recordPostDispatchFailure(_ error: Error,
+                                            executionID: UUID) async {
+        if error is CancellationError {
+            try? await journal.markOutcomeUnknown(
+                executionID, code: "cancelled_after_dispatch")
+            return
+        }
+        if let providerError = error as? AgentProviderError {
+            if case .transportFailure = providerError {
+                try? await journal.markOutcomeUnknown(
+                    executionID, code: "transport_outcome_unknown")
+            } else {
+                // An HTTP response or a local adapter rejection was received;
+                // this invocation is terminal and must not be silently resent.
+                try? await journal.markRejected(
+                    executionID, code: "provider_or_response_rejected")
+            }
+            return
+        }
+        // Unknown post-dispatch failures are conservatively non-retryable.
+        try? await journal.markOutcomeUnknown(
+            executionID, code: "unexpected_post_dispatch_failure")
+    }
+
+    /// Sends a text-only request through the registered official API adapter.
+    /// The caller may supply a stable ID to replay or inspect the same logical
+    /// invocation. A fresh ID is generated for a new logical invocation.
     public func send(_ request: AgentChatRequest,
-                     profileID: UUID) async throws -> AgentChatResponse {
+                     profileID: UUID,
+                     executionID: UUID = UUID()) async throws -> AgentChatResponse {
         try request.validate()
         let profiles = await registry.list()
         guard let profile = profiles.first(where: { $0.id == profileID }) else {
@@ -236,18 +319,64 @@ public struct AgentProviderClient: Sendable {
         }
 
         try Task.checkCancellation()
-        let apiKey = try await vault.read(for: profile)
-        try Task.checkCancellation()
+        let fingerprint = try requestFingerprint(
+            request, providerID: profile.providerID, modelID: modelID)
+        let admission = try await journal.prepare(
+            executionID: executionID,
+            profileID: profileID,
+            providerID: profile.providerID,
+            modelID: modelID,
+            requestFingerprint: fingerprint)
 
-        switch profile.providerID {
-        case "openai":
-            return try await OpenAIResponsesAdapter.send(
-                request, modelID: modelID, apiKey: apiKey, transport: transport)
-        case "gemini-api":
-            return try await GeminiInteractionsAdapter.send(
-                request, modelID: modelID, apiKey: apiKey, transport: transport)
-        default:
-            throw AgentProviderError.unsupportedProvider(profile.providerID)
+        switch admission {
+        case .replay(let saved):
+            return chatResponse(saved)
+        case .blocked(let state):
+            throw AgentProviderError.executionBlocked(state)
+        case .dispatch:
+            break
+        }
+
+        do {
+            try Task.checkCancellation()
+        } catch {
+            try? await journal.cancelBeforeDispatch(executionID)
+            throw error
+        }
+
+        // Credential lookup is local. Keep the record prepared if the local
+        // credential is unavailable so the same invocation can be resumed safely.
+        let apiKey = try await vault.read(for: profile)
+
+        do {
+            try Task.checkCancellation()
+        } catch {
+            try? await journal.cancelBeforeDispatch(executionID)
+            throw error
+        }
+
+        // This durable transition is the no-blind-retry boundary. It happens
+        // immediately before entering the provider adapter/transport path.
+        try await journal.markDispatching(executionID)
+
+        do {
+            let response: AgentChatResponse
+            switch profile.providerID {
+            case "openai":
+                response = try await OpenAIResponsesAdapter.send(
+                    request, modelID: modelID, apiKey: apiKey, transport: transport)
+            case "gemini-api":
+                response = try await GeminiInteractionsAdapter.send(
+                    request, modelID: modelID, apiKey: apiKey, transport: transport)
+            default:
+                throw AgentProviderError.unsupportedProvider(profile.providerID)
+            }
+            try await journal.markCompleted(
+                executionID, response: storedResponse(response))
+            return response
+        } catch {
+            await recordPostDispatchFailure(error, executionID: executionID)
+            throw error
         }
     }
 }
