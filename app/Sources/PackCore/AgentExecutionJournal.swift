@@ -120,7 +120,7 @@ public actor AgentExecutionJournal {
         }
 
         var recovered = false
-        for id in records.keys {
+        for id in Array(records.keys) {
             guard var record = records[id], record.state == .dispatching else { continue }
             record.state = .outcomeUnknown
             record.failureCode = "process_restarted_after_dispatch"
