@@ -27,12 +27,19 @@ package final class AgentWorkspaceLease: @unchecked Sendable {
         }
 
         let name = ".agent-workspace.lock"
-        // Darwin.open has a nonvariadic Swift overlay. Verify the opened
-        // inode against the already-open directory below before admitting it.
+        // macOS open(2) provides atomic flock-style exclusion through
+        // O_EXLOCK. Avoid Darwin.flock's Swift struct/function name collision.
+        // O_NONBLOCK makes lock contention fail immediately.
         let fd = Darwin.open(directory.appendingPathComponent(name).path,
-                             O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+                             O_RDWR | O_CREAT | O_NOFOLLOW | O_EXLOCK | O_NONBLOCK | O_CLOEXEC,
                              mode_t(0o600))
-        guard fd >= 0 else { throw AgentWorkspaceLeaseError.systemFailure(errno) }
+        guard fd >= 0 else {
+            let code = errno
+            if code == EWOULDBLOCK || code == EAGAIN {
+                throw AgentWorkspaceLeaseError.alreadyOpen
+            }
+            throw AgentWorkspaceLeaseError.systemFailure(code)
+        }
         var acquired = false
         defer { if !acquired { Darwin.close(fd) } }
         var info = stat()
@@ -41,13 +48,6 @@ package final class AgentWorkspaceLease: @unchecked Sendable {
               info.st_uid == geteuid(), info.st_nlink == 1,
               info.st_mode & 0o077 == 0 else {
             throw AgentWorkspaceLeaseError.unsafeStorage
-        }
-        guard Darwin.flock(fd, LOCK_EX | LOCK_NB) == 0 else {
-            let code = errno
-            if code == EWOULDBLOCK || code == EAGAIN {
-                throw AgentWorkspaceLeaseError.alreadyOpen
-            }
-            throw AgentWorkspaceLeaseError.systemFailure(code)
         }
         var named = stat()
         guard fstatat(dir, name, &named, AT_SYMLINK_NOFOLLOW) == 0,
