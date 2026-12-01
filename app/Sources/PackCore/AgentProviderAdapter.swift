@@ -1,12 +1,12 @@
 import Foundation
 
-public enum AgentChatRole: String, Sendable {
+public enum AgentChatRole: String, Codable, Sendable {
     case system
     case user
     case assistant
 }
 
-public struct AgentChatMessage: Equatable, Sendable {
+public struct AgentChatMessage: Codable, Equatable, Sendable {
     public let role: AgentChatRole
     public let text: String
 
@@ -16,7 +16,7 @@ public struct AgentChatMessage: Equatable, Sendable {
     }
 }
 
-public struct AgentChatRequest: Equatable, Sendable {
+public struct AgentChatRequest: Codable, Equatable, Sendable {
     public let messages: [AgentChatMessage]
     public let maxOutputTokens: Int
     public let timeoutSeconds: TimeInterval
@@ -44,7 +44,7 @@ public struct AgentChatRequest: Equatable, Sendable {
     }
 }
 
-public struct AgentTokenUsage: Equatable, Sendable {
+public struct AgentTokenUsage: Codable, Equatable, Sendable {
     public let inputTokens: Int?
     public let outputTokens: Int?
 
@@ -54,7 +54,7 @@ public struct AgentTokenUsage: Equatable, Sendable {
     }
 }
 
-public struct AgentChatResponse: Equatable, Sendable {
+public struct AgentChatResponse: Codable, Equatable, Sendable {
     public let providerID: String
     public let modelID: String
     public let text: String
@@ -197,20 +197,24 @@ public final class AgentURLSessionTransport: AgentHTTPTransport, @unchecked Send
 public struct AgentProviderClient: Sendable {
     private let registry: AgentRegistryStore
     private let vault: AgentCredentialVault
+    private let journal: AgentExecutionJournal
     private let transport: any AgentHTTPTransport
 
     public init(registry: AgentRegistryStore,
                 vault: AgentCredentialVault,
+                journal: AgentExecutionJournal,
                 transport: any AgentHTTPTransport = AgentURLSessionTransport()) {
         self.registry = registry
         self.vault = vault
+        self.journal = journal
         self.transport = transport
     }
 
     /// Sends a text-only request through the adapter selected by the registered
     /// API profile. Native sessions and unregistered profiles never enter this path.
     public func send(_ request: AgentChatRequest,
-                     profileID: UUID) async throws -> AgentChatResponse {
+                     profileID: UUID,
+                     operationID: UUID = UUID()) async throws -> AgentChatResponse {
         try request.validate()
         let profiles = await registry.list()
         guard let profile = profiles.first(where: { $0.id == profileID }) else {
@@ -236,18 +240,113 @@ public struct AgentProviderClient: Sendable {
         }
 
         try Task.checkCancellation()
+        switch try await journal.prepare(
+            operationID: operationID,
+            profileID: profileID,
+            providerID: profile.providerID,
+            modelID: modelID,
+            request: request) {
+        case .recovered(let response):
+            return response
+        case .dispatch:
+            break
+        }
+
+        // Credential lookup happens before the durable dispatch marker. If it
+        // fails or is cancelled, the same prepared operation remains safe to resume.
         let apiKey = try await vault.read(for: profile)
         try Task.checkCancellation()
+        do {
+            try await journal.markDispatching(operationID)
+        } catch AgentExecutionJournalError.invalidTransition {
+            throw AgentExecutionJournalError.outcomeUncertain(operationID)
+        }
 
-        switch profile.providerID {
-        case "openai":
-            return try await OpenAIResponsesAdapter.send(
-                request, modelID: modelID, apiKey: apiKey, transport: transport)
-        case "gemini-api":
-            return try await GeminiInteractionsAdapter.send(
-                request, modelID: modelID, apiKey: apiKey, transport: transport)
+        // Cancellation before entering transport.send is known not to have
+        // reached the Provider. Cancellation after that boundary is uncertain.
+        do {
+            try Task.checkCancellation()
+        } catch {
+            try? await journal.markCancelledBeforeTransport(operationID)
+            throw CancellationError()
+        }
+
+        let response: AgentChatResponse
+        do {
+            switch profile.providerID {
+            case "openai":
+                response = try await OpenAIResponsesAdapter.send(
+                    request, modelID: modelID, apiKey: apiKey, transport: transport)
+            case "gemini-api":
+                response = try await GeminiInteractionsAdapter.send(
+                    request, modelID: modelID, apiKey: apiKey, transport: transport)
+            default:
+                throw AgentProviderError.unsupportedProvider(profile.providerID)
+            }
+        } catch is CancellationError {
+            try? await journal.markOutcomeUnknown(
+                operationID, code: "cancelled_after_transport_started")
+            throw AgentExecutionJournalError.outcomeUncertain(operationID)
+        } catch let error as AgentProviderError {
+            if Self.isDefinitiveProviderRejection(error) {
+                try? await journal.markFailed(operationID, code: Self.failureCode(error))
+                throw error
+            }
+            try? await journal.markOutcomeUnknown(operationID, code: Self.failureCode(error))
+            throw AgentExecutionJournalError.outcomeUncertain(operationID)
+        } catch {
+            try? await journal.markOutcomeUnknown(
+                operationID, code: "provider_transport_outcome_unknown")
+            throw AgentExecutionJournalError.outcomeUncertain(operationID)
+        }
+
+        do {
+            try await journal.markSucceeded(operationID, response: response)
+        } catch {
+            // The Provider may already have generated and billed this response.
+            // Never reissue it just because the local result could not be saved.
+            throw AgentExecutionJournalError.outcomeUncertain(operationID)
+        }
+        return response
+    }
+
+    private static func isDefinitiveProviderRejection(_ error: AgentProviderError) -> Bool {
+        switch error {
+        case .authenticationRejected, .rateLimited, .redirectRejected:
+            return true
+        case .remoteFailure(_, let statusCode, _):
+            return (400...499).contains(statusCode)
         default:
-            throw AgentProviderError.unsupportedProvider(profile.providerID)
+            return false
+        }
+    }
+
+    private static func failureCode(_ error: AgentProviderError) -> String {
+        switch error {
+        case .authenticationRejected:
+            return "provider_auth_rejected"
+        case .rateLimited:
+            return "provider_rate_limited"
+        case .redirectRejected:
+            return "provider_redirect_rejected"
+        case .remoteFailure(_, let statusCode, _):
+            return "provider_http_\(statusCode)"
+        case .transportFailure:
+            return "provider_transport_failure"
+        case .invalidHTTPResponse:
+            return "provider_http_invalid"
+        case .responseTooLarge:
+            return "provider_response_too_large"
+        case .malformedResponse:
+            return "provider_response_malformed"
+        case .emptyResponse:
+            return "provider_response_empty"
+        case .incompleteResponse:
+            return "provider_response_incomplete"
+        case .contentBlocked:
+            return "provider_content_blocked"
+        default:
+            return "provider_error"
         }
     }
 }
