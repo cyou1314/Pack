@@ -406,17 +406,22 @@ def enable_run(conn, run_id, *, actor_id, actor_role, now):
 
 
 def claim_step(conn, run_id, step_key, *, member_id, eligible_member_ids, now,
-               allow_linked_task=False):
+               allow_linked_task=False, claim_id=None):
     """Reserve one bounded attempt and return an internal fencing token.
 
-    This is a database reservation only. The trusted local runner must still
-    validate Provider readiness, credentials, permissions and context before
-    invoking a Provider. Linked task placeholders require the adapter path.
+    A caller-supplied claim_id makes the reservation idempotent across a lost
+    response. The trusted local runner must still validate Provider readiness,
+    credentials, permissions and context before invoking a Provider.
     """
     _require_write(conn)
     member_id = _positive_id(member_id, "member ID")
     if type(allow_linked_task) is not bool:
         raise ValueError("invalid linked-task authorization")
+    if claim_id is not None and (
+        not isinstance(claim_id, str) or len(claim_id) != 32
+        or any(char not in "0123456789abcdef" for char in claim_id)
+    ):
+        raise ValueError("invalid claim ID")
     if not isinstance(run_id, str) or not run_id or not isinstance(step_key, str) or not step_key:
         raise ValueError("invalid run or step key")
     now = _timestamp(now)
@@ -436,7 +441,21 @@ def claim_step(conn, run_id, step_key, *, member_id, eligible_member_ids, now,
             not _member_is_eligible(conn, member_id, run[0])):
         return None
 
-    fence = uuid.uuid4().hex
+    step = conn.execute(
+        "SELECT status,member_id,fence FROM collaboration_steps "
+        "WHERE run_id=? AND step_key=?",
+        (run_id, step_key),
+    ).fetchone()
+    if not step or step[1] != member_id:
+        return None
+    if step[0] == "running":
+        if claim_id is not None and step[2] == claim_id:
+            return claim_id
+        return None
+    if step[0] != "pending":
+        return None
+
+    fence = claim_id or uuid.uuid4().hex
     changed = conn.execute(
         """
         UPDATE collaboration_steps SET status='running',fence=?,started_at=?,ended_at=NULL
