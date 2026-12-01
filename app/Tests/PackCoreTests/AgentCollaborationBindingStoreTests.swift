@@ -89,6 +89,46 @@ final class AgentCollaborationBindingStoreTests: XCTestCase {
         } catch { XCTAssertEqual(error as? AgentCollaborationBindingError, .conflict) }
     }
 
+    func testRequestApprovalPinsExactContentModelAndProfileAcrossRestart() async throws {
+        let dir = try directory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let p = plan(), bindings = members()
+        let original = AgentChatRequest(messages: [.init(role: .user, text: "private approval fixture")])
+        let changed = AgentChatRequest(messages: [.init(role: .user, text: "changed fixture")])
+        let approvals = try Dictionary(uniqueKeysWithValues: p.steps.map { step in
+            let member = bindings.first { $0.memberID == step.memberID }!
+            return (step.key, try AgentCollaborationRequestApproval(
+                profileID: member.profileID, providerID: "openai", modelID: "fixture",
+                request: original))
+        })
+        let store = try AgentCollaborationBindingStore(directory: dir)
+        let first = try await store.prepare(p, maxRunMicrosUSD: 500_000,
+                                            memberBindings: bindings, requestApprovals: approvals)
+        let reopened = try AgentCollaborationBindingStore(directory: dir)
+        let restored = try await reopened.prepare(p, maxRunMicrosUSD: 500_000,
+                                                  memberBindings: bindings, requestApprovals: approvals)
+        XCTAssertEqual(first, restored)
+        let approval = try XCTUnwrap(restored.steps.first?.requestApproval)
+        XCTAssertTrue(try approval.matches(original, profileID: approval.profileID,
+                                           providerID: "openai", modelID: "fixture"))
+        XCTAssertFalse(try approval.matches(changed, profileID: approval.profileID,
+                                            providerID: "openai", modelID: "fixture"))
+        XCTAssertFalse(try approval.matches(original, profileID: approval.profileID,
+                                            providerID: "openai", modelID: "changed"))
+        var modified = approvals
+        let key = restored.steps[0].key
+        modified[key] = try AgentCollaborationRequestApproval(
+            profileID: approval.profileID, providerID: "openai", modelID: "fixture", request: changed)
+        do {
+            _ = try await reopened.prepare(p, maxRunMicrosUSD: 500_000,
+                                            memberBindings: bindings, requestApprovals: modified)
+            XCTFail("changed request requires a new approval")
+        } catch { XCTAssertEqual(error as? AgentCollaborationBindingError, .conflict) }
+        let stored = try String(contentsOf: dir.appendingPathComponent(
+            "agent-collaboration-bindings.json"), encoding: .utf8)
+        XCTAssertFalse(stored.contains("private approval fixture"))
+    }
+
     func testMissingBindingAndUnauthorizedGrantFailBeforePersistence() async throws {
         let dir = try directory()
         defer { try? FileManager.default.removeItem(at: dir) }
