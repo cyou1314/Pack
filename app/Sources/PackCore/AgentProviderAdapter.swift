@@ -207,15 +207,18 @@ public struct AgentProviderClient: Sendable {
     private let registry: AgentRegistryStore
     private let vault: AgentCredentialVault
     private let journal: AgentExecutionJournal
+    private let costLedger: AgentCostLedger
     private let transport: any AgentHTTPTransport
 
     public init(registry: AgentRegistryStore,
                 vault: AgentCredentialVault,
                 journal: AgentExecutionJournal,
+                costLedger: AgentCostLedger,
                 transport: any AgentHTTPTransport = AgentURLSessionTransport()) {
         self.registry = registry
         self.vault = vault
         self.journal = journal
+        self.costLedger = costLedger
         self.transport = transport
     }
 
@@ -301,7 +304,8 @@ public struct AgentProviderClient: Sendable {
     /// invocation, and a new ID for each explicitly new invocation.
     public func send(_ request: AgentChatRequest,
                      profileID: UUID,
-                     executionID: UUID) async throws -> AgentChatResponse {
+                     executionID: UUID,
+                     budgetScopeID: UUID? = nil) async throws -> AgentChatResponse {
         try request.validate()
         let profiles = await registry.list()
         guard let profile = profiles.first(where: { $0.id == profileID }) else {
@@ -325,6 +329,22 @@ public struct AgentProviderClient: Sendable {
         guard profile.providerID == "openai" || profile.providerID == "gemini-api" else {
             throw AgentProviderError.unsupportedProvider(profile.providerID)
         }
+
+        let policy = profile.budgetPolicy ?? AgentBudgetPolicy.conservativeDefault
+        try policy.validate()
+        guard let pricing = AgentModelPricingCatalog.lookup(
+            providerID: profile.providerID, modelID: modelID) else {
+            throw AgentCostBudgetError.pricingUnavailable(
+                providerID: profile.providerID, modelID: modelID)
+        }
+        let inputUpperBound = try AgentCostCalculator.inputTokenUpperBound(
+            messages: request.messages)
+        let estimate = try AgentCostCalculator.estimate(
+            inputTokenUpperBound: inputUpperBound,
+            maxOutputTokens: Int64(request.maxOutputTokens),
+            pricing: pricing,
+            policy: policy)
+        let scopeID = budgetScopeID ?? executionID
 
         try Task.checkCancellation()
         let fingerprint = try requestFingerprint(
@@ -363,9 +383,27 @@ public struct AgentProviderClient: Sendable {
             throw error
         }
 
+        // Reserve estimated spend before crossing the remote dispatch boundary.
+        try await costLedger.reserve(
+            executionID: executionID, scopeID: scopeID, profileID: profileID,
+            estimate: estimate, policy: policy)
+
+        do {
+            try Task.checkCancellation()
+        } catch {
+            try? await costLedger.releaseBeforeDispatch(executionID: executionID)
+            try? await journal.cancelBeforeDispatch(executionID)
+            throw error
+        }
+
         // This durable transition is the no-blind-retry boundary. It happens
         // immediately before entering the provider adapter/transport path.
-        try await journal.markDispatching(executionID)
+        do {
+            try await journal.markDispatching(executionID)
+        } catch {
+            try? await costLedger.releaseBeforeDispatch(executionID: executionID)
+            throw error
+        }
 
         do {
             let response: AgentChatResponse
@@ -381,9 +419,22 @@ public struct AgentProviderClient: Sendable {
             }
             try await journal.markCompleted(
                 executionID, response: storedResponse(response))
+            if let inputTokens = response.usage.inputTokens,
+               let outputTokens = response.usage.outputTokens {
+                let actual = try AgentCostCalculator.actualCost(
+                    inputTokens: Int64(inputTokens),
+                    outputTokens: Int64(outputTokens),
+                    pricing: pricing)
+                try await costLedger.settle(
+                    executionID: executionID, actualMicrosUSD: actual)
+            } else {
+                // Missing usage is unknown spend, not a zero-cost request.
+                try await costLedger.markUnknown(executionID: executionID)
+            }
             return response
         } catch {
             await recordPostDispatchFailure(error, executionID: executionID)
+            try? await costLedger.markUnknown(executionID: executionID)
             throw error
         }
     }
