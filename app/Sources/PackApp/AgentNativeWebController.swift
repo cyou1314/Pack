@@ -44,6 +44,8 @@ final class AgentNativeWebController: ObservableObject {
         executionModelID = modelID
         executionJournal = journal
         isExecutionJournalReady = false
+        hasUncertainExecution = false
+        latestReply = ""
         acknowledgedUncertainExecution = false
         guard let journal else {
             statusMessage = "本机执行账本不可用，已禁用网页自动发送"
@@ -471,13 +473,13 @@ final class AgentNativeWebController: ObservableObject {
                 throw NSError(domain: "Pack.NativeAgentWeb", code: 1,
                               userInfo: [NSLocalizedDescriptionKey: "等待当前会话回复超时；请检查服务商页面"])
             } catch is CancellationError {
-                if let record = try? await journal.record(currentOperationID) {
-                    if dispatchMayHaveOccurred || dispatchWasConfirmed {
-                        try? await journal.markOutcomeUnknown(
-                            currentOperationID, code: "native_dispatch_cancelled_or_interrupted")
-                        self.hasUncertainExecution = true
-                        self.acknowledgedUncertainExecution = false
-                    } else if record.status == .dispatching {
+                if dispatchMayHaveOccurred || dispatchWasConfirmed {
+                    try? await journal.markOutcomeUnknown(
+                        currentOperationID, code: "native_dispatch_cancelled_or_interrupted")
+                    self.hasUncertainExecution = true
+                    self.acknowledgedUncertainExecution = false
+                } else if let record = try? await journal.record(currentOperationID) {
+                    if record.status == .dispatching {
                         try? await journal.markCancelledBeforeTransport(currentOperationID)
                     } else if record.status == .prepared {
                         try? await journal.markCancelledBeforeDispatch(currentOperationID)
@@ -495,13 +497,13 @@ final class AgentNativeWebController: ObservableObject {
                     }
                 }
             } catch {
-                if let record = try? await journal.record(currentOperationID) {
-                    if dispatchMayHaveOccurred || dispatchWasConfirmed {
-                        try? await journal.markOutcomeUnknown(
-                            currentOperationID, code: "native_dispatch_outcome_unknown")
-                        self.hasUncertainExecution = true
-                        self.acknowledgedUncertainExecution = false
-                    } else if record.status == .dispatching {
+                if dispatchMayHaveOccurred || dispatchWasConfirmed {
+                    try? await journal.markOutcomeUnknown(
+                        currentOperationID, code: "native_dispatch_outcome_unknown")
+                    self.hasUncertainExecution = true
+                    self.acknowledgedUncertainExecution = false
+                } else if let record = try? await journal.record(currentOperationID) {
+                    if record.status == .dispatching {
                         try? await journal.markFailed(
                             currentOperationID, code: "native_pre_dispatch_error")
                     } else if record.status == .prepared {

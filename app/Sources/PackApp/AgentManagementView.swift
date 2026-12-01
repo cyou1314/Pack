@@ -12,6 +12,7 @@ private final class AgentManagementModel: ObservableObject {
     @Published private(set) var hubBindings: [AgentHubMemberBinding] = []
     @Published private(set) var pendingHubRegistrations: [AgentHubPendingRegistration] = []
     @Published private(set) var executionRecords: [AgentExecutionRecord] = []
+    @Published private(set) var profilesWithUncertainExecutions: Set<UUID> = []
     @Published private(set) var nativeSessionConfirmed: [UUID: Bool] = [:]
     @Published private(set) var activeNativeSessionIDs: Set<UUID> = []
     @Published private(set) var pendingRecoveryState: AgentProvisioningRecoveryState?
@@ -185,6 +186,13 @@ private final class AgentManagementModel: ObservableObject {
             profiles = await store.list()
             if let executionJournal {
                 executionRecords = try await executionJournal.list(limit: 50)
+                var uncertainProfiles = Set<UUID>()
+                for profile in profiles {
+                    if try await executionJournal.hasUncertainExecution(profileID: profile.id) {
+                        uncertainProfiles.insert(profile.id)
+                    }
+                }
+                profilesWithUncertainExecutions = uncertainProfiles
             }
             do {
                 let bindingStore = try bindingServices()
@@ -586,11 +594,24 @@ private final class AgentManagementModel: ObservableObject {
                 operationID: operationID)
             if let executionJournal {
                 executionRecords = try await executionJournal.list(limit: 50)
+                let uncertain = try await executionJournal.hasUncertainExecution(profileID: profileID)
+                if uncertain {
+                    profilesWithUncertainExecutions.insert(profileID)
+                } else {
+                    profilesWithUncertainExecutions.remove(profileID)
+                }
             }
             return response
         } catch {
             if let executionJournal {
                 executionRecords = (try? await executionJournal.list(limit: 50)) ?? executionRecords
+                if let uncertain = try? await executionJournal.hasUncertainExecution(profileID: profileID) {
+                    if uncertain {
+                        profilesWithUncertainExecutions.insert(profileID)
+                    } else {
+                        profilesWithUncertainExecutions.remove(profileID)
+                    }
+                }
             }
             throw error
         }
@@ -723,9 +744,7 @@ struct AgentManagementView: View {
 
     private var hasUncertainExecutionForSelectedProfile: Bool {
         guard let selectedProfile else { return false }
-        return model.executionRecords.contains {
-            $0.profileID == selectedProfile.id && $0.status == .outcomeUnknown
-        }
+        return model.profilesWithUncertainExecutions.contains(selectedProfile.id)
     }
 
     var body: some View {
@@ -1361,7 +1380,7 @@ struct AgentManagementView: View {
                     .padding(.top, 4)
                 }
 
-                if recentExecutions.contains(where: { $0.status == .outcomeUnknown }) {
+                if hasUncertainExecutionForSelectedProfile {
                     VStack(alignment: .leading, spacing: 5) {
                         Text("有请求的服务商执行结果尚未确认。Pack 不会自动重发；请先核对服务商侧会话或账单。")
                             .font(.system(size: 10))
