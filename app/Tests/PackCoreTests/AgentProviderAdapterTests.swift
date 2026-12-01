@@ -530,7 +530,7 @@ final class AgentProviderAdapterTests: XCTestCase {
                 budgetScopeID: scopeID)
             XCTFail("second request must be blocked by the shared run budget")
         } catch {
-            guard case AgentCostBudgetError.runBudgetExceeded = error else {
+            guard case AgentCostLedgerError.runBudgetExceeded = error else {
                 return XCTFail("unexpected error: \(error)")
             }
         }
