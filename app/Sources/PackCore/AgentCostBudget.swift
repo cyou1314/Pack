@@ -157,6 +157,14 @@ public struct AgentBudgetPolicy: Codable, Equatable, Sendable {
         self.safetyMarginBasisPoints = safetyMarginBasisPoints
     }
 
+    public func validate() throws {
+        guard maxRequestMicrosUSD > 0, maxRunMicrosUSD > 0,
+              safetyMarginBasisPoints >= 10_000,
+              safetyMarginBasisPoints <= 30_000 else {
+            throw AgentCostBudgetError.invalidPolicy
+        }
+    }
+
     /// Conservative starter limits: $0.50 per request and $5.00 per run.
     public static let conservativeDefault = try! AgentBudgetPolicy(
         maxRequestMicrosUSD: 500_000,
