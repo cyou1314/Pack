@@ -47,7 +47,7 @@ public enum AgentExecutionAdmission: Equatable, Sendable {
     case blocked(AgentExecutionState)
 }
 
-public enum AgentExecutionJournalError: Error, Equatable {
+public enum AgentExecutionJournalError: Error, Equatable, Sendable {
     case unsafeStorage
     case unsupportedSchema
     case corruptJournal
