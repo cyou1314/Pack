@@ -164,7 +164,7 @@ final class AgentProviderAdapterTests: XCTestCase {
           "usage": {"input_tokens": 5, "output_tokens": 3}
         }
         """
-        let (directory, profile, _, _, transport, client) = try await fixture(
+        let (directory, profile, registry, vault, transport, client) = try await fixture(
             providerID: "openai", modelID: "test-openai-model",
             response: AgentHTTPResponse(statusCode: 200, headers: [:], body: Data(payload.utf8)))
         defer { try? FileManager.default.removeItem(at: directory) }
