@@ -69,7 +69,9 @@ private final class AgentManagementModel: ObservableObject {
         try validateDirectory(agentDirectory, requirePrivate: true)
 
         let store = try AgentRegistryStore(directory: agentDirectory)
-        let client = AgentProviderClient(registry: store, vault: vault)
+        let executionJournal = try AgentExecutionJournal(directory: agentDirectory)
+        let client = AgentProviderClient(
+            registry: store, vault: vault, journal: executionJournal)
         self.agentDirectory = agentDirectory
         registry = store
         providerClient = client
@@ -567,11 +569,13 @@ private final class AgentManagementModel: ObservableObject {
     }
 
     func sendTestMessage(profileID: UUID,
-                         messages: [AgentChatMessage]) async throws -> AgentChatResponse {
+                         messages: [AgentChatMessage],
+                         executionID: UUID = UUID()) async throws -> AgentChatResponse {
         let (_, client) = try services()
         return try await client.send(
             AgentChatRequest(messages: messages, maxOutputTokens: 1024),
-            profileID: profileID)
+            profileID: profileID,
+            executionID: executionID)
     }
 
     static func describe(_ error: Error) -> String {
@@ -642,6 +646,21 @@ private final class AgentManagementModel: ObservableObject {
             case .emptyResponse: return "服务商没有返回可显示的文本"
             case .incompleteResponse(_, let status): return "服务商响应未完成（\(status)）"
             case .contentBlocked: return "服务商阻止了该内容"
+            case .executionBlocked(let state):
+                switch state {
+                case .outcomeUnknown:
+                    return "上次请求已发出但未能确认结果。为避免重复计费，Pack 未自动重发；请核对服务商记录后再明确发起新请求。"
+                case .dispatching:
+                    return "该请求仍处于发送状态，暂不允许重复调用。"
+                case .rejected:
+                    return "该请求已被标记为终止；如需再次调用，请明确发起一条新请求。"
+                case .cancelledBeforeDispatch:
+                    return "该请求已在发送前取消；如需继续，请明确发起一条新请求。"
+                case .completed:
+                    return "该请求已完成；请使用原执行记录读取本机结果。"
+                case .prepared:
+                    return "该请求尚未进入发送阶段，请检查本机执行记录。"
+                }
             }
         }
         return "操作失败：\(String(describing: error))"
@@ -1314,9 +1333,12 @@ struct AgentManagementView: View {
         let nextMessages = Array((testMessages + [
             AgentChatMessage(role: .user, text: prompt)
         ]).suffix(40))
+        let executionID = UUID()
         do {
             let response = try await model.sendTestMessage(
-                profileID: requestProfileID, messages: nextMessages)
+                profileID: requestProfileID,
+                messages: nextMessages,
+                executionID: executionID)
             guard selectedProfileID == requestProfileID,
                   testConversationGeneration == requestGeneration else { return }
             testMessages = nextMessages + [
