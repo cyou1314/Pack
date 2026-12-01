@@ -39,17 +39,24 @@ next ledger transition, without copying the message body into the ledger.
   `BEGIN IMMEDIATE` transaction; rollback removes the run, tasks, task cards
   and audit rows together.
 - Every pending DAG step has exactly one immutable native Hub task link.
+- A reservation is inert by default. `execution_enabled` starts false and can
+  be enabled only by the authenticated owner; it is reset on every terminal
+  transition. Existing database rows migrate to disabled by default.
 - Linked tasks remain blocked and are protected by SQLite triggers: legacy
   claim/update/review/retry/transfer/urgent/cancel/delete paths cannot mutate
-  them. The ledger-only `claim_step` primitive also refuses linked steps.
-- Terminal run cancellation/expiry synchronizes held task placeholders to
-  `cancelled` through a narrowly authorized internal transition.
+  them. Only the collaboration adapter can claim a linked ledger step.
+- A step claim is single-winner, dependency-gated and bounded by the run's
+  call budget. Its fencing token is returned only to the authenticated member
+  assigned to that step.
+- Step completion requires both the current fence and the assigned member ID;
+  another member cannot complete a step even if it obtains a stale fence.
+- On successful run completion, the immutable placeholder is closed as
+  `done` through a one-time SQLite authorization. Failed/cancelled/expired
+  runs close placeholders as `cancelled`. Legacy task APIs remain blocked.
 - A run is idempotent by `(room_id, source_message_id)`; a changed plan or
   deadline for the same source message is rejected.
-- Step reservations are single-winner, dependency-gated and bounded by the
-  run's call budget.
 - A failed step fails the run and cancels other pending/running ledger steps.
-- Only the run owner can logically cancel it.
+- Only the run owner can enable or logically cancel it.
 - Removed members, read-only members, disabled external members and external
   members bound to another room cannot claim or complete a step.
 - Editing/deleting the source chat or archiving its room logically cancels an
@@ -61,28 +68,41 @@ next ledger transition, without copying the message body into the ledger.
 
 ## Next integration boundary
 
-Before live execution is enabled, a trusted Hub adapter must:
-1. Authenticate the dispatcher/owner and verify source-message provenance.
-2. Resolve active room members, Agent identity, access mode, credentials and
-   current Provider readiness on every dispatch.
-3. Replace blocked placeholders with a collaboration-aware claim/execute
-   adapter only after Provider readiness, context grants and fencing are bound.
-4. Add explicit guarded transitions for claim, working, submit, review, retry,
-   transfer, timeout and cancellation; legacy mutations must remain blocked.
-5. Reconcile Hub task terminal states into the ledger with fencing and Outbox
-   delivery; uncertain Provider outcomes must not be blindly retried.
-6. Keep context grants explicit, least-privilege, revocable and outside this
-   metadata-only schema.
+The Hub-side control plane now exposes explicit owner opt-in and member-fenced
+step transitions, but it is still **not a live Provider dispatcher**. Before
+the Pack macOS app can execute a run, the local runner must:
+
+1. Resolve each Hub member ID to exactly one device-local Agent binding and
+   validate the profile is official API mode, chat-enabled and still eligible.
+2. Verify the local API credential exists, the Provider adapter is implemented,
+   and the model/usage limits are acceptable before enabling the run.
+3. Build a bounded context package from the owner-authored source message and
+   only the dependency outputs explicitly required by the step. Do not inject
+   private account memory, browser cookies or unrelated chat history.
+4. Call `collaboration_run_enable` only after the owner confirms execution;
+   each local Agent then uses its own member token to claim and finish its
+   assigned step. Fencing tokens remain in process memory and are never shown
+   as credentials or written to Provider prompts.
+5. Keep Provider output and intermediate artifacts local by default. The Hub
+   receives lifecycle metadata only; final room publication remains an
+   explicit owner-controlled action.
+6. Handle cancellation, deadline, process termination and uncertain Provider
+   outcomes without blind retries. A claimed step that cannot be safely
+   reconciled must fail/stop the run rather than silently execute twice.
+7. Add context grants only as a separate, explicit, least-privilege and
+   revocable mechanism. This metadata schema must not become a memory store.
 
 Legacy chat and unlinked task behavior remain unchanged. Linked collaboration
-placeholders remain blocked and fail closed until the collaboration-aware
-execution adapter is complete.
+placeholders cannot be claimed or mutated through legacy task APIs.
 
 
 ## Hub control tools
 
 - `collaboration_run_create`: owner-only; accepts a room, an owner-authored source chat ID, mode, distinct Agent member names, a bounded call budget and a 60–3600 second deadline. It atomically creates the ledger run and blocked native task cards. Repeating the same request for the same source message returns the original reservation; changing its plan is rejected.
-- `collaboration_run_get`: returns metadata and linked task IDs to authenticated room members; external members are restricted to their bound room.
+- `collaboration_run_get`: returns metadata, linked task IDs and the current execution gate to authenticated room members; external members are restricted to their bound room.
+- `collaboration_run_enable`: owner-only explicit opt-in. A new reservation remains disabled until this tool succeeds.
+- `collaboration_step_claim`: assigned internal member only; claims a dependency-ready linked step and returns its internal fence.
+- `collaboration_step_finish`: assigned internal member only; requires the current fence and records success/failure without storing Provider output.
 - `collaboration_run_cancel`: owner-only; atomically cancels the run and its still-held task placeholders.
 
-The installer-provisioned human `owner` is never eligible as an Agent execution member. A reservation is not evidence of Provider readiness or permission to execute.
+The installer-provisioned human `owner` is never eligible as an Agent execution member. Enabling the ledger gate does not itself invoke a Provider; the local macOS runner is still a separate integration.
