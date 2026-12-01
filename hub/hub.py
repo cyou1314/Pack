@@ -3118,14 +3118,25 @@ def build_server():
                     ).fetchall()
                     if _member_is_eligible(conn, row["id"], run["room_id"])
                 }
+                prior = conn.execute(
+                    "SELECT status,member_id,fence FROM collaboration_steps "
+                    "WHERE run_id=? AND step_key=?",
+                    (run_id, step_key),
+                ).fetchone()
+                replay = bool(
+                    prior and prior["status"] == "running"
+                    and prior["member_id"] == me["id"]
+                    and prior["fence"] == claim_id
+                )
                 fence = claim_linked_step(
                     conn, run_id, step_key, member_id=me["id"],
                     eligible_member_ids=eligible_ids, now=now, claim_id=claim_id)
                 if not fence:
                     snapshot = task_links_snapshot(conn, run_id)
                     return {"claimed": False, "run": snapshot}
-                audit(conn, me["name"], "collaboration_step_claim",
-                      f"run {run_id} step {step_key}")
+                if not replay:
+                    audit(conn, me["name"], "collaboration_step_claim",
+                          f"run {run_id} step {step_key}")
                 snapshot = task_links_snapshot(conn, run_id)
                 step = next((item for item in snapshot["steps"]
                              if item["key"] == step_key), None)
