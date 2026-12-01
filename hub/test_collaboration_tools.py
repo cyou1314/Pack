@@ -175,15 +175,23 @@ def main():
 
             wrong_member_claim = await call(
                 port, peer["token"], "collaboration_step_claim",
-                {"run_id": execution_run["id"], "step_key": "answer"})
+                {"run_id": execution_run["id"], "step_key": "answer",
+                 "claim_id": "b" * 32})
             assert wrong_member_claim.get("claimed") is False, wrong_member_claim
 
             claimed = await call(
                 port, agent["token"], "collaboration_step_claim",
-                {"run_id": execution_run["id"], "step_key": "answer"})
+                {"run_id": execution_run["id"], "step_key": "answer",
+                 "claim_id": "a" * 32})
             assert claimed.get("claimed") is True, claimed
             assert claimed.get("member_id") == execution_run["steps"][0]["member_id"], claimed
             fence = claimed["fence"]
+            claim_replay = await call(
+                port, agent["token"], "collaboration_step_claim", {
+                    "run_id": execution_run["id"], "step_key": "answer",
+                    "claim_id": "a" * 32})
+            assert claim_replay.get("claimed") is True, claim_replay
+            assert claim_replay.get("fence") == fence, claim_replay
 
             stolen_finish = await call(
                 port, peer["token"], "collaboration_step_finish", {
