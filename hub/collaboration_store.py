@@ -4,9 +4,11 @@ This is an internal storage primitive, not an MCP tool or Provider executor.
 Only run/step metadata and dependency edges are stored. Request bodies, prompts,
 Provider output, private memories, credentials and context packages are not stored.
 
-The trusted Hub adapter must authenticate the owner, verify source-message
-provenance, resolve current room members and Provider readiness, and bind any
-legacy task creation in the same SQLite transaction before live dispatch.
+The trusted Hub adapter authenticates the owner, verifies source-message
+provenance, resolves current room membership/access mode, and binds metadata-only
+task placeholders in the same SQLite transaction. The local Pack runner remains
+responsible for Agent profile, credential, Provider readiness and context checks
+before any Provider invocation.
 """
 from contextlib import contextmanager
 import json
