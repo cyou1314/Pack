@@ -483,6 +483,65 @@ final class AgentProviderAdapterTests: XCTestCase {
         }
     }
 
+    func testProviderClientEnforcesPersistedRunBudgetBeforeSecondDispatch() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let policy = try AgentBudgetPolicy(
+            maxRequestMicrosUSD: 1_500, maxRunMicrosUSD: 1_200,
+            safetyMarginBasisPoints: 15_000)
+        var providerProfile = profile(providerID: "openai", modelID: "gpt-6.2-sol")
+        providerProfile.budgetPolicy = policy
+        let vault = AgentCredentialVault(backend: ProviderTestSecretBackend())
+        let registry = try AgentRegistryStore(directory: directory)
+        try await registry.provisionAPIProfile(
+            providerProfile, apiKey: fixtureKey, vault: vault)
+        let payload = """
+        {
+          "id": "resp_budget_fixture",
+          "status": "completed",
+          "model": "gpt-6.2-sol",
+          "output": [{"type": "message", "content": [
+            {"type": "output_text", "text": "budgeted"}
+          ]}],
+          "usage": {"input_tokens": 12, "output_tokens": 7}
+        }
+        """
+        let transport = StubAgentHTTPTransport(
+            response: AgentHTTPResponse(statusCode: 200, headers: [:],
+                                        body: Data(payload.utf8)))
+        let journal = try AgentExecutionJournal(directory: directory)
+        let ledger = try AgentCostLedger(directory: directory)
+        let client = AgentProviderClient(
+            registry: registry, vault: vault, journal: journal,
+            costLedger: ledger, transport: transport)
+        let scopeID = UUID()
+        let request = AgentChatRequest(
+            messages: [AgentChatMessage(role: .user, text: "x")],
+            maxOutputTokens: 16)
+
+        let first = try await client.send(
+            request, profileID: providerProfile.id, executionID: UUID(),
+            budgetScopeID: scopeID)
+        XCTAssertEqual(first.text, "budgeted")
+
+        do {
+            _ = try await client.send(
+                request, profileID: providerProfile.id, executionID: UUID(),
+                budgetScopeID: scopeID)
+            XCTFail("second request must be blocked by the shared run budget")
+        } catch {
+            guard case AgentCostBudgetError.runBudgetExceeded = error else {
+                return XCTFail("unexpected error: \\(error)")
+            }
+        }
+        let calls = await transport.callCount()
+        XCTAssertEqual(calls, 1)
+        let reservations = await ledger.snapshot(scopeID: scopeID)
+        XCTAssertEqual(reservations.count, 1)
+        XCTAssertEqual(reservations.first?.state, .settled)
+        XCTAssertEqual(reservations.first?.actualMicrosUSD, 94)
+    }
+
     func testIncompleteProviderResponseIsNotReportedAsSuccess() async throws {
         let payload = """
         {
