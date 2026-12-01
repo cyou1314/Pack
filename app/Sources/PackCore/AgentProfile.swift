@@ -104,7 +104,7 @@ public struct AgentProfile: Codable, Equatable, Identifiable, Sendable {
         self.contextBoundary = contextBoundary
         self.memoryBoundary = memoryBoundary
         self.enabledCapabilities = enabledCapabilities
-        self.budgetPolicy = budgetPolicy
+        self.budgetPolicy = budgetPolicy ?? (mode == .officialAPI ? .conservativeDefault : nil)
     }
 
     public func validate() throws {
