@@ -17,7 +17,7 @@ Baseline: `main` at `0f0d8170e196c015a3567f7d3156ee13c05adc75`
 
 Pricing is exact-model matched and uses the standard uncached text-token tier. Unknown model pricing blocks dispatch. Cached-token discounts, priority/fast tiers, regional uplifts and separate tool charges are not yet represented; do not present estimates as a complete invoice prediction.
 
-Swift unit tests and app bundle build are running in GitHub Actions for the current branch revision. Production readiness still requires a green complete workflow and signed macOS acceptance.
+GitHub Actions run 46593830825: macOS Swift suite passed (93 tests, 0 failures), app bundle build passed, Runtime tests passed, and Browser isolation passed. Hub regression is still running. Production readiness still requires the complete workflow to pass and signed macOS acceptance.
 
 The current Agent Management test-chat action creates a fresh execution ID for each explicit send. Callers recovering the same logical invocation must reuse its ID; a new explicit send creates a new invocation and may incur a new charge. The journal and cost ledger currently assume one Pack process owns the private directory; cross-process locking and bounded compaction remain required before supporting multiple simultaneous Pack instances.
 
