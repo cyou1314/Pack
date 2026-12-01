@@ -218,6 +218,12 @@ actor AgentCollaborationBindingStore {
         return snapshot.runs.first { $0.plan.hubURL == hubURL && $0.plan.runID == runID }
     }
 
+    /// Metadata only; the UI must not receive private claim fences.
+    func allBindings(hubURL: String) throws -> [AgentLocalCollaborationBinding] {
+        guard !storageFailed else { throw AgentCollaborationBindingError.unsafeStorage }
+        return snapshot.runs.filter { $0.plan.hubURL == hubURL }
+    }
+
     /// Prevent two coordinators sharing this store from driving one plan.
     func acquireRun(hubURL: String, runID: UUID) throws -> AgentLocalCollaborationBinding {
         guard let binding = try binding(hubURL: hubURL, runID: runID) else {
