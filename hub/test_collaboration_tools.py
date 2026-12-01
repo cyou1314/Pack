@@ -103,9 +103,16 @@ def main():
             assert "error" not in created, created
             run = created["run"]
             assert created["execution_enabled"] is False
+            assert run["execution_enabled"] is False
             assert run["status"] == "active"
             assert len(run["steps"]) == 1
             task_id = run["steps"][0]["task_id"]
+
+            disabled_claim = await call(
+                port, agent["token"], "collaboration_step_claim",
+                {"run_id": run["id"], "step_key": "answer", "claim_request_id": "c" * 32})
+            assert disabled_claim.get("claimed") is False, disabled_claim
+            assert disabled_claim.get("reason") == "execution_disabled", disabled_claim
 
             replay = await call(
                 port, owner["token"], "collaboration_run_create", args)
@@ -126,7 +133,7 @@ def main():
                 ).fetchone()
                 assert task[0:2] == ("blocked", "collaboration_hold"), task
                 assert source not in task[2], task
-                assert "Execution is disabled" in task[2], task
+                assert "controlled by the collaboration ledger" in task[2], task
 
             cancelled = await call(
                 port, owner["token"], "collaboration_run_cancel", {"run_id": run["id"]})
@@ -137,6 +144,81 @@ def main():
                     "SELECT status,fail_class FROM tasks WHERE id=?", (task_id,)
                 ).fetchone()
                 assert task == ("cancelled", "collaboration_cancelled"), task
+
+            # A separate owner opt-in enables the dedicated member-fenced
+            # step API. It never opens the legacy task claim/update path.
+            success_source = await call(port, owner["token"], "room_post", {
+                "room": "pack-main", "body": "local execution opt-in test"})
+            executing = await call(port, owner["token"], "collaboration_run_create", {
+                **args, "source_message_id": success_source["message_id"]})
+            execution_run = executing["run"]
+            assert execution_run["execution_enabled"] is False, execution_run
+
+            denied_member_enable = await call(
+                port, agent["token"], "collaboration_run_enable",
+                {"run_id": execution_run["id"]})
+            denied_dispatcher_enable = await call(
+                port, dispatcher_token, "collaboration_run_enable",
+                {"run_id": execution_run["id"]})
+            assert "error" in denied_member_enable, denied_member_enable
+            assert "error" in denied_dispatcher_enable, denied_dispatcher_enable
+
+            enabled = await call(
+                port, owner["token"], "collaboration_run_enable",
+                {"run_id": execution_run["id"]})
+            assert enabled.get("changed") is True, enabled
+            assert enabled.get("execution_enabled") is True, enabled
+            enabled_replay = await call(
+                port, owner["token"], "collaboration_run_create", {
+                    **args, "source_message_id": success_source["message_id"]})
+            assert enabled_replay.get("execution_enabled") is True, enabled_replay
+
+            wrong_member_claim = await call(
+                port, peer["token"], "collaboration_step_claim",
+                {"run_id": execution_run["id"], "step_key": "answer",
+                 "claim_request_id": "b" * 32})
+            assert wrong_member_claim.get("claimed") is False, wrong_member_claim
+
+            claimed = await call(
+                port, agent["token"], "collaboration_step_claim",
+                {"run_id": execution_run["id"], "step_key": "answer",
+                 "claim_request_id": "a" * 32})
+            assert claimed.get("claimed") is True, claimed
+            assert claimed.get("member_id") == execution_run["steps"][0]["member_id"], claimed
+            fence = claimed["fence"]
+            claim_replay = await call(
+                port, agent["token"], "collaboration_step_claim", {
+                    "run_id": execution_run["id"], "step_key": "answer",
+                    "claim_request_id": "a" * 32})
+            assert claim_replay.get("claimed") is True, claim_replay
+            assert claim_replay.get("fence") == fence, claim_replay
+            with sqlite3.connect(hub.DB_PATH) as conn:
+                claim_audits = conn.execute(
+                    "SELECT COUNT(*) FROM audit WHERE action='collaboration_step_claim' "
+                    "AND detail=?",
+                    (f"run {execution_run['id']} step answer",),
+                ).fetchone()[0]
+                assert claim_audits == 1, claim_audits
+
+            stolen_finish = await call(
+                port, peer["token"], "collaboration_step_finish", {
+                    "run_id": execution_run["id"], "step_key": "answer",
+                    "fence": fence, "succeeded": True})
+            assert stolen_finish.get("accepted") is False, stolen_finish
+
+            finished = await call(
+                port, agent["token"], "collaboration_step_finish", {
+                    "run_id": execution_run["id"], "step_key": "answer",
+                    "fence": fence, "succeeded": True})
+            assert finished.get("accepted") is True, finished
+            assert finished["run"]["status"] == "succeeded", finished
+            assert finished["execution_enabled"] is False, finished
+            with sqlite3.connect(hub.DB_PATH) as conn:
+                task = conn.execute(
+                    "SELECT status,fail_class FROM tasks WHERE id=?",
+                    (executing["task_ids"]["answer"],),
+                ).fetchone()
+                assert task == ("done", "collaboration_succeeded"), task
 
             # The periodic Hub sweeper expires collaboration reservations
             # and cancels their blocked native task placeholders automatically.
