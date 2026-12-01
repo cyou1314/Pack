@@ -110,7 +110,7 @@ def main():
 
             disabled_claim = await call(
                 port, agent["token"], "collaboration_step_claim",
-                {"run_id": run["id"], "step_key": "answer"})
+                {"run_id": run["id"], "step_key": "answer", "claim_id": "c" * 32})
             assert disabled_claim.get("claimed") is False, disabled_claim
             assert disabled_claim.get("reason") == "execution_disabled", disabled_claim
 
