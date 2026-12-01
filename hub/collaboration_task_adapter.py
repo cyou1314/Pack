@@ -7,6 +7,7 @@ collaboration-aware execution adapter authorizes a specific transition.
 """
 import hashlib
 import hmac
+import json
 import re
 
 import collaboration_store
@@ -47,6 +48,21 @@ CREATE TABLE IF NOT EXISTS collaboration_execution_bindings (
         REFERENCES collaboration_task_links(run_id, step_key) ON DELETE RESTRICT,
     CHECK(completion_succeeded IS NULL OR fence_digest IS NOT NULL)
 );
+CREATE TABLE IF NOT EXISTS collaboration_executor_keys (
+    executor_id TEXT PRIMARY KEY CHECK(length(executor_id)=32),
+    owner_id INTEGER NOT NULL REFERENCES members(id),
+    public_key TEXT NOT NULL CHECK(length(public_key)=64),
+    created_at REAL NOT NULL,
+    revoked_at REAL
+);
+CREATE TABLE IF NOT EXISTS collaboration_executor_nonces (
+    executor_id TEXT NOT NULL REFERENCES collaboration_executor_keys(executor_id),
+    nonce TEXT NOT NULL CHECK(length(nonce)=32),
+    expires_at REAL NOT NULL,
+    PRIMARY KEY(executor_id, nonce)
+);
+CREATE INDEX IF NOT EXISTS idx_collaboration_executor_nonce_expiry
+    ON collaboration_executor_nonces(expires_at);
 CREATE INDEX IF NOT EXISTS idx_collaboration_execution_executor
     ON collaboration_execution_bindings(executor_id);
 CREATE TRIGGER IF NOT EXISTS collaboration_execution_identity_immutable
@@ -525,3 +541,189 @@ def finish_bound_step(conn, run_id, step_key, *, actor_id, actor_role,
             raise RuntimeError("execution receipt changed during completion")
         sync_terminal_tasks(conn, run_id, now=now)
     return accepted
+
+
+# Owner-authenticated, paired-device command protocol. Public keys only at Hub.
+# The MCP entry point is disabled by default; this module never invokes a model.
+_SIGNATURE_WINDOW = 60
+_COMMAND_DOMAIN = "pack-collaboration-executor-v1"
+
+
+def _hex(value, length, label):
+    if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{%d}" % length, value) is None:
+        raise ValueError(f"invalid {label}")
+    return value
+
+
+def _active_owner(conn, actor_id, actor_role):
+    collaboration_store._positive_id(actor_id, "actor ID")
+    if actor_role != "owner" or not collaboration_store._is_owner_member(conn, actor_id):
+        raise PermissionError("active owner authorization required")
+    row = conn.execute("SELECT COALESCE(access_mode,'full') FROM members WHERE id=?",
+                       (actor_id,)).fetchone()
+    if not row or row[0] == "readonly":
+        raise PermissionError("owner write access required")
+
+
+def pair_executor(conn, *, actor_id, actor_role, executor_id, public_key, now):
+    """Explicit owner operation; key rotation requires a new executor identity."""
+    _require_write(conn)
+    _active_owner(conn, actor_id, actor_role)
+    _opaque_id(executor_id, "executor ID")
+    _hex(public_key, 64, "public key")
+    now = collaboration_store._timestamp(now)
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key))
+    row = conn.execute(
+        "SELECT owner_id,public_key,revoked_at FROM collaboration_executor_keys WHERE executor_id=?",
+        (executor_id,),
+    ).fetchone()
+    if row:
+        if tuple(row) != (actor_id, public_key, None):
+            raise PermissionError("executor already bound or revoked")
+        return
+    conn.execute(
+        "INSERT INTO collaboration_executor_keys(executor_id,owner_id,public_key,created_at) "
+        "VALUES(?,?,?,?)", (executor_id, actor_id, public_key, now),
+    )
+
+
+def revoke_executor(conn, *, actor_id, actor_role, executor_id, now):
+    _require_write(conn)
+    _active_owner(conn, actor_id, actor_role)
+    _opaque_id(executor_id, "executor ID")
+    now = collaboration_store._timestamp(now)
+    return bool(conn.execute(
+        "UPDATE collaboration_executor_keys SET revoked_at=? "
+        "WHERE executor_id=? AND owner_id=? AND revoked_at IS NULL",
+        (now, executor_id, actor_id),
+    ).rowcount)
+
+
+def _command_bytes(owner_id, executor_id, issued_at, nonce, payload):
+    return "\n".join((_COMMAND_DOMAIN, str(owner_id), executor_id, str(issued_at),
+                      nonce, payload)).encode("utf-8")
+
+
+def _command_payload(payload):
+    if not isinstance(payload, str) or len(payload) > 4096 or not payload.isascii():
+        raise ValueError("invalid executor payload")
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate command field")
+            result[key] = value
+        return result
+    obj = json.loads(payload, object_pairs_hook=unique_object)
+    if not isinstance(obj, dict):
+        raise ValueError("invalid executor command")
+    action = obj.get("action")
+    common = {"action", "run_id"}
+    required = {
+        "bind": common | {"execution_ids"},
+        "claim": common | {"step_key", "execution_id"},
+        "revalidate": common | {"step_key", "execution_id", "fence"},
+        "finish": common | {"step_key", "execution_id", "fence", "succeeded"},
+    }
+    if not isinstance(action, str) or action not in required or set(obj) != required[action]:
+        raise ValueError("invalid executor command fields")
+    _opaque_id(obj["run_id"], "run ID")
+    if action == "bind":
+        ids = obj["execution_ids"]
+        if not isinstance(ids, dict) or not 1 <= len(ids) <= 8:
+            raise ValueError("invalid execution mapping")
+        for key, value in ids.items():
+            if re.fullmatch(r"[a-z0-9-]{1,64}", key) is None:
+                raise ValueError("invalid step key")
+            _opaque_id(value, "execution ID")
+    else:
+        if not isinstance(obj["step_key"], str) or re.fullmatch(
+            r"[a-z0-9-]{1,64}", obj["step_key"]
+        ) is None:
+            raise ValueError("invalid step key")
+        _opaque_id(obj["execution_id"], "execution ID")
+        if action != "claim":
+            _opaque_id(obj["fence"], "fence")
+        if action == "finish" and type(obj["succeeded"]) is not bool:
+            raise ValueError("invalid completion")
+    return obj
+
+
+def execute_signed_command(conn, *, actor_id, actor_role, executor_id, issued_at,
+                           nonce, payload, signature, now):
+    """Verify a fresh device signature and perform one metadata-only transition.
+
+    All checks and nonce consumption share the same write transaction. A lost
+    claim response cannot be replayed to retrieve its fence; a fresh signed
+    finish can acknowledge a previously committed identical receipt.
+    """
+    _require_write(conn)
+    _active_owner(conn, actor_id, actor_role)
+    _opaque_id(executor_id, "executor ID")
+    _opaque_id(nonce, "nonce")
+    _hex(signature, 128, "signature")
+    now = collaboration_store._timestamp(now)
+    if type(issued_at) is not int or abs(now - issued_at) > _SIGNATURE_WINDOW:
+        raise PermissionError("expired executor signature")
+    obj = _command_payload(payload)
+    key = conn.execute(
+        "SELECT public_key FROM collaboration_executor_keys "
+        "WHERE executor_id=? AND owner_id=? AND revoked_at IS NULL",
+        (executor_id, actor_id),
+    ).fetchone()
+    if not key:
+        raise PermissionError("executor not paired")
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    try:
+        Ed25519PublicKey.from_public_bytes(bytes.fromhex(key[0])).verify(
+            bytes.fromhex(signature),
+            _command_bytes(actor_id, executor_id, issued_at, nonce, payload),
+        )
+    except InvalidSignature:
+        raise PermissionError("invalid executor signature") from None
+    conn.execute("DELETE FROM collaboration_executor_nonces WHERE expires_at<?", (now,))
+    if conn.execute(
+        "SELECT 1 FROM collaboration_executor_nonces WHERE executor_id=? AND nonce=?",
+        (executor_id, nonce),
+    ).fetchone():
+        raise PermissionError("executor signature replay")
+    conn.execute(
+        "INSERT INTO collaboration_executor_nonces(executor_id,nonce,expires_at) VALUES(?,?,?)",
+        (executor_id, nonce, issued_at + _SIGNATURE_WINDOW),
+    )
+    run_id = obj["run_id"]
+    _require_execution_owner(conn, run_id, actor_id, actor_role)
+    identity = dict(actor_id=actor_id, actor_role=actor_role, executor_id=executor_id, now=now)
+    if obj["action"] == "bind":
+        return {"accepted": bind_local_execution(
+            conn, run_id, execution_ids=obj["execution_ids"], **identity)}
+    step_key, execution_id = obj["step_key"], obj["execution_id"]
+    if obj["action"] == "claim":
+        run = collaboration_store.snapshot(conn, run_id)
+        eligible = {s["member_id"] for s in run["steps"]
+                    if collaboration_store._member_is_eligible(conn, s["member_id"], run["room_id"])}
+        fence = claim_bound_step(conn, run_id, step_key, execution_id=execution_id,
+                                 eligible_member_ids=eligible, **identity)
+        return {"accepted": fence is not None, "fence": fence}
+    if obj["action"] == "finish":
+        return {"accepted": finish_bound_step(
+            conn, run_id, step_key, execution_id=execution_id, fence=obj["fence"],
+            succeeded=obj["succeeded"], **identity)}
+    # Revalidate immediately before dispatch; never renew or allocate a fence.
+    if not collaboration_store._active(conn, run_id, now):
+        sync_terminal_tasks(conn, run_id, now=now)
+        return {"accepted": False}
+    row = _bound_row(conn, run_id, step_key, executor_id, execution_id)
+    run = collaboration_store.snapshot(conn, run_id)
+    expected = hashlib.sha256(obj["fence"].encode("ascii")).hexdigest()
+    live_fence = conn.execute(
+        "SELECT fence FROM collaboration_steps WHERE run_id=? AND step_key=?",
+        (run_id, step_key),
+    ).fetchone()
+    accepted = bool(row and row[0] and row[1] is None and row[3] == "running"
+                    and hmac.compare_digest(row[0], expected)
+                    and live_fence and live_fence[0] == obj["fence"]
+                    and collaboration_store._member_is_eligible(conn, row[2], run["room_id"]))
+    return {"accepted": accepted}
