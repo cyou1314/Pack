@@ -3081,11 +3081,11 @@ def build_server():
             conn.close()
 
     @mcp.tool
-    def collaboration_step_claim(run_id: str, step_key: str, claim_id: str) -> dict:
+    def collaboration_step_claim(run_id: str, step_key: str, claim_request_id: str) -> dict:
         """Assigned Agent member claims one step with a caller-generated idempotency key.
 
-        Repeating the same claim_id for the same assigned member returns the
-        original fence after a lost response. No Provider output, prompt,
+        Repeating the same claim_request_id for the same assigned member returns
+        the original fence after a lost response. No Provider output, prompt,
         credential or private context is stored.
         """
         me = authenticate()
@@ -3095,8 +3095,8 @@ def build_server():
         if (not isinstance(run_id, str) or len(run_id) != 32
                 or any(char not in "0123456789abcdef" for char in run_id)
                 or not isinstance(step_key, str) or not step_key or len(step_key) > 32
-                or not isinstance(claim_id, str) or len(claim_id) != 32
-                or any(char not in "0123456789abcdef" for char in claim_id)):
+                or not isinstance(claim_request_id, str) or len(claim_request_id) != 32
+                or any(char not in "0123456789abcdef" for char in claim_request_id)):
             raise ValueError("invalid collaboration step reference")
         conn = db()
         try:
@@ -3126,11 +3126,11 @@ def build_server():
                 replay = bool(
                     prior and prior["status"] == "running"
                     and prior["member_id"] == me["id"]
-                    and prior["fence"] == claim_id
+                    and prior["fence"] == claim_request_id
                 )
                 fence = claim_linked_step(
                     conn, run_id, step_key, member_id=me["id"],
-                    eligible_member_ids=eligible_ids, now=now, claim_id=claim_id)
+                    eligible_member_ids=eligible_ids, now=now, claim_id=claim_request_id)
                 if not fence:
                     snapshot = task_links_snapshot(conn, run_id)
                     return {"claimed": False, "run": snapshot}
