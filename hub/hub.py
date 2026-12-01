@@ -4,6 +4,8 @@
 单文件 FastMCP 服务 + SQLite。实现 SPEC-v0 第 3/4 节协议：
   工具: member_register / room_read_new / room_post / task_create / task_claim /
         task_update / task_complete / task_block / heartbeat / task_list / task_review /
+        collaboration_run_create / collaboration_run_get / collaboration_run_enable /
+        collaboration_step_claim / collaboration_step_finish / collaboration_run_cancel /
         run_start / run_finish / run_list（附录 G.1 第 4 条 Run 层 fence）/
         rule_list / rule_upsert / rule_delete（附录 G.1 第 1 条 批准规则库）/
         review_file（附录 G.1 第 2 条 独立审查者留痕）/
