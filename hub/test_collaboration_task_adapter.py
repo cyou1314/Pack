@@ -299,6 +299,38 @@ class CollaborationTaskAdapterTests(unittest.TestCase):
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM audit").fetchone()[0], 0)
 
 
+    def test_failed_linked_step_fails_run_and_cancels_all_placeholders(self):
+        with write_transaction(self.conn):
+            run_id, task_ids = self.create()
+            self.assertTrue(enable_run(
+                self.conn, run_id, actor_id=1, actor_role="owner", now=2))
+            fence = claim_linked_step(
+                self.conn, run_id, "work-0", member_id=3,
+                eligible_member_ids=self.eligible, now=3)
+            self.assertTrue(fence)
+            self.assertTrue(finish_linked_step(
+                self.conn, run_id, "work-0", member_id=3, fence=fence,
+                succeeded=False, now=4))
+
+        snapshot = task_links_snapshot(self.conn, run_id)
+        self.assertEqual(snapshot["status"], "failed")
+        self.assertFalse(snapshot["execution_enabled"])
+        self.assertEqual(
+            {row[0] for row in self.conn.execute(
+                "SELECT status FROM tasks WHERE id IN (%s)" %
+                ",".join("?" for _ in task_ids),
+                tuple(task_ids.values()),
+            )},
+            {"cancelled"},
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM collaboration_task_completions WHERE run_id=?",
+                (run_id,),
+            ).fetchone()[0],
+            0,
+        )
+
     def test_linked_steps_use_member_fences_and_close_placeholders_on_success(self):
         with write_transaction(self.conn):
             run_id, task_ids = self.create()
