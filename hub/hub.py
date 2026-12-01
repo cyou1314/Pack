@@ -3078,6 +3078,79 @@ def build_server():
         finally:
             conn.close()
 
+    # Experimental metadata-only transport. Do not advertise the commands on
+    # ordinary installations until the owner explicitly opts in and the Mac
+    # coordinator has passed end-to-end acceptance.
+    if os.environ.get("PACK_COLLABORATION_EXECUTOR_TRANSPORT") == "1":
+        def _executor_owner(conn, me):
+            require(me)
+            row = conn.execute(
+                """SELECT 1 FROM members WHERE id=? AND name='owner'
+                   AND role='member' AND token_hash=? AND removed_at IS NULL
+                   AND COALESCE(kind,'')<>'external'
+                   AND COALESCE(access_mode,'full')<>'readonly'""",
+                (me["id"], me["token_hash"]),
+            ).fetchone()
+            if not row:
+                raise ValueError("forbidden: active owner write access required")
+
+        @mcp.tool
+        def collaboration_executor_pair(executor_id: str, public_key: str) -> dict:
+            """Explicit owner-only pairing of an Ed25519 public key. No private key accepted."""
+            me = authenticate()
+            from collaboration_store import write_transaction
+            from collaboration_task_adapter import pair_executor
+            conn = db()
+            try:
+                with write_transaction(conn):
+                    _executor_owner(conn, me)
+                    pair_executor(conn, actor_id=me["id"], actor_role="owner",
+                                  executor_id=executor_id, public_key=public_key, now=time.time())
+                    audit(conn, me["name"], "collaboration_executor_pair",
+                          f"executor={executor_id}")
+                return {"paired": True}
+            finally:
+                conn.close()
+
+        @mcp.tool
+        def collaboration_executor_revoke(executor_id: str) -> dict:
+            """Owner-only revocation. Future signed commands are denied."""
+            me = authenticate()
+            from collaboration_store import write_transaction
+            from collaboration_task_adapter import revoke_executor
+            conn = db()
+            try:
+                with write_transaction(conn):
+                    _executor_owner(conn, me)
+                    changed = revoke_executor(conn, actor_id=me["id"], actor_role="owner",
+                                              executor_id=executor_id, now=time.time())
+                    if changed:
+                        audit(conn, me["name"], "collaboration_executor_revoke",
+                              f"executor={executor_id}")
+                return {"revoked": changed}
+            finally:
+                conn.close()
+
+        @mcp.tool
+        def collaboration_executor_command(executor_id: str, issued_at: int, nonce: str,
+                                           payload: str, signature: str) -> dict:
+            """Owner + paired-device signed metadata command. No prompt, result or credentials."""
+            me = authenticate()
+            from collaboration_store import write_transaction
+            from collaboration_task_adapter import execute_signed_command
+            conn = db()
+            try:
+                with write_transaction(conn):
+                    _executor_owner(conn, me)
+                    result = execute_signed_command(
+                        conn, actor_id=me["id"], actor_role="owner",
+                        executor_id=executor_id, issued_at=issued_at, nonce=nonce,
+                        payload=payload, signature=signature, now=time.time(),
+                    )
+                return result
+            finally:
+                conn.close()
+
     @mcp.tool
     def room_create(name: str) -> dict:
         """调度员新建房间。name 校验：非空、长度 ≤40、不含空白与斜杠、
