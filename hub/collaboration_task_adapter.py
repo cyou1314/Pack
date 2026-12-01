@@ -719,9 +719,16 @@ def execute_signed_command(conn, *, actor_id, actor_role, executor_id, issued_at
                                  eligible_member_ids=eligible, **identity)
         return {"accepted": fence is not None, "fence": fence}
     if obj["action"] == "finish":
-        return {"accepted": finish_bound_step(
+        accepted = finish_bound_step(
             conn, run_id, step_key, execution_id=execution_id, fence=obj["fence"],
-            succeeded=obj["succeeded"], **identity)}
+            succeeded=obj["succeeded"], **identity)
+        # Receipt acceptance and successful step outcome are distinct: the
+        # member may have lost eligibility before the result was committed.
+        status = conn.execute(
+            "SELECT status FROM collaboration_steps WHERE run_id=? AND step_key=?",
+            (run_id, step_key),
+        ).fetchone() if accepted else None
+        return {"accepted": accepted, "step_status": status[0] if status else None}
     # Revalidate immediately before dispatch; never renew or allocate a fence.
     if not collaboration_store._active(conn, run_id, now):
         sync_terminal_tasks(conn, run_id, now=now)
