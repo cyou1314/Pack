@@ -61,6 +61,35 @@ private actor StubAgentHTTPTransport: AgentHTTPTransport {
     func callCount() -> Int { calls }
 }
 
+private actor CoordinatorHubFixture {
+    private var commands: [String] = []
+    private var lostCompletion = true
+    private var allowDispatch: Bool
+    private let fence = String(repeating: "a", count: 32)
+
+    init(allowDispatch: Bool = true) { self.allowDispatch = allowDispatch }
+
+    func send(_ signed: AgentSignedExecutorCommand) throws -> AgentExecutorCommandReply {
+        let object = try JSONSerialization.jsonObject(with: Data(signed.payload.utf8)) as! [String: Any]
+        let action = object["action"] as! String
+        commands.append(action)
+        switch action {
+        case "bind": return .init(accepted: true)
+        case "claim": return .init(accepted: true, fence: fence)
+        case "revalidate": return .init(accepted: allowDispatch)
+        case "finish":
+            if lostCompletion {
+                lostCompletion = false
+                throw URLError(.networkConnectionLost)
+            }
+            return .init(accepted: true, stepStatus: "succeeded")
+        default: throw URLError(.badServerResponse)
+        }
+    }
+
+    func history() -> [String] { commands }
+}
+
 final class AgentProviderAdapterTests: XCTestCase {
     private let fixtureKey = "fixture-provider-api-key"
 
@@ -101,6 +130,83 @@ final class AgentProviderAdapterTests: XCTestCase {
         let client = AgentProviderClient(
             registry: registry, vault: vault, journal: journal, transport: transport)
         return (directory, providerProfile, registry, vault, transport, client)
+    }
+
+    func testCoordinatorRecoversLostCompletionWithoutRepeatingModelCall() async throws {
+        try await exerciseCoordinator(allowDispatch: true)
+    }
+
+    func testCoordinatorBlocksProviderWhenHubRevalidationFails() async throws {
+        try await exerciseCoordinator(allowDispatch: false)
+    }
+
+    private func exerciseCoordinator(allowDispatch: Bool) async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let providerProfile = profile(providerID: "openai", modelID: "gpt-5-mini")
+        let secrets = ProviderTestSecretBackend()
+        let vault = AgentCredentialVault(backend: secrets)
+        let registry = try AgentRegistryStore(directory: directory)
+        try await registry.provisionAPIProfile(providerProfile, apiKey: fixtureKey, vault: vault)
+        let journal = try AgentExecutionJournal(directory: directory)
+        let cost = try AgentCostLedger(directory: directory)
+        let response = """
+        {"id":"resp_coord","status":"completed","model":"gpt-5-mini","output":[{"type":"message","content":[{"type":"output_text","text":"private result"}]}],"usage":{"input_tokens":12,"output_tokens":7}}
+        """
+        let transport = StubAgentHTTPTransport(response: .init(statusCode: 200, headers: [:],
+                                                               body: Data(response.utf8)))
+        let client = AgentProviderClient(registry: registry, vault: vault, journal: journal,
+                                         costLedger: cost, transport: transport)
+        let hubURL = "http://127.0.0.1:8794/mcp"
+        let plan = AgentHubCollaborationPlan(hubURL: hubURL, runID: UUID(), roomID: 1,
+            sourceMessageID: 2, ownerID: 3, maxCalls: 1,
+            deadline: Date().addingTimeInterval(300),
+            steps: [.init(key: "answer", taskID: 4, memberID: 5, role: "answer", after: [])])
+        let request = AgentChatRequest(messages: [.init(role: .user, text: "reviewed request")])
+        let approval = try AgentCollaborationRequestApproval(profileID: providerProfile.id,
+            providerID: "openai", modelID: "gpt-5-mini", request: request)
+        let store = try AgentCollaborationBindingStore(directory: directory)
+        let binding = try await store.prepare(plan, maxRunMicrosUSD: 500_000,
+            memberBindings: [.init(profileID: providerProfile.id, hubURL: hubURL,
+                                   memberID: 5, memberName: "fixture")],
+            requestApprovals: ["answer": approval])
+        let auth = try AgentExecutorAuthenticator(hubURL: hubURL, executorID: binding.executorID,
+                                                   backend: secrets)
+        _ = try await auth.preparePairingPublicKey()
+        let fakeHub = CoordinatorHubFixture(allowDispatch: allowDispatch)
+        let coordinator = AgentCollaborationCoordinator(store: store, journal: journal, client: client,
+            authenticator: auth, transport: { try await fakeHub.send($0) })
+
+        do {
+            _ = try await coordinator.run(hubURL: hubURL, runID: plan.runID,
+                                          requests: ["answer": request])
+            XCTFail("fixture must reject dispatch or lose completion acknowledgement")
+        } catch {
+            if allowDispatch {
+                XCTAssertEqual((error as? URLError)?.code, .networkConnectionLost)
+            } else {
+                XCTAssertEqual(error as? AgentCollaborationCoordinatorError, .authorizationRevoked)
+            }
+        }
+        let firstCalls = await transport.callCount()
+        XCTAssertEqual(firstCalls, allowDispatch ? 1 : 0)
+        let persisted = await journal.record(binding.steps[0].executionID)
+        XCTAssertEqual(persisted?.state, allowDispatch ? .completed : .prepared)
+        if allowDispatch {
+            let restoredStore = try AgentCollaborationBindingStore(directory: directory)
+            let recovered = AgentCollaborationCoordinator(store: restoredStore, journal: journal,
+                client: client, authenticator: auth, transport: { try await fakeHub.send($0) })
+            let result = try await recovered.run(hubURL: hubURL, runID: plan.runID,
+                                                requests: ["answer": request])
+            XCTAssertEqual(result[binding.steps[0].executionID]?.text, "private result")
+            let recoveredCalls = await transport.callCount()
+            XCTAssertEqual(recoveredCalls, 1)
+            let history = await fakeHub.history()
+            XCTAssertEqual(history, ["bind", "claim", "revalidate", "finish", "bind", "finish"])
+        } else {
+            let history = await fakeHub.history()
+            XCTAssertEqual(history, ["bind", "claim", "revalidate"])
+        }
     }
 
     func testOpenAIResponsesRequestAndResponseMapping() async throws {
