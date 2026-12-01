@@ -79,6 +79,7 @@ public struct AgentProfile: Codable, Equatable, Identifiable, Sendable {
     public var contextBoundary: AgentContextBoundary
     public var memoryBoundary: AgentMemoryBoundary
     public var enabledCapabilities: Set<AgentCapability>
+    public var budgetPolicy: AgentBudgetPolicy?
 
     public init(
         id: UUID = UUID(),
@@ -90,7 +91,8 @@ public struct AgentProfile: Codable, Equatable, Identifiable, Sendable {
         credentialReference: AgentCredentialReference?,
         contextBoundary: AgentContextBoundary,
         memoryBoundary: AgentMemoryBoundary,
-        enabledCapabilities: Set<AgentCapability> = [.chat]
+        enabledCapabilities: Set<AgentCapability> = [.chat],
+        budgetPolicy: AgentBudgetPolicy? = nil
     ) {
         self.id = id
         self.providerID = providerID
@@ -102,9 +104,11 @@ public struct AgentProfile: Codable, Equatable, Identifiable, Sendable {
         self.contextBoundary = contextBoundary
         self.memoryBoundary = memoryBoundary
         self.enabledCapabilities = enabledCapabilities
+        self.budgetPolicy = budgetPolicy
     }
 
     public func validate() throws {
+        try budgetPolicy?.validate()
         guard !providerID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw AgentProfileValidationError.emptyProviderID
         }
