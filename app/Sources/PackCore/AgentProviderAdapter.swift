@@ -236,9 +236,10 @@ public struct AgentProviderClient: Sendable {
         let timeoutSeconds: TimeInterval
     }
 
-    private func requestFingerprint(_ request: AgentChatRequest,
-                                    providerID: String,
-                                    modelID: String) throws -> String {
+    static func requestFingerprint(_ request: AgentChatRequest,
+                                   providerID: String,
+                                   modelID: String) throws -> String {
+        try request.validate()
         let envelope = FingerprintEnvelope(
             adapterVersion: 1,
             providerID: providerID,
@@ -357,7 +358,7 @@ public struct AgentProviderClient: Sendable {
         }
 
         try Task.checkCancellation()
-        let fingerprint = try requestFingerprint(
+        let fingerprint = try Self.requestFingerprint(
             request, providerID: profile.providerID, modelID: modelID)
         let admission = try await journal.prepare(
             executionID: executionID,
