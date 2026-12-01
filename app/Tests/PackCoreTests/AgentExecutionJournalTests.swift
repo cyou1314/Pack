@@ -152,6 +152,16 @@ final class AgentExecutionJournalTests: XCTestCase {
         XCTAssertNil(history.first?.response)
         let saved = try await reopened.readCompletedResult(id)
         XCTAssertEqual(saved, response)
+        // A second result must reuse the same private directory.
+        let other = UUID()
+        _ = try await reopened.prepare(executionID: other, profileID: profile, providerID: "openai",
+            modelID: "test-model", requestFingerprint: fingerprint)
+        try await reopened.markDispatching(other)
+        try await reopened.markCompleted(other, response: response)
+        let otherSaved = try await reopened.readCompletedResult(other)
+        XCTAssertEqual(otherSaved, response)
+        let originalSaved = try await reopened.readCompletedResult(id)
+        XCTAssertEqual(originalSaved, response)
         // Changing a result is not permission to dispatch the model again.
         try Data("tampered".utf8).write(to: file)
         do {

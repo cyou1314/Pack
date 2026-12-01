@@ -40,6 +40,12 @@ A successful claim must be persisted locally before any provider call. Lost clai
 
 The App acquires `AgentWorkspaceLease` before initializing the shared Agent services. The lease uses a private persistent lock inode and nonblocking exclusive OS file locking, with owner, type, permissions and inode checks. A second cooperating App process is refused before journal recovery. Locks release when the owning process exits; never remove the lock file to bypass a conflict. Existing low-level core constructors remain useful for isolated test fixtures and are not independently guarded; the production App must use the shared service boundary. This does not protect against arbitrary external file writers or older App builds that ignore the lock. On journal or cost-ledger persistence errors, the current actor refuses new mutations/admissions until the workspace is reopened; unknown remote outcomes still require reconciliation. No automatic deletion or compaction is introduced.
 
+### Local result storage and offline history
+
+Journal schema v2 stores completed response objects in private immutable `ExecutionResults/<execution-id>.json` files and binds their SHA-256 digests in metadata. Legacy v1 inline results migrate only after the independent files are written and synced; interrupted migrations reuse exact existing objects. No provider request is sent during migration. The App exposes recent 100 completed executions from Agent management independently of a live room or provider credentials. Result reads validate the exact bytes before returning content, and a missing or changed result never permits resending a completed execution. This slice does not implement automatic retention/deletion, orphan-object recovery, paginated history or approved-prompt persistence. Downgrading to a v1-only App is unsupported after migration; back up the workspace before upgrading.
+
+The workspace lease and persistence-failure safeguards passed full CI at 9cc5638, run 46641413074 (115 Swift tests, zero failures). The independent result storage and offline history changes require their own full CI before further feature work.
+
 ## Goals
 
 This phase closes the gap between the existing collaboration metadata ledger and safe, real Agent execution. It covers four capabilities:

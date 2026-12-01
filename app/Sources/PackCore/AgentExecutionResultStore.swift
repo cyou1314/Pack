@@ -37,9 +37,15 @@ struct AgentExecutionResultStore: Sendable {
     }
 
     private func ensureDirectory() throws {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
-                                                attributes: [.posixPermissions: 0o700])
-        try validateDirectory()
+        // Existing directories must be validated, never recreated or replaced.
+        do {
+            try validateDirectory()
+        } catch let error as CocoaError
+            where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+            try validateDirectory()
+        }
         try Self.syncDirectory(root)
     }
 
