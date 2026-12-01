@@ -99,6 +99,17 @@ class CollaborationStoreTests(unittest.TestCase):
             self.assertEqual(run_id, self.create(now=200))
         self.assertEqual(snapshot(self.conn, run_id)["calls_used"], 0)
 
+    def test_existing_run_schema_migrates_to_disabled_execution(self):
+        with write_transaction(self.conn):
+            run_id = self.create()
+        self.conn.execute("ALTER TABLE collaboration_runs DROP COLUMN execution_enabled")
+        self.conn.commit()
+
+        initialize(self.conn)
+        state = snapshot(self.conn, run_id)
+        self.assertFalse(state["execution_enabled"])
+        self.assertEqual(state["status"], "active")
+
     def test_run_is_disabled_until_owner_enables_it(self):
         with write_transaction(self.conn):
             run_id = self.create()
@@ -176,6 +187,7 @@ class CollaborationStoreTests(unittest.TestCase):
                 self.conn, run_id, actor_id=1, actor_role="owner", now=8))
         state = snapshot(self.conn, run_id)
         self.assertEqual((state["status"], state["calls_used"]), ("succeeded", 4))
+        self.assertFalse(state["execution_enabled"])
         self.assertTrue(all(step["status"] == "succeeded" for step in state["steps"]))
         self.assertEqual(
             next(step for step in state["steps"] if step["key"] == "final")["after"],
@@ -202,6 +214,7 @@ class CollaborationStoreTests(unittest.TestCase):
                 eligible_member_ids=self.eligible, now=4))
         state = snapshot(self.conn, run_id)
         self.assertEqual(state["status"], "failed")
+        self.assertFalse(state["execution_enabled"])
         self.assertEqual(state["calls_used"], 2)
         self.assertEqual(
             {step["status"] for step in state["steps"]},
