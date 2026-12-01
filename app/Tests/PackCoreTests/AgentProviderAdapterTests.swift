@@ -542,6 +542,49 @@ final class AgentProviderAdapterTests: XCTestCase {
         XCTAssertEqual(reservations.first?.actualMicrosUSD, 94)
     }
 
+    func testConcurrentDuplicateCannotReleaseInFlightBudget() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var agent = profile(providerID: "openai", modelID: "gpt-6.2-sol")
+        agent.budgetPolicy = try AgentBudgetPolicy(
+            maxRequestMicrosUSD: 1_500, maxRunMicrosUSD: 1_200)
+        let vault = AgentCredentialVault(backend: ProviderTestSecretBackend())
+        let registry = try AgentRegistryStore(directory: directory)
+        try await registry.provisionAPIProfile(agent, apiKey: fixtureKey, vault: vault)
+        let transport = StubAgentHTTPTransport(
+            failure: .requestTimedOut)
+        let journal = try AgentExecutionJournal(directory: directory)
+        let ledger = try AgentCostLedger(directory: directory)
+        let client = AgentProviderClient(registry: registry, vault: vault,
+                                        journal: journal, costLedger: ledger, transport: transport)
+        let execution = UUID()
+        let scope = UUID()
+        let profileID = agent.id
+        let request = AgentChatRequest(messages: [.init(role: .user, text: "x")],
+                                       maxOutputTokens: 16)
+        let attempts = await withTaskGroup(of: Bool.self) { group in
+            for _ in 0..<2 {
+                group.addTask {
+                    do {
+                        _ = try await client.send(request, profileID: profileID,
+                                                  executionID: execution, budgetScopeID: scope)
+                        return false
+                    } catch { return true }
+                }
+            }
+            var results: [Bool] = []
+            for await result in group { results.append(result) }
+            return results
+        }
+        XCTAssertEqual(attempts, [true, true])
+        let calls = await transport.callCount()
+        XCTAssertEqual(calls, 1)
+        let rows = await ledger.snapshot(scopeID: scope)
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertEqual(rows.first?.state, .unknown)
+        XCTAssertEqual(rows.first?.reservedMicrosUSD, 1107)
+    }
+
     func testIncompleteProviderResponseIsNotReportedAsSuccess() async throws {
         let payload = """
         {
