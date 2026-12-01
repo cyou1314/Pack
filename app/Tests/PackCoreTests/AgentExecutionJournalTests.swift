@@ -126,6 +126,54 @@ final class AgentExecutionJournalTests: XCTestCase {
         }
     }
 
+    func testScopedExecutionCannotReplayIntoAnotherRunAfterRestart() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let id = UUID(), profileID = UUID(), scopeID = UUID()
+        let first = try AgentExecutionJournal(directory: directory)
+        _ = try await first.prepare(
+            executionID: id, profileID: profileID, providerID: "openai",
+            modelID: "test-model", requestFingerprint: fingerprint,
+            budgetScopeID: scopeID)
+        try await first.markDispatching(id)
+        let response = AgentExecutionStoredResponse(
+            providerID: "openai", modelID: "test-model", text: "local answer",
+            inputTokens: 2, outputTokens: 3, requestID: nil)
+        try await first.markCompleted(id, response: response)
+        let reopened = try AgentExecutionJournal(directory: directory)
+        do {
+            _ = try await reopened.prepare(
+                executionID: id, profileID: profileID, providerID: "openai",
+                modelID: "test-model", requestFingerprint: fingerprint,
+                budgetScopeID: UUID())
+            XCTFail("another run must not replay the execution")
+        } catch {
+            XCTAssertEqual(error as? AgentExecutionJournalError, .executionConflict)
+        }
+        let admission = try await reopened.prepare(
+            executionID: id, profileID: profileID, providerID: "openai",
+            modelID: "test-model", requestFingerprint: fingerprint,
+            budgetScopeID: scopeID)
+        XCTAssertEqual(admission, .replay(response))
+    }
+
+    func testInvocationOwnershipHasSingleWinnerUntilReleased() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let journal = try AgentExecutionJournal(directory: directory)
+        let id = UUID()
+        try await journal.claimInvocation(id)
+        do {
+            try await journal.claimInvocation(id)
+            XCTFail("a second caller must not acquire the active execution")
+        } catch {
+            XCTAssertEqual(error as? AgentExecutionJournalError, .invalidTransition)
+        }
+        await journal.releaseInvocation(id)
+        try await journal.claimInvocation(id)
+        await journal.releaseInvocation(id)
+    }
+
     func testCancellationBeforeDispatchIsTerminal() async throws {
         let directory = try privateDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
