@@ -60,3 +60,10 @@
 窗口 nonce、会话/操作/锁代次绑定仅在内部库中，尚无可用的实际读取入口。
 未提供合成窗口应用，未完成 ScreenCaptureKit 映射和真实 Supervisor 联动。
 先验收编译、签名及默认拒绝，再实现专用窗口与受控只读 IPC；上述真机验收仍待进行。
+
+
+### 合成双窗口与截图身份边界
+
+独立构建脚本的 `--window` 模式生成 `com.cyou.pack.desktop-test-window`。两个窗口标题相同，使用独立 AX nonce。移动、缩放和焦点变化保留当前 nonce，关闭重开或退出重启会生成新的 nonce。辅助进程的命令行仍为无提示预检。
+
+截图须先建立 AX 元素与 ScreenCaptureKit 窗口的可靠绑定。Apple 文档说明 AppKit 的窗口设备编号与窗口服务器全局编号有别，不能以两者碰巧相等建立授权。当前没有验收通过的映射，截图仍关闭。 [Apple AppKit](https://developer.apple.com/documentation/appkit/nswindow/windownumber) · [Apple ScreenCaptureKit](https://developer.apple.com/documentation/screencapturekit/scwindow/windowid)

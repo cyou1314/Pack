@@ -31,7 +31,11 @@ package struct FixtureTarget: Equatable, Sendable {
         self.windowNonce = windowNonce
     }
 
-    package var axIdentifier: String { "pack-fixture-" + windowNonce.uuidString.lowercased() }
+    package var axIdentifier: String { Self.accessibilityIdentifier(for: windowNonce) }
+
+    package static func accessibilityIdentifier(for nonce: UUID) -> String {
+        "pack-fixture-" + nonce.uuidString.lowercased()
+    }
 }
 
 package struct OperationBinding: Equatable, Sendable {
@@ -80,6 +84,15 @@ package final class ReadOnlyOperationGate {
         guard !stopped, actual == binding, now() < deadline else {
             throw DesktopReadOnlyError.denied
         }
+    }
+
+    package func messagingTimeout(for actual: OperationBinding) throws -> Float {
+        let remaining = deadline - now()
+        guard consumed, !stopped, actual == binding, remaining > .zero else {
+            throw DesktopReadOnlyError.denied
+        }
+        let (seconds, attoseconds) = remaining.components
+        return min(0.25, Float(Double(seconds) + Double(attoseconds) / 1e18))
     }
 
     package func stop() { stopped = true }

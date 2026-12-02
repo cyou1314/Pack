@@ -58,4 +58,17 @@ final class ReadOnlyGateTests: XCTestCase {
         now += .seconds(1)
         XCTAssertThrowsError(try gate.assertCurrent(b))
     }
+
+    func testAXMessagingBudgetRequiresAnAdmittedOperationAndShrinksAtDeadline() throws {
+        let b = binding(target: try target())
+        var now = ContinuousClock.now
+        let gate = try ReadOnlyOperationGate(binding: b, timeout: .seconds(1), now: { now })
+        XCTAssertThrowsError(try gate.messagingTimeout(for: b))
+        try gate.begin(b)
+        XCTAssertEqual(try gate.messagingTimeout(for: b), 0.25)
+        now += .milliseconds(950)
+        XCTAssertEqual(try gate.messagingTimeout(for: b), 0.05, accuracy: 0.0001)
+        now += .milliseconds(50)
+        XCTAssertThrowsError(try gate.messagingTimeout(for: b))
+    }
 }

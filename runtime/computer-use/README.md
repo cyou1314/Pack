@@ -251,22 +251,37 @@ It includes a one-shot bounded operation binding (session, execution, generation
 target, action), native AX identity pinning for a dedicated synthetic bundle and
 unique window nonce, and a conservative structural AX summary. It checks app
 instance equality, exact bundle path and launch time, AX element identity and
-window membership. It never reads AX values or labels. No screenshot backend,
-fixture-window application or supervisor-to-native transport is enabled yet.
-The CLI accepts only explicit `--preflight` (non-prompting AX and screen recording
-permission checks); all observation and mutation commands are rejected.
+window membership. The one-shot operation gate runs before AX discovery. Each
+AX message uses the smaller of 250 ms and the time remaining on the operation
+deadline. The result contains only two bounded integers (node count and maximum
+depth). It reads no AX values or labels.
+
+The separate fixture bundle `com.cyou.pack.desktop-test-window` contains two
+resizable synthetic windows with the same title, different contents and an
+independent AX nonce for each window instance. Close either window and choose
+Show Test Windows (⌘N) to create a replacement with a fresh nonce. Relaunching
+the fixture creates a new process instance and two new nonces.
+
+The helper CLI accepts only `--preflight` for non-prompting AX and screen recording
+permission checks. The supervisor-to-native transport and screenshot backend
+are pending. AppKit's `NSWindow.windowNumber` uses a different identifier
+contract from the window server. A ScreenCaptureKit implementation needs a
+verified association between the authorized AX element and its `SCWindow.windowID`.
+Until then, capture is denied. See [AppKit windowNumber](https://developer.apple.com/documentation/appkit/nswindow/windownumber)
+and [ScreenCaptureKit windowID](https://developer.apple.com/documentation/screencapturekit/scwindow/windowid).
 
 Build in a new output directory on an isolated Mac:
 ```sh
 swift test --package-path app/desktop-test-helper
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/pack-desktop-helper.XXXXXX")"
 bash app/desktop-test-helper/build-test-helper.sh "$STAGE/Helper.app"
-codesign --verify --strict "$STAGE/Helper.app"
+bash app/desktop-test-helper/build-test-helper.sh --window "$STAGE/Fixture.app"
+codesign --verify --strict "$STAGE/Helper.app" "$STAGE/Fixture.app"
 "$STAGE/Helper.app/Contents/MacOS/PackDesktopTestHelper" --preflight
 ```
 Ad-hoc signing is the default, matching the development App; supply an existing
 explicit PACK_DESKTOP_TEST_SIGN_IDENTITY only on a dedicated Mac if needed.
-CI verifies build, ad-hoc signature and denied action commands, not TCC grant
-behavior. Expect a JSON pair of booleans; no permission prompt should appear.
+CI verifies both bundle builds and ad-hoc signatures, plus the helper’s
+rejection of action commands. TCC grant behavior requires a GUI acceptance run. Expect a JSON pair of booleans; no permission prompt should appear.
 No permission needs to be granted in this slice. Exit by letting the preflight
 process terminate; no background process or new permission is required.

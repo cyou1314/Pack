@@ -1,6 +1,6 @@
 # Pack v2 状态与实施基线
 
-更新时间：2026-11-25
+更新时间：2026-12-02。以下状态覆盖 PR #74 与 PR #75 的堆叠开发分支。
 
 ## 1. 产品目标
 
@@ -15,16 +15,31 @@ Agent 接入必须保留两种明确模式，添加 Agent 时由用户选择：
 
 ## 2. 当前仓库实际状态
 
-| 模块 | 当前实现 | v2 状态 |
+| 验收项 | 已有证据与状态 | 正式验收缺口 |
 |---|---|---|
-| macOS App | SwiftUI；Hub 配置、Keychain、成员列表、Muse 登录与会话交接 | 尚未形成多 Provider Agent 管理界面 |
-| 原生登录 | `MemberLoginWebView` 目前只注册 Muse；数据存储按成员名隔离 | ChatGPT、豆包等 Provider 尚未接入 |
-| 会话交接 | App 将 Muse Cookie 暂存到 device-only Keychain，再经本机 Unix socket 交给 Engine | 协议与外部 Engine 的一致性仍需验收 |
-| Hub | 本地 SQLite、MCP 工具、成员、任务、消息、附件、额度与审计 | 已有基础；继续强化状态机和恢复 |
-| Engine | DMG 构建从外部 `pack-headless-l2` 目录取 Electron 与 headless 源码 | 源码未纳入 Pack Git 仓库；DMG 已要求经审核的 Engine 产物锁，但实际锁仍待真实产物生成，干净克隆无法独立复现完整 DMG |
-| Runtime 目录 | 有独立 Node Runtime、Muse4AI Bridge、L2 handoff 参考实现与测试 | 当前 DMG 构建不打包该目录；不能把它的测试通过等同于已验证外部 Engine |
-| API 接入 | 仓库中有 Muse4AI Bridge 相关代码 | 尚无统一的官方 API Provider 注册、凭证和任务适配层 |
-| 安装器 | Hub、Engine、App 的 macOS 安装包；支持卸载保留数据与受验证的安全重装 | 完整跨 Mac 凭证迁移和恢复尚未完成 |
+| Hub 基础能力 | CI 通过。SQLite、任务生命周期、MCP、备份和 staging 回归 | 专用 Mac 安装后的服务健康与通信 |
+| Runtime 执行 | CI 通过。执行、超时、取消及退出处理有自动化覆盖 | 与固定 Engine 的实装联动 |
+| 本机持久化与恢复 | CI 通过。Journal、结果完整性、请求归档和进程互斥 | 签名 App 的异常退出恢复与跨版本验收 |
+| API 预算与成本 | CI 通过。精确模型价格、预留、结算和未知用量控制 | 实际账单及并行运行预算验收 |
+| 多 Agent 协作 | 默认关闭的实验能力。DAG、内部调度、签名通道、工作区与 UI 有测试 | 全局及 Provider 限流、崩溃恢复、真实协作验收 |
+| Agent Registry | CI 通过。Profile、模式、能力与凭证引用的隔离有测试 | 实际签名环境中的注册和凭证生命周期 |
+| Native Account | 已实现入口。ChatGPT 与 Gemini 网页对话路径为受限实验，豆包为手动入口 | 真实登录、独立账号、站点变更及退出验收 |
+| Official API | CI 通过。OpenAI 和 Gemini 文本 Adapter、Vault 接口和错误路径有测试 | 真实模型、凭证及用量验收 |
+| Provider 兼容性 | 开发中。Muse 兼容路径保留，其他候选按实际支持情况登记 | 服务商官方接口核对及各账号路径验收 |
+| Browser Driver | Chromium 隔离 CI 通过 | 已安装环境与真实 Provider 账号验收 |
+| Computer Use | 模拟 Hub、Runtime 与 Swift App 集成已通过 CI。独立只读辅助进程属于实验开发 | 原生授权连接、AX 双窗口 GUI 验收、截图身份映射 |
+| 用户授权 | 模拟 Profile、任务、claim、锁代次、窗口实例和动作绑定有测试 | 原生可信授权界面、签名身份与 TCC 验收 |
+| 群聊隐私 | 本机结果、显式依赖授权及元数据传输有自动化覆盖 | 对明确目标和内容授权的单次发布与未知回执恢复 |
+| 文件与工作区 | 本机结果、请求、锁及文件权限有自动化覆盖 | 素材工作区与长期归档策略 |
+| App 基础 UI | Agent 管理、独立测试对话、执行历史及协作审阅已实现 | 签名安装及真实账号端到端验收 |
+| Installer | 路径、锁和安全重装流程有自动化测试。完整 DMG 阻塞 | 固定 Engine，Runtime 打包，真实安装及卸载 |
+| Engine 依赖 | 阻塞。干净克隆没有外部源码或 `installer/engine.lock.json` | 可访问的固定源码或受审核产物与锁 |
+| macOS 真机 | 构建与模拟集成可用 CI 验证 | 专用测试用户下的 TCC、真桌面、实际 Keychain 与签名验收 |
+| 数据迁移 | Hub 迁移、备份与执行结果迁移有自动化测试 | 真实升级、降级与凭证恢复 |
+| 发布与回滚 | 阻塞。已有安装器部分回滚和备份保护 | 完整 DMG、稳定签名、公证、安装与发布验收 |
+
+交接基线 CI 在父分支 `a6e7500` 和子分支 `f61ad84` 均完成四个作业。两条 PR 仍采用堆叠目标。
+[PR #74 基线](https://github.com/cyou1314/Pack/actions/runs/46783502270) · [PR #75 基线](https://github.com/cyou1314/Pack/actions/runs/46817548463)
 
 ## 3. 目标架构
 
@@ -36,7 +51,7 @@ Agent 接入必须保留两种明确模式，添加 Agent 时由用户选择：
 - Workspace：统一会话、任务、素材、文件、Prompt 和项目上下文。
 - Policy UI：由用户明确授权工具、文件、网络、浏览器和本机操作权限。
 
-当前已在 `PackCore` 中落地第一版 `AgentProfile` 类型和边界校验：Native Account 只能引用原生会话、使用 Provider Account 上下文；Official API 只能引用 API Key、使用 Pack Workspace 上下文；两种模式的记忆所有权不能混用。已新增 AgentRegistry、候选 Provider Catalog 和单进程 AgentRegistryStore（独立私有目录、版本化 JSON、原子写入）。尚未接入 App UI、实际 Keychain Vault、Provider 登录或 API 调用。
+当前 App 已接入 AgentRegistry、候选 Provider Catalog、版本化 Profile 存储、Keychain Vault 及 Agent 管理界面。Native Account 使用 Provider Account 上下文，Official API 使用 Pack Workspace 上下文。实际账号和签名环境仍待验收。
 
 ### Agent Adapter 层
 
@@ -73,14 +88,12 @@ Native Adapter 与 API Adapter 必须是不同实现，不得用 API Key 冒充�
 
 ## 5. 下一阶段优先级
 
-当前新增执行可靠性阶段以 [PACK-EXECUTION-RELIABILITY.md](PACK-EXECUTION-RELIABILITY.md) 为实施规格。API Provider 的本机执行日志已接入第一版；真实多 Agent 调度仍未开放，现有协作账本仍是元数据账本，协作任务仍为 blocked 占位。
+执行可靠性详细规格见 [PACK-EXECUTION-RELIABILITY.md](PACK-EXECUTION-RELIABILITY.md)。已有本机执行记录、费用预留、结果完整性、请求归档和实验协作调度。协作编排的旧任务入口仍拒绝执行占位任务。
 
-本阶段四项即时优先级：
-
-1. **完成执行日志验收**：macOS CI、崩溃恢复、并发同 ID 认领、跨进程单写者保护、日志压缩与结果完整性。
-2. **费用与生命周期控制**：模型价格表版本化、单次/运行级预算预留与结算、超时、取消及失败分类。
-3. **多 Agent 真实调度**：复用现有 SQLite DAG，增加执行 ID 绑定、并发上限、租约/fencing、失败传播与重启协调；不开放旧 blocked 占位任务的绕行路径。
-4. **本地中间结果与群聊出口**：结果默认本地保存；群聊发布采用精确内容预览、群主明确授权、单次提交和不确定回执核对。
+1. **完成 Computer Use 只读验证**。在独立辅助进程上验证可信通信、停止排空及合成窗口 AX 隔离，截图继续等待可靠窗口映射。
+2. **验证执行与预算**。在签名 Mac 上检查实际 Keychain、运行级预算、失败恢复与跨进程独占。
+3. **收尾多 Agent 调度**。检查跨运行并发、Provider 限流、持久化运行计划及失败传播。
+4. **验证群聊出口**。实现确切内容预览、群主授权、单次提交与不确定回执核对。
 
 后续基础设施与发布工作：
 
@@ -104,4 +117,4 @@ Native Adapter 与 API Adapter 必须是不同实现，不得用 API Key 冒充�
 
 ## Provider 扩展与 API 凭证
 
-Gemini / Gemini API 已纳入候选目录，新增 UUID 引用工厂和 API-only Keychain Vault。实际 Provider 接入、UI、签名环境 Keychain 验收仍待完成。详见 [AGENT-PROVIDERS.md](AGENT-PROVIDERS.md)。
+Agent UI 已接入 ChatGPT、Gemini、豆包的原生会话入口。OpenAI 与 Gemini 已有官方文本 API Adapter 和 API-only Keychain Vault，真实账号及签名环境仍待验收。详见 [AGENT-PROVIDERS.md](AGENT-PROVIDERS.md)。
