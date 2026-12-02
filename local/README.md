@@ -1,6 +1,6 @@
 # Pack local hub
 
-`install-local.sh` deploys the repository's unchanged hub, watcher and backup scripts to `~/.pack/local-hub`, creates a private venv using Python 3.10 or newer, installs `fastmcp==4.1.8`, initializes the database and starts three user LaunchAgents. Set `PACK_PYTHON` to an absolute Python executable if `python3` is too old. The listener is restricted to `127.0.0.1:8794`; the watcher uses that address and the local `.dispatcher_token` file. The local directory is mode 0700 and the token is mode 0600. Existing database without its token is refused rather than recreated.
+`install-local.sh` deploys the Hub, watcher, backup scripts and internal collaboration policy, ledger and task-adapter modules to `~/.pack/local-hub`, creates a private venv using Python 3.10 or newer, installs `fastmcp==4.1.8`, initializes the database and starts three user LaunchAgents. Set `PACK_PYTHON` to an absolute Python executable if `python3` is too old. The listener is restricted to `127.0.0.1:8794`; the watcher uses that address and the local `.dispatcher_token` file. The local directory is mode 0700 and the token is mode 0600. Existing database without its token is refused rather than recreated.
 
 ```sh
 PACK_PYTHON=/path/to/python3 ./local/install-local.sh

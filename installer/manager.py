@@ -36,6 +36,7 @@ HUB_PROGRAM_FILES = (
     'verify-backup.sh',
     'collaboration_policy.py',
     'collaboration_store.py',
+    'collaboration_task_adapter.py',
     'collaboration_dispatch.py',
     'collaboration_guard.py',
     'collaboration_context.py',

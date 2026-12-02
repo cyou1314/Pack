@@ -6,7 +6,7 @@ for label in com.pack.local-hub com.pack.local-watch com.pack.local-backup; do
   if launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; then launchctl bootout "gui/$(id -u)/$label"; fi
   if [ -f "$plist" ]; then rm "$plist"; fi
 done
-for name in hub.py room_watch.py backup-db.sh verify-backup.sh; do
+for name in hub.py room_watch.py backup-db.sh verify-backup.sh collaboration_policy.py collaboration_store.py collaboration_task_adapter.py; do
   if [ -f "$HUB/$name" ]; then rm "$HUB/$name"; fi
 done
 # Remove only the service venv. Never remove the data directory or its contents.

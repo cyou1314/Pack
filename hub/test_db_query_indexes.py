@@ -124,10 +124,24 @@ def main():
         runtime_conn = hub.db()
         journal_mode = runtime_conn.execute("PRAGMA journal_mode").fetchone()[0]
         busy_timeout = runtime_conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        foreign_keys = runtime_conn.execute("PRAGMA foreign_keys").fetchone()[0]
+        ledger_tables = {
+            row[0] for row in runtime_conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name LIKE 'collaboration_%'")
+        }
         check("init enables persistent WAL mode", journal_mode.lower() == "wal",
               str(journal_mode))
         check("runtime DB connections retain busy timeout", busy_timeout == 30000,
               str(busy_timeout))
+        check("runtime DB connections enforce foreign keys", foreign_keys == 1,
+              str(foreign_keys))
+        check("init installs metadata-only collaboration ledger",
+              {"collaboration_runs", "collaboration_steps",
+               "collaboration_dependencies"} <= ledger_tables,
+              str(sorted(ledger_tables)))
+        check("collaboration ledger has no foreign-key violations",
+              not runtime_conn.execute("PRAGMA foreign_key_check").fetchall())
         runtime_conn.close()
 
         conn = sqlite3.connect(db_path)

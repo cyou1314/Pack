@@ -8,6 +8,38 @@ struct RoomItem: Identifiable {
     let lastMessageId: Int
 }
 
+enum AgentHubBindingOperationError: LocalizedError {
+    case hubUnavailable
+    case memberNameAlreadyExists(String)
+    case registrationOutcomeUncertain(String)
+    case registrationRejected(String)
+    case invalidRegistration
+    case rollbackFailed(String)
+    case differentHub
+    case staleMemberIdentity
+
+    var errorDescription: String? {
+        switch self {
+        case .hubUnavailable:
+            return "Hub 未连接或地址不在 Pack 允许范围内。"
+        case .memberNameAlreadyExists(let name):
+            return "Hub 成员名 \(name) 已被占用；未自动删除现有成员。请核对该成员后再重试。"
+        case .registrationOutcomeUncertain(let name):
+            return "Hub 登记结果不确定，已保存待核对记录：\(name)。请使用 Agent 管理中的「核对并清理未完成登记」，完成核对后再重新登记。"
+        case .registrationRejected(let name):
+            return "Hub 明确拒绝登记 \(name)，本机未建立绑定。请检查当前调度员权限及 Hub 返回的成员规则。"
+        case .invalidRegistration:
+            return "Hub 登记结果缺少有效成员 ID 或成员令牌。"
+        case .rollbackFailed(let name):
+            return "本机绑定失败，且无法自动清理 Hub 成员 \(name)。请在 Hub 成员列表中核对后手动移除。"
+        case .differentHub:
+            return "当前 Hub 与此绑定记录的 Hub 不一致；未执行移除。"
+        case .staleMemberIdentity:
+            return "Hub 成员名称对应的 ID 已变化；为避免误删，已停止操作。"
+        }
+    }
+}
+
 @MainActor
 final class AppState: ObservableObject {
     let nativeLoginSupervisor = NativeLoginProcessSupervisor()
@@ -174,6 +206,8 @@ final class AppState: ObservableObject {
     private var lastHubDiscoveryUptime: TimeInterval?
     private var discoveryInProgress = false
     @Published private(set) var clientGeneration = 0
+    private var clientGeneration = 0
+    private var roomCatalogClientGeneration: Int?
     private var consecutiveRefreshFailures = 0
     private let hubDiscoveryInterval: TimeInterval = 60
     private let hubDiscoveryTimeout: TimeInterval = 5
@@ -231,11 +265,13 @@ final class AppState: ObservableObject {
             let summaryRes = try? await client.call(name: "room_summary_get", args: ["room": room])
             guard room == currentRoom, generation == roomGeneration, currentClientGeneration == clientGeneration else { return }
             if let summaryRes { roomSummary = summaryVal(summaryRes) }
+            roomCatalogClientGeneration = nil
             if let arr = roomRes["rooms"] as? [[String: Any]] {
                 let updated = arr.map { RoomItem(id: intVal($0["id"]), name: ($0["name"] as? String) ?? "?", lastMessageId: intVal($0["last_message_id"])) }.reversed()
                 for item in updated where rooms.first(where: { $0.id == item.id })?.lastMessageId != item.lastMessageId {
                     unreadCounts.removeValue(forKey: item.name)
                 }
+                roomCatalogClientGeneration = currentClientGeneration
                 rooms = Array(updated)
             }
             guard let arr = msgRes["messages"] as? [[String: Any]] else { throw HubError.badResponse("missing messages") }
@@ -500,6 +536,7 @@ final class AppState: ObservableObject {
 
     private func installHubClients(_ cfg: PackConfig) {
         clientGeneration += 1
+        roomCatalogClientGeneration = nil
         questionResponderName = nil
         localQuestionAnswers.removeAll()
         client = HubClient(cfg: cfg)
@@ -1054,6 +1091,288 @@ final class AppState: ObservableObject {
             if attachmentImages.count >= AttachmentLimits.imageCacheCount, let key = attachmentImages.keys.first { attachmentImages.removeValue(forKey: key) }
             attachmentImages[id] = image
         } catch { attachmentFailures.insert(id) }
+    }
+
+    func agentReplyTarget() -> AgentRoomReplyTarget? {
+        guard connected, !roomLoading, ownerClient != nil,
+              roomCatalogClientGeneration == clientGeneration,
+              let room = rooms.first(where: { $0.name == currentRoom }), room.id > 0 else {
+            return nil
+        }
+        return AgentRoomReplyTarget(roomID: room.id, room: room.name,
+                                    hubURL: storedHubURL, clientGeneration: clientGeneration,
+                                    roomGeneration: roomGeneration)
+    }
+
+    /// Current Hub endpoint used to scope device-local Agent bindings.
+    var agentBindingHubURL: String { storedHubURL }
+
+    func registerAgentHubMember(
+        profile: AgentProfile,
+        bindingStore: AgentHubMemberBindingStore,
+        tokenVault: AgentHubMemberTokenVault
+    ) async throws -> AgentHubMemberBinding {
+        try profile.validate()
+        guard profile.mode == .officialAPI,
+              profile.enabledCapabilities.contains(.chat),
+              AgentProviderCatalog.candidates.contains(where: {
+                  $0.id == profile.providerID && $0.modes.contains(.officialAPI)
+              }) else {
+            throw AgentHubBindingError.unsupportedProfile
+        }
+        guard connected, let targetClient = client else {
+            throw AgentHubBindingOperationError.hubUnavailable
+        }
+        let targetGeneration = clientGeneration
+        let targetHubURL = try AgentHubMemberBindingStore.canonicalHubURL(storedHubURL)
+        if try await bindingStore.binding(profileID: profile.id, hubURL: targetHubURL) != nil {
+            throw AgentHubBindingError.duplicateProfile
+        }
+        if let pending = try await bindingStore.pendingRegistration(
+            profileID: profile.id, hubURL: targetHubURL) {
+            throw AgentHubBindingOperationError.registrationOutcomeUncertain(
+                pending.memberName)
+        }
+
+        let profileSuffix = profile.id.uuidString
+            .replacingOccurrences(of: "-", with: "").lowercased()
+        let memberPrefix = "pack-agent-\(profile.providerID)-\(profileSuffix)-"
+        let memberList = try await targetClient.call(name: "member_list")
+        guard let existingMembers = memberList["members"] as? [[String: Any]] else {
+            throw HubError.badResponse("member_list missing members")
+        }
+        // A previous registration may have committed remotely while its reply
+        // was lost. Refuse to create another member until that orphan is reconciled.
+        let legacyMemberName = "pack-agent-\(profile.providerID)-\(profileSuffix.prefix(8))"
+        if let existingName = existingMembers.compactMap({ $0["name"] as? String })
+            .first(where: { $0.hasPrefix(memberPrefix) || $0 == legacyMemberName }) {
+            let orphan = AgentHubPendingRegistration(
+                profileID: profile.id, hubURL: targetHubURL, memberName: existingName)
+            try await bindingStore.beginRegistration(orphan, profile: profile)
+            throw AgentHubBindingOperationError.registrationOutcomeUncertain(existingName)
+        }
+        // Hub member names remain reserved after soft deletion. A fresh suffix
+        // permits an explicit unbind followed by a clean rebind of the same Agent.
+        let attemptSuffix = String(
+            UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(8))
+        let memberName = memberPrefix + attemptSuffix
+        let pending = AgentHubPendingRegistration(
+            profileID: profile.id, hubURL: targetHubURL, memberName: memberName)
+        try await bindingStore.beginRegistration(pending, profile: profile)
+
+        let response: [String: Any]
+        do {
+            response = try await targetClient.call(name: "member_register", args: [
+                "name": memberName,
+                "profile": "Pack API Agent · \(profile.providerID)"
+            ])
+        } catch HubError.toolError(let detail) {
+            // A structured MCP tool rejection is a definite non-commit unless
+            // a concurrent registration created this exact member meanwhile.
+            if detail.contains("member name already exists") {
+                do {
+                    let latest = try await targetClient.call(name: "member_list")
+                    guard let rows = latest["members"] as? [[String: Any]] else {
+                        throw HubError.badResponse("member_list missing members")
+                    }
+                    if rows.contains(where: { ($0["name"] as? String) == memberName }) {
+                        throw AgentHubBindingOperationError.registrationOutcomeUncertain(
+                            memberName)
+                    }
+                } catch let error as AgentHubBindingOperationError {
+                    throw error
+                } catch {
+                    throw AgentHubBindingOperationError.registrationOutcomeUncertain(
+                        memberName)
+                }
+            }
+            try? await bindingStore.clearPendingRegistration(
+                profileID: profile.id, hubURL: targetHubURL)
+            throw AgentHubBindingOperationError.registrationRejected(memberName)
+        } catch {
+            // A transport error may arrive after the remote write committed.
+            // Do not retry or delete by name without a confirmed registration receipt.
+            throw AgentHubBindingOperationError.registrationOutcomeUncertain(memberName)
+        }
+        let memberID = optIntVal(response["member_id"]) ?? 0
+        guard memberID > 0, let token = response["token"] as? String, !token.isEmpty else {
+            do {
+                _ = try await targetClient.call(name: "member_remove", args: ["name": memberName])
+                try await bindingStore.clearPendingRegistration(
+                    profileID: profile.id, hubURL: targetHubURL)
+            } catch {
+                throw AgentHubBindingOperationError.rollbackFailed(memberName)
+            }
+            throw AgentHubBindingOperationError.invalidRegistration
+        }
+
+        let binding = AgentHubMemberBinding(
+            profileID: profile.id,
+            hubURL: targetHubURL,
+            memberID: memberID,
+            memberName: memberName)
+        do {
+            try await bindingStore.recordPendingMemberID(
+                profileID: profile.id, hubURL: targetHubURL, memberID: memberID)
+            try await tokenVault.insert(token, for: binding)
+            try await bindingStore.insert(binding, profile: profile)
+        } catch {
+            var cleanupFailed = false
+            do {
+                _ = try await targetClient.call(
+                    name: "member_remove", args: ["name": memberName])
+            } catch {
+                cleanupFailed = true
+            }
+            do {
+                try await tokenVault.remove(for: binding)
+            } catch AgentVaultError.missing {
+                // The Keychain write did not commit, or cleanup already ran.
+            } catch {
+                cleanupFailed = true
+            }
+            if cleanupFailed {
+                throw AgentHubBindingOperationError.rollbackFailed(memberName)
+            }
+            try? await bindingStore.clearPendingRegistration(
+                profileID: profile.id, hubURL: targetHubURL)
+            throw error
+        }
+        try? await bindingStore.clearPendingRegistration(
+            profileID: profile.id, hubURL: targetHubURL)
+
+        guard targetGeneration == clientGeneration,
+              (try? AgentHubMemberBindingStore.canonicalHubURL(storedHubURL)) == targetHubURL else {
+            // The Hub changed while registration was in flight. Remove the
+            // just-created identity from the original endpoint, not the new one.
+            do {
+                _ = try await targetClient.call(
+                    name: "member_remove", args: ["name": memberName])
+            } catch {
+                throw AgentHubBindingOperationError.rollbackFailed(memberName)
+            }
+            do {
+                try await tokenVault.remove(for: binding)
+            } catch AgentVaultError.missing {
+                // A previous cleanup attempt may already have removed it.
+            } catch {
+                throw AgentHubBindingOperationError.rollbackFailed(memberName)
+            }
+            do {
+                _ = try await bindingStore.remove(
+                    profileID: profile.id, hubURL: targetHubURL)
+            } catch {
+                throw AgentHubBindingOperationError.rollbackFailed(memberName)
+            }
+            throw AgentHubBindingOperationError.differentHub
+        }
+
+        await refresh()
+        return binding
+    }
+
+    func removeAgentHubMember(
+        _ binding: AgentHubMemberBinding,
+        bindingStore: AgentHubMemberBindingStore,
+        tokenVault: AgentHubMemberTokenVault
+    ) async throws {
+        guard let targetClient = client else {
+            throw AgentHubBindingOperationError.hubUnavailable
+        }
+        let targetHubURL = try AgentHubMemberBindingStore.canonicalHubURL(storedHubURL)
+        guard targetHubURL == binding.hubURL else {
+            throw AgentHubBindingOperationError.differentHub
+        }
+
+        let memberList = try await targetClient.call(name: "member_list")
+        guard let rows = memberList["members"] as? [[String: Any]] else {
+            throw HubError.badResponse("member_list missing members")
+        }
+        if let sameName = rows.first(where: { ($0["name"] as? String) == binding.memberName }) {
+            guard optIntVal(sameName["id"]) == binding.memberID else {
+                throw AgentHubBindingOperationError.staleMemberIdentity
+            }
+            _ = try await targetClient.call(
+                name: "member_remove", args: ["name": binding.memberName])
+        }
+
+        do {
+            try await tokenVault.remove(for: binding)
+        } catch AgentVaultError.missing {
+            // Remote member may have been removed before a previous cleanup attempt.
+        }
+        _ = try await bindingStore.remove(
+            profileID: binding.profileID, hubURL: binding.hubURL)
+        await refresh()
+    }
+
+    func reconcilePendingAgentHubRegistration(
+        _ pending: AgentHubPendingRegistration,
+        bindingStore: AgentHubMemberBindingStore,
+        tokenVault: AgentHubMemberTokenVault
+    ) async throws {
+        guard connected, let targetClient = client else {
+            throw AgentHubBindingOperationError.hubUnavailable
+        }
+        let targetHubURL = try AgentHubMemberBindingStore.canonicalHubURL(storedHubURL)
+        guard targetHubURL == pending.hubURL else {
+            throw AgentHubBindingOperationError.differentHub
+        }
+
+        let memberList = try await targetClient.call(name: "member_list")
+        guard let rows = memberList["members"] as? [[String: Any]] else {
+            throw HubError.badResponse("member_list missing members")
+        }
+        var resolvedMemberID = pending.memberID
+        if let existing = rows.first(where: {
+            ($0["name"] as? String) == pending.memberName
+        }) {
+            guard let memberID = optIntVal(existing["id"]), memberID > 0 else {
+                throw HubError.badResponse("pending member missing a valid id")
+            }
+            if let pendingID = pending.memberID, pendingID != memberID {
+                throw AgentHubBindingOperationError.staleMemberIdentity
+            }
+            resolvedMemberID = memberID
+            _ = try await targetClient.call(
+                name: "member_remove", args: ["name": pending.memberName])
+        }
+        if let memberID = resolvedMemberID {
+            let orphan = AgentHubMemberBinding(
+                profileID: pending.profileID,
+                hubURL: pending.hubURL,
+                memberID: memberID,
+                memberName: pending.memberName,
+                createdAt: pending.createdAt)
+            do {
+                try await tokenVault.remove(for: orphan)
+            } catch AgentVaultError.missing {
+                // The process may have stopped before the one-time token was stored.
+            }
+        }
+        try await bindingStore.clearPendingRegistration(
+            profileID: pending.profileID, hubURL: pending.hubURL)
+        await refresh()
+    }
+
+    func publishAgentReply(_ publication: AgentReplyPublication,
+                           to target: AgentRoomReplyTarget) async -> AgentRoomReplyOutcome {
+        guard agentReplyTarget() == target, let ownerClient else {
+            return .notSent("房间或 Hub 连接已变化，未发布。请关闭窗口并重新选择目标。")
+        }
+        do {
+            let receipt = try await ownerClient.publishAgentReply(
+                roomID: target.roomID, room: target.room, body: publication.body)
+            guard let messageID = optIntVal(receipt["message_id"]), messageID > 0,
+                  optIntVal(receipt["room_id"]) == target.roomID else {
+                return .uncertain
+            }
+            if clientGeneration == target.clientGeneration { await refresh() }
+            return .published(messageID)
+        } catch {
+            // Never assume an error means no write occurred, or repeat it.
+            return .uncertain
+        }
     }
 
     func sendDraft() {

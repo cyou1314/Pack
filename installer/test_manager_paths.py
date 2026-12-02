@@ -151,6 +151,13 @@ conn.close()
 
 def main():
     hub_program_files = check_hub_program_manifest()
+    build_script = (HERE / "build-dmg.sh").read_text(encoding="utf-8")
+    local_install = (HERE.parent / "local" / "install-local.sh").read_text(encoding="utf-8")
+    local_uninstall = (HERE.parent / "local" / "uninstall-local.sh").read_text(encoding="utf-8")
+    for module in ("collaboration_policy.py", "collaboration_store.py", "collaboration_task_adapter.py"):
+        assert module in build_script, f"DMG payload omits {module}"
+        assert module in local_install, f"local installer omits {module}"
+        assert module in local_uninstall, f"local uninstaller omits {module}"
     with tempfile.TemporaryDirectory(prefix="pack-installer-path-test-") as tmp:
         home = pathlib.Path(tmp).resolve()
         test_root = home / "commander-work" / "isolated-installer-check"
@@ -342,6 +349,9 @@ assert state["phase"] == "failed", state
 assert manager.is_managed_root(manager.hub, "hub")
 assert manager.is_managed_root(manager.engine, "engine")
 assert manager.is_managed_root(manager.socket_dir, "socket")
+assert (manager.hub / "collaboration_policy.py").is_file()
+assert (manager.hub / "collaboration_store.py").is_file()
+assert (manager.hub / "collaboration_task_adapter.py").is_file()
 assert not loaded, loaded
 assert not (manager.agents / (manager.labels["hub"] + ".plist")).exists()
 assert not (manager.agents / (manager.labels["watch"] + ".plist")).exists()

@@ -41,3 +41,7 @@
   中枢一个可选字段），不接引擎——先让「加成员→登录→在线」全链走通。
 - L2：A 案 cookie 交接给本机引擎 + 一张实卡验收。
 - L3：过期检测与重登闭环、删成员清分区。
+
+## Agent 原生账号会话（与 Muse 成员登录分离）
+
+Agent 管理设置另有 `AgentNativeSessionView.swift`：ChatGPT、Gemini、豆包各自创建 `nativeAccount` Profile，并使用 Profile UUID 对应的独立持久 `WKWebsiteDataStore`。这条链路不复用 Muse 的 `MemberLoginWebView` Cookie 导出或 `MemberHandoff`，也不把站点数据交给 L2 Engine。删除 Agent Profile 前先关闭会话窗口，再清理对应 WebKit 分区和 Registry 元数据。当前提供本人交互式网页登录；ChatGPT/Gemini 另有固定页面适配器支持的用户确认文本发送及本次新回复读取，不读取历史消息文本、不导出 Cookie、不接入 Hub/群聊或无人值守任务。豆包保持手动网页交互。该 WebKit 控制不调用独立 Playwright Browser Driver；后者仍未接入 App/IPC。Google 登录是否允许 WKWebView 内嵌环境需在真实 Mac 验证，受限时不得绕过安全检查。
