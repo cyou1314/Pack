@@ -47,6 +47,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="pack-installer-path-test-") as tmp:
         home = pathlib.Path(tmp)
         test_root = home / "commander-work" / "isolated-installer-check"
+        # Keep the original path as input. macOS may spell it under /var,
+        # while the installer returns the canonical /private/var location.
+        canonical_root = test_root.resolve()
         env = os.environ.copy()
         env["HOME"] = str(home)
         env["PYTHONPATH"] = str(HERE)
@@ -65,11 +68,11 @@ def main():
             cwd=HERE, env=env, text=True, capture_output=True,
         )
         assert url_policy.returncode == 0, url_policy.stderr
-        assert pathlib.Path(test["agents"]) == test_root / "LaunchAgents", test
+        assert pathlib.Path(test["agents"]) == canonical_root / "LaunchAgents", test
         assert pathlib.Path(test["agents"]) != home / "Library" / "LaunchAgents", test
-        assert pathlib.Path(test["hub"]) == test_root / "local-hub", test
-        assert pathlib.Path(test["engine"]) == test_root / "local-engine", test
-        assert pathlib.Path(test["app_path"]) == test_root / "Applications" / "Pack.app", test
+        assert pathlib.Path(test["hub"]) == canonical_root / "local-hub", test
+        assert pathlib.Path(test["engine"]) == canonical_root / "local-engine", test
+        assert pathlib.Path(test["app_path"]) == canonical_root / "Applications" / "Pack.app", test
         assert test["prefix"] == "com.pack.installer-test", test
         assert test["hub_port"] == 18795 and test["engine_port"] == 47822, test
         assert not (home / "Library" / "LaunchAgents").exists()

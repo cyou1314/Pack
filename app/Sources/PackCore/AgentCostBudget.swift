@@ -197,6 +197,7 @@ public enum AgentCostBudgetError: Error, Equatable, Sendable {
     case runBudgetExceeded(reservedMicrosUSD: Int64, requestedMicrosUSD: Int64,
                            limitMicrosUSD: Int64)
     case pricingUnavailable(providerID: String, modelID: String)
+    case pricingContextUnsupported
 }
 
 public enum AgentCostCalculator {

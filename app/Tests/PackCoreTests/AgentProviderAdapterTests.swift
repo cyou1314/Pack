@@ -147,7 +147,7 @@ final class AgentProviderAdapterTests: XCTestCase {
         let journal = try AgentExecutionJournal(directory: dir)
         let ledger = try AgentCostLedger(directory: dir)
         let response = """
-        {"id":"resp_workspace","status":"completed","model":"gpt-6.2-sol","output":[{"type":"message","content":[{"type":"output_text","text":"local workspace result"}]}],"usage":{"input_tokens":12,"output_tokens":7}}
+        {"id":"resp_workspace","status":"completed","model":"gpt-6.2-sol","output":[{"type":"message","content":[{"type":"output_text","text":"local workspace result"}]}],"service_tier":"default","usage":{"input_tokens":12,"output_tokens":7}}
         """
         let provider = StubAgentHTTPTransport(response: .init(statusCode: 200, headers: [:],
                                                                body: Data(response.utf8)))
@@ -240,7 +240,7 @@ final class AgentProviderAdapterTests: XCTestCase {
         let journal = try AgentExecutionJournal(directory: directory)
         let cost = try AgentCostLedger(directory: directory)
         let response = """
-        {"id":"resp_coord","status":"completed","model":"gpt-6.2-sol","output":[{"type":"message","content":[{"type":"output_text","text":"private result"}]}],"usage":{"input_tokens":12,"output_tokens":7}}
+        {"id":"resp_coord","status":"completed","model":"gpt-6.2-sol","output":[{"type":"message","content":[{"type":"output_text","text":"private result"}]}],"service_tier":"default","usage":{"input_tokens":12,"output_tokens":7}}
         """
         let transport = StubAgentHTTPTransport(response: .init(statusCode: 200, headers: [:],
                                                                body: Data(response.utf8)))
@@ -327,6 +327,7 @@ final class AgentProviderAdapterTests: XCTestCase {
               ]
             }
           ],
+          "service_tier": "default",
           "usage": {"input_tokens": 12, "output_tokens": 7}
         }
         """
@@ -359,6 +360,8 @@ final class AgentProviderAdapterTests: XCTestCase {
         XCTAssertEqual(body["model"] as? String, "test-openai-model")
         XCTAssertEqual(body["max_output_tokens"] as? Int, 256)
         XCTAssertEqual(body["store"] as? Bool, false)
+        XCTAssertEqual(body["service_tier"] as? String, "default")
+        XCTAssertEqual(body["prompt_cache_options"] as? [String: String], ["mode": "explicit"])
         let input = try XCTUnwrap(body["input"] as? [[String: Any]])
         XCTAssertEqual(input.compactMap { $0["role"] as? String }, ["system", "user"])
         let bodyText = String(decoding: request.body, as: UTF8.self)
@@ -376,6 +379,7 @@ final class AgentProviderAdapterTests: XCTestCase {
               {"type": "output_text", "text": "Persisted locally"}
             ]}
           ],
+          "service_tier": "default",
           "usage": {"input_tokens": 5, "output_tokens": 3}
         }
         """
@@ -517,7 +521,8 @@ final class AgentProviderAdapterTests: XCTestCase {
               {"type": "text", "text": "Pack"}
             ]}
           ],
-          "usage": {"total_input_tokens": 20, "total_output_tokens": 9}
+          "service_tier": "standard",
+          "usage": {"total_input_tokens": 20, "total_output_tokens": 9, "total_thought_tokens": 5}
         }
         """
         let (directory, profile, _, _, transport, client) = try await fixture(
@@ -537,7 +542,7 @@ final class AgentProviderAdapterTests: XCTestCase {
         XCTAssertEqual(result.providerID, "gemini-api")
         XCTAssertEqual(result.modelID, "gemini-test-model")
         XCTAssertEqual(result.text, "你好，Pack")
-        XCTAssertEqual(result.usage, AgentTokenUsage(inputTokens: 20, outputTokens: 9))
+        XCTAssertEqual(result.usage, AgentTokenUsage(inputTokens: 20, outputTokens: 14))
         XCTAssertEqual(result.requestID, "interaction_fixture_1")
 
         let recordedRequest = await transport.lastRequest()
@@ -552,6 +557,7 @@ final class AgentProviderAdapterTests: XCTestCase {
         XCTAssertEqual(body["model"] as? String, "gemini-test-model")
         XCTAssertEqual(body["system_instruction"] as? String, "Use Chinese.")
         XCTAssertEqual(body["store"] as? Bool, false)
+        XCTAssertEqual(body["service_tier"] as? String, "standard")
         let input = try XCTUnwrap(body["input"] as? [[String: Any]])
         XCTAssertEqual(input.compactMap { $0["type"] as? String },
                        ["user_input", "model_output", "user_input"])
@@ -712,6 +718,7 @@ final class AgentProviderAdapterTests: XCTestCase {
           "output": [{"type": "message", "content": [
             {"type": "output_text", "text": "budgeted"}
           ]}],
+          "service_tier": "default",
           "usage": {"input_tokens": 12, "output_tokens": 7}
         }
         """
@@ -749,6 +756,72 @@ final class AgentProviderAdapterTests: XCTestCase {
         XCTAssertEqual(reservations.count, 1)
         XCTAssertEqual(reservations.first?.state, .settled)
         XCTAssertEqual(reservations.first?.actualMicrosUSD, 94)
+    }
+
+    func testGeminiSettlementCountsThoughtsAndPreservesUncertainReservations() async throws {
+        let examples: [(String, Int64?)] = [
+            (#"{"total_input_tokens":20,"total_output_tokens":9,"total_thought_tokens":5}"#, 360),
+            (#"{"total_input_tokens":20,"total_output_tokens":9,"total_tokens":29}"#, 260),
+            (#"{"total_input_tokens":20,"total_output_tokens":9,"total_tokens":34}"#, nil)
+        ]
+        for (usage, expectedCost) in examples {
+            let payload = """
+            {"status":"completed","service_tier":"standard",
+             "steps":[{"type":"model_output","content":[{"type":"text","text":"fixture"}]}],
+             "usage":\(usage)}
+            """
+            let (dir, profile, registry, vault, transport, _) = try await fixture(
+                providerID: "gemini-api", modelID: "gemini-4-carbon",
+                response: .init(statusCode: 200, headers: [:], body: Data(payload.utf8)))
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let ledger = try AgentCostLedger(directory: dir)
+            let client = AgentProviderClient(
+                registry: registry, vault: vault, journal: try AgentExecutionJournal(directory: dir),
+                costLedger: ledger, transport: transport)
+            let id = UUID()
+            let response = try await client.send(.init(messages: [.init(role: .user, text: "fixture")]),
+                                                 profileID: profile.id, executionID: id)
+            XCTAssertEqual(response.text, "fixture")
+            let reservations = await ledger.snapshot(scopeID: id)
+            let reservation = try XCTUnwrap(reservations.first)
+            XCTAssertEqual(reservation.actualMicrosUSD, expectedCost)
+            XCTAssertEqual(reservation.state, expectedCost == nil ? .unknown : .settled)
+        }
+    }
+
+    func testOpenAIBudgetDeclinesUnpricedContextAndRetainsUnknownTierReservation() async throws {
+        let payload = """
+        {"status":"completed","service_tier":"priority",
+         "output":[{"type":"message","content":[{"type":"output_text","text":"fixture"}]}],
+         "usage":{"input_tokens":20,"output_tokens":9}}
+        """
+        let (dir, profile, registry, vault, transport, _) = try await fixture(
+            providerID: "openai", modelID: "gpt-6.2-sol",
+            response: .init(statusCode: 200, headers: [:], body: Data(payload.utf8)))
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let ledger = try AgentCostLedger(directory: dir)
+        let client = AgentProviderClient(
+            registry: registry, vault: vault, journal: try AgentExecutionJournal(directory: dir),
+            costLedger: ledger, transport: transport)
+        let long = AgentChatRequest(messages: [.init(role: .user, text: String(repeating: "a", count: 272_000))])
+        do {
+            _ = try await client.send(long, profileID: profile.id, executionID: UUID())
+            XCTFail("the short-context price cannot admit this request")
+        } catch {
+            XCTAssertEqual(error as? AgentCostBudgetError, .pricingContextUnsupported)
+        }
+        let calls = await transport.callCount()
+        XCTAssertEqual(calls, 0)
+
+        let id = UUID()
+        let response = try await client.send(.init(messages: [.init(role: .user, text: "fixture")]),
+                                             profileID: profile.id, executionID: id)
+        XCTAssertEqual(response.text, "fixture")
+        let reservations = await ledger.snapshot(scopeID: id)
+        let reservation = try XCTUnwrap(reservations.first)
+        XCTAssertEqual(reservation.state, .unknown)
+        XCTAssertNil(reservation.actualMicrosUSD)
+        XCTAssertGreaterThan(reservation.reservedMicrosUSD, 0)
     }
 
     func testConcurrentDuplicateCannotReleaseInFlightBudget() async throws {
@@ -804,7 +877,7 @@ final class AgentProviderAdapterTests: XCTestCase {
         let payload = """
         {"id":"dispatch-fixture","status":"completed","model":"gpt-6.2-sol",
          "output":[{"type":"message","content":[{"type":"output_text","text":"local"}]}],
-         "usage":{"input_tokens":12,"output_tokens":7}}
+         "service_tier":"default","usage":{"input_tokens":12,"output_tokens":7}}
         """
         let transport = StubAgentHTTPTransport(response: .init(
             statusCode: 200, headers: [:], body: Data(payload.utf8)))
