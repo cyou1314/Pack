@@ -144,7 +144,7 @@ CREATE TABLE IF NOT EXISTS room_summaries(
   updated_at REAL NOT NULL, updated_by TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS desktop_lock(
   id INTEGER PRIMARY KEY CHECK(id=1),
-  holder TEXT, task_id INTEGER, acquired_at REAL);
+  holder TEXT, task_id INTEGER, acquired_at REAL, generation TEXT);
 CREATE TABLE IF NOT EXISTS task_templates(
   id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, title_tpl TEXT NOT NULL,
   body_tpl TEXT NOT NULL, assignee TEXT NOT NULL DEFAULT '',
@@ -911,6 +911,10 @@ def init():
     # than issuing a journal-mode transition check for every tool connection.
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
+    desktop_cols = [r[1] for r in conn.execute("PRAGMA table_info(desktop_lock)")]
+    if "generation" not in desktop_cols:
+        conn.execute("ALTER TABLE desktop_lock ADD COLUMN generation TEXT")
+    # Legacy held locks intentionally remain unverifiable until released.
     # audit() is used while init creates the dispatcher, so the additive column
     # must exist before any initialization audit event can be written.
     acols = [r[1] for r in conn.execute("PRAGMA table_info(audit)").fetchall()]
@@ -1291,6 +1295,28 @@ def _desktop_snapshot(conn):
         return {"held": True, "holder": row["holder"],
                 "task_id": row["task_id"], "since": row["acquired_at"]}
     return {"held": False, "holder": None, "task_id": None, "since": None}
+
+
+def _desktop_verified_snapshot(conn, me, task_id, claim_token, generation):
+    """Read-only single-query check; never acquires, renews or releases a lock."""
+    if (me["role"] != "member" or _is_external(me) or not task_id
+            or not claim_token or not generation):
+        raise ValueError("desktop authorization invalid")
+    row = conn.execute(
+        "SELECT d.holder,d.task_id,d.generation,t.assignee,t.status,"
+        "t.claim_token,t.lease_expires,m.removed_at,m.token_hash "
+        "FROM desktop_lock d JOIN tasks t ON t.id=d.task_id "
+        "JOIN members m ON m.id=t.assignee WHERE d.id=1 AND d.task_id=?",
+        (task_id,)).fetchone()
+    if (not row or row["holder"] != me["name"] or row["assignee"] != me["id"]
+            or row["removed_at"] is not None or row["token_hash"] != me["token_hash"]
+            or row["status"] not in ("claimed", "working")
+            or not row["claim_token"] or not hmac.compare_digest(row["claim_token"], claim_token)
+            or not row["generation"] or row["generation"] != generation
+            or row["lease_expires"] is None or row["lease_expires"] <= _now()):
+        raise ValueError("desktop authorization invalid")
+    return {"verified": True, "held": True, "holder": me["name"],
+            "task_id": task_id, "generation": generation}
 
 
 def _desktop_release_for_task(conn, task_id, actor, reason):
@@ -5602,22 +5628,26 @@ def build_server():
                 snap = _desktop_snapshot(conn)
                 if snap["held"]:
                     if snap["task_id"] == task_id and snap["holder"] == me["name"]:
+                        row = conn.execute("SELECT generation FROM desktop_lock WHERE id=1").fetchone()
                         return {"held": True, "task_id": task_id,
-                                "acquired_at": snap["since"], "idempotent": True}
+                                "acquired_at": snap["since"], "idempotent": True,
+                                "generation": row["generation"]}
                     raise ValueError(json.dumps(
                         {"error": "desktop_busy", "holder": snap["holder"],
                          "task_id": snap["task_id"], "since": snap["since"]},
                         ensure_ascii=False))
                 now = _now()
+                generation = secrets.token_hex(16)
                 conn.execute(
-                    "INSERT INTO desktop_lock(id, holder, task_id, acquired_at) "
-                    "VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                    "INSERT INTO desktop_lock(id, holder, task_id, acquired_at, generation) "
+                    "VALUES(1,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
                     "holder=excluded.holder, task_id=excluded.task_id, "
-                    "acquired_at=excluded.acquired_at",
-                    (me["name"], task_id, now))
+                    "acquired_at=excluded.acquired_at, generation=excluded.generation",
+                    (me["name"], task_id, now, generation))
                 audit(conn, me["name"], "desktop_acquire", f"task {task_id}")
                 conn.commit()
-                return {"held": True, "task_id": task_id, "acquired_at": now}
+                return {"held": True, "task_id": task_id, "acquired_at": now,
+                        "generation": generation}
         finally:
             conn.close()
 
@@ -5657,13 +5687,15 @@ def build_server():
             conn.close()
 
     @mcp.tool
-    def desktop_status() -> dict:
-        """看桌面锁现在在谁手里：{held, holder, task_id, since}。
-        任何已认证身份可查（群里协调谁在用桌面是公共信息）。"""
+    def desktop_status(task_id: int = 0, claim_token: str = "", generation: str = "") -> dict:
+        """无参数查询公共协调状态。提供 task_id、claim_token、generation 时，
+        只读验证当前成员、任务认领、锁代次及未过期租约；不会重新拿锁。"""
         me = authenticate()
         require(me)
         conn = db()
         try:
+            if task_id or claim_token or generation:
+                return _desktop_verified_snapshot(conn, me, task_id, claim_token, generation)
             return _desktop_snapshot(conn)
         finally:
             conn.close()

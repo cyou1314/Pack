@@ -87,6 +87,37 @@ def main():
             peer = await call(port, dispatcher_token, "member_register", {"name": "collab-peer"})
             assert owner.get("token") and agent.get("token") and peer.get("token"), (
                 owner, agent, peer)
+            # Desktop proof uses the actual MCP auth path. Public status remains
+            # unchanged; neither a stale generation nor expired claim can authorize.
+            desktop = await call(port, dispatcher_token, "task_create", {
+                "room": "pack-main", "title": "desktop fixture",
+                "body": "synthetic", "assignee_name": "collab-agent"})
+            tid = desktop["task_id"]
+            claim = await call(port, agent["token"], "task_claim", {"task_id": tid})
+            args_lock = {"task_id": tid, "claim_token": claim["claim_token"]}
+            first = await call(port, agent["token"], "desktop_acquire", args_lock)
+            proof = {**args_lock, "generation": first["generation"]}
+            assert first["generation"], first
+            assert (await call(port, agent["token"], "desktop_status", proof))["verified"] is True
+            assert "generation" not in await call(port, agent["token"], "desktop_status", {})
+            assert "error" in await call(port, peer["token"], "desktop_status", proof)
+            assert "error" in await call(port, dispatcher_token, "desktop_status", proof)
+            assert "error" in await call(port, agent["token"], "desktop_status", {**proof, "claim_token": "wrong"})
+            same = await call(port, agent["token"], "desktop_acquire", args_lock)
+            assert same["generation"] == first["generation"], same
+            await call(port, agent["token"], "desktop_release", args_lock)
+            assert "error" in await call(port, agent["token"], "desktop_status", proof)
+            assert (await call(port, agent["token"], "desktop_status", {}))["held"] is False
+            second = await call(port, agent["token"], "desktop_acquire", args_lock)
+            assert second["generation"] != first["generation"], second
+            assert "error" in await call(port, agent["token"], "desktop_status", proof)
+            proof2 = {**args_lock, "generation": second["generation"]}
+            assert (await call(port, agent["token"], "desktop_status", proof2))["verified"] is True
+            with sqlite3.connect(hub.DB_PATH) as conn:
+                conn.execute("UPDATE tasks SET lease_expires=? WHERE id=?", (time.time() - 1, tid))
+                conn.commit()
+            assert "error" in await call(port, agent["token"], "desktop_status", proof2)
+            await call(port, dispatcher_token, "task_cancel", {"task_id": tid})
             source = "private request: never copy this into generated task content"
             posted = await call(port, owner["token"], "room_post", {
                 "room": "pack-main", "body": source})
