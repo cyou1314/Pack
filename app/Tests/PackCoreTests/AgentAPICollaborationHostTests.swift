@@ -12,7 +12,7 @@ private actor HostVault: AgentSecretBackend {
     func replace(account: String, secret: Data) async throws { values[account] = secret }
     func remove(account: String) async throws { values.removeValue(forKey: account) }
 }
-private actor HostHTTP: AgentHTTPTransport {
+private actor HostHTTP: AgentCollaborationHTTPTransport {
     var count = 0
     func send(_ request: URLRequest) async throws -> AgentHTTPResult {
         count += 1

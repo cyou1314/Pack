@@ -109,6 +109,7 @@ public actor AgentAPICollaborationHost {
     private let hub: any AgentCollaborationHub
     private let resolver: AgentLocalAccountResolver
     private let adapter: AgentOfficialAPIAdapter
+    private let explicitTransport: Bool
     private let leaseRoot: URL
     private let expected: AgentExecutionDestination
     private let admission: AgentCollaborationAdmission
@@ -116,12 +117,13 @@ public actor AgentAPICollaborationHost {
 
     public init(hub: any AgentCollaborationHub, registry: AgentRegistryStore,
                 vault: AgentCredentialVault = .init(),
-                transport: any AgentHTTPTransport = AgentURLSessionTransport(),
+                transport: (any AgentCollaborationHTTPTransport)? = nil,
                 leaseRoot: URL, expected: AgentExecutionDestination,
                 admission: AgentCollaborationAdmission = .init()) {
         self.hub = hub
         self.resolver = .init(registry: registry, vault: vault)
         self.adapter = .init(registry: registry, vault: vault, transport: transport)
+        self.explicitTransport = transport != nil
         self.leaseRoot = leaseRoot
         self.expected = expected
         self.admission = admission
@@ -156,7 +158,7 @@ public actor AgentAPICollaborationHost {
     public func execute(taskID: Int, maxOutputTokens: Int,
                         authorize: @escaping @Sendable (AgentAPIAuthorization) async throws -> Bool)
         async -> AgentCollaborationExecutionResult {
-        guard !executing, taskID > 0, (1...8192).contains(maxOutputTokens),
+        guard explicitTransport, !executing, taskID > 0, (1...8192).contains(maxOutputTokens),
               expected.accessKind == "api", !Task.isCancelled else { return .unavailable }
         executing = true
         defer { executing = false }

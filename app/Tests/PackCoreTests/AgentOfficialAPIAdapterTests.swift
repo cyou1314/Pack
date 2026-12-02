@@ -12,7 +12,7 @@ private actor APISecretFixture: AgentSecretBackend {
     func replace(account: String, secret: Data) async throws { values[account] = secret }
     func remove(account: String) async throws { values.removeValue(forKey: account) }
 }
-private actor HTTPFixture: AgentHTTPTransport {
+private actor HTTPFixture: AgentCollaborationHTTPTransport {
     let result: AgentHTTPResult
     var requests: [URLRequest] = []
     init(status: Int = 200, json: String) {

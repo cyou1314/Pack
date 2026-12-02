@@ -89,7 +89,7 @@ public struct AgentHTTPResult: Sendable {
     }
 }
 
-public protocol AgentHTTPTransport: Sendable {
+public protocol AgentCollaborationHTTPTransport: Sendable {
     func send(_ request: URLRequest) async throws -> AgentHTTPResult
 }
 
@@ -105,7 +105,7 @@ private final class RejectProviderRedirects: NSObject, URLSessionTaskDelegate, @
 /// Ephemeral, bounded, non-streaming application request. Never follows a
 /// redirect or performs application retries. OS transport behavior is not
 /// an upstream exactly-once guarantee.
-public struct AgentURLSessionTransport: AgentHTTPTransport {
+public struct AgentCollaborationURLSessionTransport: AgentCollaborationHTTPTransport {
     public init() {}
     public func send(_ request: URLRequest) async throws -> AgentHTTPResult {
         let configuration = URLSessionConfiguration.ephemeral
@@ -136,9 +136,12 @@ public struct AgentURLSessionTransport: AgentHTTPTransport {
 public struct AgentOfficialAPIAdapter: Sendable {
     private let registry: AgentRegistryStore
     private let vault: AgentCredentialVault
-    private let transport: any AgentHTTPTransport
+    // The historical wire path is retained for explicit isolated validation.
+    // No default real Provider transport until the canonical budget/journal
+    // and collaboration authorization port are complete.
+    private let transport: (any AgentCollaborationHTTPTransport)?
     public init(registry: AgentRegistryStore, vault: AgentCredentialVault = .init(),
-                transport: any AgentHTTPTransport = AgentURLSessionTransport()) {
+                transport: (any AgentCollaborationHTTPTransport)? = nil) {
         self.registry = registry
         self.vault = vault
         self.transport = transport
@@ -150,6 +153,7 @@ public struct AgentOfficialAPIAdapter: Sendable {
     public func execute(destination: AgentExecutionDestination, items: [AgentAPIContextItem],
                         maxOutputTokens: Int, deadline: Date, role: AgentCollaborationRole = .answer,
                         authorize: @Sendable (AgentAPIAuthorization) async throws -> Bool) async throws -> AgentAPIOutcome {
+        guard let transport else { throw AgentAPIError.unauthorized }
         guard destination.accessKind == "api",
               let id = UUID(uuidString: destination.accountRef),
               id.uuidString.lowercased() == destination.accountRef,
