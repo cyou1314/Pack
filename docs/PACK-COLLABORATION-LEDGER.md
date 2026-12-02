@@ -86,3 +86,21 @@ execution adapter is complete.
 - `collaboration_run_cancel`: owner-only; atomically cancels the run and its still-held task placeholders.
 
 The installer-provisioned human `owner` is never eligible as an Agent execution member. A reservation is not evidence of Provider readiness or permission to execute.
+
+
+## Signed execution lifecycle
+
+A signed claim binds one execution ID and fence to a ready collaboration step.
+The existing signed `revalidate` command verifies the live fence, deadline,
+member eligibility and source revision, then records the first dispatch
+approval. Repeated valid checks keep the original start timestamp. A new
+claim cannot complete before this transition. A pre-upgrade claim can finish
+under its original fence so an already submitted Provider request can be
+reconciled on upgrade.
+
+The run deadline and explicit cancellation close ledger steps and retire
+protected task cards. Completion is idempotent for the same fence and
+outcome. Rejected or expired commands cannot restart a step. Claimed and
+working steps both count against executor and member concurrency limits.
+The signed channel remains opt-in, and linked cards remain protected from
+legacy task operations throughout execution.

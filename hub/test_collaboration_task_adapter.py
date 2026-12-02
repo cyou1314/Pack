@@ -14,6 +14,7 @@ from collaboration_task_adapter import (
     bind_local_execution,
     claim_bound_step,
     finish_bound_step,
+    start_bound_step,
     cancel_run_with_tasks,
     create_run_with_tasks,
     expire_due_with_tasks,
@@ -293,6 +294,11 @@ class CollaborationTaskAdapterTests(unittest.TestCase):
             executor_id=executor, execution_id=ids[key],
             eligible_member_ids=self.eligible, now=now)
 
+    def start(self, run, key, executor, ids, fence, now=3):
+        return start_bound_step(
+            self.conn, run, key, actor_id=1, actor_role="owner",
+            executor_id=executor, execution_id=ids[key], fence=fence, now=now)
+
     def finish(self, run, key, executor, ids, fence, succeeded=True, now=4):
         return finish_bound_step(
             self.conn, run, key, actor_id=1, actor_role="owner",
@@ -323,6 +329,14 @@ class CollaborationTaskAdapterTests(unittest.TestCase):
             self.assertIsNotNone(fence)
             self.assertIsNone(self.claim(run, "work-0", executor, ids))
             self.assertFalse(self.finish(run, "work-0", executor, ids, uuid.uuid4().hex))
+            self.assertFalse(self.finish(run, "work-0", executor, ids, fence))
+            self.assertFalse(self.start(run, "work-0", executor, ids, uuid.uuid4().hex))
+            self.assertTrue(self.start(run, "work-0", executor, ids, fence, now=3))
+            self.assertTrue(self.start(run, "work-0", executor, ids, fence, now=4))
+            self.assertEqual(self.conn.execute(
+                "SELECT started_at FROM collaboration_execution_starts WHERE execution_id=?",
+                (ids["work-0"],),
+            ).fetchone()[0], 3)
             self.assertIsNone(claim_step(
                 self.conn, run, "work-1", member_id=4,
                 eligible_member_ids=self.eligible, now=3))
@@ -350,8 +364,21 @@ class CollaborationTaskAdapterTests(unittest.TestCase):
             self.assertTrue(cancel_run_with_tasks(
                 self.conn, run, actor_id=1, actor_role="owner", now=4))
             self.assertFalse(self.finish(run, "work-0", executor, ids, fence, now=5))
+            self.assertFalse(self.start(run, "work-0", executor, ids, fence, now=5))
             self.assertIsNone(self.claim(run, "work-1", executor, ids, now=5))
         self.assertEqual(task_links_snapshot(self.conn, run)["status"], "cancelled")
+
+    def test_expired_started_claim_rejects_completion_and_retires_tasks(self):
+        with write_transaction(self.conn):
+            run, _ = self.create()
+            executor, ids = self.bind(run)
+            fence = self.claim(run, "work-0", executor, ids)
+            self.assertTrue(self.start(run, "work-0", executor, ids, fence))
+            self.assertFalse(self.finish(run, "work-0", executor, ids, fence, now=3601))
+            self.assertFalse(self.start(run, "work-0", executor, ids, fence, now=3602))
+            self.assertEqual(task_links_snapshot(self.conn, run)["status"], "expired")
+            self.assertTrue(all(row[0] == "cancelled"
+                                for row in self.conn.execute("SELECT status FROM tasks")))
 
     def test_bound_member_cannot_run_in_two_runs(self):
         with write_transaction(self.conn):
@@ -364,6 +391,7 @@ class CollaborationTaskAdapterTests(unittest.TestCase):
             fence = self.claim(first, "answer", executor, ids)
             self.assertIsNotNone(fence)
             self.assertIsNone(self.claim(second, "answer", other_executor, other_ids))
+            self.assertTrue(self.start(first, "answer", executor, ids, fence))
             self.assertTrue(self.finish(first, "answer", executor, ids, fence))
             self.assertIsNotNone(self.claim(second, "answer", other_executor, other_ids, now=5))
         self.assertEqual(task_links_snapshot(self.conn, first)["status"], "succeeded")
@@ -388,6 +416,7 @@ class CollaborationTaskAdapterTests(unittest.TestCase):
                       for i in range(3)]
             self.assertTrue(all(fences))
             self.assertIsNone(self.claim(second, "answer", executor, other))
+            self.assertTrue(self.start(first, "analysis-0", executor, ids, fences[0]))
             self.assertTrue(self.finish(first, "analysis-0", executor, ids, fences[0]))
             self.assertIsNotNone(self.claim(second, "answer", executor, other, now=5))
 

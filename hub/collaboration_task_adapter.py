@@ -1,9 +1,8 @@
 """Fail-closed binding between collaboration DAG steps and native Hub tasks.
 
-This adapter creates metadata-only, blocked task placeholders. It deliberately
-does not dispatch Providers, expose task claims, or copy source-message content.
-Every linked task is immutable through legacy Hub task APIs until a future
-collaboration-aware execution adapter authorizes a specific transition.
+Native task cards are metadata-only placeholders guarded against legacy task
+mutations. Paired executors can claim, start and finish ledger steps using
+the signed metadata channel. Provider dispatch and content remain local.
 """
 import hashlib
 import hmac
@@ -47,6 +46,12 @@ CREATE TABLE IF NOT EXISTS collaboration_execution_bindings (
     FOREIGN KEY(run_id, step_key)
         REFERENCES collaboration_task_links(run_id, step_key) ON DELETE RESTRICT,
     CHECK(completion_succeeded IS NULL OR fence_digest IS NOT NULL)
+);
+-- Records the dispatch boundary for new claims. An absent row represents a
+-- pre-upgrade claim already issued under the previous protocol.
+CREATE TABLE IF NOT EXISTS collaboration_execution_starts (
+    execution_id TEXT PRIMARY KEY REFERENCES collaboration_execution_bindings(execution_id) ON DELETE RESTRICT,
+    started_at REAL
 );
 CREATE TABLE IF NOT EXISTS collaboration_executor_keys (
     executor_id TEXT PRIMARY KEY CHECK(length(executor_id)=32),
@@ -506,7 +511,46 @@ def claim_bound_step(conn, run_id, step_key, *, actor_id, actor_role,
     ).rowcount
     if changed != 1:
         raise RuntimeError("execution binding changed during claim")
+    conn.execute(
+        "INSERT INTO collaboration_execution_starts(execution_id) VALUES(?)",
+        (execution_id,),
+    )
     return fence
+
+
+def start_bound_step(conn, run_id, step_key, *, actor_id, actor_role,
+                     executor_id, execution_id, fence, now):
+    """Confirm the live fence and durably record the first dispatch approval."""
+    _require_write(conn)
+    _require_execution_owner(conn, run_id, actor_id, actor_role)
+    _opaque_id(fence, "fence")
+    now = collaboration_store._timestamp(now)
+    if not collaboration_store._active(conn, run_id, now):
+        sync_terminal_tasks(conn, run_id, now=now)
+        return False
+    row = _bound_row(conn, run_id, step_key, executor_id, execution_id)
+    if row is None or row[0] is None or row[1] is not None or row[3] != "running":
+        return False
+    expected = hashlib.sha256(fence.encode("ascii")).hexdigest()
+    if not hmac.compare_digest(row[0], expected):
+        return False
+    live = conn.execute(
+        "SELECT s.fence,r.room_id FROM collaboration_steps s "
+        "JOIN collaboration_runs r ON r.id=s.run_id WHERE s.run_id=? AND s.step_key=?",
+        (run_id, step_key),
+    ).fetchone()
+    if (not live or live[0] != fence
+            or not collaboration_store._member_is_eligible(conn, row[2], live[1])):
+        return False
+    # A fresh signed revalidation of the same live claim is idempotent. It
+    # does not allocate, renew or replace a claim and does not dispatch work.
+    conn.execute(
+        "INSERT INTO collaboration_execution_starts(execution_id,started_at) VALUES(?,?) "
+        "ON CONFLICT(execution_id) DO UPDATE SET started_at=excluded.started_at "
+        "WHERE collaboration_execution_starts.started_at IS NULL",
+        (execution_id, now),
+    )
+    return True
 
 
 def finish_bound_step(conn, run_id, step_key, *, actor_id, actor_role,
@@ -528,6 +572,14 @@ def finish_bound_step(conn, run_id, step_key, *, actor_id, actor_role,
         return False
     if row[1] is not None:
         return row[1] == int(succeeded)
+    progress = conn.execute(
+        "SELECT started_at FROM collaboration_execution_starts WHERE execution_id=?",
+        (execution_id,),
+    ).fetchone()
+    if progress is not None and progress[0] is None:
+        if not collaboration_store._active(conn, run_id, now):
+            sync_terminal_tasks(conn, run_id, now=now)
+        return False
     accepted = collaboration_store._finish_step(
         conn, run_id, step_key, fence=fence, succeeded=succeeded, now=now, linked=True,
     )
@@ -539,7 +591,7 @@ def finish_bound_step(conn, run_id, step_key, *, actor_id, actor_role,
         ).rowcount
         if changed != 1:
             raise RuntimeError("execution receipt changed during completion")
-        sync_terminal_tasks(conn, run_id, now=now)
+    sync_terminal_tasks(conn, run_id, now=now)
     return accepted
 
 
@@ -729,19 +781,7 @@ def execute_signed_command(conn, *, actor_id, actor_role, executor_id, issued_at
             (run_id, step_key),
         ).fetchone() if accepted else None
         return {"accepted": accepted, "step_status": status[0] if status else None}
-    # Revalidate immediately before dispatch; never renew or allocate a fence.
-    if not collaboration_store._active(conn, run_id, now):
-        sync_terminal_tasks(conn, run_id, now=now)
-        return {"accepted": False}
-    row = _bound_row(conn, run_id, step_key, executor_id, execution_id)
-    run = collaboration_store.snapshot(conn, run_id)
-    expected = hashlib.sha256(obj["fence"].encode("ascii")).hexdigest()
-    live_fence = conn.execute(
-        "SELECT fence FROM collaboration_steps WHERE run_id=? AND step_key=?",
-        (run_id, step_key),
-    ).fetchone()
-    accepted = bool(row and row[0] and row[1] is None and row[3] == "running"
-                    and hmac.compare_digest(row[0], expected)
-                    and live_fence and live_fence[0] == obj["fence"]
-                    and collaboration_store._member_is_eligible(conn, row[2], run["room_id"]))
-    return {"accepted": accepted}
+    # Existing clients revalidate immediately before dispatch. Use the same
+    # wire message and reply to record the working transition.
+    return {"accepted": start_bound_step(
+        conn, run_id, step_key, execution_id=execution_id, fence=obj["fence"], **identity)}
