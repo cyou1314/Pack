@@ -5,7 +5,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const APP_ID = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/;
 const validList = (values, predicate, limit) =>
   Array.isArray(values) && values.length > 0 && values.length <= limit &&
-  values.every(predicate) && new Set(values).size === values.length;
+  Array.from(values).every(predicate) && new Set(values).size === values.length;
 const validMember = value => typeof value === 'string' && value.trim() === value &&
   value.length > 0 && value.length <= 128 && !/[\x00-\x1f\x7f]/.test(value);
 const validApp = value => typeof value === 'string' && value.length <= 255 && APP_ID.test(value);
@@ -84,12 +84,17 @@ export class DesktopSessionPolicy {
     if (!state.apps.has(appId) || !state.actions.has(action)) deny('scope_denied');
     if (state.pending) deny('operation_busy');
     if (state.remaining === 0) deny('action_limit');
+    const remainingMs = state.expiresAt - this.#time();
+    if (remainingMs <= 0) {
+      this.#close();
+      deny('session_inactive');
+    }
     const ticket = Object.freeze({});
     const controller = new AbortController();
     state.remaining--;
     state.pending = { ticket, controller };
     return Object.freeze({ ticket, signal: controller.signal,
-      remainingMs: Math.max(0, state.expiresAt - this.#time()) });
+      remainingMs });
   }
 
   // Trusted backend calls only after the operation is known to have stopped.

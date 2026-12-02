@@ -102,3 +102,17 @@ test('explicit write scope does not implicitly authorize observation or another 
   policy.finish(operation.ticket);
   rejects(() => policy.begin(session, { ...request(), action: 'typeText' }), 'scope_denied');
 });
+
+test('sparse scope lists cannot grant missing app or action values', () => {
+  const policy = new DesktopSessionPolicy();
+  rejects(() => policy.open({ ...grant(), allowedApps: new Array(1) }), 'invalid_grant');
+  rejects(() => policy.open({ ...grant(), allowedActions: new Array(1) }), 'invalid_grant');
+});
+
+test('deadline crossed during begin never reserves or returns an operation', () => {
+  const ticks = [0, 999, 1000];
+  const policy = new DesktopSessionPolicy({ now: () => ticks.shift() });
+  const session = policy.open(grant());
+  rejects(() => policy.begin(session, request()), 'session_inactive');
+  assert.equal(policy.status().phase, 'idle');
+});
