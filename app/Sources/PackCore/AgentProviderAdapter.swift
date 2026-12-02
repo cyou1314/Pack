@@ -140,7 +140,7 @@ private final class AgentRejectRedirectsDelegate: NSObject, URLSessionTaskDelega
 
 /// Ephemeral, cookie-free transport. Redirects are rejected so provider keys
 /// cannot be forwarded to a different host by an HTTP redirect.
-public final class AgentURLSessionTransport: AgentHTTPTransport, @unchecked Sendable {
+public final class AgentURLSessionTransport: AgentHTTPStreamingTransport, @unchecked Sendable {
     private let delegate: AgentRejectRedirectsDelegate
     private let session: URLSession
 
@@ -161,7 +161,7 @@ public final class AgentURLSessionTransport: AgentHTTPTransport, @unchecked Send
         session.invalidateAndCancel()
     }
 
-    public func send(_ request: AgentHTTPRequest) async throws -> AgentHTTPResponse {
+    private func makeURLRequest(_ request: AgentHTTPRequest) throws -> URLRequest {
         guard let components = URLComponents(url: request.url,
                                               resolvingAgainstBaseURL: false),
               components.scheme == "https",
@@ -182,6 +182,11 @@ public final class AgentURLSessionTransport: AgentHTTPTransport, @unchecked Send
             urlRequest.setValue(value, forHTTPHeaderField: name)
         }
 
+        return urlRequest
+    }
+
+    public func send(_ request: AgentHTTPRequest) async throws -> AgentHTTPResponse {
+        let urlRequest = try makeURLRequest(request)
         let data: Data
         let response: URLResponse
         do {
@@ -196,11 +201,39 @@ public final class AgentURLSessionTransport: AgentHTTPTransport, @unchecked Send
             throw AgentProviderError.responseTooLarge
         }
 
+        return httpResponse(http, body: data)
+    }
+
+    public func stream(_ request: AgentHTTPRequest,
+                       onResponse: @Sendable (AgentHTTPResponse) async throws -> Void,
+                       onBytes: @Sendable (Data) async throws -> Bool) async throws {
+        var urlRequest = try makeURLRequest(request)
+        urlRequest.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        do {
+            let (bytes, response) = try await session.bytes(for: urlRequest)
+            defer { bytes.task.cancel() }
+            guard let http = response as? HTTPURLResponse else { throw AgentProviderError.invalidHTTPResponse }
+            try await onResponse(httpResponse(http, body: Data()))
+            var buffer = Data()
+            for try await byte in bytes {
+                buffer.append(byte)
+                if byte == 10 || buffer.count == 4096 {
+                    guard try await onBytes(buffer) else { return }
+                    buffer.removeAll(keepingCapacity: true)
+                }
+            }
+            if !buffer.isEmpty { _ = try await onBytes(buffer) }
+        } catch let error as URLError where error.code == .timedOut {
+            throw AgentProviderError.requestTimedOut
+        }
+    }
+
+    private func httpResponse(_ http: HTTPURLResponse, body: Data) -> AgentHTTPResponse {
         var headers: [String: String] = [:]
         for (key, value) in http.allHeaderFields {
             headers[String(describing: key).lowercased()] = String(describing: value)
         }
-        return AgentHTTPResponse(statusCode: http.statusCode, headers: headers, body: data)
+        return AgentHTTPResponse(statusCode: http.statusCode, headers: headers, body: body)
     }
 }
 
@@ -310,11 +343,12 @@ public struct AgentProviderClient: Sendable {
                      profileID: UUID,
                      executionID: UUID,
                      budgetScopeID: UUID? = nil,
-                     runBudgetLimitMicrosUSD: Int64? = nil) async throws -> AgentChatResponse {
+                     runBudgetLimitMicrosUSD: Int64? = nil,
+                     onTextDelta: (@Sendable (String) async -> Void)? = nil) async throws -> AgentChatResponse {
         try await sendOwned(request, profileID: profileID, executionID: executionID,
                             budgetScopeID: budgetScopeID,
                             runBudgetLimitMicrosUSD: runBudgetLimitMicrosUSD,
-                            approvedTarget: nil, beforeDispatch: nil)
+                            approvedTarget: nil, beforeDispatch: nil, onTextDelta: onTextDelta)
     }
 
     // Internal collaboration entry point. A target is pinned to the reviewed
@@ -331,18 +365,22 @@ public struct AgentProviderClient: Sendable {
         return try await sendOwned(request, profileID: profileID, executionID: executionID,
                                    budgetScopeID: budgetScopeID,
                                    runBudgetLimitMicrosUSD: runBudgetLimitMicrosUSD,
-                                   approvedTarget: approvedTarget, beforeDispatch: beforeDispatch)
+                                   approvedTarget: approvedTarget, beforeDispatch: beforeDispatch, onTextDelta: nil)
     }
 
     private func sendOwned(_ request: AgentChatRequest, profileID: UUID,
                            executionID: UUID, budgetScopeID: UUID?,
                            runBudgetLimitMicrosUSD: Int64?,
                            approvedTarget: AgentCollaborationRequestApproval?,
-                           beforeDispatch: (@Sendable () async throws -> Void)?) async throws -> AgentChatResponse {
+                           beforeDispatch: (@Sendable () async throws -> Void)?,
+                           onTextDelta: AgentProviderStream.TextDelta?) async throws -> AgentChatResponse {
         guard (budgetScopeID == nil || costLedger != nil),
               (runBudgetLimitMicrosUSD == nil || budgetScopeID != nil),
               runBudgetLimitMicrosUSD.map({ $0 > 0 }) ?? true else {
             throw AgentCostBudgetError.invalidPolicy
+        }
+        if onTextDelta != nil, !(transport is any AgentHTTPStreamingTransport) {
+            throw AgentProviderError.invalidRequest
         }
         try await journal.claimInvocation(executionID)
         do {
@@ -351,7 +389,7 @@ public struct AgentProviderClient: Sendable {
                                                 budgetScopeID: budgetScopeID,
                                                 runBudgetLimitMicrosUSD: runBudgetLimitMicrosUSD,
                                                 approvedTarget: approvedTarget,
-                                                beforeDispatch: beforeDispatch)
+                                                beforeDispatch: beforeDispatch, onTextDelta: onTextDelta)
             await journal.releaseInvocation(executionID)
             return response
         } catch {
@@ -365,7 +403,8 @@ public struct AgentProviderClient: Sendable {
                              budgetScopeID: UUID?,
                              runBudgetLimitMicrosUSD: Int64?,
                              approvedTarget: AgentCollaborationRequestApproval?,
-                             beforeDispatch: (@Sendable () async throws -> Void)?) async throws -> AgentChatResponse {
+                             beforeDispatch: (@Sendable () async throws -> Void)?,
+                           onTextDelta: AgentProviderStream.TextDelta?) async throws -> AgentChatResponse {
         try request.validate()
         let profiles = await registry.list()
         guard let profile = profiles.first(where: { $0.id == profileID }) else {
@@ -512,10 +551,10 @@ public struct AgentProviderClient: Sendable {
             switch profile.providerID {
             case "openai":
                 response = try await OpenAIResponsesAdapter.send(
-                    request, modelID: modelID, apiKey: apiKey, transport: transport)
+                    request, modelID: modelID, apiKey: apiKey, transport: transport, onTextDelta: onTextDelta)
             case "gemini-api":
                 response = try await GeminiInteractionsAdapter.send(
-                    request, modelID: modelID, apiKey: apiKey, transport: transport)
+                    request, modelID: modelID, apiKey: apiKey, transport: transport, onTextDelta: onTextDelta)
             default:
                 throw AgentProviderError.unsupportedProvider(profile.providerID)
             }
@@ -552,7 +591,7 @@ public struct AgentProviderClient: Sendable {
     }
 }
 
-private enum AgentProviderHTTP {
+enum AgentProviderHTTP {
     static func checked(_ response: AgentHTTPResponse,
                         providerID: String) throws -> String? {
         let requestID = safeHeader(response.headers["x-request-id"] ??
@@ -623,13 +662,14 @@ private enum OpenAIResponsesAdapter {
         let maxOutputTokens: Int
         let store: Bool
         let serviceTier: String
+        let stream: Bool?
         let promptCacheOptions = PromptCacheOptions()
 
         enum CodingKeys: String, CodingKey {
             case model
             case input
             case maxOutputTokens = "max_output_tokens"
-            case store
+            case store, stream
             case serviceTier = "service_tier"
             case promptCacheOptions = "prompt_cache_options"
         }
@@ -676,14 +716,15 @@ private enum OpenAIResponsesAdapter {
     }
 
     static func send(_ request: AgentChatRequest, modelID: String, apiKey: String,
-                     transport: any AgentHTTPTransport) async throws -> AgentChatResponse {
+                     transport: any AgentHTTPTransport,
+                     onTextDelta: AgentProviderStream.TextDelta?) async throws -> AgentChatResponse {
         let messages = request.messages.map {
             InputMessage(role: $0.role.rawValue, content: [InputText(text: $0.text)])
         }
         let body = try AgentProviderHTTP.jsonBody(
             RequestBody(model: modelID, input: messages,
                         maxOutputTokens: request.maxOutputTokens, store: false,
-                        serviceTier: standardTier))
+                        serviceTier: standardTier, stream: onTextDelta.map { _ in true }))
         let url = URL(string: "https://api.openai.com/v1/responses")!
         let httpRequest = AgentProviderHTTP.request(
             url: url, apiKeyHeader: "Authorization", apiKey: "Bearer " + apiKey,
@@ -691,7 +732,13 @@ private enum OpenAIResponsesAdapter {
 
         let httpResponse: AgentHTTPResponse
         do {
-            httpResponse = try await transport.send(httpRequest)
+            if let onTextDelta, let streaming = transport as? any AgentHTTPStreamingTransport {
+                let result = try await AgentProviderStream.read(
+                    httpRequest, providerID: "openai", transport: streaming, onTextDelta: onTextDelta)
+                httpResponse = result.0
+            } else {
+                httpResponse = try await transport.send(httpRequest)
+            }
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as AgentProviderError {
@@ -765,13 +812,14 @@ private enum GeminiInteractionsAdapter {
         let generationConfig: GenerationConfig
         let store: Bool
         let serviceTier: String
+        let stream: Bool?
 
         enum CodingKeys: String, CodingKey {
             case model
             case input
             case systemInstruction = "system_instruction"
             case generationConfig = "generation_config"
-            case store
+            case store, stream
             case serviceTier = "service_tier"
         }
     }
@@ -829,7 +877,8 @@ private enum GeminiInteractionsAdapter {
     }
 
     static func send(_ request: AgentChatRequest, modelID: String, apiKey: String,
-                     transport: any AgentHTTPTransport) async throws -> AgentChatResponse {
+                     transport: any AgentHTTPTransport,
+                     onTextDelta: AgentProviderStream.TextDelta?) async throws -> AgentChatResponse {
         let systemText = request.messages
             .filter { $0.role == .system }
             .map(\.text)
@@ -853,15 +902,24 @@ private enum GeminiInteractionsAdapter {
                         systemInstruction: systemText.isEmpty ? nil : systemText,
                         generationConfig: GenerationConfig(
                             maxOutputTokens: request.maxOutputTokens),
-                        store: false, serviceTier: standardTier))
+                        store: false, serviceTier: standardTier, stream: onTextDelta.map { _ in true }))
         let url = URL(string: "https://generativelanguage.googleapis.com/v1/interactions")!
         let httpRequest = AgentProviderHTTP.request(
             url: url, apiKeyHeader: "x-goog-api-key", apiKey: apiKey,
             body: body, timeout: request.timeoutSeconds)
 
         let httpResponse: AgentHTTPResponse
+        let streamedText: String?
         do {
-            httpResponse = try await transport.send(httpRequest)
+            if let onTextDelta, let streaming = transport as? any AgentHTTPStreamingTransport {
+                let result = try await AgentProviderStream.read(
+                    httpRequest, providerID: "gemini-api", transport: streaming, onTextDelta: onTextDelta)
+                httpResponse = result.0
+                streamedText = result.1
+            } else {
+                httpResponse = try await transport.send(httpRequest)
+                streamedText = nil
+            }
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as AgentProviderError {
@@ -881,8 +939,8 @@ private enum GeminiInteractionsAdapter {
             throw AgentProviderError.incompleteResponse(
                 "gemini-api", status: decoded.status ?? "unknown")
         }
-        var text = ""
-        for step in decoded.steps ?? [] {
+        var text = streamedText ?? ""
+        for step in streamedText == nil ? (decoded.steps ?? []) : [] {
             guard step.type == "model_output" else { continue }
             for content in step.content ?? [] {
                 if content.type == "text", let value = content.text {

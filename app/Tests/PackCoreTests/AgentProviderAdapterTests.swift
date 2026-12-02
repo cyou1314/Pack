@@ -61,6 +61,38 @@ private actor StubAgentHTTPTransport: AgentHTTPTransport {
     func callCount() -> Int { calls }
 }
 
+private actor StubAgentStreamingTransport: AgentHTTPStreamingTransport {
+    let body: Data
+    private(set) var requests: [AgentHTTPRequest] = []
+    private(set) var stoppedAtTerminal = false
+
+    init(_ body: String) { self.body = Data(body.utf8) }
+
+    func send(_ request: AgentHTTPRequest) async throws -> AgentHTTPResponse {
+        XCTFail("a streaming request must use the streaming transport")
+        throw AgentProviderError.invalidRequest
+    }
+
+    func stream(_ request: AgentHTTPRequest,
+                onResponse: @Sendable (AgentHTTPResponse) async throws -> Void,
+                onBytes: @Sendable (Data) async throws -> Bool) async throws {
+        requests.append(request)
+        try await onResponse(.init(statusCode: 200, headers: ["Content-Type": "text/event-stream; charset=utf-8"],
+                                   body: Data()))
+        for offset in stride(from: 0, to: body.count, by: 3) {
+            if try await onBytes(body.subdata(in: offset..<min(offset + 3, body.count))) == false {
+                stoppedAtTerminal = true
+                return
+            }
+        }
+    }
+}
+
+private actor StreamDeltas {
+    private(set) var values: [String] = []
+    func append(_ value: String) { values.append(value) }
+}
+
 private actor CoordinatorHubFixture {
     private var commands: [String] = []
     private var lostCompletion = true
@@ -130,6 +162,100 @@ final class AgentProviderAdapterTests: XCTestCase {
         let client = AgentProviderClient(
             registry: registry, vault: vault, journal: journal, transport: transport)
         return (directory, providerProfile, registry, vault, transport, client)
+    }
+
+    private func streamingFixture(providerID: String, modelID: String,
+                                  events: [String]) async throws
+        -> (URL, UUID, AgentProviderClient, StubAgentStreamingTransport, AgentExecutionJournal) {
+        let directory = try privateDirectory()
+        let providerProfile = profile(providerID: providerID, modelID: modelID)
+        let registry = try AgentRegistryStore(directory: directory)
+        let vault = AgentCredentialVault(backend: ProviderTestSecretBackend())
+        try await registry.provisionAPIProfile(providerProfile, apiKey: fixtureKey, vault: vault)
+        let transport = StubAgentStreamingTransport(events.map { "data: \($0)\r\n\r\n" }.joined())
+        let journal = try AgentExecutionJournal(directory: directory)
+        let client = AgentProviderClient(registry: registry, vault: vault, journal: journal, transport: transport)
+        return (directory, providerProfile.id, client, transport, journal)
+    }
+
+    func testOpenAIStreamPublishesDeltasAndCommitsCanonicalTerminalResponse() async throws {
+        let (directory, profileID, client, transport, journal) = try await streamingFixture(
+            providerID: "openai", modelID: "gpt-6.2-sol", events: [
+                #"{"type":"response.output_text.delta","delta":"你好"}"#,
+                #"{"type":"response.output_text.delta","delta":"！"}"#,
+                #"{"type":"response.completed","response":{"id":"resp_done","status":"completed","service_tier":"default","output":[{"type":"message","content":[{"type":"output_text","text":"你好！"}]}],"usage":{"input_tokens":12,"output_tokens":7}}}"#
+            ])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let deltas = StreamDeltas()
+        let request = AgentChatRequest(messages: [.init(role: .user, text: "synthetic")])
+        let id = UUID()
+        let result = try await client.send(request, profileID: profileID, executionID: id) { await deltas.append($0) }
+        let preview = await deltas.values
+        let requests = await transport.requests
+        let stopped = await transport.stoppedAtTerminal
+        let record = await journal.record(id)
+        let sent = try XCTUnwrap(requests.first)
+        let wire = try XCTUnwrap(JSONSerialization.jsonObject(with: sent.body) as? [String: Any])
+        XCTAssertEqual(preview, ["你好", "！"])
+        XCTAssertEqual(result.text, "你好！")
+        XCTAssertEqual(result.usage.outputTokens, 7)
+        XCTAssertEqual(record?.state, .completed)
+        XCTAssertEqual(wire["stream"] as? Bool, true)
+        XCTAssertEqual(wire["store"] as? Bool, false)
+        XCTAssertTrue(stopped)
+        let replay = try await client.send(request, profileID: profileID, executionID: id)
+        let subsequent = await transport.requests.count
+        XCTAssertEqual(replay, result)
+        XCTAssertEqual(subsequent, 1)
+    }
+
+    func testGeminiStreamFiltersThoughtsAndUsesFinalUsage() async throws {
+        let (directory, id, client, _, _) = try await streamingFixture(
+            providerID: "gemini-api", modelID: "gemini-4-carbon", events: [
+                #"{"event_type":"step.start","index":0,"step":{"type":"thought"}}"#,
+                #"{"event_type":"step.delta","index":0,"delta":{"type":"text","text":"private thought"}}"#,
+                #"{"event_type":"step.stop","index":0}"#,
+                #"{"event_type":"step.start","index":1,"step":{"type":"model_output"}}"#,
+                #"{"event_type":"step.delta","index":1,"delta":{"type":"text","text":"你好"}}"#,
+                #"{"event_type":"step.delta","index":1,"delta":{"type":"text","text":"！"}}"#,
+                #"{"event_type":"step.stop","index":1}"#,
+                #"{"event_type":"interaction.completed","interaction":{"id":"v1_done","status":"completed","service_tier":"standard","usage":{"total_input_tokens":12,"total_output_tokens":7,"total_thought_tokens":5}}}"#,
+                "[DONE]"
+            ])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let deltas = StreamDeltas()
+        let result = try await client.send(.init(messages: [.init(role: .user, text: "synthetic")]),
+                                           profileID: id, executionID: UUID()) { await deltas.append($0) }
+        let preview = await deltas.values
+        XCTAssertEqual(preview, ["你好", "！"])
+        XCTAssertEqual(result.text, "你好！")
+        XCTAssertEqual(result.usage.outputTokens, 12)
+    }
+
+    func testInterruptedStreamPreservesUnknownOutcomeAndDoesNotRetry() async throws {
+        let (directory, profileID, client, transport, journal) = try await streamingFixture(
+            providerID: "openai", modelID: "gpt-6.2-sol", events: [
+                #"{"type":"response.output_text.delta","delta":"partial"}"#, "[DONE]"
+            ])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let id = UUID()
+        let request = AgentChatRequest(messages: [.init(role: .user, text: "synthetic")])
+        do {
+            _ = try await client.send(request, profileID: profileID, executionID: id) { _ in }
+            XCTFail("the final provider receipt is required")
+        } catch {
+            XCTAssertEqual(error as? AgentProviderError, .incompleteResponse("openai", status: "stream_interrupted"))
+        }
+        let record = await journal.record(id)
+        XCTAssertEqual(record?.state, .outcomeUnknown)
+        do {
+            _ = try await client.send(request, profileID: profileID, executionID: id) { _ in }
+            XCTFail("an incomplete stream must never dispatch twice")
+        } catch {
+            XCTAssertEqual(error as? AgentProviderError, .executionBlocked(.outcomeUnknown))
+        }
+        let count = await transport.requests.count
+        XCTAssertEqual(count, 1)
     }
 
     func testWorkspacePreviewAndExplicitApprovalUseSharedLocalJournal() async throws {

@@ -189,4 +189,4 @@ hub/backup-db.sh     # 手动在线备份（定时器每日自动跑，备份与
 
 ## 现状
 
-Hub 提供默认 79 个 MCP 工具。App 已有 Agent 管理、OpenAI 与 Gemini 测试对话、执行记录和协作审阅界面。原生账号、签名环境的 Keychain 和完整 DMG 仍有独立验收项。 [Pack v2 验收矩阵](docs/PACK-V2-STATUS.md)
+Hub 提供默认 79 个 MCP 工具。App 已有 Agent 管理、OpenAI 与 Gemini 流式测试对话、执行记录和协作审阅界面。原生账号、签名环境的 Keychain 和完整 DMG 仍有独立验收项。 [Pack v2 验收矩阵](docs/PACK-V2-STATUS.md)

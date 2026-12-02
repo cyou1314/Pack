@@ -652,13 +652,14 @@ final class AgentManagementModel: ObservableObject {
 
     func sendTestMessage(profileID: UUID,
                          messages: [AgentChatMessage],
-                         executionID: UUID) async throws -> AgentChatResponse {
+                         executionID: UUID,
+                         onTextDelta: @escaping @Sendable (String) async -> Void) async throws -> AgentChatResponse {
         let (_, client) = try services()
         do {
             let response = try await client.send(
                 AgentChatRequest(messages: messages, maxOutputTokens: 1024),
                 profileID: profileID,
-                executionID: executionID)
+                executionID: executionID, onTextDelta: onTextDelta)
             await refreshExecutionJournal()
             return response
         } catch {
@@ -812,6 +813,7 @@ struct AgentManagementView: View {
     @State private var replacementAPIKey = ""
     @State private var testInput = ""
     @State private var testMessages: [AgentChatMessage] = []
+    @State private var testPreview = ""
     @State private var testError = ""
     @State private var testUsage = ""
     @State private var testReplyProfile: AgentProfile?
@@ -1402,7 +1404,7 @@ struct AgentManagementView: View {
                 Text("测试消息默认只保留在当前窗口内存；经单独审阅确认的回复可转发到群聊并由 Hub 保存。每次发送都会真实调用 API，可能产生费用；这不等同于服务商零数据保留。")
                     .font(.system(size: 10)).foregroundStyle(.secondary)
 
-                if testMessages.isEmpty {
+                if testMessages.isEmpty && testPreview.isEmpty {
                     Text("尚无测试消息")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 } else {
@@ -1421,6 +1423,14 @@ struct AgentManagementView: View {
                                 }
                                 .padding(8)
                                 .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 7))
+                            }
+                            if !testPreview.isEmpty {
+                                Text(testPreview)
+                                    .font(.system(size: 12))
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(8)
+                                    .accessibilityLabel("Agent 正在回复：\(testPreview)")
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1467,10 +1477,11 @@ struct AgentManagementView: View {
 
     private func sendTestMessage(profile: AgentProfile) async {
         let prompt = testInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty else { return }
+        guard !prompt.isEmpty, !isSendingTest else { return }
         let requestGeneration = testConversationGeneration
         let requestProfileID = profile.id
         isSendingTest = true
+        testPreview = ""
         testError = ""
         let nextMessages = Array((testMessages + [
             AgentChatMessage(role: .user, text: prompt)
@@ -1480,7 +1491,13 @@ struct AgentManagementView: View {
             let response = try await model.sendTestMessage(
                 profileID: requestProfileID,
                 messages: nextMessages,
-                executionID: executionID)
+                executionID: executionID) { delta in
+                    await MainActor.run {
+                        guard selectedProfileID == requestProfileID,
+                              testConversationGeneration == requestGeneration else { return }
+                        testPreview += delta
+                    }
+                }
             guard selectedProfileID == requestProfileID,
                   testConversationGeneration == requestGeneration else { return }
             testMessages = nextMessages + [
@@ -1500,12 +1517,14 @@ struct AgentManagementView: View {
         }
         if selectedProfileID == requestProfileID,
            testConversationGeneration == requestGeneration {
+            testPreview = ""
             isSendingTest = false
         }
     }
 
     private func syncEditorFromSelection() {
         testConversationGeneration += 1
+        testPreview = ""
         testReplyProfile = nil
         testReplyModelID = nil
         isSendingTest = false

@@ -21,10 +21,10 @@ Agent 接入必须保留两种明确模式，添加 Agent 时由用户选择：
 | Runtime 执行 | CI 通过。执行、超时、取消及退出处理有自动化覆盖 | 与固定 Engine 的实装联动 |
 | 本机持久化与恢复 | CI 通过。Journal、结果完整性、请求归档和进程互斥 | 签名 App 的异常退出恢复与跨版本验收 |
 | API 预算与成本 | CI 通过。精确模型价格、预留、结算和未知用量控制 | 实际账单及并行运行预算验收 |
-| 多 Agent 协作 | 默认关闭的实验能力。DAG、内部调度、签名通道、工作区与 UI 有测试 | 全局及 Provider 限流、崩溃恢复、真实协作验收 |
+| 多 Agent 协作 | 默认关闭的实验能力。DAG、签名认领、开工、交活、超时、取消及协作 UI 有测试 | 全局及 Provider 限流、崩溃恢复、真实协作验收 |
 | Agent Registry | Profile、模式、能力与凭证引用的隔离有测试。AgentHubMemberBinding 将 Profile 绑定到指定 Hub 的成员身份 | 实际签名环境中的注册和凭证生命周期 |
 | Native Account | 已实现入口。ChatGPT 与 Gemini 网页对话路径为受限实验，豆包为手动入口 | 真实登录、独立账号、站点变更及退出验收 |
-| Official API | CI 通过。OpenAI 和 Gemini 文本 Adapter、Vault 接口和错误路径有测试 | 真实模型、凭证及用量验收 |
+| Official API | CI 通过。OpenAI 和 Gemini 文本 Adapter 支持流式测试对话，Vault、用量结算和断流恢复有模拟测试 | 真实模型、凭证及用量验收 |
 | Provider 兼容性 | 开发中。Muse 兼容路径保留，其他候选按实际支持情况登记 | 服务商官方接口核对及各账号路径验收 |
 | Browser Driver | Chromium 隔离 CI 通过 | 已安装环境与真实 Provider 账号验收 |
 | Computer Use | 模拟 Hub、Runtime 与 Swift App 集成已通过 CI。独立只读辅助进程属于实验开发 | 原生授权连接、AX 双窗口 GUI 验收、截图身份映射 |
