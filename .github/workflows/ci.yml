@@ -87,6 +87,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+      - name: Set up Node for simulated App integration
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
@@ -100,7 +104,10 @@ jobs:
       - name: App bundle output path safety
         run: bash app/test-make-bundle.sh
       - name: Swift unit tests
-        run: swift test --package-path app
+        run: |
+          export PACK_DESKTOP_FIXTURE_TEST_NODE="$(command -v node)"
+          test -x "$PACK_DESKTOP_FIXTURE_TEST_NODE"
+          swift test --package-path app
       - name: Swift app bundle build
         run: |
           STAGE="$(mktemp -d "${TMPDIR:-/tmp}/pack-app-ci.XXXXXX")"

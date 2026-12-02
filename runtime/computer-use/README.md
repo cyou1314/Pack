@@ -167,3 +167,11 @@ processes have exited and use a reboot for the existing lease recovery model.
 
 Runtime subprocess tests: `node --test runtime/tests/computer-use-app-fixture.test.mjs`.
 GUI interaction and signed test helper require separate Mac acceptance.
+
+The debug presentation model is now in PackCore so the Swift suite can exercise
+exactly the process transport used by the confirmation and Stop buttons. macOS CI
+provisions Node 22 and runs these tests, not just a source-level mock. The tests
+verify disabled default, explicit start/observation/stop and stop during startup.
+On a development Mac, set PACK_DESKTOP_FIXTURE_TEST_NODE to the absolute Node 22
+binary before swift test --package-path app. Visual SwiftUI interaction remains a
+manual acceptance item; the automated tests exercise the underlying model.
