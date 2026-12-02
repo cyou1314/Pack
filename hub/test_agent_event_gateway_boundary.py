@@ -6,7 +6,7 @@ from pathlib import Path
 
 import hub
 from event_gateway_test_context import HubContext
-from collaboration_store import initialize, write_transaction
+from collaboration_legacy_v1 import initialize, write_transaction
 from collaboration_connection_binding import SCHEMA, bind_connection, revoke_connection
 from agent_event_gateway_boundary import BoundEventGateway
 

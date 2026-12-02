@@ -7,7 +7,7 @@ import threading
 import time
 
 from test_task_lifecycle_guards import hub, free_port, wait_port, call
-from collaboration_store import initialize, write_transaction, create_run, snapshot
+from collaboration_legacy_v1 import initialize, write_transaction, create_run, snapshot
 from collaboration_dispatch import bind_task, reserve_claim
 from collaboration_guard import install_task_guards
 from collaboration_migrate import migrate
@@ -54,7 +54,7 @@ def main():
         hub.BASE = temp
         hub.DB_PATH = os.path.join(temp, "pack.db")
         hub.ATTACH_DIR = os.path.join(temp, "attachments")
-        hub.init()
+        hub.init(_legacy_rehearsal=True)
         with open(os.path.join(temp, ".dispatcher_token"), encoding="utf-8") as f:
             token = f.read().strip()
         conn = hub.db()
@@ -66,7 +66,7 @@ def main():
             assert validate_handoff_extension(conn)
             conn.execute("PRAGMA foreign_keys=OFF")
             port = free_port()
-            server = hub.build_server()
+            server = hub.build_server(_legacy_rehearsal=True)
             threading.Thread(target=server.run, kwargs={
                 "transport": "http", "host": "127.0.0.1", "port": port, "path": "/mcp"
             }, daemon=True).start()

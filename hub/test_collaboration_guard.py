@@ -1,7 +1,7 @@
 import sqlite3
 import unittest
 
-from collaboration_store import initialize, write_transaction, create_run, cancel_run, snapshot
+from collaboration_legacy_v1 import initialize, write_transaction, create_run, cancel_run, snapshot
 from collaboration_dispatch import bind_task, reserve_claim, reconcile_terminal
 from collaboration_guard import install_task_guards, close_linked_tasks
 

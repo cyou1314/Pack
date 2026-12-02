@@ -1,7 +1,7 @@
 import sqlite3
 import unittest
 
-from collaboration_store import initialize, write_transaction, create_run, claim_step, finish_step
+from collaboration_legacy_v1 import initialize, write_transaction, create_run, claim_step, finish_step
 from collaboration_dispatch import bind_task, reserve_claim
 from collaboration_context import grant_context, read_context, revoke_context, project_fan_in, MAX_BYTES
 

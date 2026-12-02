@@ -8,7 +8,7 @@ import time
 from test_task_lifecycle_guards import hub, free_port, wait_port, call
 from test_collaboration_hub import fixture
 from collaboration_migrate import migrate
-from collaboration_store import write_transaction, snapshot
+from collaboration_legacy_v1 import write_transaction, snapshot
 from collaboration_context import register_executor, grant_context
 from collaboration_connection_binding import bind_connection
 from registry_offline_chain import apply_offline_chain
@@ -35,7 +35,7 @@ def main():
         hub.DB_PATH=os.path.join(temp,"pack.db")
         hub.ATTACH_DIR=os.path.join(temp,"attachments")
         hub.REGISTRY_EXECUTION_ENABLED=False
-        hub.init()
+        hub.init(_legacy_rehearsal=True)
         with open(os.path.join(temp,".dispatcher_token"),encoding="utf-8") as stream:
             token=stream.read().strip()
         migrate(hub.DB_PATH,enabled=True)
@@ -46,7 +46,7 @@ def main():
             apply_binding_extension(conn,now=time.time())
             apply_control_extension(conn,now=time.time())
             port=free_port()
-            server=hub.build_server()
+            server=hub.build_server(_legacy_rehearsal=True)
             threading.Thread(target=server.run,kwargs={
                 "transport":"http","host":"127.0.0.1","port":port,"path":"/mcp"
             },daemon=True).start()

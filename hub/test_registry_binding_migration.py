@@ -23,7 +23,7 @@ class BindingMigrationTests(unittest.TestCase):
         old=(hub.BASE,hub.DB_PATH,hub.ATTACH_DIR)
         try:
             hub.BASE,hub.DB_PATH,hub.ATTACH_DIR=(str(root),str(root/"hub.db"),str(root/"attachments"))
-            hub.init()
+            hub.init(_legacy_rehearsal=True)
         finally:
             hub.BASE,hub.DB_PATH,hub.ATTACH_DIR=old
         migrate(self.context.db_path,enabled=True)

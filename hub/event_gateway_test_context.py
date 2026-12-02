@@ -35,7 +35,7 @@ class HubContext:
         try:
             hub.BASE, hub.DB_PATH, hub.ATTACH_DIR = (
                 self.base_dir, self.db_path, self.attachment_dir)
-            hub.init()
+            hub.init(_legacy_rehearsal=True)
         finally:
             hub.BASE, hub.DB_PATH, hub.ATTACH_DIR = previous
         conn = self.connect()

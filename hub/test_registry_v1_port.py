@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 from test_task_lifecycle_guards import hub
-from collaboration_store import initialize
+from collaboration_legacy_v1 import initialize
 from collaboration_identity_inventory import inspect_executor_registry
 from registry_v1_port import apply_registry_v1, _REGISTRY_V1, _checksum
 
@@ -19,7 +19,7 @@ class RegistryPortTests(unittest.TestCase):
             old = getattr(hub, attr)
             self.addCleanup(setattr, hub, attr, old)
             setattr(hub, attr, value)
-        hub.init()
+        hub.init(_legacy_rehearsal=True)
         self.conn = hub.db()
         self.addCleanup(self.conn.close)
         self.conn.execute("PRAGMA foreign_keys=ON")

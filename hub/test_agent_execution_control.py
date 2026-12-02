@@ -10,7 +10,7 @@ from registry_offline_chain import apply_offline_chain
 from collaboration_migrate import migrate, inspect_database, MigrationError
 from registry_binding_migration import apply_binding_extension, apply_control_extension
 from collaboration_connection_binding import bind_connection
-from collaboration_store import write_transaction
+from collaboration_legacy_v1 import write_transaction
 from agent_execution_control import set_execution_state, require_execution
 from agent_event_gateway_boundary import BoundEventGateway
 
@@ -25,7 +25,7 @@ class ExecutionControlTests(unittest.TestCase):
         old=(hub.BASE,hub.DB_PATH,hub.ATTACH_DIR)
         try:
             hub.BASE,hub.DB_PATH,hub.ATTACH_DIR=(str(root),str(root/"hub.db"),str(root/"attachments"))
-            hub.init()
+            hub.init(_legacy_rehearsal=True)
         finally:
             hub.BASE,hub.DB_PATH,hub.ATTACH_DIR=old
         migrate(self.context.db_path,enabled=True)

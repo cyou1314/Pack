@@ -2,7 +2,7 @@
 import sqlite3
 import unittest
 
-from collaboration_store import initialize
+from collaboration_legacy_v1 import initialize
 from collaboration_identity_inventory import inspect_executor_registry
 
 
