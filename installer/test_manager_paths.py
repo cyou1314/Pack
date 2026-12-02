@@ -116,7 +116,7 @@ assert hub._registry_execution_gate(
 # Exercise the canonical main ledger contract, not the older #52 API.
 # A staged payload must not admit anonymous or non-owner source requests.
 conn.execute("PRAGMA foreign_keys=ON")
-conn.executescript("""
+conn.executescript('''
     CREATE TABLE members(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL,
         role TEXT NOT NULL, removed_at REAL, kind TEXT, bound_room_id INTEGER,
         access_mode TEXT);
@@ -130,7 +130,7 @@ conn.executescript("""
     INSERT INTO rooms VALUES(1,NULL);
     INSERT INTO messages VALUES(1,1,1,'chat',NULL,NULL),
         (2,1,3,'chat',NULL,NULL);
-""")
+''')
 collaboration_store.initialize(conn)
 with collaboration_store.write_transaction(conn):
     args = dict(room_id=1, source_message_id=1, owner_id=1,
