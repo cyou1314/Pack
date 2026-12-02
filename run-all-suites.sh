@@ -93,21 +93,19 @@ forget_group() {
   local target="$1"
   local pgid
   local -a kept=()
-  for pgid in "${ACTIVE_GROUPS[@]}"; do
+  for pgid in ${ACTIVE_GROUPS[@]+"${ACTIVE_GROUPS[@]}"}; do
     [[ "$pgid" == "$target" ]] || kept+=("$pgid")
   done
-  ACTIVE_GROUPS=("${kept[@]}")
+  ACTIVE_GROUPS=(${kept[@]+"${kept[@]}"})
 }
 
 cleanup() {
   local rc=$?
   trap - EXIT INT TERM HUP
   local pgid
-  if [ "${#ACTIVE_GROUPS[@]}" -gt 0 ]; then
-    for pgid in "${ACTIVE_GROUPS[@]}"; do
-      stop_group "$pgid"
-    done
-  fi
+  for pgid in ${ACTIVE_GROUPS[@]+"${ACTIVE_GROUPS[@]}"}; do
+    stop_group "$pgid"
+  done
   if [ "$KEEP_TEMP" = "1" ]; then
     echo "Temporary regression files retained at: $TMP_ROOT" >&2
   else
@@ -135,6 +133,12 @@ prepare_stage() {
     cp "$ROOT/hub/collaboration_policy.py" "$work/collaboration_policy.py"
     cp "$ROOT/hub/collaboration_store.py" "$work/collaboration_store.py"
     cp "$ROOT/hub/collaboration_task_adapter.py" "$work/collaboration_task_adapter.py"
+    local module
+    for module in hub_db.py hub_knowledge.py; do
+      if [ -f "$(dirname "$HUB")/$module" ]; then
+        cp "$(dirname "$HUB")/$module" "$work/"
+      fi
+    done
   fi
 
   rm -f "$work/pack.db" "$work/pack.db-wal" "$work/pack.db-shm" \

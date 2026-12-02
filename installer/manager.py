@@ -211,6 +211,7 @@ def validate_reinstall_data():
         hub/'python', hub/'hub.py', hub/'room_watch.py',
         hub/'backup-db.sh', hub/'verify-backup.sh',
         hub/'collaboration_policy.py', hub/'collaboration_store.py', hub/'collaboration_task_adapter.py',
+        hub/'hub_db.py', hub/'hub_knowledge.py',
         engine/'app', engine/'Electron.app',
     )
     if any(path_exists(path) for path in program_paths):
@@ -362,7 +363,8 @@ def install():
 
             shutil.copytree(BUNDLE/'python', hub/'python', symlinks=True)
             for name in ('hub.py', 'room_watch.py', 'backup-db.sh', 'verify-backup.sh',
-                         'collaboration_policy.py', 'collaboration_store.py', 'collaboration_task_adapter.py'):
+                         'collaboration_policy.py', 'collaboration_store.py', 'collaboration_task_adapter.py',
+                         'hub_db.py', 'hub_knowledge.py'):
                 shutil.copy2(BUNDLE/'hub'/name, hub/name)
             shutil.copytree(BUNDLE/'engine'/'app', engine/'app', symlinks=True)
             subprocess.run(['/usr/bin/ditto', str(BUNDLE/'engine'/'Electron.app'),
@@ -497,7 +499,8 @@ def uninstall():
         if hub_owned:
             remove_program_files(hub, ('python', 'hub.py', 'room_watch.py',
                                        'backup-db.sh', 'verify-backup.sh',
-                                       'collaboration_policy.py', 'collaboration_store.py', 'collaboration_task_adapter.py'))
+                                       'collaboration_policy.py', 'collaboration_store.py', 'collaboration_task_adapter.py',
+                         'hub_db.py', 'hub_knowledge.py'))
         if engine_owned:
             remove_program_files(engine, ('app', 'Electron.app'))
         if ('engine' not in blocked_agents
