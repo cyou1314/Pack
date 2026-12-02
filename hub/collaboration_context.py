@@ -8,7 +8,7 @@ import hashlib
 import json
 import uuid
 
-from collaboration_store import _require_write, _time
+from collaboration_store import _require_write, _timestamp as _time
 from collaboration_policy import ROLE_OUTPUT_LIMITS, role_for_step
 
 MAX_ITEMS = 8

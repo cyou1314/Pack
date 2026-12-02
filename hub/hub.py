@@ -4887,7 +4887,7 @@ def build_server():
             me = authenticate()
             require(me,"member")
             from collaboration_context import _owner, require_executor, MAX_BYTES
-            from collaboration_store import write_transaction, create_run, _time
+            from collaboration_store import write_transaction, create_run, _timestamp as _time
             conn = _registry_execution_db()
             try:
                 with write_transaction(conn):

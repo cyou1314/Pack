@@ -46,7 +46,7 @@ def check_hub_program_manifest():
                        for x in node.targets)]
     assert len(matches) == 1
     names = ast.literal_eval(matches[0].value)
-    expected = {"hub.py", "room_watch.py", "backup-db.sh", "verify-backup.sh", "collaboration_policy.py", "collaboration_store.py", "collaboration_dispatch.py", "collaboration_guard.py", "collaboration_context.py", "collaboration_migrate.py", "collaboration_connection_binding.py", "collaboration_identity_inventory.py", "collaboration_compact_handoff.py", "collaboration_handoff_migration.py", "agent_execution_control.py", "registry_binding_migration.py", "registry_claim_capacity.py", "agent_registry_shadow.py", "registry_offline_chain.py", "registry_v1_port.py", "registry_v2_v3_port.py", "registry_task_refs.py", "registry_ddl_compare.py", "registry_event_v4_v5_port.py", "registry_consumer_v6_port.py", "registry_session_v7_port.py"}
+    expected = {"hub.py", "room_watch.py", "backup-db.sh", "verify-backup.sh", "collaboration_policy.py", "collaboration_store.py", "collaboration_task_adapter.py", "collaboration_dispatch.py", "collaboration_guard.py", "collaboration_context.py", "collaboration_migrate.py", "collaboration_connection_binding.py", "collaboration_identity_inventory.py", "collaboration_compact_handoff.py", "collaboration_handoff_migration.py", "agent_execution_control.py", "registry_binding_migration.py", "registry_claim_capacity.py", "agent_registry_shadow.py", "registry_offline_chain.py", "registry_v1_port.py", "registry_v2_v3_port.py", "registry_task_refs.py", "registry_ddl_compare.py", "registry_event_v4_v5_port.py", "registry_consumer_v6_port.py", "registry_session_v7_port.py"}
     assert set(names) == expected and len(names) == len(expected), names
     shell = (HERE / "build-dmg.sh").read_text(encoding="utf-8")
     match = re.search(r"^HUB_PROGRAM_FILES=\(([^\n]*)\)$", shell, re.MULTILINE)
@@ -94,6 +94,7 @@ for module in (
     "collaboration_context", "collaboration_dispatch", "collaboration_guard",
     "collaboration_handoff_migration", "collaboration_identity_inventory",
     "collaboration_migrate", "collaboration_policy", "collaboration_store",
+    "collaboration_task_adapter",
     "registry_binding_migration", "registry_claim_capacity",
     "registry_consumer_v6_port", "registry_ddl_compare",
     "registry_event_v4_v5_port", "registry_offline_chain",
@@ -112,19 +113,48 @@ conn = sqlite3.connect(":memory:")
 hub.REGISTRY_EXECUTION_ENABLED = False
 assert hub._registry_execution_gate(
     conn, 1, ("executor", "openai", "api", "opaque-ref")) is None
+# Exercise the canonical main ledger contract, not the older #52 API.
+# A staged payload must not admit anonymous or non-owner source requests.
+conn.execute("PRAGMA foreign_keys=ON")
+conn.executescript("""
+    CREATE TABLE members(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL,
+        role TEXT NOT NULL, removed_at REAL, kind TEXT, bound_room_id INTEGER,
+        access_mode TEXT);
+    CREATE TABLE rooms(id INTEGER PRIMARY KEY, archived_at REAL);
+    CREATE TABLE messages(id INTEGER PRIMARY KEY, room_id INTEGER NOT NULL,
+        author_id INTEGER NOT NULL, kind TEXT NOT NULL, deleted_at REAL, edited_at REAL);
+    CREATE TABLE hub_settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    INSERT INTO members VALUES(1,'owner','member',NULL,NULL,NULL,NULL),
+        (2,'executor-a','member',NULL,NULL,NULL,NULL),
+        (3,'other-agent','member',NULL,NULL,NULL,NULL);
+    INSERT INTO rooms VALUES(1,NULL);
+    INSERT INTO messages VALUES(1,1,1,'chat',NULL,NULL),
+        (2,1,3,'chat',NULL,NULL);
+""")
 collaboration_store.initialize(conn)
 with collaboration_store.write_transaction(conn):
-    run_id = collaboration_store.create_run(
-        conn, room_id=1, source_message_id=1, deadline=100.0, now=1.0,
-        actor_role="owner", mode="focus", eligible={"executor-a"},
-        leader="executor-a", max_calls=1)
+    args = dict(room_id=1, source_message_id=1, owner_id=1,
+        deadline=100.0, now=1.0, actor_role="owner", mode="focus",
+        eligible_member_ids={2, 3}, leader_id=2, max_calls=1)
+    try:
+        collaboration_store.create_run(conn, **dict(args, source_message_id=2))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("non-owner source was accepted")
+    run_id = collaboration_store.create_run(conn, **args)
+    assert collaboration_store.claim_step(
+        conn, run_id, "answer", member_id=3, eligible_member_ids={2, 3}, now=2.0) is None
     fence = collaboration_store.claim_step(
-        conn, run_id, "answer", member="executor-a",
-        eligible={"executor-a"}, now=2.0)
+        conn, run_id, "answer", member_id=2, eligible_member_ids={2, 3}, now=2.0)
     assert fence
+    assert collaboration_store.claim_step(
+        conn, run_id, "answer", member_id=2, eligible_member_ids={2, 3}, now=2.0) is None
     assert collaboration_store.finish_step(
         conn, run_id, "answer", fence=fence, succeeded=True, now=3.0)
 assert collaboration_store.snapshot(conn, run_id)["status"] == "succeeded"
+assert collaboration_store.snapshot(conn, run_id)["calls_used"] == 1
+assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
 assert inspect_handoff(conn, task_id=1, owner_id=1) is None
 assert validate_handoff_extension(conn) is False
 assert validate_binding_extension(conn) is False
@@ -151,13 +181,11 @@ conn.close()
 
 def main():
     hub_program_files = check_hub_program_manifest()
-    build_script = (HERE / "build-dmg.sh").read_text(encoding="utf-8")
     local_install = (HERE.parent / "local" / "install-local.sh").read_text(encoding="utf-8")
     local_uninstall = (HERE.parent / "local" / "uninstall-local.sh").read_text(encoding="utf-8")
-    for module in ("collaboration_policy.py", "collaboration_store.py", "collaboration_task_adapter.py"):
-        assert module in build_script, f"DMG payload omits {module}"
-        assert module in local_install, f"local installer omits {module}"
-        assert module in local_uninstall, f"local uninstaller omits {module}"
+    for script in (local_install, local_uninstall):
+        local_manifest = re.search(r"^HUB_PROGRAM_FILES=\(([^\n]*)\)$", script, re.MULTILINE)
+        assert local_manifest and tuple(shlex.split(local_manifest.group(1))) == hub_program_files, local_manifest
     with tempfile.TemporaryDirectory(prefix="pack-installer-path-test-") as tmp:
         home = pathlib.Path(tmp).resolve()
         test_root = home / "commander-work" / "isolated-installer-check"
@@ -287,21 +315,22 @@ def main():
 import asyncio, json, os, pathlib, shutil, types, manager
 manager.BUNDLE = pathlib.Path(os.environ["PACK_TEST_BUNDLE"])
 # Incomplete or symlinked payloads must fail before touching the install root.
-missing = manager.BUNDLE / "hub" / "collaboration_guard.py"
-original = missing.read_text()
-missing.unlink()
-for symlink in (False, True):
-    if symlink:
-        missing.symlink_to(manager.BUNDLE / "hub" / "hub.py")
-    try:
-        manager.install()
-    except SystemExit as exc:
-        assert "Missing or unsafe Hub program file" in str(exc), exc
-    else:
-        raise AssertionError("unsafe Hub payload accepted")
-    assert not manager.base.exists()
-missing.unlink()
-missing.write_text(original)
+for module in ("collaboration_guard.py", "collaboration_task_adapter.py"):
+    missing = manager.BUNDLE / "hub" / module
+    original = missing.read_text()
+    missing.unlink()
+    for symlink in (False, True):
+        if symlink:
+            missing.symlink_to(manager.BUNDLE / "hub" / "hub.py")
+        try:
+            manager.install()
+        except SystemExit as exc:
+            assert "Missing or unsafe Hub program file" in str(exc), exc
+        else:
+            raise AssertionError("unsafe Hub payload accepted")
+        assert not manager.base.exists()
+    missing.unlink()
+    missing.write_text(original)
 manager.available = lambda port: True
 loaded = set()
 def fake_ctl(*args, check=True):
