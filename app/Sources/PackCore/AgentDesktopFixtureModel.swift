@@ -61,6 +61,9 @@ package final class AgentDesktopFixtureModel: ObservableObject {
     private var eof = false
     private var exitCode: Int32?
     private var stopWatch: Task<Void, Never>?
+    private var startWatch: Task<Void, Never>?
+    private var ready = false
+    private var protocolFailed = false
 
     package var canStart: Bool { child == nil && phase == "idle" && configuration != nil }
     package var canObserve: Bool { child != nil && phase == "active" && !stopped && !inFlight }
@@ -102,6 +105,8 @@ package final class AgentDesktopFixtureModel: ObservableObject {
             runID = id
             bytes = Data()
             stopped = false
+            ready = false
+            protocolFailed = false
             terminal = false
             eof = false
             exitCode = nil
@@ -122,21 +127,37 @@ package final class AgentDesktopFixtureModel: ObservableObject {
                 message = "模拟 Runtime 未能启动。请检查开发环境。"
                 return
             }
-            // Use one ordered reader. FileHandle readiness notifications may
-            // coalesce; a serial reader preserves all line fragments and EOF.
+            // POSIX read on a blocking pipe returns as soon as bytes are
+            // available; Foundation read(upToCount:) can wait for more data.
+            // Preserve FIFO delivery and do not close this fd before EOF.
             let reader = stdout.fileHandleForReading
             DispatchQueue.global(qos: .utility).async { [weak self] in
-                do {
-                    while let data = try reader.read(upToCount: 4096), !data.isEmpty {
-                        DispatchQueue.main.async { self?.receive(data, id: id) }
+                var buffer = [UInt8](repeating: 0, count: 4096)
+                while true {
+                    let count = buffer.withUnsafeMutableBytes { raw in
+                        Darwin.read(reader.fileDescriptor, raw.baseAddress, raw.count)
                     }
-                    DispatchQueue.main.async { self?.receive(Data(), id: id) }
-                } catch {
-                    DispatchQueue.main.async { self?.readFailed(id: id) }
+                    if count > 0 {
+                        let data = Data(buffer.prefix(count))
+                        DispatchQueue.main.async { self?.receive(data, id: id) }
+                    } else if count == 0 {
+                        DispatchQueue.main.async { self?.receive(Data(), id: id) }
+                        break
+                    } else if errno != EINTR {
+                        DispatchQueue.main.async { self?.readFailed(id: id) }
+                        break
+                    }
                 }
             }
-            // The child's own default-deny state accepts only this fixed grant.
-            send("authorize")
+            // Wait for the child to announce its default-deny state before
+            // forwarding the explicit local confirmation. Never resend.
+            startWatch = Task { @MainActor [weak self] in
+                do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { return }
+                guard let self, self.runID == id, self.phase == "starting",
+                      !self.stopped else { return }
+                self.message = "模拟 Runtime 启动回执超时；已请求停止。"
+                self.stop()
+            }
         } catch {
             message = "无法准备私有模拟会话目录。"
         }
@@ -151,6 +172,7 @@ package final class AgentDesktopFixtureModel: ObservableObject {
     package func stop() {
         guard child != nil, !stopped else { return }
         stopped = true
+        startWatch?.cancel()
         phase = "draining"
         send("stop")
         watchStop()
@@ -207,7 +229,17 @@ package final class AgentDesktopFixtureModel: ObservableObject {
                 failClosed()
                 return
             }
-            if event.phase == "awaiting_authorization" { continue }
+            if protocolFailed { continue }
+            if event.phase == "awaiting_authorization" {
+                guard !ready else { failClosed(); return }
+                ready = true
+                if !stopped { send("authorize") }
+                continue
+            }
+            if !ready && !stopped {
+                failClosed()
+                return
+            }
             if event.phase == "idle" {
                 terminal = true
                 stopped = true
@@ -227,6 +259,7 @@ package final class AgentDesktopFixtureModel: ObservableObject {
                 phase = event.phase
             } else if !stopped {
                 phase = event.phase
+                if phase == "active" { startWatch?.cancel() }
             }
             if !stopped { observed = event.observed }
             inFlight = event.inFlight
@@ -242,6 +275,8 @@ package final class AgentDesktopFixtureModel: ObservableObject {
     }
 
     private func failClosed() {
+        protocolFailed = true
+        startWatch?.cancel()
         terminal = false
         stopped = true
         phase = "recovery_required"
@@ -260,7 +295,7 @@ package final class AgentDesktopFixtureModel: ObservableObject {
 
     private func settle() {
         guard eof, let exitCode else { return }
-        let clean = terminal && exitCode == 0
+        let clean = !protocolFailed && terminal && exitCode == 0
         resetProcess()
         phase = clean ? "idle" : "recovery_required"
         inFlight = false
@@ -274,6 +309,8 @@ package final class AgentDesktopFixtureModel: ObservableObject {
     private func resetProcess() {
         stopWatch?.cancel()
         stopWatch = nil
+        startWatch?.cancel()
+        startWatch = nil
         try? output?.close()
         try? input?.close()
         output = nil

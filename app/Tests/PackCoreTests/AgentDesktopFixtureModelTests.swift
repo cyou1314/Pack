@@ -73,6 +73,22 @@ final class AgentDesktopFixtureModelTests: XCTestCase {
     }
 
     @MainActor
+    func testPipeReceivesShortStatusBeforeChildExit() async throws {
+        let (model, root) = try fixture()
+        defer {
+            model.stop()
+            if model.phase == "idle" { try? FileManager.default.removeItem(at: root) }
+        }
+        model.startConfirmed()
+        // A single short active receipt must arrive while the child is alive,
+        // not only after a full pipe buffer or EOF.
+        try await wait(model, stage: "short live status receipt") { model.canObserve }
+        XCTAssertFalse(model.canStart)
+        model.stop()
+        try await wait(model, stage: "confirmed exit") { model.canStart }
+    }
+
+    @MainActor
     func testImmediateStopCannotAdmitLateAuthorization() async throws {
         let (model, root) = try fixture()
         defer {

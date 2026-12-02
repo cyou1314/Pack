@@ -181,3 +181,10 @@ rejecting a symlink at the directory itself (macOS Foundation may return /var
 instead of /private/var). This does not change production lease path policy.
 Startup failures return only allowlisted diagnostic codes. The Swift reader
 consumes stdout serially and treats malformed or missing exit receipts as recovery.
+
+The Swift pipe reader uses POSIX short reads rather than a potentially
+buffer-filling Foundation read. Explicit confirmation is forwarded only after
+the child's awaiting_authorization handshake; a five-second startup watchdog
+requests stop if active is never received. The original observation/stop test
+remains unchanged, with a separate live short-status regression test. Invalid
+protocol receipts are latched as recovery even if an idle receipt follows.
