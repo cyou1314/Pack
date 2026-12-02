@@ -112,3 +112,12 @@ Capture returns only in-memory window pixels. AX results contain role, label
 and children. Results stay with the trusted local caller. No shell, script
 interpreter, screenshot path, provider credential or chat publication is
 part of this interface.
+
+The simulated backend works without a provider, desktop privileges or temporary
+screenshots. Runtime CI runs the Computer Use tests in its existing
+`runtime/tests/*.test.mjs` suite. Tests also exercise independent Runtime
+processes and an isolated process group whose child outlives its leader.
+The existing bounded process runner can require evidence that its group is
+empty before reporting completion. A surviving group or an inconclusive
+probe must keep control in recovery. A production adapter must prevent
+processes from escaping that group and separately confirm OS-side activity.
