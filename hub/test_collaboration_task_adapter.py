@@ -130,6 +130,43 @@ class CollaborationTaskAdapterTests(unittest.TestCase):
             len(rows),
         )
 
+    def test_canonical_reservations_do_not_enter_legacy_hub_bridge(self):
+        import hub
+
+        with write_transaction(self.conn):
+            run_id, task_ids = self.create()
+            self.assertTrue(hub._canonical_collaboration_present(self.conn))
+            self.assertEqual(hub._collaboration_link(self.conn, task_ids["work-0"]), run_id)
+            with self.assertRaisesRegex(ValueError, "use owner collaboration_run_cancel"):
+                hub._collaboration_stop(self.conn, run_id, "cancelled",
+                                        "dispatcher", "legacy_task_cancel", 2)
+        # The legacy sweep must not call its incompatible stop/guard helpers.
+        self.assertEqual(hub._collaboration_sweep(self.conn, 101), 0)
+        self.assertEqual(task_links_snapshot(self.conn, run_id)["status"], "active")
+        with write_transaction(self.conn):
+            self.assertEqual(expire_due_with_tasks(self.conn, now=101), 1)
+        self.assertEqual(task_links_snapshot(self.conn, run_id)["status"], "expired")
+        self.assertTrue(all(row[0] == "cancelled" for row in
+            self.conn.execute("SELECT status FROM tasks")))
+
+    def test_canonical_member_removal_cancels_held_run_atomically(self):
+        import hub
+
+        with write_transaction(self.conn):
+            run_id, _ = self.create()
+        with self.assertRaises(RuntimeError):
+            with write_transaction(self.conn):
+                hub._collaboration_remove_member(self.conn, 3, "dispatcher", 2)
+                raise RuntimeError("injected member removal failure")
+        self.assertEqual(task_links_snapshot(self.conn, run_id)["status"], "active")
+        self.assertTrue(all(row[0] == "blocked" for row in
+            self.conn.execute("SELECT status FROM tasks")))
+        with write_transaction(self.conn):
+            hub._collaboration_remove_member(self.conn, 3, "dispatcher", 2)
+        self.assertEqual(task_links_snapshot(self.conn, run_id)["status"], "failed")
+        self.assertTrue(all(row[0] == "cancelled" for row in
+            self.conn.execute("SELECT status FROM tasks")))
+
     def test_create_is_idempotent_without_duplicate_tasks_or_cards(self):
         with write_transaction(self.conn):
             run_id, first = self.create()

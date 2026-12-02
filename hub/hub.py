@@ -1332,6 +1332,18 @@ def _collaboration_present(conn):
     ).fetchone() is not None
 
 
+def _canonical_collaboration_present(conn):
+    """The main ledger uses integer member IDs and immutable held task links.
+
+    A table named collaboration_task_links alone does not identify the old
+    optional #52 executable-task contract. Never route canonical reservations
+    through that legacy bridge.
+    """
+    return "member_id" in {
+        row[1] for row in conn.execute("PRAGMA table_info(collaboration_steps)")
+    }
+
+
 def _collaboration_link(conn, task_id):
     if not _collaboration_present(conn):
         return None
@@ -1669,6 +1681,8 @@ def _collaboration_active_task(conn, task_id, now):
 
 def _collaboration_stop(conn, run_id, status, actor, reason, now):
     """Stop the ledger and cancel its existing Hub tasks in one write transaction."""
+    if _canonical_collaboration_present(conn):
+        raise ValueError("collaboration: use owner collaboration_run_cancel for held reservations")
     from collaboration_store import _stop
     from collaboration_guard import close_linked_tasks
 
@@ -1702,8 +1716,10 @@ def _collaboration_stop(conn, run_id, status, actor, reason, now):
 
 
 def _collaboration_sweep(conn, now):
-    """Close due runs before the legacy requeue pass, with a fresh locked read."""
-    if not _collaboration_present(conn):
+    """Close due legacy runs before requeue; canonical expiration runs below."""
+    if not _collaboration_present(conn) or _canonical_collaboration_present(conn):
+        # The canonical expire_due_with_tasks call in sweep_once owns this
+        # transition, including source edits and atomic held-task cleanup.
         return 0
     from collaboration_store import write_transaction
     count = 0
@@ -1728,6 +1744,21 @@ def _collaboration_sweep(conn, now):
 def _collaboration_remove_member(conn, member_id, actor, now):
     """Stop runs involving a removed member, including steps not yet bound."""
     if not _collaboration_present(conn):
+        return
+    if _canonical_collaboration_present(conn):
+        from collaboration_store import _require_write, _stop
+        from collaboration_task_adapter import sync_terminal_tasks
+        _require_write(conn)
+        rows = conn.execute("""
+            SELECT DISTINCT r.id FROM collaboration_runs r
+            JOIN collaboration_steps s ON s.run_id=r.id
+            WHERE r.status='active' AND s.member_id=?
+            """, (member_id,)).fetchall()
+        for row in rows:
+            if _stop(conn, row[0], "failed", now):
+                sync_terminal_tasks(conn, row[0], now=now)
+                audit(conn, actor, "collaboration_stop",
+                      f"run {row[0]} status=failed reason=member_removed")
         return
     rows = conn.execute("""
         SELECT DISTINCT r.id FROM collaboration_runs r
@@ -4462,6 +4493,8 @@ def build_server():
                             conn.close()
                             raise ValueError("forbidden: executor-pinned task")
                 if linked is not None:
+                    if _canonical_collaboration_present(conn):
+                        raise ValueError("collaboration: held reservation cannot be claimed")
                     from collaboration_dispatch import reserve_claim
                     if me["role"] != "member" or me["name"] == "owner":
                         raise ValueError("collaboration: executor identity required")
@@ -4579,9 +4612,10 @@ def build_server():
     # Register only when the opt-in context schema already exists. Ordinary
     # installations keep the legacy tool surface and never import this module.
     with db() as context_conn:
-        context_enabled = context_conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='collaboration_context_grants'"
-        ).fetchone() is not None
+        context_enabled = (not _canonical_collaboration_present(context_conn)
+            and context_conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='collaboration_context_grants'"
+            ).fetchone() is not None)
     context_conn.close()
     if context_enabled:
         @mcp.tool
