@@ -61,5 +61,4 @@ bash installer/build-dmg.sh "/path/to/output/Pack-local-installer.dmg"
 在这三项完成前，Hub / Swift App 的 CI 通过不等于完整 DMG 可以从干净克隆复现。
 
 
-The Hub payload includes the internal collaboration modules `collaboration_policy.py`, `collaboration_store.py` and
-`collaboration_task_adapter.py` alongside `hub.py`. Keep both in the DMG staging copy, install copy list, reinstall validation list and uninstall ownership list; the Hub imports them at startup.
+The Hub payload includes `hub.py`, `hub_db.py`, `hub_knowledge.py`, `room_watch.py`, `backup-db.sh`, `verify-backup.sh`, `collaboration_policy.py`, `collaboration_store.py` and `collaboration_task_adapter.py`. Keep the same program list in DMG staging, installer copy, safe reinstall validation, uninstall ownership and local install/uninstall scripts. The split modules are program files, not preserved user data. A leftover module or dangling symlink blocks safe reinstall. `python installer/test_manager_paths.py` verifies isolated install/reinstall/uninstall and split-module coverage.

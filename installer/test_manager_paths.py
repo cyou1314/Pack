@@ -307,7 +307,26 @@ attachments_path.unlink()
 saved_attachments.rename(attachments_path)
 assert list(external_attachments.iterdir()) == []
 
+# Each split Hub module is executable payload. A single leftover module,
+# including a dangling symlink, must block safe reinstall.
+for module in ("hub_db.py", "hub_knowledge.py"):
+    leftover = manager.hub / module
+    for dangling in (False, True):
+        if dangling:
+            leftover.symlink_to(manager.base / "nonexistent-module")
+        else:
+            leftover.write_text("# leftover program")
+        try:
+            manager.validate_reinstall_data()
+        except SystemExit as exc:
+            assert "program files still exist" in str(exc)
+        else:
+            raise AssertionError("split Hub module was accepted for reinstall")
+        leftover.unlink()
+
 manager.install()
+assert all((manager.hub / module).read_text() == "# fixture\n"
+           for module in ("hub_db.py", "hub_knowledge.py"))
 assert manager.base.stat().st_mode & 0o777 == 0o700
 state = manager.load_install_state()
 assert state["phase"] == "completed", state
@@ -323,6 +342,8 @@ manager.uninstall()
 state = manager.load_install_state()
 assert state["phase"] == "uninstalled", state
 assert not (manager.hub / "python").exists()
+assert all(not (manager.hub / module).exists()
+           for module in ("hub_db.py", "hub_knowledge.py"))
 assert not (manager.engine / "app").exists()
 assert (manager.hub / "pack.db").read_text() == "database-fixture"
 assert manager.config.read_text() == saved_config
