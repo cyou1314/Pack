@@ -333,8 +333,11 @@ def main(argv=None):
                         help="inspect compatibility without writing a backup or changing the database")
     args = parser.parse_args(argv)
     db_path = Path(__file__).absolute().with_name("pack.db")
+    if not args.dry_run:
+        print("Legacy v1 migration is restricted to isolated offline rehearsal; apply disabled.", file=sys.stderr)
+        return 1
     try:
-        result = migrate(db_path, enabled=args.enable_collaboration, dry_run=args.dry_run)
+        result = migrate(db_path, enabled=args.enable_collaboration, dry_run=True)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     except (OSError, sqlite3.DatabaseError, MigrationError, ValueError) as exc:

@@ -25,3 +25,7 @@ reconciliation, including private request/result ownership, before adopting
 live execution. Do not restore the old store, delete/skip failing tests or
 relax the canonical triggers to turn CI green. Keep this PR Draft until that
 work and full CI are complete. The original #52 branch remains intact.
+
+## Contract isolation repair
+
+The frozen #52 store is kept in `collaboration_legacy_v1.py`; the existing legacy dispatch, guard, context, migration, registry and actual MCP integration tests retain their assertions and exercise the versioned v1 contract explicitly. The normal Hub refuses the v1 or mixed schema and the legacy apply CLI is disabled. Canonical regression coverage still exercises the current owner-bound blocked ledger. This is a safe staging separation, **not** completion of the future live WP2 port. The latter must reconcile exact execution identity, context privacy, budget and task fencing with the canonical journal and blocked-link schema before any production enablement. No migration of an actual Hub was attempted.

@@ -912,7 +912,11 @@ def init(*, _legacy_rehearsal=False):
     # Never run canonical CREATE IF NOT EXISTS over a conflicting v1 schema.
     # The internal rehearsal argument is not exposed through serve/CLI/MCP.
     columns = {row[1] for row in conn.execute("PRAGMA table_info(collaboration_steps)")}
-    if columns and ("member_id" not in columns or _legacy_rehearsal):
+    old_schema = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE name IN "
+        "('collaboration_instance','collaboration_requests','collaboration_executors',"
+        "'pack_schema_migrations') LIMIT 1").fetchone()
+    if old_schema or (columns and ("member_id" not in columns or "member" in columns or _legacy_rehearsal)):
         conn.close()
         raise RuntimeError("incompatible collaboration schema; offline migration review required")
     # WAL is a persistent database mode: set it once at initialization rather
@@ -2417,16 +2421,21 @@ def build_server(*, _legacy_rehearsal=False):
     # Legacy MCP coverage is an internal in-process rehearsal of the frozen
     # #52 contract on a disposable versioned DB. Normal serving cannot enter
     # that contract, even if somebody installs old tables by hand.
-    with db() as schema_conn:
+    schema_conn = db()
+    try:
         canonical = _canonical_collaboration_present(schema_conn)
         if _legacy_rehearsal:
             from collaboration_migrate import _validate_v1
             if canonical:
                 raise RuntimeError("legacy rehearsal requires a separate v1 database")
             _validate_v1(schema_conn)
-        elif not canonical:
+        elif not canonical or schema_conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name IN "
+                "('collaboration_instance','collaboration_requests','collaboration_executors',"
+                "'pack_schema_migrations') LIMIT 1").fetchone():
             raise RuntimeError("canonical collaboration schema required")
-    schema_conn.close()
+    finally:
+        schema_conn.close()
     from fastmcp import FastMCP
     # FastMCP 4 内部已禁用 SDK 的 DNS 重绑定保护、Host 守卫默认关；
     # 中枢真正的门是每成员 Bearer token（见 authenticate）。

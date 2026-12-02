@@ -46,7 +46,7 @@ def check_hub_program_manifest():
                        for x in node.targets)]
     assert len(matches) == 1
     names = ast.literal_eval(matches[0].value)
-    expected = {"hub.py", "room_watch.py", "backup-db.sh", "verify-backup.sh", "collaboration_policy.py", "collaboration_store.py", "collaboration_task_adapter.py", "collaboration_dispatch.py", "collaboration_guard.py", "collaboration_context.py", "collaboration_migrate.py", "collaboration_connection_binding.py", "collaboration_identity_inventory.py", "collaboration_compact_handoff.py", "collaboration_handoff_migration.py", "agent_execution_control.py", "registry_binding_migration.py", "registry_claim_capacity.py", "agent_registry_shadow.py", "registry_offline_chain.py", "registry_v1_port.py", "registry_v2_v3_port.py", "registry_task_refs.py", "registry_ddl_compare.py", "registry_event_v4_v5_port.py", "registry_consumer_v6_port.py", "registry_session_v7_port.py"}
+    expected = {"hub.py", "room_watch.py", "backup-db.sh", "verify-backup.sh", "collaboration_policy.py", "collaboration_store.py", "collaboration_legacy_v1.py", "collaboration_task_adapter.py", "collaboration_dispatch.py", "collaboration_guard.py", "collaboration_context.py", "collaboration_migrate.py", "collaboration_connection_binding.py", "collaboration_identity_inventory.py", "collaboration_compact_handoff.py", "collaboration_handoff_migration.py", "agent_execution_control.py", "registry_binding_migration.py", "registry_claim_capacity.py", "agent_registry_shadow.py", "registry_offline_chain.py", "registry_v1_port.py", "registry_v2_v3_port.py", "registry_task_refs.py", "registry_ddl_compare.py", "registry_event_v4_v5_port.py", "registry_consumer_v6_port.py", "registry_session_v7_port.py"}
     assert set(names) == expected and len(names) == len(expected), names
     shell = (HERE / "build-dmg.sh").read_text(encoding="utf-8")
     match = re.search(r"^HUB_PROGRAM_FILES=\(([^\n]*)\)$", shell, re.MULTILINE)
@@ -94,7 +94,7 @@ for module in (
     "collaboration_context", "collaboration_dispatch", "collaboration_guard",
     "collaboration_handoff_migration", "collaboration_identity_inventory",
     "collaboration_migrate", "collaboration_policy", "collaboration_store",
-    "collaboration_task_adapter",
+    "collaboration_task_adapter", "collaboration_legacy_v1",
     "registry_binding_migration", "registry_claim_capacity",
     "registry_consumer_v6_port", "registry_ddl_compare",
     "registry_event_v4_v5_port", "registry_offline_chain",
@@ -315,7 +315,7 @@ def main():
 import asyncio, json, os, pathlib, shutil, types, manager
 manager.BUNDLE = pathlib.Path(os.environ["PACK_TEST_BUNDLE"])
 # Incomplete or symlinked payloads must fail before touching the install root.
-for module in ("collaboration_guard.py", "collaboration_task_adapter.py"):
+for module in ("collaboration_guard.py", "collaboration_task_adapter.py", "collaboration_legacy_v1.py"):
     missing = manager.BUNDLE / "hub" / module
     original = missing.read_text()
     missing.unlink()

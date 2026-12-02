@@ -61,6 +61,15 @@ def main():
         try:
             assert not hub._collaboration_present(conn), "legacy schema must stay unchanged"
             migrate(hub.DB_PATH,enabled=True)
+            # Even a fully versioned historical DB must not be opened by the
+            # normal Hub entry points. Keep the exact original rehearsal below.
+            for production_entry in (hub.init, hub.build_server):
+                try:
+                    production_entry()
+                except RuntimeError as exc:
+                    assert "collaboration schema" in str(exc), str(exc)
+                else:
+                    raise AssertionError("legacy DB entered production Hub")
             conn.execute("PRAGMA foreign_keys=ON")
             assert apply_handoff_extension(conn,now=time.time())
             assert validate_handoff_extension(conn)
