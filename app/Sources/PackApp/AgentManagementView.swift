@@ -743,6 +743,9 @@ final class AgentManagementModel: ObservableObject {
                 return "本机结果存储达到容量保护上限；未发送模型请求。请先备份并处理本机工作区。"
             }
         }
+        if (error as? AgentCostBudgetError) == .pricingContextUnsupported {
+            return "输入超过当前价格表支持的上下文范围。请缩短本次消息或历史记录后重新发送。"
+        }
         if let error = error as? AgentProviderError {
             switch error {
             case .invalidRequest: return "请求内容无效或超出限制"

@@ -25,7 +25,7 @@ Implementation status for `feat/local-execution-orchestration`, based on `main` 
 - [ ] Complete provider-aware timeout/cancellation and recovery UI, durable run planning and separate bounded artifact storage.
 - [ ] Complete owner-controlled group egress review and crash-injection acceptance.
 
-Pricing is exact-model matched and uses the standard uncached text-token tier. Unknown model pricing blocks dispatch. Cached-token discounts, priority/fast tiers, regional uplifts and separate tool charges are not yet represented; do not present estimates as a complete invoice prediction.
+Pricing is exact-model matched at the standard uncached text-token tier. OpenAI requests explicitly select the standard tier and use explicit-only prompt caching with zero breakpoints. A conservative input upper bound above the OpenAI short-context limit rejects a budgeted request before dispatch. Gemini requests explicitly select the standard tier, and settlement adds thinking tokens to text output. Unexpected billing tiers and incomplete billable usage retain the local cost reservation. Separate pricing for long contexts, cache writes, regional processing and tool charges requires its own validated rates. [OpenAI pricing](https://developers.openai.com/api/docs/pricing) · [OpenAI prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching) · [Gemini usage](https://ai.google.dev/api/interactions) · [Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing)
 
 All four GitHub Actions jobs passed at the handoff HEAD `a6e7500`, including the request archive, result capacity, workspace lease and persistence-failure regressions. Signed macOS acceptance is still outstanding. [GitHub Actions](https://github.com/cyou1314/Pack/actions/runs/46783502270)
 

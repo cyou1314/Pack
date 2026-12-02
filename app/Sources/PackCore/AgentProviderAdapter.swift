@@ -47,6 +47,7 @@ public struct AgentChatRequest: Codable, Equatable, Sendable {
 
 public struct AgentTokenUsage: Equatable, Sendable {
     public let inputTokens: Int?
+    /// Billable output tokens, including reasoning when the provider itemizes it.
     public let outputTokens: Int?
 
     public init(inputTokens: Int?, outputTokens: Int?) {
@@ -438,6 +439,9 @@ public struct AgentProviderClient: Sendable {
             pricing = resolved
             let inputUpperBound = try AgentCostCalculator.inputTokenUpperBound(
                 messages: request.messages)
+            if profile.providerID == "openai", inputUpperBound > OpenAIResponsesAdapter.standardInputLimit {
+                throw AgentCostBudgetError.pricingContextUnsupported
+            }
             estimate = try AgentCostCalculator.estimate(
                 inputTokenUpperBound: inputUpperBound,
                 maxOutputTokens: Int64(request.maxOutputTokens),
@@ -594,6 +598,10 @@ private enum AgentProviderHTTP {
 }
 
 private enum OpenAIResponsesAdapter {
+    // The priced OpenAI models apply a different rate above this threshold.
+    static let standardInputLimit: Int64 = 272_000
+    private static let standardTier = "default"
+
     private struct InputText: Encodable {
         let type = "input_text"
         let text: String
@@ -605,16 +613,25 @@ private enum OpenAIResponsesAdapter {
     }
 
     private struct RequestBody: Encodable {
+        struct PromptCacheOptions: Encodable {
+            // With no breakpoints, explicit mode disables cache writes.
+            let mode = "explicit"
+        }
+
         let model: String
         let input: [InputMessage]
         let maxOutputTokens: Int
         let store: Bool
+        let serviceTier: String
+        let promptCacheOptions = PromptCacheOptions()
 
         enum CodingKeys: String, CodingKey {
             case model
             case input
             case maxOutputTokens = "max_output_tokens"
             case store
+            case serviceTier = "service_tier"
+            case promptCacheOptions = "prompt_cache_options"
         }
     }
 
@@ -629,9 +646,18 @@ private enum OpenAIResponsesAdapter {
             let content: [Content]?
         }
         struct Usage: Decodable {
+            struct InputDetails: Decodable {
+                let cacheWriteTokens: Int?
+                enum CodingKeys: String, CodingKey {
+                    case cacheWriteTokens = "cache_write_tokens"
+                }
+            }
+
+            let inputDetails: InputDetails?
             let inputTokens: Int?
             let outputTokens: Int?
             enum CodingKeys: String, CodingKey {
+                case inputDetails = "input_tokens_details"
                 case inputTokens = "input_tokens"
                 case outputTokens = "output_tokens"
             }
@@ -641,6 +667,12 @@ private enum OpenAIResponsesAdapter {
         let model: String?
         let output: [OutputItem]?
         let usage: Usage?
+        let serviceTier: String?
+
+        enum CodingKeys: String, CodingKey {
+            case id, status, model, output, usage
+            case serviceTier = "service_tier"
+        }
     }
 
     static func send(_ request: AgentChatRequest, modelID: String, apiKey: String,
@@ -650,7 +682,8 @@ private enum OpenAIResponsesAdapter {
         }
         let body = try AgentProviderHTTP.jsonBody(
             RequestBody(model: modelID, input: messages,
-                        maxOutputTokens: request.maxOutputTokens, store: false))
+                        maxOutputTokens: request.maxOutputTokens, store: false,
+                        serviceTier: standardTier))
         let url = URL(string: "https://api.openai.com/v1/responses")!
         let httpRequest = AgentProviderHTTP.request(
             url: url, apiKeyHeader: "Authorization", apiKey: "Bearer " + apiKey,
@@ -691,17 +724,23 @@ private enum OpenAIResponsesAdapter {
         guard !text.isEmpty else {
             throw AgentProviderError.emptyResponse("openai")
         }
+        let usage = decoded.usage
+        let matchesPricing = decoded.serviceTier == standardTier &&
+            (usage?.inputDetails?.cacheWriteTokens ?? 0) == 0 &&
+            usage?.inputTokens.map { Int64($0) <= standardInputLimit } == true
         return AgentChatResponse(
             providerID: "openai",
             modelID: decoded.model ?? modelID,
             text: text,
-            usage: AgentTokenUsage(inputTokens: decoded.usage?.inputTokens,
-                                   outputTokens: decoded.usage?.outputTokens),
+            usage: AgentTokenUsage(inputTokens: matchesPricing ? usage?.inputTokens : nil,
+                                   outputTokens: matchesPricing ? usage?.outputTokens : nil),
             requestID: requestID ?? AgentProviderHTTP.safeHeader(decoded.id))
     }
 }
 
 private enum GeminiInteractionsAdapter {
+    private static let standardTier = "standard"
+
     private struct TextContent: Encodable {
         let type = "text"
         let text: String
@@ -725,6 +764,7 @@ private enum GeminiInteractionsAdapter {
         let systemInstruction: String?
         let generationConfig: GenerationConfig
         let store: Bool
+        let serviceTier: String
 
         enum CodingKeys: String, CodingKey {
             case model
@@ -732,6 +772,7 @@ private enum GeminiInteractionsAdapter {
             case systemInstruction = "system_instruction"
             case generationConfig = "generation_config"
             case store
+            case serviceTier = "service_tier"
         }
     }
 
@@ -747,9 +788,31 @@ private enum GeminiInteractionsAdapter {
         struct Usage: Decodable {
             let totalInputTokens: Int?
             let totalOutputTokens: Int?
+            let totalThoughtTokens: Int?
+            let totalTokens: Int?
+            let totalToolUseTokens: Int?
+
+            var billableOutputTokens: Int? {
+                guard let output = totalOutputTokens, output >= 0,
+                      (totalToolUseTokens ?? 0) == 0 else { return nil }
+                if let thoughts = totalThoughtTokens {
+                    guard thoughts >= 0 else { return nil }
+                    let sum = output.addingReportingOverflow(thoughts)
+                    return sum.overflow ? nil : sum.partialValue
+                }
+                // When the thought count is absent, settle only if the total
+                // establishes that there are no unaccounted output tokens.
+                guard let input = totalInputTokens, input >= 0, let totalTokens,
+                      totalTokens >= input, totalTokens - input == output else { return nil }
+                return output
+            }
+
             enum CodingKeys: String, CodingKey {
                 case totalInputTokens = "total_input_tokens"
                 case totalOutputTokens = "total_output_tokens"
+                case totalThoughtTokens = "total_thought_tokens"
+                case totalTokens = "total_tokens"
+                case totalToolUseTokens = "total_tool_use_tokens"
             }
         }
         let id: String?
@@ -757,6 +820,12 @@ private enum GeminiInteractionsAdapter {
         let model: String?
         let steps: [Step]?
         let usage: Usage?
+        let serviceTier: String?
+
+        enum CodingKeys: String, CodingKey {
+            case id, status, model, steps, usage
+            case serviceTier = "service_tier"
+        }
     }
 
     static func send(_ request: AgentChatRequest, modelID: String, apiKey: String,
@@ -784,7 +853,7 @@ private enum GeminiInteractionsAdapter {
                         systemInstruction: systemText.isEmpty ? nil : systemText,
                         generationConfig: GenerationConfig(
                             maxOutputTokens: request.maxOutputTokens),
-                        store: false))
+                        store: false, serviceTier: standardTier))
         let url = URL(string: "https://generativelanguage.googleapis.com/v1/interactions")!
         let httpRequest = AgentProviderHTTP.request(
             url: url, apiKeyHeader: "x-goog-api-key", apiKey: apiKey,
@@ -824,12 +893,13 @@ private enum GeminiInteractionsAdapter {
         guard !text.isEmpty else {
             throw AgentProviderError.emptyResponse("gemini-api")
         }
+        let usage = decoded.serviceTier == standardTier ? decoded.usage : nil
         return AgentChatResponse(
             providerID: "gemini-api",
             modelID: decoded.model ?? modelID,
             text: text,
-            usage: AgentTokenUsage(inputTokens: decoded.usage?.totalInputTokens,
-                                   outputTokens: decoded.usage?.totalOutputTokens),
+            usage: AgentTokenUsage(inputTokens: usage?.totalInputTokens,
+                                   outputTokens: usage?.billableOutputTokens),
             requestID: requestID ?? AgentProviderHTTP.safeHeader(decoded.id))
     }
 }
