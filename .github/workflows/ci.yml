@@ -115,6 +115,17 @@ jobs:
           swift test --package-path app
       - name: Swift App authenticated desktop integration
         run: python hub/test_desktop_swift_app.py
+      - name: Independent macOS read-only helper tests and build
+        run: |
+          bash -n app/desktop-test-helper/build-test-helper.sh
+          swift test --package-path app/desktop-test-helper
+          STAGE="$(mktemp -d "${TMPDIR:-/tmp}/pack-desktop-helper-ci.XXXXXX")"
+          trap 'rm -rf "$STAGE"' EXIT
+          bash app/desktop-test-helper/build-test-helper.sh "$STAGE/Helper.app"
+          codesign --verify --strict "$STAGE/Helper.app"
+          HELPER="$STAGE/Helper.app/Contents/MacOS/PackDesktopTestHelper"
+          if "$HELPER"; then exit 1; else test "$?" -eq 2; fi
+          if "$HELPER" --readAX; then exit 1; else test "$?" -eq 2; fi
       - name: Swift app bundle build
         run: |
           STAGE="$(mktemp -d "${TMPDIR:-/tmp}/pack-app-ci.XXXXXX")"

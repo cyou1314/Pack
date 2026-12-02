@@ -235,3 +235,31 @@ and release audit events. No actual GUI or system permissions are involved.
 Run only on an isolated test machine with port 8794 unused. The normal offline
 Swift suite skips this one integration test; the dedicated CI step requires
 it to execute and pass. Production dispatch remains disabled.
+
+## Independent macOS read-only helper foundation
+
+The separate Swift package at `app/desktop-test-helper` is not a dependency of
+PackApp, not distributed by the installer, and not accepted by ComputerUseDriver.
+It includes a one-shot bounded operation binding (session, execution, generation,
+target, action), native AX identity pinning for a dedicated synthetic bundle and
+unique window nonce, and a conservative structural AX summary. It checks app
+instance equality, exact bundle path and launch time, AX element identity and
+window membership. It never reads AX values or labels. No screenshot backend,
+fixture-window application or supervisor-to-native transport is enabled yet.
+The CLI accepts only explicit `--preflight` (non-prompting AX and screen recording
+permission checks); all observation and mutation commands are rejected.
+
+Build in a new output directory on an isolated Mac:
+```sh
+swift test --package-path app/desktop-test-helper
+STAGE="$(mktemp -d "${TMPDIR:-/tmp}/pack-desktop-helper.XXXXXX")"
+bash app/desktop-test-helper/build-test-helper.sh "$STAGE/Helper.app"
+codesign --verify --strict "$STAGE/Helper.app"
+"$STAGE/Helper.app/Contents/MacOS/PackDesktopTestHelper" --preflight
+```
+Ad-hoc signing is the default, matching the development App; supply an existing
+explicit PACK_DESKTOP_TEST_SIGN_IDENTITY only on a dedicated Mac if needed.
+CI verifies build, ad-hoc signature and denied action commands, not TCC grant
+behavior. Expect a JSON pair of booleans; no permission prompt should appear.
+No permission needs to be granted in this slice. Exit by letting the preflight
+process terminate; no background process or new permission is required.
