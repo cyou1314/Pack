@@ -178,6 +178,114 @@ final class AgentProviderAdapterTests: XCTestCase {
         return (directory, providerProfile.id, client, transport, journal)
     }
 
+    func testVolcengineNonStreamingMapping() async throws {
+        let body = #"{"id":"ark_request","model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"你好","reasoning_content":"not visible"}}],"usage":{"prompt_tokens":12,"completion_tokens":7,"total_tokens":19},"service_tier":"default"}"#
+        let (directory, p, _, _, transport, client) = try await fixture(providerID: "volcengine",
+            modelID: "fixture-model", response: .init(statusCode: 200, headers: [:], body: Data(body.utf8)))
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let response = try await client.send(.init(messages: [.init(role: .system, text: "system"),
+            .init(role: .user, text: "hello")]), profileID: p.id, executionID: UUID())
+        XCTAssertEqual(response.text, "你好")
+        XCTAssertEqual(response.usage, .init(inputTokens: 12, outputTokens: 7))
+        let recorded = await transport.lastRequest()
+        let sent = try XCTUnwrap(recorded)
+        XCTAssertEqual(sent.url.absoluteString, "https://ark.cn-beijing.volces.com/api/v3/chat/completions")
+        XCTAssertEqual(sent.headers["Authorization"], "Bearer " + fixtureKey)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: sent.body) as? [String: Any])
+        XCTAssertEqual(json["max_completion_tokens"] as? Int, 1024)
+        XCTAssertEqual(json["service_tier"] as? String, "default")
+        XCTAssertEqual(json["stream"] as? Bool, false)
+        XCTAssertNil(json["stream_options"])
+        XCTAssertFalse(String(decoding: sent.body, as: UTF8.self).contains(fixtureKey))
+    }
+
+    private func arkChunk(_ fields: String) -> String {
+        "{\"id\":\"ark_stream\",\"model\":\"fixture-model\",\"object\":\"chat.completion.chunk\",\"service_tier\":\"default\",\(fields)}"
+    }
+
+    func testVolcengineStreamRequiresDoneAndUsesFinalUsage() async throws {
+        let (directory, id, client, transport, journal) = try await streamingFixture(
+            providerID: "volcengine", modelID: "fixture-model", events: [
+                arkChunk(#""choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"private thought"}}]"#),
+                arkChunk(#""choices":[{"index":0,"delta":{"content":"你好"}}]"#),
+                arkChunk(#""choices":[{"index":0,"delta":{"content":"！"},"finish_reason":"stop"}]"#),
+                arkChunk(#""choices":[],"usage":{"prompt_tokens":12,"completion_tokens":8,"total_tokens":20}"#),
+                "[DONE]"
+            ])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let deltas = StreamDeltas()
+        let execution = UUID()
+        let request = AgentChatRequest(messages: [.init(role: .user, text: "synthetic")])
+        let result = try await client.send(request, profileID: id, executionID: execution) { await deltas.append($0) }
+        let preview = await deltas.values
+        let record = await journal.record(execution)
+        let requests = await transport.requests
+        let stopped = await transport.stoppedAtTerminal
+        XCTAssertEqual(preview, ["你好", "！"])
+        XCTAssertEqual(result.text, "你好！")
+        XCTAssertEqual(result.usage, .init(inputTokens: 12, outputTokens: 8))
+        XCTAssertEqual(record?.state, .completed)
+        XCTAssertTrue(stopped)
+        let wire = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(requests.first).body) as? [String: Any])
+        XCTAssertEqual(wire["stream"] as? Bool, true)
+        XCTAssertEqual((wire["stream_options"] as? [String: Bool])?["include_usage"], true)
+        let replay = try await client.send(request, profileID: id, executionID: execution)
+        XCTAssertEqual(replay, result)
+        let count = await transport.requests.count
+        XCTAssertEqual(count, 1)
+    }
+
+    func testVolcengineInterruptedStreamDoesNotCompleteOrReplay() async throws {
+        let (directory, id, client, transport, journal) = try await streamingFixture(
+            providerID: "volcengine", modelID: "fixture-model", events: [
+                arkChunk(#""choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":"stop"}]"#)
+            ])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let execution = UUID()
+        let request = AgentChatRequest(messages: [.init(role: .user, text: "synthetic")])
+        do {
+            _ = try await client.send(request, profileID: id, executionID: execution) { _ in }
+            XCTFail("stop without DONE is incomplete")
+        } catch {
+            XCTAssertEqual(error as? AgentProviderError, .incompleteResponse("volcengine", status: "stream_interrupted"))
+        }
+        let record = await journal.record(execution)
+        XCTAssertEqual(record?.state, .outcomeUnknown)
+        do {
+            _ = try await client.send(request, profileID: id, executionID: execution)
+            XCTFail("must not resend ambiguous call")
+        } catch {
+            XCTAssertEqual(error as? AgentProviderError, .executionBlocked(.outcomeUnknown))
+        }
+        let count = await transport.requests.count
+        XCTAssertEqual(count, 1)
+    }
+
+    func testVolcengineHTTPFailuresAndSizeBound() async throws {
+        let scenarios: [(Int, Data, AgentProviderError)] = [
+            (401, Data(), .authenticationRejected("volcengine")),
+            (403, Data(), .authenticationRejected("volcengine")),
+            (429, Data(), .rateLimited("volcengine", retryAfter: "30")),
+            (302, Data(), .redirectRejected("volcengine")),
+            (200, Data(), .emptyResponse("volcengine")),
+            (200, Data(repeating: 32, count: 8 * 1024 * 1024 + 1), .responseTooLarge),
+            (200, Data(#"{"model":"fixture-model","choices":[]}"#.utf8), .emptyResponse("volcengine"))
+        ]
+        for (code, body, expected) in scenarios {
+            let (directory, profile, _, _, transport, client) = try await fixture(
+                providerID: "volcengine", modelID: "fixture-model",
+                response: .init(statusCode: code, headers: ["Retry-After": "30", "Location": "https://invalid.example"], body: body))
+            defer { try? FileManager.default.removeItem(at: directory) }
+            do {
+                _ = try await client.send(.init(messages: [.init(role: .user, text: "test")]),
+                    profileID: profile.id, executionID: UUID())
+                XCTFail("must reject invalid response")
+            } catch { XCTAssertEqual(error as? AgentProviderError, expected) }
+            let count = await transport.callCount()
+            XCTAssertEqual(count, 1)
+        }
+    }
+
     func testOpenAIStreamPublishesDeltasAndCommitsCanonicalTerminalResponse() async throws {
         let (directory, profileID, client, transport, journal) = try await streamingFixture(
             providerID: "openai", modelID: "gpt-6.2-sol", events: [
@@ -790,7 +898,7 @@ final class AgentProviderAdapterTests: XCTestCase {
         }
     }
 
-    func testClientRejectsUnsupportedProviderAndInvalidRequest() async throws {
+    func testClientRejectsUnpricedVolcengineAndInvalidRequest() async throws {
         let directory = try privateDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let providerProfile = profile(providerID: "volcengine", modelID: "test-model")
@@ -800,16 +908,17 @@ final class AgentProviderAdapterTests: XCTestCase {
         let transport = StubAgentHTTPTransport(
             response: AgentHTTPResponse(statusCode: 200, headers: [:], body: Data()))
         let journal = try AgentExecutionJournal(directory: directory)
+        let ledger = try AgentCostLedger(directory: directory)
         let client = AgentProviderClient(
-            registry: registry, vault: vault, journal: journal, transport: transport)
+            registry: registry, vault: vault, journal: journal, costLedger: ledger, transport: transport)
 
         do {
             _ = try await client.send(
                 AgentChatRequest(messages: [AgentChatMessage(role: .user, text: "Hi")]),
                 profileID: providerProfile.id, executionID: UUID())
-            XCTFail("provider without an adapter must be rejected")
+            XCTFail("unpriced provider must be blocked before dispatch")
         } catch {
-            XCTAssertEqual(error as? AgentProviderError, .unsupportedProvider("volcengine"))
+            XCTAssertEqual(error as? AgentCostBudgetError, .pricingUnavailable(providerID: "volcengine", modelID: "test-model"))
         }
         let recorded = await transport.lastRequest()
         XCTAssertNil(recorded)

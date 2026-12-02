@@ -41,6 +41,11 @@ enum AgentProviderStream {
         var text = ""
         var terminal: Data?
         var geminiOutputSteps: Set<Int> = []
+        var arkID: String?
+        var arkModel: String?
+        var arkTier: String?
+        var arkFinished = false
+        var arkUsage: Data?
 
         init(providerID: String, onTextDelta: @escaping TextDelta) {
             self.providerID = providerID
@@ -101,6 +106,7 @@ enum AgentProviderStream {
         }
 
         private func handleEvent() throws -> String? {
+            if providerID == "volcengine" { return try handleArkEvent() }
             if event.elementsEqual("[DONE]".utf8) { return nil }
             guard let object = try? JSONSerialization.jsonObject(with: event) as? [String: Any],
                   let type = object[providerID == "openai" ? "type" : "event_type"] as? String else {
@@ -139,6 +145,82 @@ enum AgentProviderStream {
                 throw AgentProviderError.incompleteResponse(providerID, status: "stream_error")
             default:
                 break
+            }
+            return nil
+        }
+
+        /// Ark returns content deltas, a stop choice, a separate optional
+        /// usage-only chunk, and [DONE]. EOF or a stop choice alone is not a
+        /// complete receipt. Only content (never reasoning_content) is previewed.
+        private func handleArkEvent() throws -> String? {
+            if event.elementsEqual("[DONE]".utf8) {
+                guard arkFinished, let id = arkID, let model = arkModel else {
+                    throw AgentProviderError.incompleteResponse(providerID, status: "stream_interrupted")
+                }
+                var result: [String: Any] = [
+                    "id": id, "model": model,
+                    "choices": [["index": 0, "finish_reason": "stop",
+                                 "message": ["role": "assistant", "content": text]]]
+                ]
+                if let arkTier { result["service_tier"] = arkTier }
+                if let arkUsage { result["usage"] = try JSONSerialization.jsonObject(with: arkUsage) }
+                terminal = try JSONSerialization.data(withJSONObject: result)
+                return nil
+            }
+            guard let object = try? JSONSerialization.jsonObject(with: event) as? [String: Any],
+                  object["error"] == nil,
+                  object["object"] as? String == "chat.completion.chunk",
+                  let id = object["id"] as? String, !id.isEmpty, id.utf8.count <= 128,
+                  let model = object["model"] as? String, !model.isEmpty, model.utf8.count <= 128,
+                  let choices = object["choices"] as? [[String: Any]], choices.count <= 1,
+                  arkID == nil || arkID == id, arkModel == nil || arkModel == model else {
+                throw AgentProviderError.malformedResponse(providerID)
+            }
+            arkID = id
+            arkModel = model
+            if let tier = object["service_tier"] as? String {
+                guard arkTier == nil || arkTier == tier else {
+                    throw AgentProviderError.malformedResponse(providerID)
+                }
+                arkTier = tier
+            }
+            if let usage = object["usage"] as? [String: Any] {
+                guard arkUsage == nil, arkFinished || choices.first?["finish_reason"] as? String == "stop" else {
+                    throw AgentProviderError.malformedResponse(providerID)
+                }
+                // Keep only typed billing fields, not arbitrary response data.
+                var fields: [String: Int] = [:]
+                for key in ["prompt_tokens", "completion_tokens", "total_tokens"] {
+                    if let value = usage[key] as? Int { fields[key] = value }
+                }
+                arkUsage = try JSONSerialization.data(withJSONObject: fields)
+            }
+            guard let choice = choices.first else {
+                guard arkFinished, arkUsage != nil else {
+                    throw AgentProviderError.malformedResponse(providerID)
+                }
+                return nil
+            }
+            guard !arkFinished, choice["index"] as? Int == 0,
+                  let delta = choice["delta"] as? [String: Any],
+                  delta["tool_calls"] == nil || delta["tool_calls"] is NSNull,
+                  delta["function_call"] == nil || delta["function_call"] is NSNull else {
+                throw AgentProviderError.malformedResponse(providerID)
+            }
+            if let role = delta["role"] as? String, role != "assistant" {
+                throw AgentProviderError.malformedResponse(providerID)
+            }
+            if let reason = choice["finish_reason"] as? String {
+                guard reason == "stop" else {
+                    throw AgentProviderError.incompleteResponse(providerID, status: "not_completed")
+                }
+                arkFinished = true
+            }
+            if let content = delta["content"], !(content is NSNull) {
+                guard let value = content as? String else {
+                    throw AgentProviderError.malformedResponse(providerID)
+                }
+                return value
             }
             return nil
         }

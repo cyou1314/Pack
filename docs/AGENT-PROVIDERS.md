@@ -17,7 +17,7 @@ Google 文档：[Gemini Apps](https://support.google.com/gemini/answer/13275745)
 
 ## macOS Agent 管理界面第一阶段
 
-设置页的 Agent 管理区当前支持 OpenAI 与 Gemini 官方 API Profile：添加配置、手动填写模型 ID、更新显示名称/模型 ID、轮换或恢复本机 API Key、显式断开本机密钥、在确认密钥缺失后删除 Profile，以及独立文本测试对话。Provider 选择和模型 ID 由用户确认；本阶段不调用模型列表接口、不自动猜测模型名称。
+设置页的 Agent 管理区当前支持 OpenAI、Gemini 与火山引擎官方 API Profile：添加配置、手动填写模型 ID、更新显示名称/模型 ID、轮换或恢复本机 API Key、显式断开本机密钥、在确认密钥缺失后删除 Profile，以及独立文本测试对话。Provider 选择和模型 ID 由用户确认；本阶段不调用模型列表接口、不自动猜测模型名称。
 
 Agent Registry 元数据存放于 `~/Library/Application Support/Pack/Agents/`，专用目录创建时设置 0700 权限；发现目录为符号链接或权限不满足要求时拒绝读写，不自动 chmod 或迁移现有数据。API Key 仅写入 Data Protection Keychain。测试对话默认只存在当前设置窗口的内存中；经群主另行审阅确认的单条助手回复可以发布至 Hub 群聊；每次真实请求前显示费用确认，成功后显示 token 用量。测试请求使用统一 AgentProviderClient，不读取 Pack 主群聊上下文，不共享 Muse 或原生账号的上下文和记忆。
 
@@ -61,7 +61,7 @@ CI 可以验证 Swift 编译、策略单测和包构建，但不能证明真实�
 |---|---|---|---|
 | openai | OpenAIResponsesAdapter | POST https://api.openai.com/v1/responses | 第一阶段文本请求已实现 |
 | gemini-api | GeminiInteractionsAdapter | POST https://generativelanguage.googleapis.com/v1/interactions | 第一阶段文本请求已实现 |
-| volcengine | — | — | 仅登记候选，尚无 Adapter |
+| volcengine | VolcengineChatAdapter | POST https://ark.cn-beijing.volces.com/api/v3/chat/completions | 文本及 SSE 流式 Adapter、Profile UI 已接入；真实请求仍需核准 USD 费率 |
 | 其他 | — | — | 不允许通过 API Client |
 
 OpenAI 使用 Responses API 的 Bearer Header、role/content input 和 max_output_tokens，并显式设置 store=false。Gemini 新项目使用官方推荐的 Interactions API（稳定 v1），API Key 通过 x-goog-api-key Header 传递；system_instruction、user_input/model_output 历史步骤及 generation_config.max_output_tokens 按官方协议映射，并显式设置 store=false。两个 Adapter 都由 Pack 提供完整消息历史，不依赖服务商保存的远端会话。store=false 仅关闭响应存储/后续检索功能，不等同于服务商的 Zero Data Retention；仍须遵守服务商关于安全监控、滥用检测和数据保留的适用政策。Gemini GenerateContent 仍有官方文档；Pack 新接入优先采用 Google 当前推荐的 Interactions API，第一阶段暂不实现 GenerateContent Adapter。
@@ -71,7 +71,7 @@ OpenAI 使用 Responses API 的 Bearer Header、role/content input 和 max_outpu
 
 公共消息协议当前只支持 system/user/assistant 纯文本。统一响应包含 provider/model/text/token usage/request ID。HTTP 401/403、429、重定向、其他非成功状态、传输失败、无文本和不完整响应被分类；不会自动重试，避免未知幂等性导致重复计费。请求使用 HTTPS 固定官方 Host、无 URL 查询密钥、无 Cookie 的临时 URLSession；重定向被拒绝。请求和响应体不写日志，API Key 不进入请求 Body；OpenAI 与 Gemini 的服务端响应存储均关闭，避免默认保留服务商侧的对话响应。
 
-当前不支持 streaming、tool/function calling、MCP、图像/音频/视频输入输出、JSON Schema、Provider 原生长期对话状态或远端会话恢复。Responses/Interactions API 虽具备更多能力，Pack 暂不开放工具执行权限；后续工具调用必须由 Pack 的独立授权/审批层接管，不能把模型输出的工具请求直接执行。API 调用仍需用户配置有效 Key、模型 ID 和账户额度；CI 的模拟 HTTP 测试不代表真实 API Key、账单或在线连通性已验证。
+当前独立测试对话支持 SSE 文本流式预览；不支持 tool/function calling、MCP、图像/音频/视频输入输出、JSON Schema、Provider 原生长期对话状态或远端会话恢复。Responses/Interactions API 虽具备更多能力，Pack 暂不开放工具执行权限；后续工具调用必须由 Pack 的独立授权/审批层接管，不能把模型输出的工具请求直接执行。API 调用仍需用户配置有效 Key、模型 ID 和账户额度；CI 的模拟 HTTP 测试不代表真实 API Key、账单或在线连通性已验证。
 
 官方接口依据：[OpenAI Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create)、[Gemini Interactions API](https://ai.google.dev/api/interactions)。Google 当前文档推荐 Interactions API 用于新项目，且说明稳定 v1 可用。
 
@@ -118,3 +118,7 @@ resolveOrphanedProvisioning 只允许当前待处理 operationID 对应的 orpha
 adopt 必须匹配日志中的 Provider、Profile UUID、officialAPI 模式和规范化凭证引用，并通过 Registry 校验；成功后保存元数据，不重写原密钥。保存失败时保留密钥及日志。discard 必须由用户明确确认，仅删除匹配的本地孤立密钥，不撤销服务商密钥，不影响其他 Agent。完成后清理意图日志；清理失败不得回滚已经成功的操作。
 
 该机制以单一 Store 和受信任的 Vault 为前提；不提供跨进程原子性或证明日志本身的来源。不能重新提供匹配密钥时保留待核验状态，不能自动接管或删除。管理 UI 已提供显式 adopt/discard 入口：接管需要填写显示名称和模型 ID，接管或删除都必须重新输入与孤立凭证逐字节匹配的 API Key，删除还需二次确认。真实 Keychain 的签名 App 实机验收仍待完成。后续 Provider Adapter 只能使用已登记、模式一致、未被恢复流程阻塞的身份，且须独立实施调用授权。
+
+### 火山方舟文本 Adapter
+
+官方 [Chat API](https://docs.volcengine.com/docs/ark/chat-api?lang=zh) 使用固定中国区 HTTPS 数据面地址、Bearer API Key、system/user/assistant 文本消息、max_completion_tokens（含思考 token）、service_tier=default。流式请求使用 stream_options.include_usage；仅展示 content，不展示 reasoning_content，需收到 stop 及 [DONE] 才接受完整响应；usage 缺失或不一致时不猜测用量。复用私有 journal、Vault 和禁止重定向的 transport；断流仍为 outcomeUnknown，不自动重发，现有 UI 清理临时预览。不会自动落盘请求正文或原始 SSE，已完成文本仅由现有本机执行日志保存。方舟定价为人民币及分档计费，当前 USD 预算目录尚未核准方舟模型费率；不虚构转换或绕过预算，生产 UI 请求会在调用前被拒绝，待核准计价后才能实际调用。模拟测试不代表真实账号验收。

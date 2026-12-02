@@ -425,7 +425,7 @@ public struct AgentProviderClient: Sendable {
               modelID.unicodeScalars.allSatisfy({ $0.value >= 32 && $0.value != 127 }) else {
             throw AgentProviderError.missingModel
         }
-        guard profile.providerID == "openai" || profile.providerID == "gemini-api" else {
+        guard ["openai", "gemini-api", "volcengine"].contains(profile.providerID) else {
             throw AgentProviderError.unsupportedProvider(profile.providerID)
         }
 
@@ -555,6 +555,9 @@ public struct AgentProviderClient: Sendable {
             case "gemini-api":
                 response = try await GeminiInteractionsAdapter.send(
                     request, modelID: modelID, apiKey: apiKey, transport: transport, onTextDelta: onTextDelta)
+            case "volcengine":
+                response = try await VolcengineChatAdapter.send(
+                    request, modelID: modelID, apiKey: apiKey, transport: transport, onTextDelta: onTextDelta)
             default:
                 throw AgentProviderError.unsupportedProvider(profile.providerID)
             }
@@ -595,7 +598,8 @@ enum AgentProviderHTTP {
     static func checked(_ response: AgentHTTPResponse,
                         providerID: String) throws -> String? {
         let requestID = safeHeader(response.headers["x-request-id"] ??
-                                   response.headers["x-goog-request-id"])
+                                   response.headers["x-goog-request-id"] ??
+                                   response.headers["x-tt-logid"])
         switch response.statusCode {
         case 200...299:
             return requestID
@@ -958,6 +962,114 @@ private enum GeminiInteractionsAdapter {
             text: text,
             usage: AgentTokenUsage(inputTokens: usage?.totalInputTokens,
                                    outputTokens: usage?.billableOutputTokens),
+            requestID: requestID ?? AgentProviderHTTP.safeHeader(decoded.id))
+    }
+}
+
+
+/// Ark Chat Completions (text only). No tools, arbitrary endpoint, account
+/// cookies, reasoning preview, or unbounded output. Budget admission remains
+/// in AgentProviderClient, not in this wire adapter.
+private enum VolcengineChatAdapter {
+    private static let provider = "volcengine"
+    private struct Message: Encodable {
+        let role: String
+        let content: String
+    }
+    private struct RequestBody: Encodable {
+        struct StreamOptions: Encodable {
+            let include_usage = true
+        }
+        let model: String
+        let messages: [Message]
+        let max_completion_tokens: Int
+        let service_tier = "default"
+        let stream: Bool
+        let stream_options: StreamOptions?
+    }
+    private struct ResponseBody: Decodable {
+        struct Choice: Decodable {
+            struct Message: Decodable {
+                let role: String?
+                let content: String?
+            }
+            let index: Int
+            let finish_reason: String?
+            let message: Message
+        }
+        struct Usage: Decodable {
+            let prompt_tokens: Int?
+            let completion_tokens: Int?
+            let total_tokens: Int?
+            var valid: Bool {
+                guard let input = prompt_tokens, let output = completion_tokens,
+                      let total = total_tokens, input >= 0, output >= 0,
+                      total >= input else { return false }
+                return total - input == output
+            }
+        }
+        let id: String?
+        let model: String
+        let choices: [Choice]
+        let usage: Usage?
+        let service_tier: String?
+    }
+
+    static func send(_ request: AgentChatRequest, modelID: String, apiKey: String,
+                     transport: any AgentHTTPTransport,
+                     onTextDelta: AgentProviderStream.TextDelta?) async throws -> AgentChatResponse {
+        let streaming = transport as? any AgentHTTPStreamingTransport
+        let wantsStream = onTextDelta != nil && streaming != nil
+        let body = try AgentProviderHTTP.jsonBody(
+            RequestBody(model: modelID, messages: request.messages.map {
+                Message(role: $0.role.rawValue, content: $0.text)
+            }, max_completion_tokens: request.maxOutputTokens, stream: wantsStream,
+            stream_options: wantsStream ? .init() : nil))
+        let httpRequest = AgentProviderHTTP.request(
+            url: URL(string: "https://ark.cn-beijing.volces.com/api/v3/chat/completions")!,
+            apiKeyHeader: "Authorization", apiKey: "Bearer " + apiKey,
+            body: body, timeout: request.timeoutSeconds)
+        let response: AgentHTTPResponse
+        do {
+            if let onTextDelta, let streaming {
+                response = try await AgentProviderStream.read(httpRequest, providerID: provider,
+                    transport: streaming, onTextDelta: onTextDelta).0
+            } else {
+                response = try await transport.send(httpRequest)
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as AgentProviderError {
+            throw error
+        } catch {
+            throw AgentProviderError.transportFailure(provider)
+        }
+        let requestID = try AgentProviderHTTP.checked(response, providerID: provider)
+        guard response.body.count <= 8 * 1024 * 1024 else {
+            throw AgentProviderError.responseTooLarge
+        }
+        guard !response.body.isEmpty else { throw AgentProviderError.emptyResponse(provider) }
+        guard let decoded = try? JSONDecoder().decode(ResponseBody.self, from: response.body),
+              !decoded.model.isEmpty, decoded.model.utf8.count <= 128,
+              decoded.choices.count <= 1 else {
+            throw AgentProviderError.malformedResponse(provider)
+        }
+        guard let choice = decoded.choices.first else { throw AgentProviderError.emptyResponse(provider) }
+        guard choice.index == 0, choice.message.role == "assistant" else {
+            throw AgentProviderError.malformedResponse(provider)
+        }
+        guard choice.finish_reason == "stop" else {
+            // Never propagate arbitrary provider-controlled error strings.
+            throw AgentProviderError.incompleteResponse(provider, status: "not_completed")
+        }
+        guard let text = choice.message.content,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw AgentProviderError.emptyResponse(provider)
+        }
+        guard text.utf8.count <= 8 * 1024 * 1024 else { throw AgentProviderError.responseTooLarge }
+        let usage = decoded.usage?.valid == true ? decoded.usage : nil
+        return AgentChatResponse(providerID: provider, modelID: decoded.model, text: text,
+            usage: .init(inputTokens: usage?.prompt_tokens, outputTokens: usage?.completion_tokens),
             requestID: requestID ?? AgentProviderHTTP.safeHeader(decoded.id))
     }
 }

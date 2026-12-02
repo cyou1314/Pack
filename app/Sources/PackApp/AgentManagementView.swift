@@ -300,8 +300,8 @@ final class AgentManagementModel: ObservableObject {
             errorMessage = "显示名称、模型 ID 和 API Key 均为必填项"
             return nil
         }
-        guard ["openai", "gemini-api"].contains(providerID) else {
-            errorMessage = "当前界面只开放 OpenAI 与 Gemini 官方 API"
+        guard ["openai", "gemini-api", "volcengine"].contains(providerID) else {
+            errorMessage = "当前界面只开放 OpenAI、Gemini 与火山引擎官方 API"
             return nil
         }
 
@@ -939,10 +939,12 @@ struct AgentManagementView: View {
                 Picker("服务商", selection: $providerID) {
                     Text("OpenAI").tag("openai")
                     Text("Gemini").tag("gemini-api")
+                    Text("火山引擎（豆包 API）").tag("volcengine")
                 }
                 .pickerStyle(.segmented)
                 .onChange(of: providerID) { _, value in
-                    newDisplayName = value == "openai" ? "OpenAI API" : "Gemini API"
+                    newDisplayName = value == "openai" ? "OpenAI API" :
+                        (value == "gemini-api" ? "Gemini API" : "火山引擎 API")
                     newAPIKey = ""
                 }
 
@@ -1403,6 +1405,12 @@ struct AgentManagementView: View {
             VStack(alignment: .leading, spacing: 9) {
                 Text("测试消息默认只保留在当前窗口内存；经单独审阅确认的回复可转发到群聊并由 Hub 保存。每次发送都会真实调用 API，可能产生费用；这不等同于服务商零数据保留。")
                     .font(.system(size: 10)).foregroundStyle(.secondary)
+                if profile.providerID == "volcengine",
+                   AgentModelPricingCatalog.lookup(providerID: profile.providerID,
+                       modelID: profile.modelID ?? "") == nil {
+                    Text("火山方舟 Adapter 已接入，但此模型尚无核准的美元预算费率。实际请求仍会被预算策略拒绝，不会产生调用费用。")
+                        .font(.system(size: 10)).foregroundStyle(.secondary)
+                }
 
                 if testMessages.isEmpty && testPreview.isEmpty {
                     Text("尚无测试消息")
@@ -1642,6 +1650,7 @@ private struct AgentOrphanRecoveryForm: View {
         switch intent.providerID {
         case "openai": suggestedName = "OpenAI API"
         case "gemini-api": suggestedName = "Gemini API"
+        case "volcengine": suggestedName = "火山引擎 API"
         default: suggestedName = intent.providerID + " API"
         }
         _displayName = State(initialValue: suggestedName)
