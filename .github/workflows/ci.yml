@@ -113,6 +113,8 @@ jobs:
           export PACK_DESKTOP_FIXTURE_TEST_NODE="$(command -v node)"
           test -x "$PACK_DESKTOP_FIXTURE_TEST_NODE"
           swift test --package-path app
+      - name: Swift App authenticated desktop integration
+        run: python hub/test_desktop_swift_app.py
       - name: Swift app bundle build
         run: |
           STAGE="$(mktemp -d "${TMPDIR:-/tmp}/pack-app-ci.XXXXXX")"

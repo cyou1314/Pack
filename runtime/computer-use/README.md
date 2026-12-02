@@ -221,3 +221,17 @@ scheduler claim receipt or eligible production provider is wired into the UI.
 The Python Hub wire regression additionally exercises the actual App child
 protocol and automatic revocation on task cancellation. Swift tests exercise
 the registry/vault resolution; actual Swift-to-Hub UI acceptance remains pending.
+
+### macOS CI integration
+
+The dedicated `python hub/test_desktop_swift_app.py` step runs after
+`swift test --package-path app` (Node 22 and Hub CI dependencies required).
+It creates an isolated loopback Hub, a synthetic member and a real task claim;
+only a private temporary receipt file is supplied to the Swift test process.
+The test resolves the exact registry/vault binding, calls the actual App model's
+explicit-confirmation entry, observes the synthetic window and stops. It checks
+process exit and lease cleanup; the runner checks actual Hub lock acquisition
+and release audit events. No actual GUI or system permissions are involved.
+Run only on an isolated test machine with port 8794 unused. The normal offline
+Swift suite skips this one integration test; the dedicated CI step requires
+it to execute and pass. Production dispatch remains disabled.
