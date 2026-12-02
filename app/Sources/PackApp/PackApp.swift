@@ -206,7 +206,6 @@ final class AppState: ObservableObject {
     private var lastHubDiscoveryUptime: TimeInterval?
     private var discoveryInProgress = false
     @Published private(set) var clientGeneration = 0
-    private var clientGeneration = 0
     private var roomCatalogClientGeneration: Int?
     private var consecutiveRefreshFailures = 0
     private let hubDiscoveryInterval: TimeInterval = 60
