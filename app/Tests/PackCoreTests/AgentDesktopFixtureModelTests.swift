@@ -27,13 +27,14 @@ final class AgentDesktopFixtureModelTests: XCTestCase {
     }
 
     @MainActor
-    private func wait(_ predicate: () -> Bool) async throws {
+    private func wait(_ model: AgentDesktopFixtureModel, stage: String,
+                      _ predicate: () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(10)
-        while !predicate() && Date() < deadline {
+        while !predicate() && Date() < deadline && model.phase != "recovery_required" {
             try await Task.sleep(nanoseconds: 20_000_000)
         }
         guard predicate() else {
-            XCTFail("App fixture state did not arrive")
+            XCTFail("App fixture failed at \(stage): phase=\(model.phase), inFlight=\(model.inFlight), observed=\(model.observed), diagnostic=\(model.message)")
             throw CocoaError(.fileReadUnknown)
         }
     }
@@ -59,14 +60,14 @@ final class AgentDesktopFixtureModelTests: XCTestCase {
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
         // Same trusted method called by the actual SwiftUI confirmation.
         model.startConfirmed()
-        try await wait { model.canObserve }
+        try await wait(model, stage: "authorization") { model.canObserve }
         model.observe()
-        try await wait { model.observed && !model.inFlight }
+        try await wait(model, stage: "observation") { model.observed && !model.inFlight }
         model.stop()
         XCTAssertFalse(model.canObserve)
         XCTAssertFalse(model.canStart)
         model.observe() // a late request must not reach the child
-        try await wait { model.canStart }
+        try await wait(model, stage: "stop and process exit") { model.canStart }
         XCTAssertEqual(model.phase, "idle")
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
     }
@@ -82,7 +83,7 @@ final class AgentDesktopFixtureModelTests: XCTestCase {
         model.stop()
         XCTAssertFalse(model.canObserve)
         XCTAssertFalse(model.canStart)
-        try await wait { model.canStart }
+        try await wait(model, stage: "stop and process exit") { model.canStart }
         XCTAssertFalse(model.observed)
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
     }

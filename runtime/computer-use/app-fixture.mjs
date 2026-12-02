@@ -1,6 +1,7 @@
 // Explicit developer-only stdio fixture. No real desktop, account, network or
 // provider credentials. The parent is the trusted local App, never an Agent.
 import { randomBytes } from 'node:crypto';
+import { lstatSync, realpathSync } from 'node:fs';
 import { acquireDesktopLease } from './desktop-lease.mjs';
 import { createAgentDesktopCapability } from './agent-capability.mjs';
 import { createSimulatedComputerUseDriver } from './simulated-driver.mjs';
@@ -22,7 +23,13 @@ async function run(root) {
     allowedApps: ['com.example.PackFixture'], allowedActions: ['readAX'],
     durationMs: 30000, maxActions: 4 });
   const host = new DesktopSupervisor({ driver: createSimulatedComputerUseDriver(),
-    leaseFactory: id => acquireDesktopLease(id, { root }) });
+    leaseFactory: id => {
+      // Foundation and Node may spell macOS temporary paths differently
+      // (/var versus /private/var). Only this dedicated fixture accepts the
+      // trusted path spelling; never follow a symlink at the lock directory.
+      if (!lstatSync(root).isDirectory()) throw Error('fixture_root_invalid');
+      return acquireDesktopLease(id, { root: realpathSync(root) });
+    } });
   let generation = null;
   const broker = createAgentDesktopCapability({ supervisor: host,
     resolveBinding: async () => ({ declaration: { profileId, mode: 'officialAPI',
@@ -52,10 +59,10 @@ async function run(root) {
   const controller = new AbortController();
   let phase = 'awaiting_authorization', opening, handle, stopping;
   let authorized = false, stopped = false, done = false, observed = false;
-  let inFlight = false, parentGone = false, buffer = '', last = '';
+  let inFlight = false, parentGone = false, buffer = '', last = '', reason;
   let timer;
   const publish = () => {
-    const event = JSON.stringify({ phase, inFlight, observed });
+    const event = JSON.stringify({ phase, inFlight, observed, ...(reason ? { reason } : {}) });
     if (event !== last && !parentGone) {
       last = event;
       process.stdout.write(event + '\n');
@@ -94,9 +101,14 @@ async function run(root) {
       handle = value;
       opening = null;
       if (!stopped && !done) reflect();
-    }, () => {
+    }, error => {
       opening = null;
       if (!stopped && !done) {
+        // Fixed diagnostic codes only. Never send raw errors or credentials.
+        const allowed = ['desktop_lease_held', 'desktop_lease_unavailable',
+          'desktop_lease_lost', 'hub_authorization_lost', 'desktop_driver_failed',
+          'session_inactive', 'recovery_required'];
+        reason = allowed.includes(error?.code) ? error.code : 'fixture_start_failed';
         // A failed acquisition is not a successful authorization; never retry.
         stopped = true;
         if (host.status().phase === 'recovery_required') {

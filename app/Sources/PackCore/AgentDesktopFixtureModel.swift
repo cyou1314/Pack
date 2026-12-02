@@ -44,6 +44,7 @@ package final class AgentDesktopFixtureModel: ObservableObject {
         let phase: String
         let inFlight: Bool
         let observed: Bool
+        let reason: String?
     }
 
     @Published package private(set) var phase = "idle"
@@ -112,20 +113,27 @@ package final class AgentDesktopFixtureModel: ObservableObject {
                 let code = process.terminationStatus
                 DispatchQueue.main.async { self?.didExit(code, id: id) }
             }
-            stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
-                let data = handle.availableData
-                if data.isEmpty { handle.readabilityHandler = nil }
-                DispatchQueue.main.async { self?.receive(data, id: id) }
-            }
             do { try p.run() }
             catch {
-                stdout.fileHandleForReading.readabilityHandler = nil
                 try? stdin.fileHandleForWriting.close()
                 try? stdout.fileHandleForReading.close()
                 resetProcess()
                 phase = "idle"
                 message = "模拟 Runtime 未能启动。请检查开发环境。"
                 return
+            }
+            // Use one ordered reader. FileHandle readiness notifications may
+            // coalesce; a serial reader preserves all line fragments and EOF.
+            let reader = stdout.fileHandleForReading
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                do {
+                    while let data = try reader.read(upToCount: 4096), !data.isEmpty {
+                        DispatchQueue.main.async { self?.receive(data, id: id) }
+                    }
+                    DispatchQueue.main.async { self?.receive(Data(), id: id) }
+                } catch {
+                    DispatchQueue.main.async { self?.readFailed(id: id) }
+                }
             }
             // The child's own default-deny state accepts only this fixed grant.
             send("authorize")
@@ -207,7 +215,13 @@ package final class AgentDesktopFixtureModel: ObservableObject {
             } else if event.phase == "recovery_required" {
                 stopped = true
                 phase = event.phase
+                let allowed = ["desktop_lease_held", "desktop_lease_unavailable",
+                               "desktop_lease_lost", "hub_authorization_lost",
+                               "desktop_driver_failed", "session_inactive",
+                               "recovery_required", "fixture_start_failed"]
+                let detail = event.reason.flatMap { allowed.contains($0) ? $0 : nil }
                 message = "旧执行主体或互斥状态尚未确认；不会自动重启。"
+                    + (detail.map { " (" + $0 + ")" } ?? "")
             } else if event.phase == "draining" {
                 stopped = true
                 phase = event.phase
@@ -218,6 +232,13 @@ package final class AgentDesktopFixtureModel: ObservableObject {
             inFlight = event.inFlight
         }
         if bytes.count > 512 { failClosed() }
+    }
+
+    private func readFailed(id: UUID) {
+        guard runID == id else { return }
+        failClosed()
+        eof = true
+        settle()
     }
 
     private func failClosed() {
@@ -243,14 +264,16 @@ package final class AgentDesktopFixtureModel: ObservableObject {
         resetProcess()
         phase = clean ? "idle" : "recovery_required"
         inFlight = false
-        message = clean ? "模拟会话已停止，进程已退出。" :
-            "模拟 Runtime 未提供可靠退出回执；保留互斥标记，禁止自动恢复。"
+        if clean {
+            message = "模拟会话已停止，进程已退出。"
+        } else if message.isEmpty {
+            message = "模拟 Runtime 未提供可靠退出回执；保留互斥标记，禁止自动恢复。"
+        }
     }
 
     private func resetProcess() {
         stopWatch?.cancel()
         stopWatch = nil
-        output?.readabilityHandler = nil
         try? output?.close()
         try? input?.close()
         output = nil

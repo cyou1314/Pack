@@ -175,3 +175,9 @@ verify disabled default, explicit start/observation/stop and stop during startup
 On a development Mac, set PACK_DESKTOP_FIXTURE_TEST_NODE to the absolute Node 22
 binary before swift test --package-path app. Visual SwiftUI interaction remains a
 manual acceptance item; the automated tests exercise the underlying model.
+
+The fixture canonicalizes its dedicated directory using Node's realpath after
+rejecting a symlink at the directory itself (macOS Foundation may return /var
+instead of /private/var). This does not change production lease path policy.
+Startup failures return only allowlisted diagnostic codes. The Swift reader
+consumes stdout serially and treats malformed or missing exit receipts as recovery.
