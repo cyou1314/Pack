@@ -20,6 +20,17 @@ export class DesktopPolicyError extends Error {
 }
 const deny = code => { throw new DesktopPolicyError(code); };
 
+export function validateDesktopGrant({ profileId, taskId, member, allowedApps,
+  allowedActions, durationMs, maxActions } = {}) {
+  if (typeof profileId !== 'string' || !UUID.test(profileId) || !validTask(taskId) ||
+      !validMember(member) || !validList(allowedApps, validApp, 16) ||
+      !validList(allowedActions, action => ACTIONS.has(action), ACTIONS.size) ||
+      !Number.isSafeInteger(durationMs) || durationMs < 1 || durationMs > 300000 ||
+      !Number.isSafeInteger(maxActions) || maxActions < 1 || maxActions > 100) {
+    deny('invalid_grant');
+  }
+}
+
 export class DesktopSessionPolicy {
   #active = null;
   #clock;
@@ -33,13 +44,7 @@ export class DesktopSessionPolicy {
   open({ profileId, taskId, member, allowedApps, allowedActions, durationMs, maxActions } = {}) {
     this.#refresh();
     if (this.#active) deny('desktop_busy');
-    if (typeof profileId !== 'string' || !UUID.test(profileId) || !validTask(taskId) ||
-        !validMember(member) || !validList(allowedApps, validApp, 16) ||
-        !validList(allowedActions, action => ACTIONS.has(action), ACTIONS.size) ||
-        !Number.isSafeInteger(durationMs) || durationMs < 1 || durationMs > 300000 ||
-        !Number.isSafeInteger(maxActions) || maxActions < 1 || maxActions > 100) {
-      deny('invalid_grant');
-    }
+    validateDesktopGrant({ profileId, taskId, member, allowedApps, allowedActions, durationMs, maxActions });
     const session = Object.freeze({});
     this.#active = {
       session, profileId, taskId, member,

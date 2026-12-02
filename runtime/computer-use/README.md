@@ -65,3 +65,31 @@ the session and aborts pending work. The callback receives an AbortSignal so it
 can cancel transport work. Claim tokens remain private to the transport.
 Proofs describe Hub ownership at the time of verification. Local supervision,
 target checks and process quiescence are required before enabling a real driver.
+
+## Local supervisor
+
+`DesktopSupervisor` reserves a fixed host lease before requesting a new fenced
+Hub generation. It accepts an owner-approved grant through trusted Runtime
+code and issues an opaque session handle. Each dispatch receives a new
+execution ID, the session ID and the Hub generation. The supervisor checks
+Hub ownership at start, before each action and periodically while active.
+Independent timers cover the grant, Hub requests, operations and drain.
+The driver must check the supplied guard at the point of effect.
+
+Stop aborts before draining. The local lease is released only after the
+driver confirms quiescence and all started driver calls have settled.
+An unconfirmed stop stays in recovery_required. A trusted caller can retry
+exit confirmation in the same process. A dispatched operation interrupted
+without a confirmed result reports desktop_outcome_unknown and is never
+replayed. The Hub only receives task and lock metadata through the supplied
+transport.
+
+The file lease uses exclusive creation in one owner-private canonical host
+directory. One boot identity defines one lock path. A leftover marker prevents
+same-boot takeover, including after an abrupt Runtime exit. A verified host
+reboot provides a fresh namespace and leaves prior markers untouched. No PID
+from a marker is used to decide recovery or send a signal. Production setup
+must provision the directory on a local filesystem with trusted parent
+directories. No application entry point provisions it or starts the supervisor
+in this slice. Legacy Muse desktop actions still require coordination before a
+real driver is enabled.
