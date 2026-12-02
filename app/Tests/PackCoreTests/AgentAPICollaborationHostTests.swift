@@ -69,7 +69,8 @@ private actor HostHub: AgentCollaborationHub {
 }
 final class AgentAPICollaborationHostTests: XCTestCase {
     private func fixture(changed: Bool = false, deliveryUnknown: Bool = false,
-                         admission: AgentCollaborationAdmission = .init()) async throws
+                         admission: AgentCollaborationAdmission = .init(),
+                         explicitTransport: Bool = true) async throws
         -> (AgentAPICollaborationHost, HostHub, HostHTTP, URL, String) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes:[.posixPermissions:0o700])
@@ -86,8 +87,21 @@ final class AgentAPICollaborationHostTests: XCTestCase {
         let dest = AgentExecutionDestination(accountRef:ref,provider:"openai",accessKind:"api")
         let hub = HostHub(destination:dest,changed:changed,deliveryUnknown:deliveryUnknown)
         let http = HostHTTP()
-        let host = AgentAPICollaborationHost(hub:hub,registry:registry,vault:vault,transport:http,leaseRoot:root,expected:dest,admission:admission)
+        let host = AgentAPICollaborationHost(hub:hub,registry:registry,vault:vault,
+            transport:explicitTransport ? http : nil,leaseRoot:root,expected:dest,admission:admission)
         return (host,hub,http,root,ref)
+    }
+
+    func testDefaultLegacyHostCannotClaimOrSend() async throws {
+        let (host,hub,http,root,ref) = try await fixture(explicitTransport:false)
+        let result = await host.execute(taskID:1,maxOutputTokens:100,authorize:{ _ in true })
+        XCTAssertEqual(result,.unavailable)
+        let calls = await hub.calls
+        let count = await http.count
+        XCTAssertTrue(calls.isEmpty)
+        XCTAssertEqual(count,0)
+        let lease = try AgentSharedAccountLease(root:root,accountRef:ref)
+        try lease.release()
     }
 
     func testCompletePathUsesExistingAdapterAndReleasesLease() async throws {

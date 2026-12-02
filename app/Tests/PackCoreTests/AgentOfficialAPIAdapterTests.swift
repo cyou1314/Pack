@@ -25,7 +25,7 @@ private actor HTTPFixture: AgentCollaborationHTTPTransport {
 }
 
 final class AgentOfficialAPIAdapterTests: XCTestCase {
-    private func fixture(_ provider: String, http: HTTPFixture) async throws -> (AgentOfficialAPIAdapter, AgentExecutionDestination) {
+    private func fixture(_ provider: String, http: HTTPFixture?) async throws -> (AgentOfficialAPIAdapter, AgentExecutionDestination) {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
             attributes: [.posixPermissions: 0o700])
@@ -43,6 +43,15 @@ final class AgentOfficialAPIAdapterTests: XCTestCase {
     }
     private var items: [AgentAPIContextItem] {
         [.init(kind: "owner_message", sourceID: 1, sha256: String(repeating: "a", count: 64), text: "approved task")]
+    }
+
+    func testDefaultLegacyAdapterCannotDispatch() async throws {
+        let (adapter,destination) = try await fixture("openai",http:nil)
+        do {
+            _ = try await adapter.execute(destination:destination,items:items,maxOutputTokens:100,
+                deadline:Date().addingTimeInterval(60),authorize:{ _ in true })
+            XCTFail("unconfigured historical transport must not execute")
+        } catch { XCTAssertEqual(error as? AgentAPIError,.unauthorized) }
     }
 
     func testThreeProviderShapesAndUsage() async throws {
