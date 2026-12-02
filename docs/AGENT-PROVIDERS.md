@@ -122,3 +122,7 @@ adopt 必须匹配日志中的 Provider、Profile UUID、officialAPI 模式和�
 ### 火山方舟文本 Adapter
 
 官方 [Chat API](https://docs.volcengine.com/docs/ark/chat-api?lang=zh) 使用固定中国区 HTTPS 数据面地址、Bearer API Key、system/user/assistant 文本消息、max_completion_tokens（含思考 token）、service_tier=default。流式请求使用 stream_options.include_usage；仅展示 content，不展示 reasoning_content，需收到 stop 及 [DONE] 才接受完整响应；usage 缺失或不一致时不猜测用量。复用私有 journal、Vault 和禁止重定向的 transport；断流仍为 outcomeUnknown，不自动重发，现有 UI 清理临时预览。不会自动落盘请求正文或原始 SSE，已完成文本仅由现有本机执行日志保存。方舟定价为人民币及分档计费，当前 USD 预算目录尚未核准方舟模型费率；不虚构转换或绕过预算，生产 UI 请求会在调用前被拒绝，待核准计价后才能实际调用。模拟测试不代表真实账号验收。
+
+#### 人民币计价计算基础（未开放真实请求）
+
+`AgentArkTextPricing` 保存 2026-12-02 核对的官方常规在线推理文本价格快照（[官方模型价格](https://docs.volcengine.com/docs/ark/model-pricing?lang=zh)）。分档按输入长度选择整次请求的费率，金额用整数 micro-CNY（1 元 = 1,000,000）向上取整，不进入旧 USD 账本。仅为文本 token 报价上界，不包含缓存存储、其他服务或计费模式；模型版本、接入点身份与缓存策略尚待独立确认。未知名称或超出表内上下文拒绝。未引入汇率，也未开放真实付费请求。下一步需要明确币种的持久化预算、运行范围及账本兼容性、服务商实际计费档位和回执验证，完成后再启用。
