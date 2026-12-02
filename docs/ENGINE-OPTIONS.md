@@ -67,3 +67,10 @@
 独立构建脚本的 `--window` 模式生成 `com.cyou.pack.desktop-test-window`。两个窗口标题相同，使用独立 AX nonce。移动、缩放和焦点变化保留当前 nonce，关闭重开或退出重启会生成新的 nonce。辅助进程的命令行仍为无提示预检。
 
 截图须先建立 AX 元素与 ScreenCaptureKit 窗口的可靠绑定。Apple 文档说明 AppKit 的窗口设备编号与窗口服务器全局编号有别，不能以两者碰巧相等建立授权。当前没有验收通过的映射，截图仍关闭。 [Apple AppKit](https://developer.apple.com/documentation/appkit/nswindow/windownumber) · [Apple ScreenCaptureKit](https://developer.apple.com/documentation/screencapturekit/scwindow/windowid)
+
+
+### 私有通信与退出确认
+
+现有 `runBoundedProcess(requireProcessGroupExit: true)` 在父进程和管道关闭后探测进程组。进程组仍存在或探测结果不确定时，返回进程状态未知。该探测只覆盖仍在该组中的进程。原生辅助进程接入要验证本机对端身份、进程退出与 OS 请求结束。测试 helper 当前只执行预检，不能用成功退出模拟已经完成只读操作。会话绑定须在用户确认后由可信 App 或 Supervisor 携带，并在 Hub claim 或锁代次失效时收回。
+
+实际 AX 验收使用专用 macOS 测试用户和 `com.cyou.pack.desktop-test-window` 合成窗口。可控读取链路就绪后，由测试人员在「系统设置 → 隐私与安全性 → 辅助功能」授权已核验签名的 `com.cyou.pack.desktop-test-helper`，只验证节点数、深度和窗口隔离。验收完成在同一页面关闭或移除此 helper 项。录屏授权等待截图映射验证，预检不要求改变 TCC 设置。
