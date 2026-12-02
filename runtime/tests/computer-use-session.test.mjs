@@ -5,27 +5,30 @@ import { DesktopSessionPolicy } from '../computer-use/session-policy.mjs';
 const identity = Object.freeze({
   profileId: 'f178af32-985e-4ca5-947a-89cc4aab21fa', taskId: 17, member: 'agent-a'
 });
-const grant = () => ({ ...identity, allowedApps: ['com.example.Fixture'],
+const target = { appId: 'com.example.Fixture', windowId: 'window-1', instanceId: 'instance-1' };
+const grant = () => ({ ...identity, allowedTarget: { ...target },
   allowedActions: ['readAX'], durationMs: 1000, maxActions: 2 });
-const request = () => ({ ...identity, appId: 'com.example.Fixture', action: 'readAX' });
+const request = () => ({ ...identity, ...target, action: 'readAX' });
 const rejects = (fn, code) => assert.throws(fn, { code });
 
 test('default deny, malformed or broad grants rejected', () => {
   const policy = new DesktopSessionPolicy();
   rejects(() => policy.begin({}, request()), 'session_inactive');
-  for (const override of [{ allowedApps: ['*'] }, { allowedActions: ['runScript'] },
+  for (const override of [{ allowedTarget: { ...target, appId: '*' } }, { allowedActions: ['runScript'] },
     { durationMs: 300001 }, { maxActions: 0 }, { profileId: 'invalid' },
-    { taskId: 0 }, { allowedApps: [] }, { allowedActions: ['readAX', 'readAX'] }]) {
+    { taskId: 0 }, { allowedTarget: undefined }, { allowedActions: ['readAX', 'readAX'] }]) {
     rejects(() => policy.open({ ...grant(), ...override }), 'invalid_grant');
   }
   assert.equal(policy.status().phase, 'idle');
 });
 
-test('scopes are copied; exact identity, app and action required', () => {
+test('scopes are copied; exact identity, window instance and action required', () => {
   const policy = new DesktopSessionPolicy();
   const g = grant();
   const session = policy.open(g);
-  g.allowedApps.push('com.example.Other');
+  g.allowedTarget.appId = 'com.example.Other';
+  g.allowedTarget.windowId = 'other-window';
+  g.allowedTarget.instanceId = 'other-instance';
   g.allowedActions.push('click');
   rejects(() => policy.begin({}, request()), 'session_inactive');
   for (const override of [{ taskId: 18 }, { member: 'agent-b' },
@@ -33,8 +36,13 @@ test('scopes are copied; exact identity, app and action required', () => {
     rejects(() => policy.begin(session, { ...request(), ...override }), 'binding_mismatch');
   }
   rejects(() => policy.begin(session, { ...request(), action: 'click' }), 'scope_denied');
-  rejects(() => policy.begin(session, { ...request(), appId: 'com.example.Other' }), 'scope_denied');
-  assert.equal(policy.status().remainingActions, 2);
+  for (const override of [{ appId: 'com.example.Other' }, { windowId: 'other-window' },
+    { instanceId: 'other-instance' }]) {
+    rejects(() => policy.begin(session, { ...request(), ...override }), 'scope_denied');
+  }
+  const { ticket } = policy.begin(session, request());
+  policy.finish(ticket);
+  assert.equal(policy.status().remainingActions, 1);
 });
 
 test('single active session and one operation; stale tickets cannot finish', () => {
@@ -103,9 +111,13 @@ test('explicit write scope does not implicitly authorize observation or another 
   rejects(() => policy.begin(session, { ...request(), action: 'typeText' }), 'scope_denied');
 });
 
-test('sparse scope lists cannot grant missing app or action values', () => {
+test('sparse action scopes and partial window identities are rejected', () => {
   const policy = new DesktopSessionPolicy();
-  rejects(() => policy.open({ ...grant(), allowedApps: new Array(1) }), 'invalid_grant');
+  for (const key of Object.keys(target)) {
+    const allowedTarget = { ...target };
+    delete allowedTarget[key];
+    rejects(() => policy.open({ ...grant(), allowedTarget }), 'invalid_grant');
+  }
   rejects(() => policy.open({ ...grant(), allowedActions: new Array(1) }), 'invalid_grant');
 });
 

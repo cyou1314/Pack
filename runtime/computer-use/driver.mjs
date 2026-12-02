@@ -1,21 +1,18 @@
-import { DesktopPolicyError } from './session-policy.mjs';
+import { DesktopPolicyError, isDesktopTarget, isDesktopTargetId } from './session-policy.mjs';
 
 const OBSERVE = ['readAX', 'captureWindow'];
 const CHANGE = ['click', 'typeText', 'pressKey'];
 const METHODS = [...OBSERVE, ...CHANGE];
 const KEYS = new Set(['Tab', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']);
-const TARGET_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
-const APP_ID = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/;
 const MAX_AX_NODES = 200;
 const MAX_AX_DEPTH = 8;
 const MAX_SCREEN_BYTES = 2 * 1024 * 1024;
 
 const deny = code => { throw new DesktopPolicyError(code); };
-const isId = value => typeof value === 'string' && TARGET_ID.test(value);
 const shortString = (value, limit) => typeof value === 'string' && Buffer.byteLength(value) <= limit;
 
 export function prepareDesktopOperation(action, target, parameters) {
-  if (!METHODS.includes(action) || !isId(target)) deny('invalid_desktop_operation');
+  if (!METHODS.includes(action) || !isDesktopTargetId(target)) deny('invalid_desktop_operation');
   const params = parameters ?? {};
   if (typeof params !== 'object' || Array.isArray(params)) deny('invalid_desktop_operation');
   const keys = Object.keys(params);
@@ -42,7 +39,7 @@ export function prepareDesktopOperation(action, target, parameters) {
 function targetSnapshot(value) {
   if (!value) return null;
   const { appId, windowId, instanceId, width, height } = value;
-  if (!shortString(appId, 255) || !APP_ID.test(appId) || !isId(windowId) || !isId(instanceId) ||
+  if (!isDesktopTarget({ appId, windowId, instanceId }) ||
       ![width, height].every(size => Number.isSafeInteger(size) && size > 0 && size <= 16384))
     deny('invalid_driver_target');
   return Object.freeze({ appId, windowId, instanceId, width, height });
@@ -97,7 +94,7 @@ export class ComputerUseDriver {
   start(options) { return this.#backend.start(options); }
 
   async resolveTarget(selector, options) {
-    if (!isId(selector) || options.signal.aborted) return null;
+    if (!isDesktopTargetId(selector) || options.signal.aborted) return null;
     const actual = targetSnapshot(await this.#backend.resolveTarget(selector, options));
     return actual?.windowId === selector ? actual : null;
   }
@@ -124,6 +121,10 @@ export class ComputerUseDriver {
       const result = await this.#backend[action](Object.freeze({ ...request,
         target: actual, signal, parameters, assertCurrent: beforeEffect }));
       beforeEffect();
+      const current = await this.resolveTarget(target.windowId, { signal });
+      beforeEffect();
+      if (!current || current.appId !== target.appId || current.instanceId !== target.instanceId)
+        deny('desktop_target_changed');
       if (action === 'readAX') return boundedAX(result);
       if (action === 'captureWindow') return boundedCapture(result, actual);
       if (result !== true) deny('desktop_action_unconfirmed');

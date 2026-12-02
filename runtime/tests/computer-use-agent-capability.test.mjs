@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { acquireDesktopLease } from '../computer-use/desktop-lease.mjs';
 import { createAgentDesktopCapability } from '../computer-use/agent-capability.mjs';
-import { createSimulatedComputerUseDriver } from '../computer-use/simulated-driver.mjs';
+import { createSimulatedComputerUseDriver, simulatedDesktopTarget } from '../computer-use/simulated-driver.mjs';
 import { DesktopSupervisor } from '../computer-use/supervisor.mjs';
 
 const profileId = 'ea084cd7-4154-4177-80bc-8cff0f8e08c1';
@@ -14,8 +14,9 @@ const taskId = 19;
 const bootId = 'b79ca437-2219-4148-9205-d9c3d8cef070';
 const claimToken = 'test_claim_token';
 const task = { profileId, taskId, requiresDesktop: true };
-const ownerGrant = { profileId, taskId, member, allowedApps: ['com.example.PackFixture'],
-  allowedActions: ['readAX'], maxActions: 4, durationMs: 5000 };
+const makeGrant = () => ({ profileId, taskId, member, claimToken,
+  allowedTarget: { ...simulatedDesktopTarget }, allowedActions: ['readAX'],
+  maxActions: 4, durationMs: 5000 });
 
 function setup(t, mode = 'officialAPI') {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'pack-desktop-broker-')));
@@ -59,22 +60,25 @@ test('capability declarations alone cannot authorize a task, stale claim, or oth
   const { broker, calls, local } = setup(t);
   await assert.rejects(broker.start({ task }), { code: 'desktop_owner_grant_required' });
   local.declaration.profileDeclaresComputerUse = false;
-  await assert.rejects(broker.start({ task, ownerGrant }), { code: 'desktop_capability_unavailable' });
+  await assert.rejects(broker.start({ task, ownerGrant: makeGrant() }), { code: 'desktop_capability_unavailable' });
   local.declaration.profileDeclaresComputerUse = true;
-  await assert.rejects(broker.start({ task, ownerGrant: { ...ownerGrant, member: 'other-member' } }),
+  await assert.rejects(broker.start({ task, ownerGrant: { ...makeGrant(), member: 'other-member' } }),
     { code: 'desktop_binding_mismatch' });
   local.declaration.profileId = bootId;
-  await assert.rejects(broker.start({ task, ownerGrant }), { code: 'desktop_binding_mismatch' });
+  await assert.rejects(broker.start({ task, ownerGrant: makeGrant() }), { code: 'desktop_binding_mismatch' });
   local.declaration.profileId = profileId;
+  local.claimToken = 'new_claim_for_same_task';
+  await assert.rejects(broker.start({ task, ownerGrant: makeGrant() }), { code: 'desktop_binding_mismatch' });
+  local.claimToken = claimToken;
   local.callHub = async () => ({ held: false, verified: false });
-  await assert.rejects(broker.start({ task, ownerGrant }), { code: 'hub_authorization_lost' });
+  await assert.rejects(broker.start({ task, ownerGrant: makeGrant() }), { code: 'hub_authorization_lost' });
   assert.deepEqual(calls, []);
 });
 
 test('owner stop signal during binding resolution prevents a late desktop acquisition', async t => {
   const controller = new AbortController();
   const { broker, calls } = setup(t);
-  const opening = broker.start({ task, ownerGrant, signal: controller.signal });
+  const opening = broker.start({ task, ownerGrant: makeGrant(), signal: controller.signal });
   controller.abort();
   await assert.rejects(opening, { code: 'session_inactive' });
   assert.deepEqual(calls, []);
@@ -84,11 +88,13 @@ for (const mode of ['nativeAccount', 'officialAPI']) {
   test(`${mode} has a local-only, task-scoped capability handle`, async t => {
     const { broker, calls } = setup(t, mode);
     const selector = { target: 'pack-fixture-window', action: 'readAX' };
+    const ownerGrant = makeGrant();
     const first = await broker.start({ task, ownerGrant });
     assert.deepEqual(Object.keys(first), ['run', 'stop']);
     assert.equal((await first.run(selector)).label, 'Fixture ready');
     await first.stop();
-    const next = await broker.start({ task, ownerGrant });
+    await assert.rejects(broker.start({ task, ownerGrant }), { code: 'desktop_owner_grant_required' });
+    const next = await broker.start({ task, ownerGrant: makeGrant() });
     await assert.rejects(first.stop(), { code: 'session_inactive' });
     await assert.rejects(first.run(selector), { code: 'session_inactive' });
     assert.equal((await next.run(selector)).label, 'Fixture ready');
@@ -102,3 +108,15 @@ for (const mode of ['nativeAccount', 'officialAPI']) {
       && Object.keys(args).every(key => ['task_id', 'claim_token', 'fenced', 'generation'].includes(key))));
   });
 }
+
+test('the owner scope is frozen before asynchronous claim resolution', async t => {
+  const { broker } = setup(t);
+  const ownerGrant = makeGrant();
+  const opening = broker.start({ task, ownerGrant });
+  ownerGrant.allowedTarget.windowId = 'substituted-window';
+  ownerGrant.allowedActions[0] = 'click';
+  const session = await opening;
+  await assert.rejects(session.run({ action: 'readAX', target: 'substituted-window' }),
+    { code: 'scope_denied' });
+  assert.equal((await session.run({ action: 'readAX', target: simulatedDesktopTarget.windowId })).role, 'window');
+});

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { acquireDesktopLease } from './desktop-lease.mjs';
 import { ComputerUseDriver, prepareDesktopOperation } from './driver.mjs';
 import { DesktopHubSession } from './hub-session.mjs';
-import { DesktopPolicyError, validateDesktopGrant } from './session-policy.mjs';
+import { DesktopPolicyError, snapshotDesktopGrant } from './session-policy.mjs';
 
 const deny = code => { throw new DesktopPolicyError(code); };
 
@@ -54,16 +54,14 @@ export class DesktopSupervisor {
         typeof hub.release !== 'function') deny('invalid_hub_binding');
     // Validate the grant before reserving anything. HubSession creates its own
     // policy below using the time remaining after Hub acquisition.
-    validateDesktopGrant(grant);
-    const snapshot = { ...grant, allowedApps: grant.allowedApps.slice(),
-      allowedActions: grant.allowedActions.slice() };
+    const snapshot = snapshotDesktopGrant(grant);
     const session = Object.freeze({});
     const id = randomUUID();
     const identity = Object.freeze({ profileId: snapshot.profileId,
       taskId: snapshot.taskId, member: snapshot.member });
     const deadline = this.#now() + snapshot.durationMs;
     const state = {
-      id, session, identity, phase: 'starting', hub, deadline,
+      id, session, identity, allowedTarget: snapshot.allowedTarget, phase: 'starting', hub, deadline,
       controller: new AbortController(), driverCalls: new Set(), driverUsed: false,
       lease: this.#leaseFactory(id), generation: null, proof: null,
     };
@@ -114,6 +112,7 @@ export class DesktopSupervisor {
     if (state.operation) deny('operation_busy');
     this.#assertLive(state);
     const input = prepareDesktopOperation(action, target, parameters);
+    if (target !== state.allowedTarget.windowId) deny('scope_denied');
     const { observe, change } = this.#driver.capabilities();
     if (!observe.includes(action) && !change.includes(action)) deny('scope_denied');
     const operation = { id: randomUUID(), deadline: this.#now() + this.#limits.operationTimeoutMs };
@@ -126,7 +125,7 @@ export class DesktopSupervisor {
       if (!actual) deny('target_unavailable');
       if (state.polling) await waitFor(state.polling, signal, 'session_inactive');
       this.#assertLive(state, operation);
-      auth = await state.proof.begin({ ...state.identity, appId: actual.appId, action });
+      auth = await state.proof.begin({ ...state.identity, ...actual, action });
       const assertCurrent = () => {
         this.#assertLive(state, operation);
         if (auth.signal.aborted) deny('session_inactive');
@@ -136,6 +135,9 @@ export class DesktopSupervisor {
         action, target: actual, parameters: input, sessionId: state.id, executionId: operation.id,
         generation: state.generation, signal: AbortSignal.any([signal, auth.signal]), assertCurrent,
       }), signal);
+      if (state.polling) await waitFor(state.polling, signal, 'session_inactive');
+      assertCurrent();
+      await state.proof.revalidate();
       assertCurrent();
       state.proof.finish(auth.ticket);
       if (state.proof.status().phase !== 'active') this.#drain(state);

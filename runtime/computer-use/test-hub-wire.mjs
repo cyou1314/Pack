@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { realpathSync } from 'node:fs';
 import { createDesktopHubTransport } from './hub-transport.mjs';
 import { createAgentDesktopCapability } from './agent-capability.mjs';
-import { createSimulatedComputerUseDriver } from './simulated-driver.mjs';
+import { createSimulatedComputerUseDriver, simulatedDesktopTarget } from './simulated-driver.mjs';
 import { acquireDesktopLease } from './desktop-lease.mjs';
 import { DesktopSupervisor } from './supervisor.mjs';
 
@@ -26,7 +26,7 @@ async function run() {
   try {
     if (scenario === 'wrong_claim') {
       await assert.rejects(broker.start({ task: { profileId, taskId, requiresDesktop: true },
-        ownerGrant: { profileId, taskId, member, allowedApps: ['com.example.PackFixture'],
+        ownerGrant: { profileId, taskId, member, claimToken, allowedTarget: simulatedDesktopTarget,
           allowedActions: ['readAX'], durationMs: 20000, maxActions: 2 } }),
         { code: 'hub_authorization_lost' });
       assert.equal(host.status().phase, 'idle');
@@ -35,13 +35,13 @@ async function run() {
     const task = { profileId, taskId, requiresDesktop: true };
     assert.equal(await broker.start({ task: { ...task, requiresDesktop: false } }), null);
     const session = await broker.start({ task, ownerGrant: { profileId, taskId, member,
-      allowedApps: ['com.example.PackFixture'], allowedActions: ['readAX'],
+      claimToken, allowedTarget: simulatedDesktopTarget, allowedActions: ['readAX'],
       durationMs: 20000, maxActions: 2 } });
     assert.equal(host.status().phase, 'active');
-    assert.equal((await session.run({ action: 'readAX', target: 'pack-fixture-window' })).role, 'window');
+    assert.equal((await session.run({ action: 'readAX', target: simulatedDesktopTarget.windowId })).role, 'window');
     await session.stop();
     assert.equal(host.status().phase, 'idle');
-    await assert.rejects(session.run({ action: 'readAX', target: 'pack-fixture-window' }),
+    await assert.rejects(session.run({ action: 'readAX', target: simulatedDesktopTarget.windowId }),
       { code: 'session_inactive' });
   } finally { await host.stop(); }
 }

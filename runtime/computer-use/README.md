@@ -7,7 +7,8 @@ and a simulated driver. Pack has no enabled real desktop adapter or Agent tool.
   mechanism, including its external-member restrictions. The local primitive
   is an additional owner-grant gate, not a second Hub lock or a substitute.
 - Trusted owner UI must explicitly authorize a local Profile UUID, task ID,
-  authenticated member, exact bundle ID list, exact operation list, duration
+  authenticated member and claim, a single window identity (bundle ID,
+  per-window ID and process instance), exact operation list, duration
   (at most 5 minutes), and action count (at most 100). These experimental
   limits are not release defaults. The caller must not accept self-reported
   identity or raw approval messages from a model or group member.
@@ -23,9 +24,9 @@ and a simulated driver. Pack has no enabled real desktop adapter or Agent tool.
   independently schedule deadlines and enforce returned remainingMs while
   a backend operation runs. There is no background timer in this primitive.
 - The supervisor checks current Hub lock/task ownership before each operation
-  and revokes on lost authorization. The driver checks the simulated window
-  and process identity and enforces payload/output bounds. Owner-visible
-  activity and stop controls still need App integration.
+  and before returning a result. The driver checks the simulated window
+  and process identity and enforces payload/output bounds. The debug App
+  fixture provides visible status and a stop control.
 - Status contains only phase, in-flight flag and remaining action count.
   No screenshot, typed text, UI content, model output or tokens are persisted
   or sent to Hub by this module.
@@ -63,7 +64,8 @@ target checks and process quiescence are required before enabling a real driver.
 Hub generation. It accepts an owner-approved grant through trusted Runtime
 code and issues an opaque session handle. Each dispatch receives a new
 execution ID, the session ID and the Hub generation. The supervisor checks
-Hub ownership at start, before each action and periodically while active.
+Hub ownership at start, before each action, before returning its result and
+periodically while active.
 Independent timers cover the grant, Hub requests, operations and drain.
 The driver must check the supplied guard at the point of effect.
 
@@ -95,9 +97,11 @@ and confirms process-tree quiescence on stop. The supervisor exposes
 metadata-only status. Cancellation reaches adapter operations through abort
 signals. An adapter must check the guard immediately before any effect.
 
-A request selects an opaque window ID. The driver reads the application,
-window and process instance from the adapter and checks them again before
-dispatch. Clicks are window-relative, and key presses use a fixed allowlist.
+The grant pins one opaque window ID for the lifetime of that window,
+scoped to its application and process instance. The selector must match the
+approved ID. The policy checks the adapter's resolved identity against the
+approval, and the driver checks the identity before dispatch and after
+observation. A reopened window requires a fresh ID and approval. Clicks are window-relative, and key presses use a fixed allowlist.
 Text, AX depth, node count, field lengths and screenshot bytes are bounded.
 Capture returns only in-memory window pixels. AX results contain role, label
 and children. Results stay with the trusted local caller. No shell, script
@@ -125,7 +129,10 @@ The local JavaScript broker first checks that the trusted scheduler marked
 the task as requiring a desktop. A headless task returns without resolving
 Hub bindings or taking a host lease. For a desktop task, Pack supplies the
 local owner grant and resolves the authenticated Profile, member and current
-task claim. The broker sends only the three fenced desktop coordination
+task claim. It consumes the original confirmation once, snapshots its scope
+before resolving the binding and requires the resolved claim to match the
+approved claim. The supervisor binds the running session to the newly
+verified Hub generation. The broker sends only the three fenced desktop coordination
 calls over an authenticated, one-attempt, cancellation-aware transport.
 It returns a scoped local handle. An expired handle cannot run operations
 or stop a newer session. Publication still requires Pack's existing local

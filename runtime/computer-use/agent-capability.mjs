@@ -1,8 +1,9 @@
-import { DesktopPolicyError } from './session-policy.mjs';
+import { DesktopPolicyError, snapshotDesktopGrant } from './session-policy.mjs';
 import { DesktopSupervisor } from './supervisor.mjs';
 
 const profileID = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const modes = new Set(['nativeAccount', 'officialAPI']);
+const usedGrants = new WeakSet();
 const deny = code => { throw new DesktopPolicyError(code); };
 
 // Pack supplies the exact task claim and a task-scoped authenticated transport.
@@ -28,7 +29,13 @@ export function createAgentDesktopCapability({ supervisor, resolveBinding } = {}
     async start({ task, ownerGrant, signal } = {}) {
       if (task?.requiresDesktop !== true) return null;
       if (signal?.aborted) deny('session_inactive');
-      if (!ownerGrant) deny('desktop_owner_grant_required');
+      if (!ownerGrant || typeof ownerGrant !== 'object' || usedGrants.has(ownerGrant))
+        deny('desktop_owner_grant_required');
+      const grant = snapshotDesktopGrant(ownerGrant);
+      const approvedClaim = ownerGrant.claimToken;
+      const deadline = performance.now() + grant.durationMs;
+      // An explicit confirmation is consumed on the first attempt, even on failure.
+      usedGrants.add(ownerGrant);
       const { profileId, taskId } = task;
       if (typeof profileId !== 'string' || !profileID.test(profileId) ||
           !Number.isSafeInteger(taskId) || taskId < 1) deny('desktop_binding_mismatch');
@@ -43,13 +50,14 @@ export function createAgentDesktopCapability({ supervisor, resolveBinding } = {}
           !modes.has(declaration.mode)) deny('desktop_capability_unavailable');
       if (typeof declaration.profileId !== 'string' ||
           declaration.profileId.toLowerCase() !== identity.profileId || local.taskId !== taskId ||
-          typeof member !== 'string' || ownerGrant.member !== member ||
-          ownerGrant.taskId !== taskId || typeof ownerGrant.profileId !== 'string' ||
-          ownerGrant.profileId.toLowerCase() !== identity.profileId ||
-          typeof claimToken !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(claimToken) ||
+          typeof member !== 'string' || grant.member !== member ||
+          grant.taskId !== taskId || grant.profileId.toLowerCase() !== identity.profileId ||
+          claimToken !== approvedClaim || typeof claimToken !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(claimToken) ||
           typeof callHub !== 'function') deny('desktop_binding_mismatch');
 
-      const session = await supervisor.start({ ...ownerGrant, ...identity },
+      const durationMs = Math.floor(deadline - performance.now());
+      if (durationMs < 1) deny('session_inactive');
+      const session = await supervisor.start({ ...grant, ...identity, durationMs },
         desktopHubBinding({ taskId, claimToken, callHub }), { signal });
       // Deliberately local. Agent or room publication uses Pack's existing
       // export approval flow and is not implemented by this broker.

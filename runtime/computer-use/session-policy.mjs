@@ -2,13 +2,17 @@
 // Only trusted Pack owner UI / runtime code may call these methods.
 const ACTIONS = new Set(['readAX', 'captureWindow', 'click', 'typeText', 'pressKey']);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const TARGET_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 const APP_ID = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/;
 const validList = (values, predicate, limit) =>
   Array.isArray(values) && values.length > 0 && values.length <= limit &&
   Array.from(values).every(predicate) && new Set(values).size === values.length;
 const validMember = value => typeof value === 'string' && value.trim() === value &&
   value.length > 0 && value.length <= 128 && !/[\x00-\x1f\x7f]/.test(value);
-const validApp = value => typeof value === 'string' && value.length <= 255 && APP_ID.test(value);
+export const isDesktopTargetId = value => typeof value === 'string' && TARGET_ID.test(value);
+export const isDesktopTarget = target => Boolean(target &&
+  typeof target.appId === 'string' && target.appId.length <= 255 && APP_ID.test(target.appId) &&
+  isDesktopTargetId(target.windowId) && isDesktopTargetId(target.instanceId));
 const validTask = value => Number.isSafeInteger(value) && value > 0;
 
 export class DesktopPolicyError extends Error {
@@ -20,15 +24,19 @@ export class DesktopPolicyError extends Error {
 }
 const deny = code => { throw new DesktopPolicyError(code); };
 
-export function validateDesktopGrant({ profileId, taskId, member, allowedApps,
+export function snapshotDesktopGrant({ profileId, taskId, member, allowedTarget,
   allowedActions, durationMs, maxActions } = {}) {
+  const target = { appId: allowedTarget?.appId, windowId: allowedTarget?.windowId,
+    instanceId: allowedTarget?.instanceId };
   if (typeof profileId !== 'string' || !UUID.test(profileId) || !validTask(taskId) ||
-      !validMember(member) || !validList(allowedApps, validApp, 16) ||
+      !validMember(member) || !isDesktopTarget(target) ||
       !validList(allowedActions, action => ACTIONS.has(action), ACTIONS.size) ||
       !Number.isSafeInteger(durationMs) || durationMs < 1 || durationMs > 300000 ||
       !Number.isSafeInteger(maxActions) || maxActions < 1 || maxActions > 100) {
     deny('invalid_grant');
   }
+  return Object.freeze({ profileId, taskId, member, allowedTarget: Object.freeze(target),
+    allowedActions: Object.freeze(allowedActions.slice()), durationMs, maxActions });
 }
 
 export class DesktopSessionPolicy {
@@ -41,14 +49,15 @@ export class DesktopSessionPolicy {
 
   // The host must use a monotonic clock, verify the Hub desktop lock separately,
   // and call this only after explicit local owner approval (never from a model).
-  open({ profileId, taskId, member, allowedApps, allowedActions, durationMs, maxActions } = {}) {
+  open(grant) {
     this.#refresh();
     if (this.#active) deny('desktop_busy');
-    validateDesktopGrant({ profileId, taskId, member, allowedApps, allowedActions, durationMs, maxActions });
+    const { profileId, taskId, member, allowedTarget, allowedActions, durationMs, maxActions } =
+      snapshotDesktopGrant(grant);
     const session = Object.freeze({});
     this.#active = {
       session, profileId, taskId, member,
-      apps: new Set(allowedApps), actions: new Set(allowedActions),
+      target: allowedTarget, actions: new Set(allowedActions),
       expiresAt: this.#time() + durationMs, remaining: maxActions,
       phase: 'active', pending: null
     };
@@ -80,13 +89,14 @@ export class DesktopSessionPolicy {
 
   // Metadata is provided by the trusted runtime, not by an Agent's self-report.
   // Call immediately before one bounded operation on a verified target window.
-  begin(session, { profileId, taskId, member, appId, action } = {}) {
+  begin(session, { profileId, taskId, member, appId, windowId, instanceId, action } = {}) {
     this.#refresh();
     const state = this.#active;
     if (!state || state.session !== session || state.phase !== 'active') deny('session_inactive');
     if (profileId !== state.profileId || taskId !== state.taskId || member !== state.member)
       deny('binding_mismatch');
-    if (!state.apps.has(appId) || !state.actions.has(action)) deny('scope_denied');
+    if (state.target.appId !== appId || state.target.windowId !== windowId ||
+        state.target.instanceId !== instanceId || !state.actions.has(action)) deny('scope_denied');
     if (state.pending) deny('operation_busy');
     if (state.remaining === 0) deny('action_limit');
     const remainingMs = state.expiresAt - this.#time();

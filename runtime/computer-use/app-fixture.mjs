@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
 import { acquireDesktopLease } from './desktop-lease.mjs';
 import { createAgentDesktopCapability } from './agent-capability.mjs';
-import { createSimulatedComputerUseDriver } from './simulated-driver.mjs';
+import { createSimulatedComputerUseDriver, simulatedDesktopTarget } from './simulated-driver.mjs';
 import { DesktopSupervisor } from './supervisor.mjs';
 import { createDesktopHubTransport } from './hub-transport.mjs';
 
@@ -99,7 +99,7 @@ async function run(root) {
     if (authenticated && !authenticatedCall) { stop(); return; }
     authorized = true;
     const grant = Object.freeze({ profileId, taskId, member,
-      allowedApps: ['com.example.PackFixture'], allowedActions: ['readAX'],
+      claimToken, allowedTarget: simulatedDesktopTarget, allowedActions: ['readAX'],
       durationMs: 30000, maxActions: 4 });
     phase = 'starting';
     publish();
@@ -158,7 +158,7 @@ async function run(root) {
     publish();
     try {
       // No result payload may leave the child; only a boolean fixture receipt.
-      await handle.run({ action: 'readAX', target: 'pack-fixture-window' });
+      await handle.run({ action: 'readAX', target: simulatedDesktopTarget.windowId });
       if (!stopped) observed = true;
     } catch {
       stop();

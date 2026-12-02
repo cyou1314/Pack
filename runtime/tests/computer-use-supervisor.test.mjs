@@ -14,9 +14,10 @@ const bootId = '741593f0-98c7-44ea-bd14-c6d949e655ad';
 const nextBoot = '741593f0-98c7-44ea-bd14-c6d949e655ae';
 const generation = 'a'.repeat(32);
 const appId = 'com.example.Fixture';
-const request = { action: 'click', target: 'fixture', parameters: { x: 5, y: 6 } };
+const allowedTarget = { appId, windowId: 'fixture', instanceId: 'test-1' };
+const request = { action: 'click', target: allowedTarget.windowId, parameters: { x: 5, y: 6 } };
 const grant = { profileId: 'f178af32-985e-4ca5-947a-89cc4aab21fa', taskId: 17,
-  member: 'agent-a', allowedApps: [appId], allowedActions: ['click'],
+  member: 'agent-a', allowedTarget, allowedActions: ['click'],
   durationMs: 2500, maxActions: 5 };
 const proof = { held: true, verified: true, fenced: true,
   task_id: grant.taskId, holder: grant.member, generation };
@@ -37,7 +38,7 @@ function leaseFixture(t) {
 function fixture(t, overrides = {}, options = {}) {
   const driver = new ComputerUseDriver({ kind: 'simulated', capabilities: ['click'],
     health: async () => true, start: async () => {},
-    resolveTarget: async () => ({ appId, windowId: 'fixture', instanceId: 'test-1', width: 50, height: 50 }),
+    resolveTarget: async () => ({ ...allowedTarget, width: 50, height: 50 }),
     click: async () => true, stop: async () => ({ quiescent: true }), ...overrides });
   const { leaseFactory } = leaseFixture(t);
   const settings = { driver, leaseFactory, ...options };

@@ -6,18 +6,17 @@ import assert from 'node:assert/strict';
 
 import { acquireDesktopLease } from '../computer-use/desktop-lease.mjs';
 import { ComputerUseDriver } from '../computer-use/driver.mjs';
-import { createSimulatedComputerUseDriver } from '../computer-use/simulated-driver.mjs';
+import { createSimulatedComputerUseDriver, simulatedDesktopTarget } from '../computer-use/simulated-driver.mjs';
 import { DesktopSupervisor } from '../computer-use/supervisor.mjs';
 import { runBoundedProcess } from '../process-supervisor.mjs';
 
 const bootId = 'a9ce21ce-084b-4a3b-bd27-f38d94b91355';
 const profileId = '47b72d93-1d8f-49ca-b861-0a355bd42c3b';
-const windowId = 'pack-fixture-window';
-const appId = 'com.example.PackFixture';
-const target = { appId, windowId, instanceId: 'fixture-1', width: 32, height: 24 };
+const { windowId } = simulatedDesktopTarget;
+const target = { ...simulatedDesktopTarget, width: 32, height: 24 };
 const privateText = 'sensitive fixture: secret prompt and login';
 const grant = { profileId, taskId: 41, member: 'fixture-agent',
-  allowedApps: [appId], allowedActions: ['readAX', 'captureWindow', 'typeText', 'click'],
+  allowedTarget: simulatedDesktopTarget, allowedActions: ['readAX', 'captureWindow', 'typeText', 'click'],
   durationMs: 5000, maxActions: 10 };
 const generation = 'b'.repeat(32);
 const proof = { held: true, verified: true, fenced: true, generation,
@@ -57,7 +56,7 @@ test('simulated lifecycle keeps text, AX and screenshot data local and creates n
   const { host, hub, calls, root } = setup(t);
   const session = await host.start(grant, hub);
   await assert.rejects(host.execute(session, { ...click, target: 'different-window' }),
-    { code: 'target_unavailable' });
+    { code: 'scope_denied' });
   await assert.rejects(host.execute(session, { ...click, action: 'pressKey', parameters: { key: 'Tab' } }),
     { code: 'scope_denied' });
   await host.execute(session, { action: 'typeText', target: windowId, parameters: { text: privateText } });
@@ -205,4 +204,36 @@ test('a child surviving leader exit keeps desktop recovery required', { timeout:
   await assert.rejects(host.execute(session, click), { code: 'desktop_outcome_unknown' });
   assert.equal((await host.stop()).phase, 'recovery_required');
   assert.equal(processQuiescent, false);
+});
+
+test('the approved window survives resize but rejects its replacement and a restarted process', async t => {
+  let actual = target;
+  let effects = 0;
+  const { host, hub } = setup(t, makeDriver({
+    resolveTarget: async () => actual,
+    click: () => { effects++; return true; },
+  }));
+  const session = await host.start(grant, hub);
+  await assert.rejects(host.execute(session, { ...click, target: 'sibling-window' }),
+    { code: 'scope_denied' });
+  actual = { ...target, windowId: 'reopened-window' };
+  await assert.rejects(host.execute(session, click), { code: 'target_unavailable' });
+  await assert.rejects(host.execute(session, { ...click, target: actual.windowId }),
+    { code: 'scope_denied' });
+  actual = { ...target, instanceId: 'restarted-app-instance' };
+  await assert.rejects(host.execute(session, click), { code: 'scope_denied' });
+  actual = { ...target, width: 48, height: 36 };
+  assert.deepEqual(await host.execute(session, click), { applied: true });
+  assert.equal(effects, 1);
+});
+
+test('a revoked Hub generation suppresses a result even before the next poll', async t => {
+  let current = proof;
+  const { host, hub } = setup(t, makeDriver({
+    click: () => { current = { ...proof, generation: 'c'.repeat(32) }; return true; },
+  }), { pollMs: 2000 });
+  hub.verify = async () => current;
+  const session = await host.start(grant, hub);
+  await assert.rejects(host.execute(session, click), { code: 'desktop_outcome_unknown' });
+  assert.equal((await host.stop()).phase, 'idle');
 });

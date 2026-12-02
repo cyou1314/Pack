@@ -62,7 +62,8 @@ export class DesktopHubSession {
   async begin(request) {
     // Snapshot request metadata before the await. No arbitrary payload goes to Hub.
     const input = Object.freeze({ profileId: request?.profileId, taskId: request?.taskId,
-      member: request?.member, appId: request?.appId, action: request?.action });
+      member: request?.member, appId: request?.appId, windowId: request?.windowId,
+      instanceId: request?.instanceId, action: request?.action });
     await this.#check();
     // stop may run after the proof resolves but before this continuation.
     if (this.#revoked) throw new DesktopPolicyError('session_inactive');

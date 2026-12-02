@@ -1,8 +1,8 @@
 import { ComputerUseDriver } from './driver.mjs';
 
-const windowId = 'pack-fixture-window';
-const baseWindow = Object.freeze({ appId: 'com.example.PackFixture', windowId,
-  instanceId: 'pack-fixture-instance', width: 32, height: 24 });
+export const simulatedDesktopTarget = Object.freeze({ appId: 'com.example.PackFixture',
+  windowId: 'pack-fixture-window', instanceId: 'pack-fixture-instance' });
+const baseWindow = Object.freeze({ ...simulatedDesktopTarget, width: 32, height: 24 });
 
 // This fixture has no OS, browser, filesystem, provider or network calls.
 export function createSimulatedComputerUseDriver() {
@@ -17,7 +17,7 @@ export function createSimulatedComputerUseDriver() {
       active = true;
       label = 'Fixture ready';
     },
-    resolveTarget: async selector => active && selector === windowId ? baseWindow : null,
+    resolveTarget: async selector => active && selector === simulatedDesktopTarget.windowId ? baseWindow : null,
     readAX({ assertCurrent }) {
       assertCurrent();
       return { role: 'window', label, children: [] };

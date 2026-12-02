@@ -2,11 +2,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DesktopHubSession } from '../computer-use/hub-session.mjs';
 const identity = {profileId:'f178af32-985e-4ca5-947a-89cc4aab21fa',taskId:17,member:'agent-a'};
-const grant = {...identity,allowedApps:['com.example.Fixture'],allowedActions:['readAX'],
+const target = { appId: 'com.example.Fixture', windowId: 'window-1', instanceId: 'instance-1' };
+const grant = {...identity,allowedTarget:target,allowedActions:['readAX'],
   durationMs:1000,maxActions:5};
 const generation = 'a'.repeat(32);
 const proof = {verified:true,held:true,task_id:17,holder:'agent-a',generation};
-const request = {...identity,appId:'com.example.Fixture',action:'readAX'};
+const request = {...identity,...target,action:'readAX'};
 const make = verify => new DesktopHubSession({grant,generation,verify});
 
 test('fresh proof required before every action', async () => {

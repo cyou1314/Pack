@@ -80,3 +80,15 @@ test('AX fields and size are bounded; window pixels bypass filesystem and are co
   await assert.rejects(overLimit.execute(request('readAX')), { code: 'desktop_output_limit' });
   await assert.rejects(overLimit.execute(request('captureWindow')), { code: 'desktop_output_limit' });
 });
+
+test('a window replacement during observation suppresses the returned content', async () => {
+  let actual = target;
+  const driver = new ComputerUseDriver({ ...backend,
+    resolveTarget: async () => actual,
+    readAX: async () => {
+      actual = { ...target, instanceId: 'new-instance' };
+      return { role: 'window', label: 'private fixture text', children: [] };
+    },
+  });
+  await assert.rejects(driver.execute(request('readAX')), { code: 'desktop_target_changed' });
+});
