@@ -248,6 +248,10 @@ public actor AgentRegistryStore {
 
     public func list() -> [AgentProfile] { registry.profiles }
 
+    package func computerUseDeclaration(profileID: UUID) throws -> AgentComputerUseDeclaration {
+        try registry.computerUseDeclaration(profileID: profileID)
+    }
+
     private func persist(_ next: AgentRegistry) throws {
         if let attrs = try Self.attributesIfPresent(file),
            attrs[.type] as? FileAttributeType != .typeRegular {

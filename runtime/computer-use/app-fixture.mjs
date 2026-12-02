@@ -6,9 +6,11 @@ import { acquireDesktopLease } from './desktop-lease.mjs';
 import { createAgentDesktopCapability } from './agent-capability.mjs';
 import { createSimulatedComputerUseDriver } from './simulated-driver.mjs';
 import { DesktopSupervisor } from './supervisor.mjs';
+import { createDesktopHubTransport } from './hub-transport.mjs';
 
 const root = process.argv[3];
-if (process.argv.length !== 4 || process.argv[2] !== '--fixture-root' ||
+const authenticated = process.argv[2] === '--authenticated-fixture-root';
+if (process.argv.length !== 4 || (!authenticated && process.argv[2] !== '--fixture-root') ||
     typeof root !== 'string' || !root.startsWith('/')) {
   process.exitCode = 2;
 } else {
@@ -16,12 +18,10 @@ if (process.argv.length !== 4 || process.argv[2] !== '--fixture-root' ||
 }
 
 async function run(root) {
-  const profileId = 'ea084cd7-4154-4177-80bc-8cff0f8e08c1';
-  const taskId = 19, member = 'synthetic-agent';
-  const claimToken = 'synthetic_fixture_claim';
-  const grant = Object.freeze({ profileId, taskId, member,
-    allowedApps: ['com.example.PackFixture'], allowedActions: ['readAX'],
-    durationMs: 30000, maxActions: 4 });
+  let profileId = 'ea084cd7-4154-4177-80bc-8cff0f8e08c1';
+  let taskId = 19, member = 'synthetic-agent';
+  let claimToken = 'synthetic_fixture_claim', mode = 'officialAPI';
+  let authenticatedCall;
   const host = new DesktopSupervisor({ driver: createSimulatedComputerUseDriver(),
     leaseFactory: id => {
       // Foundation and Node may spell macOS temporary paths differently
@@ -32,11 +32,15 @@ async function run(root) {
     } });
   let generation = null;
   const broker = createAgentDesktopCapability({ supervisor: host,
-    resolveBinding: async () => ({ declaration: { profileId, mode: 'officialAPI',
+    resolveBinding: async () => ({ declaration: { profileId, mode,
       providerSupportsComputerUse: true, profileDeclaresComputerUse: true },
       taskId, member, claimToken,
       async callHub(method, args, { signal }) {
         signal.throwIfAborted();
+        if (authenticated) {
+          if (!authenticatedCall) throw Error('fixture_binding_mismatch');
+          return authenticatedCall(method, args, { signal });
+        }
         if (args.task_id !== taskId || args.claim_token !== claimToken)
           throw Error('fixture_binding_mismatch');
         if (method === 'desktop_acquire' && args.fenced === true && !generation) {
@@ -92,7 +96,11 @@ async function run(root) {
   }
   function authorize() {
     if (authorized || stopped || done) return;
+    if (authenticated && !authenticatedCall) { stop(); return; }
     authorized = true;
+    const grant = Object.freeze({ profileId, taskId, member,
+      allowedApps: ['com.example.PackFixture'], allowedActions: ['readAX'],
+      durationMs: 30000, maxActions: 4 });
     phase = 'starting';
     publish();
     opening = broker.start({ task: { profileId, taskId, requiresDesktop: true },
@@ -162,7 +170,23 @@ async function run(root) {
   }
   function dispatch(line) {
     if (done) return;
-    if (line === 'authorize') authorize();
+    if (line === 'authorize' && !authenticated) authorize();
+    else if (authenticated && line.startsWith('authorize_hub ') && !authorized && !stopped) {
+      try {
+        const wire = JSON.parse(line.slice('authorize_hub '.length));
+        if (!wire || Object.keys(wire).sort().join(',') !==
+            'claimToken,hubURL,member,memberToken,mode,profileId,taskId' ||
+            wire.hubURL !== 'http://127.0.0.1:8794/mcp' ||
+            wire.mode !== 'officialAPI' ||
+            typeof wire.profileId !== 'string' ||
+            !/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(wire.profileId) ||
+            typeof wire.member !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(wire.member))
+          throw Error('fixture_binding_mismatch');
+        authenticatedCall = createDesktopHubTransport(wire);
+        ({ profileId, taskId, member, claimToken, mode } = wire);
+        authorize();
+      } catch { stop(); }
+    }
     else if (line === 'observe') void observe();
     else if (line === 'stop') stop();
     else if (line === 'recover' && phase === 'recovery_required') stop(true);
@@ -173,9 +197,10 @@ async function run(root) {
   process.stdin.on('error', parentClosed);
   process.stdin.on('end', parentClosed);
   process.stdin.on('data', chunk => {
-    // The wire format contains fixed ASCII commands, never arbitrary payloads.
+    // Authenticated mode accepts one bounded credential envelope on this
+    // private pipe. It is never echoed, persisted or forwarded to a provider.
     buffer += chunk.toString('utf8');
-    if (Buffer.byteLength(buffer) > 256) { buffer = ''; stop(); return; }
+    if (Buffer.byteLength(buffer) > (authenticated ? 4096 : 256)) { buffer = ''; stop(); return; }
     for (let i; (i = buffer.indexOf('\n')) >= 0;) {
       const line = buffer.slice(0, i);
       buffer = buffer.slice(i + 1);

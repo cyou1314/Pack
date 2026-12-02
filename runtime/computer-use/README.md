@@ -207,3 +207,17 @@ host with Node 22, Python Hub CI dependencies and unused port 8794:
 `python hub/test_desktop_runtime_transport.py`. The debug App still uses its
 in-memory Hub fixture: an actual trusted App claim handoff and member-vault binding
 are not yet connected. No real desktop or production provider is enabled.
+
+## Trusted App claim handoff (debug foundation)
+
+PackCore resolves an already-held claim against the exact Agent registry
+capability declaration, local Hub member binding and member-token vault. It
+rechecks the declaration and binding after the vault read. The encoded handoff
+is forwarded only after explicit start and child readiness, over the existing
+private pipe. The authenticated fixture mode is loopback-only and uses the same
+simulated window and readAX-only grant; it cannot fall back to the in-memory Hub.
+The default App sheet still uses its synthetic offline mode. No production
+scheduler claim receipt or eligible production provider is wired into the UI.
+The Python Hub wire regression additionally exercises the actual App child
+protocol and automatic revocation on task cancellation. Swift tests exercise
+the registry/vault resolution; actual Swift-to-Hub UI acceptance remains pending.

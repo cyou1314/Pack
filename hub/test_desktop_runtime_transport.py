@@ -58,7 +58,52 @@ def main():
                     snapshot = await call(PORT, dispatcher, "desktop_status", {})
                     assert snapshot.get("held") is False
                     assert not list(Path(root).iterdir())
-            await call(PORT, dispatcher, "task_cancel", {"task_id": tid})
+            # Exercise the actual App child protocol with the same real Hub
+            # claim. Credentials cross only the private pipe; no raw output.
+            app_script = script.with_name("app-fixture.mjs")
+            with tempfile.TemporaryDirectory(dir=temp) as root:
+                child = await asyncio.create_subprocess_exec(
+                    "node", str(app_script), "--authenticated-fixture-root", root,
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL)
+                async def expect(predicate):
+                    while True:
+                        line = await asyncio.wait_for(child.stdout.readline(), timeout=8)
+                        if not line:
+                            raise AssertionError("App child exited before state")
+                        event = json.loads(line)
+                        if predicate(event):
+                            return
+                async def send(command):
+                    child.stdin.write((command + "\n").encode())
+                    await child.stdin.drain()
+                try:
+                    await expect(lambda e: e.get("phase") == "awaiting_authorization")
+                    snapshot = await call(PORT, dispatcher, "desktop_status", {})
+                    assert snapshot.get("held") is False
+                    await send("authorize_hub " + json.dumps({
+                        "profileId": "ea084cd7-4154-4177-80bc-8cff0f8e08c1",
+                        "hubURL": "http://127.0.0.1:8794/mcp", "member": member,
+                        "mode": "officialAPI", "taskId": tid, "claimToken": claim["claim_token"],
+                        "memberToken": token
+                    }))
+                    await expect(lambda e: e.get("phase") == "active")
+                    await send("observe")
+                    await expect(lambda e: e.get("observed") is True and not e.get("inFlight"))
+                    # A real task cancellation revokes the generation. The
+                    # existing supervisor must stop without owner intervention.
+                    await call(PORT, dispatcher, "task_cancel", {"task_id": tid})
+                    await expect(lambda e: e.get("phase") == "idle")
+                    assert await asyncio.wait_for(child.wait(), timeout=8) == 0
+                    assert not list(Path(root).iterdir())
+                finally:
+                    if child.returncode is None:
+                        child.stdin.close()
+                        try:
+                            await asyncio.wait_for(child.wait(), timeout=8)
+                        except asyncio.TimeoutError:
+                            child.kill()
+                            await child.wait()
 
         asyncio.run(scenario())
     print("PASS authenticated Hub + simulated Runtime (normal and wrong claim)")

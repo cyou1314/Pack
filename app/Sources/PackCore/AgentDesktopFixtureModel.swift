@@ -64,6 +64,7 @@ package final class AgentDesktopFixtureModel: ObservableObject {
     private var startWatch: Task<Void, Never>?
     private var ready = false
     private var protocolFailed = false
+    private var pendingHandoff: AgentDesktopHandoff?
 
     package var canStart: Bool { child == nil && phase == "idle" && configuration != nil }
     package var canObserve: Bool { child != nil && phase == "active" && !stopped && !inFlight }
@@ -71,7 +72,7 @@ package final class AgentDesktopFixtureModel: ObservableObject {
     package var canRecover: Bool { child != nil && phase == "recovery_required" }
 
     /// Only called by the explicit confirmation button in the local sheet.
-    package func startConfirmed() {
+    package func startConfirmed(handoff: AgentDesktopHandoff? = nil) {
         guard canStart, let configuration,
               configuration.node.isFileURL, configuration.script.isFileURL,
               configuration.root.isFileURL else { return }
@@ -92,7 +93,9 @@ package final class AgentDesktopFixtureModel: ObservableObject {
                 throw CocoaError(.fileWriteUnknown)
             }
             p.executableURL = configuration.node
-            p.arguments = [configuration.script.path, "--fixture-root", root.resolvingSymlinksInPath().path]
+            p.arguments = [configuration.script.path,
+                           handoff == nil ? "--fixture-root" : "--authenticated-fixture-root",
+                           root.resolvingSymlinksInPath().path]
             // Do not inherit provider credentials or NODE_OPTIONS from the App.
             p.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
             p.standardInput = stdin
@@ -105,6 +108,7 @@ package final class AgentDesktopFixtureModel: ObservableObject {
             runID = id
             bytes = Data()
             stopped = false
+            pendingHandoff = handoff
             ready = false
             protocolFailed = false
             terminal = false
@@ -172,6 +176,7 @@ package final class AgentDesktopFixtureModel: ObservableObject {
     package func stop() {
         guard child != nil, !stopped else { return }
         stopped = true
+        pendingHandoff = nil
         startWatch?.cancel()
         phase = "draining"
         send("stop")
@@ -233,7 +238,22 @@ package final class AgentDesktopFixtureModel: ObservableObject {
             if event.phase == "awaiting_authorization" {
                 guard !ready else { failClosed(); return }
                 ready = true
-                if !stopped { send("authorize") }
+                if !stopped {
+                    if let handoff = pendingHandoff {
+                        pendingHandoff = nil
+                        do {
+                            let payload = try JSONEncoder().encode(handoff)
+                            guard payload.count <= 2048,
+                                  let text = String(data: payload, encoding: .utf8) else {
+                                failClosed()
+                                return
+                            }
+                            send("authorize_hub " + text)
+                        } catch { failClosed(); return }
+                    } else {
+                        send("authorize")
+                    }
+                }
                 continue
             }
             if !ready && !stopped {
@@ -276,6 +296,7 @@ package final class AgentDesktopFixtureModel: ObservableObject {
 
     private func failClosed() {
         protocolFailed = true
+        pendingHandoff = nil
         startWatch?.cancel()
         terminal = false
         stopped = true
@@ -313,6 +334,7 @@ package final class AgentDesktopFixtureModel: ObservableObject {
         startWatch = nil
         try? output?.close()
         try? input?.close()
+        pendingHandoff = nil
         output = nil
         input = nil
         child = nil
