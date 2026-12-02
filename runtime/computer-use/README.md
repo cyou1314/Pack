@@ -188,3 +188,22 @@ the child's awaiting_authorization handshake; a five-second startup watchdog
 requests stop if active is never received. The original observation/stop test
 remains unchanged, with a separate live short-status regression test. Invalid
 protocol receipts are latched as recovery even if an idle receipt follows.
+
+## Authenticated desktop Hub transport
+
+`hub-transport.mjs` provides a dedicated task-scoped MCP transport for the existing
+broker. It pins the Pack Hub URL allowlist, accepts only an existing member token
+and exact task claim, sends only the three fenced desktop tools, uses a separate
+MCP session, refuses redirects, bounds reply size and request duration, propagates
+cancellation, and never retries a tool call or forwards raw errors. A lost acquire
+reply may leave the remote lock until task cleanup; do not reacquire blindly.
+
+Runtime tests cover the restricted wire protocol. Hub CI also launches a real
+isolated temporary Hub on the fixed loopback port 8794, creates a synthetic member
+and task claim, and drives the existing broker/Supervisor/simulated driver with the
+authenticated transport; the fixture also checks that an invalid claim is denied.
+Secrets pass to the test child only through stdin. Run on an isolated development
+host with Node 22, Python Hub CI dependencies and unused port 8794:
+`python hub/test_desktop_runtime_transport.py`. The debug App still uses its
+in-memory Hub fixture: an actual trusted App claim handoff and member-vault binding
+are not yet connected. No real desktop or production provider is enabled.

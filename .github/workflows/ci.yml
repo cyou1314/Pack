@@ -21,6 +21,10 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+      - name: Set up Node for desktop Hub wire test
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Install CI dependencies
         run: python -m pip install --disable-pip-version-check -r hub/requirements-ci.txt
       - name: Shell syntax
@@ -50,6 +54,7 @@ jobs:
           python hub/test_collaboration_store.py
           python hub/test_collaboration_task_adapter.py
           python hub/test_collaboration_tools.py
+          python hub/test_desktop_runtime_transport.py
           python installer/test_manager_paths.py
           python installer/test_engine_lock.py
           python -m py_compile runtime/l2-handoff/prepare-electron.py runtime/l2-handoff/verify-electron.py runtime/l2-handoff/test_prepare_electron.py runtime/l2-handoff/test_verify_electron.py
