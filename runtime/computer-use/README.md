@@ -93,3 +93,22 @@ must provision the directory on a local filesystem with trusted parent
 directories. No application entry point provisions it or starts the supervisor
 in this slice. Legacy Muse desktop actions still require coordination before a
 real driver is enabled.
+
+## Driver contract
+
+`ComputerUseDriver` admits only simulated trusted adapters at this stage.
+It declares observation and state-changing capabilities separately. An adapter
+implements health, startup, window resolution, named actions, and stop.
+A process-based adapter reports unexpected exit with the startup exit promise
+and confirms process-tree quiescence on stop. The supervisor exposes
+metadata-only status. Cancellation reaches adapter operations through abort
+signals. An adapter must check the guard immediately before any effect.
+
+A request selects an opaque window ID. The driver reads the application,
+window and process instance from the adapter and checks them again before
+dispatch. Clicks are window-relative, and key presses use a fixed allowlist.
+Text, AX depth, node count, field lengths and screenshot bytes are bounded.
+Capture returns only in-memory window pixels. AX results contain role, label
+and children. Results stay with the trusted local caller. No shell, script
+interpreter, screenshot path, provider credential or chat publication is
+part of this interface.

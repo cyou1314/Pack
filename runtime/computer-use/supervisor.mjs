@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { acquireDesktopLease } from './desktop-lease.mjs';
+import { ComputerUseDriver, prepareDesktopOperation } from './driver.mjs';
 import { DesktopHubSession } from './hub-session.mjs';
 import { DesktopPolicyError, validateDesktopGrant } from './session-policy.mjs';
 
@@ -46,7 +47,7 @@ export class DesktopSupervisor {
 
   async start(grant, hub) {
     if (this.#state) deny(this.#state.phase === 'recovery_required' ? 'recovery_required' : 'desktop_busy');
-    if (!this.#driver) deny('desktop_driver_disabled');
+    if (!(this.#driver instanceof ComputerUseDriver)) deny('desktop_driver_disabled');
     if (typeof hub?.acquire !== 'function' || typeof hub.verify !== 'function' ||
         typeof hub.release !== 'function') deny('invalid_hub_binding');
     // Validate the grant before reserving anything. HubSession creates its own
@@ -82,11 +83,17 @@ export class DesktopSupervisor {
       });
       await state.proof.revalidate();
       this.#assertLive(state);
+      await this.#checkDriverHealth(state);
+      this.#assertLive(state);
       state.driverUsed = true;
-      await this.#driverCall(state, 'start', Object.freeze({ sessionId: id,
+      const started = await this.#driverCall(state, 'start', Object.freeze({ sessionId: id,
         generation: state.generation, signal: state.controller.signal }), state.controller.signal);
       this.#assertLive(state);
       state.phase = 'active';
+      if (started?.exited) {
+        const exited = () => { if (state.phase === 'active') this.#drain(state); };
+        Promise.resolve(started.exited).then(exited, exited);
+      }
       this.#scheduleProof(state);
       return session;
     } catch (error) {
@@ -100,6 +107,9 @@ export class DesktopSupervisor {
     if (!state || state.session !== session || state.phase !== 'active') deny('session_inactive');
     if (state.operation) deny('operation_busy');
     this.#assertLive(state);
+    const input = prepareDesktopOperation(action, target, parameters);
+    const { observe, change } = this.#driver.capabilities();
+    if (!observe.includes(action) && !change.includes(action)) deny('scope_denied');
     const operation = { id: randomUUID(), deadline: this.#now() + this.#limits.operationTimeoutMs };
     state.operation = operation;
     const timer = setTimeout(() => this.#drain(state), this.#limits.operationTimeoutMs);
@@ -117,7 +127,7 @@ export class DesktopSupervisor {
       };
       assertCurrent();
       const result = await this.#driverCall(state, 'execute', Object.freeze({
-        action, target: actual, parameters, sessionId: state.id, executionId: operation.id,
+        action, target: actual, parameters: input, sessionId: state.id, executionId: operation.id,
         generation: state.generation, signal: AbortSignal.any([signal, auth.signal]), assertCurrent,
       }), signal);
       assertCurrent();
@@ -181,7 +191,7 @@ export class DesktopSupervisor {
         value.assertCurrent();
         state.operation.dispatched = true;
       }
-      return this.#driver[method](value);
+      return this.#driver[method](value, { signal });
     });
     const settle = pending.then(() => {}, () => {});
     state.driverCalls.add(settle);
@@ -190,6 +200,16 @@ export class DesktopSupervisor {
       return await waitFor(pending, signal, 'session_inactive');
     } catch {
       deny(signal.aborted ? 'session_inactive' : 'desktop_driver_failed');
+    }
+  }
+
+  async #checkDriverHealth(state) {
+    const budget = boundedSignal(state.controller.signal, this.#limits.hubTimeoutMs);
+    try {
+      if (await this.#driverCall(state, 'health', { signal: budget.signal }, budget.signal) !== true)
+        deny('desktop_driver_failed');
+    } finally {
+      budget.clear();
     }
   }
 
@@ -207,6 +227,7 @@ export class DesktopSupervisor {
         state.polling = state.proof.revalidate();
         await state.polling;
       }
+      if (!state.operation) await this.#checkDriverHealth(state);
     } catch {
       this.#drain(state);
     } finally {
