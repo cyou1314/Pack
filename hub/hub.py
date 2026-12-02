@@ -907,8 +907,14 @@ def _used_combos(conn) -> set:
             used.add(a["combo"])
     return used
 
-def init():
+def init(*, _legacy_rehearsal=False):
     conn = db()
+    # Never run canonical CREATE IF NOT EXISTS over a conflicting v1 schema.
+    # The internal rehearsal argument is not exposed through serve/CLI/MCP.
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(collaboration_steps)")}
+    if columns and ("member_id" not in columns or _legacy_rehearsal):
+        conn.close()
+        raise RuntimeError("incompatible collaboration schema; offline migration review required")
     # WAL is a persistent database mode: set it once at initialization rather
     # than issuing a journal-mode transition check for every tool connection.
     conn.execute("PRAGMA journal_mode=WAL")
@@ -1086,10 +1092,11 @@ def init():
     # The collaboration ledger references the base Hub identities and source
     # messages. Initialize only after legacy schema migrations are complete and
     # this connection is idle; no task execution or MCP tool is enabled here.
-    from collaboration_store import initialize as initialize_collaboration_store
-    initialize_collaboration_store(conn)
-    from collaboration_task_adapter import initialize as initialize_collaboration_task_adapter
-    initialize_collaboration_task_adapter(conn)
+    if not _legacy_rehearsal:
+        from collaboration_store import initialize as initialize_collaboration_store
+        initialize_collaboration_store(conn)
+        from collaboration_task_adapter import initialize as initialize_collaboration_task_adapter
+        initialize_collaboration_task_adapter(conn)
     conn.close()
     print("init ok")
 
@@ -1556,7 +1563,10 @@ def _collaboration_usage_snapshot(conn, run_id):
 
 
 def _collaboration_public_snapshot(conn, run_id):
-    from collaboration_store import snapshot
+    if _canonical_collaboration_present(conn):
+        from collaboration_store import snapshot
+    else:
+        from collaboration_legacy_v1 import snapshot
     out = snapshot(conn,run_id)
     if out is None:
         raise ValueError("collaboration run unavailable")
@@ -1683,7 +1693,7 @@ def _collaboration_stop(conn, run_id, status, actor, reason, now):
     """Stop the ledger and cancel its existing Hub tasks in one write transaction."""
     if _canonical_collaboration_present(conn):
         raise ValueError("collaboration: use owner collaboration_run_cancel for held reservations")
-    from collaboration_store import _stop
+    from collaboration_legacy_v1 import _stop
     from collaboration_guard import close_linked_tasks
 
     if not conn.in_transaction:
@@ -1721,7 +1731,7 @@ def _collaboration_sweep(conn, now):
         # The canonical expire_due_with_tasks call in sweep_once owns this
         # transition, including source edits and atomic held-task cleanup.
         return 0
-    from collaboration_store import write_transaction
+    from collaboration_legacy_v1 import write_transaction
     count = 0
     with write_transaction(conn):
         rows = conn.execute("""
@@ -1934,8 +1944,10 @@ def sweep_once():
         # tasks. Keep run expiry and held-task cancellation in this transaction.
         if not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
-        from collaboration_task_adapter import expire_due_with_tasks
-        expired_runs = expire_due_with_tasks(conn, now=now)
+        expired_runs = 0
+        if _canonical_collaboration_present(conn):
+            from collaboration_task_adapter import expire_due_with_tasks
+            expired_runs = expire_due_with_tasks(conn, now=now)
         conn.commit()
         return len(rows) + n_expired + expired_runs
     finally:
@@ -2401,7 +2413,20 @@ _INBOX_MSG_SQL = (
 
 # ---------------- MCP tools ----------------
 
-def build_server():
+def build_server(*, _legacy_rehearsal=False):
+    # Legacy MCP coverage is an internal in-process rehearsal of the frozen
+    # #52 contract on a disposable versioned DB. Normal serving cannot enter
+    # that contract, even if somebody installs old tables by hand.
+    with db() as schema_conn:
+        canonical = _canonical_collaboration_present(schema_conn)
+        if _legacy_rehearsal:
+            from collaboration_migrate import _validate_v1
+            if canonical:
+                raise RuntimeError("legacy rehearsal requires a separate v1 database")
+            _validate_v1(schema_conn)
+        elif not canonical:
+            raise RuntimeError("canonical collaboration schema required")
+    schema_conn.close()
     from fastmcp import FastMCP
     # FastMCP 4 内部已禁用 SDK 的 DNS 重绑定保护、Host 守卫默认关；
     # 中枢真正的门是每成员 Bearer token（见 authenticate）。
@@ -4612,7 +4637,8 @@ def build_server():
     # Register only when the opt-in context schema already exists. Ordinary
     # installations keep the legacy tool surface and never import this module.
     with db() as context_conn:
-        context_enabled = (not _canonical_collaboration_present(context_conn)
+        context_enabled = (_legacy_rehearsal
+            and not _canonical_collaboration_present(context_conn)
             and context_conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='collaboration_context_grants'"
             ).fetchone() is not None)
@@ -4644,7 +4670,7 @@ def build_server():
             me = authenticate()
             require(me,"member")
             from collaboration_context import _owner, register_executor, require_executor
-            from collaboration_store import write_transaction
+            from collaboration_legacy_v1 import write_transaction
             import uuid
             providers = {"openai":"api","gemini-api":"api","volcengine":"api",
                          "chatgpt":"native","gemini":"native","doubao":"native"}
@@ -4698,7 +4724,7 @@ def build_server():
             me = authenticate()
             require(me,"member")
             from collaboration_context import require_executor
-            from collaboration_store import write_transaction
+            from collaboration_legacy_v1 import write_transaction
             if not re.fullmatch(r"[a-f0-9]{32}",session_id):
                 raise ValueError("invalid presence session")
             conn = db()
@@ -4821,7 +4847,7 @@ def build_server():
             me = authenticate()
             require(me,"member")
             from collaboration_context import _owner, executor_binding, revoke_executor
-            from collaboration_store import write_transaction
+            from collaboration_legacy_v1 import write_transaction
             conn = db()
             try:
                 with _lock, write_transaction(conn):
@@ -4844,7 +4870,7 @@ def build_server():
             me = authenticate()
             require(me,"member")
             from collaboration_context import register_executor
-            from collaboration_store import write_transaction
+            from collaboration_legacy_v1 import write_transaction
             conn = db()
             try:
                 with write_transaction(conn):
@@ -4921,7 +4947,7 @@ def build_server():
             me = authenticate()
             require(me,"member")
             from collaboration_context import _owner, require_executor, MAX_BYTES
-            from collaboration_store import write_transaction, create_run, _timestamp as _time
+            from collaboration_legacy_v1 import write_transaction, create_run, _time
             conn = _registry_execution_db()
             try:
                 with write_transaction(conn):
@@ -5088,7 +5114,7 @@ def build_server():
             me = authenticate()
             require(me,"member")
             from collaboration_context import _owner
-            from collaboration_store import write_transaction
+            from collaboration_legacy_v1 import write_transaction
             conn = db()
             try:
                 with _lock, write_transaction(conn):
@@ -5126,7 +5152,7 @@ def build_server():
             me = authenticate()
             require(me,"member")
             from collaboration_context import _owner
-            from collaboration_store import write_transaction
+            from collaboration_legacy_v1 import write_transaction
             if (not isinstance(versions,dict) or not 2 <= len(versions) <= 3
                     or any(not isinstance(k,str) or not isinstance(v,str)
                            or not re.fullmatch(r"[a-f0-9]{64}",v) for k,v in versions.items())):
@@ -5191,7 +5217,7 @@ def build_server():
             me = authenticate()
             require(me,"member")
             from collaboration_context import _owner
-            from collaboration_store import write_transaction
+            from collaboration_legacy_v1 import write_transaction
             import hashlib
             conn = db()
             try:
@@ -5247,7 +5273,7 @@ def build_server():
             me = authenticate()
             require(me,"member")
             from collaboration_context import _owner
-            from collaboration_store import write_transaction
+            from collaboration_legacy_v1 import write_transaction
             conn = db()
             try:
                 with write_transaction(conn):

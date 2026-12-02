@@ -4,7 +4,7 @@ Install only after the collaboration ledger and Hub schema exist, on an idle
 connection. This is an invariant guard, not authentication or a live dispatcher.
 Legacy mutation paths must be adapted before any linked tasks are dispatched.
 """
-from collaboration_store import _require_write
+from collaboration_legacy_v1 import _require_write
 
 GUARDS = """
 CREATE TRIGGER IF NOT EXISTS collaboration_task_identity_v1

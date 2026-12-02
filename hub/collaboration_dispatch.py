@@ -5,7 +5,7 @@ bridge. The trusted Hub caller must authenticate, validate source ownership
 and permissions, and construct the task using the existing task semantics.
 Never enable live dispatch before all legacy mutation paths are guarded.
 """
-from collaboration_store import _active, _require_write, claim_step, finish_step
+from collaboration_legacy_v1 import _active, _require_write, claim_step, finish_step
 
 
 def ready_steps(conn, run_id, *, now):

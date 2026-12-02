@@ -12,7 +12,7 @@ import stat
 import sys
 import uuid
 
-from collaboration_store import SCHEMA
+from collaboration_legacy_v1 import SCHEMA
 from collaboration_guard import GUARDS
 
 VERSION = 1

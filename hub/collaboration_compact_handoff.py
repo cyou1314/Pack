@@ -8,7 +8,7 @@ import hashlib
 import json
 
 from collaboration_handoff_migration import validate_handoff_extension
-from collaboration_store import _require_write, _timestamp as _time
+from collaboration_legacy_v1 import _require_write, _time
 
 PREFIX = "[Owner-approved compact handoff; original retained in Pack]\n"
 

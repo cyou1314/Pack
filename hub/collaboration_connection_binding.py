@@ -6,7 +6,7 @@ No production migration or automatic activation is performed.
 """
 from collaboration_context import _owner, require_executor
 from collaboration_identity_inventory import _PROVIDER_MODE, _account_uuid
-from collaboration_store import _require_write
+from collaboration_legacy_v1 import _require_write
 
 # Proposed additive table. The integration migration must be separately
 # reviewed after the Foundation Registry lands; never edit existing checksums.
