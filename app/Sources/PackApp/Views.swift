@@ -149,39 +149,229 @@ private struct ActiveStatusPulse: View {
     }
 }
 
-/// Local vector placeholder driven by the member's registered avatar combination.
+/// Flat, resolution-independent portraits driven by the registered combination.
+/// All 12 species and six accessories have their own geometry. Keep the Hub
+/// combination registry authoritative; the renderer never changes a member ID.
 private struct ParameterAvatar: View {
     let species: String
     let color: Color
     let background: Color
     let accessory: String
-    private var pointed: Bool { ["fox", "wolf", "cat", "tiger", "owl", "raccoon"].contains(species) }
+
     var body: some View {
         Canvas { context, size in
-            let w = size.width, h = size.height
-            func rect(_ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ height: CGFloat) -> CGRect {
-                CGRect(x: x*w, y: y*h, width: width*w, height: height*h)
+            let d = min(size.width, size.height)
+            guard d > 0 else { return }
+            let ox = (size.width - d) / 2, oy = (size.height - d) / 2
+            let ink = DesignTokens.ink
+            let cream = Color.white.opacity(0.88)
+            let shade = ink.opacity(0.72)
+            let tint = Color.white.opacity(0.34)
+            func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+                CGPoint(x: ox + x*d, y: oy + y*d)
             }
-            context.fill(Path(ellipseIn: rect(0, 0, 1, 1)), with: .color(background))
-            if pointed {
-                var ears = Path()
-                ears.move(to: CGPoint(x: 0.18*w, y: 0.48*h)); ears.addLine(to: CGPoint(x: 0.20*w, y: 0.14*h)); ears.addLine(to: CGPoint(x: 0.43*w, y: 0.32*h))
-                ears.move(to: CGPoint(x: 0.57*w, y: 0.32*h)); ears.addLine(to: CGPoint(x: 0.80*w, y: 0.14*h)); ears.addLine(to: CGPoint(x: 0.82*w, y: 0.48*h))
-                context.fill(ears, with: .color(color))
-            } else {
-                context.fill(Path(ellipseIn: rect(0.14, 0.17, 0.27, 0.3)), with: .color(color))
-                context.fill(Path(ellipseIn: rect(0.59, 0.17, 0.27, 0.3)), with: .color(color))
+            func box(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) -> CGRect {
+                CGRect(x: ox + x*d, y: oy + y*d, width: w*d, height: h*d)
             }
-            context.fill(Path(ellipseIn: rect(0.16, 0.25, 0.68, 0.63)), with: .color(color))
-            context.fill(Path(ellipseIn: rect(0.31, 0.57, 0.38, 0.22)), with: .color(.white.opacity(0.75)))
-            for x: CGFloat in [0.34, 0.61] { context.fill(Path(ellipseIn: rect(x, 0.47, 0.06, 0.07)), with: .color(DesignTokens.ink)) }
-            context.fill(Path(ellipseIn: rect(0.47, 0.61, 0.06, 0.05)), with: .color(DesignTokens.ink))
-            if accessory == "glasses" || accessory == "headset" {
-                for x: CGFloat in [0.27, 0.54] { context.stroke(Path(ellipseIn: rect(x, 0.41, 0.19, 0.19)), with: .color(DesignTokens.ink), lineWidth: max(1, w * 0.025)) }
-            } else if accessory != "none" {
-                context.fill(Path(ellipseIn: rect(0.67, 0.18, 0.15, 0.15)), with: .color(DesignTokens.blue))
+            func oval(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat, _ fill: Color) {
+                context.fill(Path(ellipseIn: box(x,y,w,h)), with: .color(fill))
             }
-        }.accessibilityLabel("参数化头像：\(species)")
+            func poly(_ vertices: [(CGFloat, CGFloat)], _ fill: Color) {
+                guard let first = vertices.first else { return }
+                var path = Path()
+                path.move(to: point(first.0, first.1))
+                for v in vertices.dropFirst() { path.addLine(to: point(v.0, v.1)) }
+                path.closeSubpath()
+                context.fill(path, with: .color(fill))
+            }
+            func line(_ vertices: [(CGFloat, CGFloat)], _ stroke: Color, _ width: CGFloat = 0.024) {
+                guard let first = vertices.first else { return }
+                var path = Path()
+                path.move(to: point(first.0, first.1))
+                for v in vertices.dropFirst() { path.addLine(to: point(v.0, v.1)) }
+                context.stroke(path, with: .color(stroke),
+                               style: StrokeStyle(lineWidth: max(0.8, d*width), lineCap: .round, lineJoin: .round))
+            }
+            func rounded(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat, _ fill: Color) {
+                context.fill(Path(roundedRect: box(x,y,w,h), cornerRadius: 0.045*d), with: .color(fill))
+            }
+            func eyes(_ y: CGFloat = 0.47) {
+                oval(0.325,y,0.073,0.083,ink); oval(0.602,y,0.073,0.083,ink)
+                oval(0.343,y+0.012,0.020,0.024,.white)
+                oval(0.620,y+0.012,0.020,0.024,.white)
+            }
+            func roundEars(_ inner: Color = tint) {
+                for x: CGFloat in [0.14, 0.63] {
+                    oval(x,0.15,0.23,0.25,color)
+                    oval(x+0.055,0.20,0.12,0.13,inner)
+                }
+            }
+            func pointedEars(_ inner: Color = cream) {
+                poly([(0.17,0.47),(0.18,0.13),(0.43,0.33)],color)
+                poly([(0.57,0.33),(0.82,0.13),(0.83,0.47)],color)
+                poly([(0.22,0.33),(0.23,0.21),(0.34,0.33)],inner)
+                poly([(0.66,0.33),(0.77,0.21),(0.78,0.33)],inner)
+            }
+            func head() { oval(0.16,0.28,0.68,0.57,color) }
+            func muzzle(_ width: CGFloat = 0.34) {
+                oval(0.5-width/2,0.58,width,0.19,cream)
+                oval(0.455,0.59,0.09,0.06,ink)
+                line([(0.5,0.65),(0.5,0.69)],ink,0.016)
+                line([(0.45,0.69),(0.5,0.71),(0.55,0.69)],ink,0.016)
+            }
+
+            oval(0,0,1,1,background)
+            switch species {
+            case "fox":
+                pointedEars()
+                poly([(0.16,0.38),(0.30,0.28),(0.50,0.30),(0.70,0.28),(0.84,0.38),
+                      (0.81,0.63),(0.50,0.86),(0.19,0.63)],color)
+                poly([(0.17,0.51),(0.36,0.57),(0.50,0.79),(0.64,0.57),(0.83,0.51),
+                      (0.76,0.69),(0.50,0.85),(0.24,0.69)],cream)
+                eyes()
+                oval(0.455,0.69,0.09,0.065,ink)
+            case "wolf":
+                poly([(0.17,0.47),(0.16,0.15),(0.43,0.33)],color)
+                poly([(0.58,0.34),(0.84,0.18),(0.78,0.43),(0.68,0.34)],color)
+                poly([(0.23,0.32),(0.22,0.22),(0.35,0.35)],tint)
+                poly([(0.18,0.36),(0.32,0.28),(0.68,0.28),(0.82,0.36),
+                      (0.84,0.60),(0.70,0.77),(0.50,0.89),(0.30,0.77),(0.16,0.60)],color)
+                poly([(0.22,0.49),(0.38,0.58),(0.50,0.46),(0.62,0.58),(0.78,0.49),
+                      (0.69,0.73),(0.50,0.85),(0.31,0.73)],cream)
+                line([(0.29,0.45),(0.41,0.48)],ink); line([(0.59,0.48),(0.71,0.45)],ink)
+                eyes(0.49); oval(0.445,0.69,0.11,0.075,ink)
+            case "cat":
+                pointedEars(); head()
+                oval(0.27,0.57,0.23,0.16,cream); oval(0.50,0.57,0.23,0.16,cream)
+                eyes()
+                poly([(0.455,0.59),(0.545,0.59),(0.50,0.65)],ink)
+                for offset: CGFloat in [0,0.065] {
+                    line([(0.18,0.59+offset),(0.34,0.62+offset)],ink,0.014)
+                    line([(0.66,0.62+offset),(0.82,0.59+offset)],ink,0.014)
+                }
+            case "tiger":
+                roundEars(cream); head()
+                poly([(0.35,0.30),(0.43,0.43),(0.45,0.31)],shade)
+                poly([(0.55,0.31),(0.57,0.43),(0.65,0.30)],shade)
+                poly([(0.17,0.43),(0.35,0.47),(0.17,0.49)],shade)
+                poly([(0.83,0.43),(0.65,0.47),(0.83,0.49)],shade)
+                poly([(0.18,0.56),(0.31,0.59),(0.19,0.63)],shade)
+                poly([(0.82,0.56),(0.69,0.59),(0.81,0.63)],shade)
+                eyes(); muzzle(0.41)
+            case "panda":
+                for x: CGFloat in [0.12,0.65] { oval(x,0.14,0.23,0.24,color) }
+                oval(0.15,0.28,0.70,0.58,cream)
+                oval(0.23,0.39,0.25,0.24,color)
+                oval(0.52,0.39,0.25,0.24,color)
+                eyes(0.46); oval(0.44,0.63,0.12,0.075,ink)
+                line([(0.45,0.73),(0.50,0.75),(0.55,0.73)],ink,0.018)
+            case "bear":
+                roundEars(); head()
+                oval(0.29,0.52,0.42,0.27,cream)
+                eyes(0.43)
+                oval(0.425,0.57,0.15,0.095,ink)
+                line([(0.50,0.66),(0.50,0.71)],ink,0.019)
+                line([(0.42,0.70),(0.50,0.73),(0.58,0.70)],ink,0.019)
+            case "rabbit":
+                for x: CGFloat in [0.27,0.54] {
+                    oval(x,0.045,0.19,0.44,color)
+                    oval(x+0.05,0.105,0.09,0.29,cream)
+                }
+                oval(0.18,0.34,0.64,0.51,color)
+                eyes(0.48); muzzle(0.34)
+                rounded(0.454,0.70,0.043,0.083,.white)
+                rounded(0.503,0.70,0.043,0.083,.white)
+            case "deer":
+                for side: CGFloat in [-1,1] {
+                    let x: CGFloat = side < 0 ? 0.31 : 0.69
+                    line([(x,0.34),(x+side*0.035,0.18),(x+side*0.08,0.075)],shade,0.035)
+                    line([(x+side*0.035,0.18),(x+side*0.12,0.14)],shade,0.032)
+                    line([(x+side*0.025,0.23),(x-side*0.05,0.13)],shade,0.032)
+                }
+                poly([(0.30,0.41),(0.09,0.23),(0.37,0.30)],color)
+                poly([(0.70,0.41),(0.91,0.23),(0.63,0.30)],color)
+                oval(0.23,0.29,0.54,0.58,color)
+                for x: CGFloat in [0.38,0.48,0.58] { oval(x,0.36,0.042,0.045,cream) }
+                eyes(0.48); muzzle(0.29)
+            case "raccoon":
+                roundEars(); head()
+                poly([(0.18,0.41),(0.40,0.39),(0.50,0.49),(0.60,0.39),(0.82,0.41),
+                      (0.80,0.62),(0.58,0.62),(0.50,0.55),(0.42,0.62),(0.20,0.62)],shade)
+                oval(0.32,0.57,0.36,0.22,cream)
+                oval(0.34,0.47,0.065,0.07,.white)
+                oval(0.595,0.47,0.065,0.07,.white)
+                oval(0.36,0.48,0.038,0.049,ink)
+                oval(0.615,0.48,0.038,0.049,ink)
+                oval(0.45,0.62,0.10,0.065,ink)
+            case "marten":
+                for x: CGFloat in [0.19,0.61] {
+                    oval(x,0.19,0.20,0.23,color)
+                    oval(x+0.05,0.23,0.10,0.12,cream)
+                }
+                oval(0.24,0.27,0.52,0.54,color)
+                poly([(0.31,0.57),(0.69,0.57),(0.67,0.75),(0.50,0.91),(0.33,0.75)],cream)
+                eyes(0.45); oval(0.451,0.61,0.098,0.07,ink)
+            case "owl":
+                poly([(0.17,0.45),(0.17,0.16),(0.43,0.31)],color)
+                poly([(0.57,0.31),(0.83,0.16),(0.83,0.45)],color)
+                oval(0.13,0.28,0.74,0.57,color)
+                oval(0.22,0.36,0.29,0.30,cream)
+                oval(0.49,0.36,0.29,0.30,cream)
+                eyes(0.46)
+                poly([(0.43,0.59),(0.57,0.59),(0.50,0.72)],DesignTokens.amber)
+                for x: CGFloat in [0.36,0.46,0.56] { line([(x,0.74),(x+0.045,0.79)],tint,0.019) }
+            case "penguin":
+                oval(0.19,0.15,0.62,0.72,color)
+                oval(0.24,0.31,0.28,0.39,cream)
+                oval(0.48,0.31,0.28,0.39,cream)
+                oval(0.29,0.56,0.42,0.28,cream)
+                eyes(0.45)
+                poly([(0.41,0.59),(0.59,0.59),(0.50,0.69)],DesignTokens.amber)
+                oval(0.32,0.81,0.16,0.07,DesignTokens.amber)
+                oval(0.52,0.81,0.16,0.07,DesignTokens.amber)
+            default:
+                // Unknown future server values remain recognizable without
+                // rewriting their registered identity.
+                roundEars(); head(); eyes(); muzzle()
+            }
+
+            // Accessories occupy different silhouettes and remain readable at
+            // chat-avatar sizes; none is deliberately a no-op.
+            switch accessory {
+            case "star-clip":
+                let vertices: [(CGFloat, CGFloat)] = (0..<10).map { i in
+                    let angle = -Double.pi/2 + Double(i)*Double.pi/5
+                    let radius = i.isMultiple(of: 2) ? 0.105 : 0.046
+                    return (0.75 + CGFloat(cos(angle)*radius), 0.29 + CGFloat(sin(angle)*radius))
+                }
+                poly(vertices,DesignTokens.amber)
+            case "glasses":
+                for x: CGFloat in [0.26,0.53] {
+                    context.stroke(Path(roundedRect: box(x,0.40,0.21,0.18), cornerRadius: 0.045*d),
+                                   with: .color(ink), lineWidth: max(1,d*0.03))
+                }
+                line([(0.47,0.46),(0.53,0.46)],ink,0.027)
+            case "headset":
+                var band = Path()
+                band.move(to: point(0.19,0.55))
+                band.addQuadCurve(to: point(0.81,0.55), control: point(0.50,-0.06))
+                context.stroke(band, with: .color(ink), style: StrokeStyle(lineWidth: max(1,d*0.045),lineCap: .round))
+                rounded(0.12,0.48,0.12,0.23,ink); rounded(0.76,0.48,0.12,0.23,ink)
+                line([(0.80,0.65),(0.73,0.76),(0.60,0.76)],ink,0.027)
+                oval(0.56,0.73,0.09,0.06,DesignTokens.blue)
+            case "scarf":
+                rounded(0.25,0.75,0.50,0.13,DesignTokens.blue)
+                poly([(0.61,0.82),(0.74,0.83),(0.79,0.95),(0.65,0.91)],DesignTokens.blue)
+                line([(0.31,0.80),(0.57,0.80)],cream,0.018)
+            case "cap":
+                oval(0.27,0.12,0.46,0.29,DesignTokens.blue)
+                rounded(0.26,0.32,0.50,0.09,DesignTokens.blue)
+                oval(0.53,0.35,0.31,0.07,ink)
+            default:
+                break
+            }
+        }
+        .accessibilityLabel("参数化头像：\(species)，配饰：\(accessory)")
     }
 }
 
