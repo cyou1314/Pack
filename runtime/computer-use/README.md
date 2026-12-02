@@ -133,3 +133,37 @@ approval/export path. The broker has no group publishing endpoint and is
 currently exercised with simulated providers, a simulated Hub transport,
 and a simulated desktop. No provider or group gains desktop authority
 from declaring this feature.
+
+## Developer App fixture (third slice)
+
+The debug App exposes a dedicated opt-in sheet only when PACK_DESKTOP_FIXTURE=1,
+PACK_DESKTOP_FIXTURE_NODE and PACK_DESKTOP_FIXTURE_REPO are absolute developer
+paths. No production provider declaration was changed. The sheet previews a fixed
+synthetic Agent, task, window, readAX-only grant and deadline; explicit local
+confirmation launches the Node fixture through private pipes, not shell or IPC
+listener. No account, real Hub, screenshot or AX content enters the transport.
+The fixture uses the existing broker, Supervisor, simulated driver and lease in a
+separate private fixture namespace. Stop is sent immediately, the UI refuses new
+actions and requires both a terminal idle receipt and process exit before allowing
+another grant. Unknown outcomes are not retried. This is not yet the real App-to-Hub
+claim binding, signed helper or live desktop backend. Do not enable real control.
+
+From an isolated repository checkout on a Mac, use Node 22 and run:
+```sh
+export PACK_DESKTOP_FIXTURE=1
+export PACK_DESKTOP_FIXTURE_NODE="$(command -v node)"
+export PACK_DESKTOP_FIXTURE_REPO="$(pwd -P)"
+STAGE="$(mktemp -d "${TMPDIR:-/tmp}/pack-fixture.XXXXXX")"
+bash app/make-bundle.sh "$STAGE/Pack.app"
+"$STAGE/Pack.app/Contents/MacOS/PackApp"
+```
+
+Use a dedicated synthetic test account. In Agent Management, open the Computer Use
+fixture, decline authorization (no child starts), then confirm, observe, stop and
+confirm the UI returns idle only after exit. Reopen with a fresh explicit grant.
+No Accessibility, Screen Recording or Automation permission is required. A
+same-boot leftover marker must not be deleted blindly; verify that all fixture
+processes have exited and use a reboot for the existing lease recovery model.
+
+Runtime subprocess tests: `node --test runtime/tests/computer-use-app-fixture.test.mjs`.
+GUI interaction and signed test helper require separate Mac acceptance.
