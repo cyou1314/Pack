@@ -29,15 +29,18 @@ export function createSimulatedComputerUseDriver() {
     click({ assertCurrent, parameters }) {
       assertCurrent();
       label = `Clicked ${parameters.x},${parameters.y}`;
+      return true;
     },
     typeText({ assertCurrent, parameters }) {
       assertCurrent();
       // The fixture keeps only the size, even when a caller supplies text.
       label = `Typed ${Buffer.byteLength(parameters.text)} bytes`;
+      return true;
     },
     pressKey({ assertCurrent, parameters }) {
       assertCurrent();
       label = `Pressed ${parameters.key}`;
+      return true;
     },
     stop() {
       active = false;

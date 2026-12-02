@@ -126,6 +126,7 @@ export class ComputerUseDriver {
       beforeEffect();
       if (action === 'readAX') return boundedAX(result);
       if (action === 'captureWindow') return boundedCapture(result, actual);
+      if (result !== true) deny('desktop_action_unconfirmed');
       return Object.freeze({ applied: true });
     } finally {
       this.#operation = null;

@@ -38,7 +38,7 @@ function fixture(t, overrides = {}, options = {}) {
   const driver = new ComputerUseDriver({ kind: 'simulated', capabilities: ['click'],
     health: async () => true, start: async () => {},
     resolveTarget: async () => ({ appId, windowId: 'fixture', instanceId: 'test-1', width: 50, height: 50 }),
-    click: async () => {}, stop: async () => ({ quiescent: true }), ...overrides });
+    click: async () => true, stop: async () => ({ quiescent: true }), ...overrides });
   const { leaseFactory } = leaseFixture(t);
   const settings = { driver, leaseFactory, ...options };
   const supervisor = new DesktopSupervisor(settings);

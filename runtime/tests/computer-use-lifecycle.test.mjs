@@ -33,7 +33,7 @@ function deferred() {
 function makeDriver(overrides = {}) {
   return new ComputerUseDriver({ kind: 'simulated', capabilities: ['click'],
     health: async () => true, start: async () => {}, resolveTarget: async () => target,
-    click: async () => {}, stop: () => ({ quiescent: true }), ...overrides });
+    click: async () => true, stop: () => ({ quiescent: true }), ...overrides });
 }
 
 function setup(t, driver = createSimulatedComputerUseDriver(), options = {}) {
@@ -144,6 +144,15 @@ test('operation deadline aborts work and never replays an unknown result', { tim
   assert.equal((await host.stop()).phase, 'idle');
   await assert.rejects(host.execute(session, click), { code: 'session_inactive' });
   assert.equal(actions, 1);
+});
+
+test('no positive acknowledgement or a private driver error never appears as success', async t => {
+  for (const clickImpl of [async () => false, async () => { throw Error(privateText); }]) {
+    const { host, hub } = setup(t, makeDriver({ click: clickImpl }));
+    const session = await host.start(grant, hub);
+    await assert.rejects(host.execute(session, click), { message: 'desktop_outcome_unknown' });
+    assert.equal((await host.stop()).phase, 'idle');
+  }
 });
 
 test('unconfirmed exit fails closed even when stop itself claims success', { timeout: 5000 }, async t => {
