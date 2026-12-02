@@ -439,9 +439,23 @@ private struct CenterHeader: View {
 
 private struct RoomView: View {
     @ObservedObject var state: AppState
+    private struct CollaborationTarget: Identifiable {
+        let id = UUID()
+        let target: AgentRoomReplyTarget
+    }
+    @State private var collaborationTarget: CollaborationTarget?
     private var visibleMessages: [RoomMessage] { state.messages.filter { !["task_card", "report", "question_answer"].contains($0.kind) } }
     var body: some View {
         VStack(spacing: 0) {
+        HStack {
+            Spacer()
+            Button("Agent 协作…") {
+                if let target = state.agentReplyTarget() {
+                    collaborationTarget = CollaborationTarget(target: target)
+                }
+            }
+                .disabled(state.agentReplyTarget() == nil)
+        }.padding(.horizontal, DesignTokens.chatInset).padding(.top, 6)
         if !state.roomLoading && !state.messages.isEmpty, let summary = state.roomSummary {
             SummaryCardView(summary: summary, expanded: state.summaryExpanded) {
                 withAnimation(DesignTokens.animFast) { state.summaryExpanded.toggle() }
@@ -492,6 +506,9 @@ private struct RoomView: View {
             if let id { withAnimation(DesignTokens.animStd) { proxy.scrollTo(id, anchor: .center) } }
         }
         }
+        }
+        .sheet(item: $collaborationTarget) { captured in
+            AgentCollaborationSheet(state: state, target: captured.target)
         }
     }
 }

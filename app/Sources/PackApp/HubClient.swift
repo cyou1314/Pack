@@ -201,6 +201,107 @@ actor HubClient {
                            args: ["room_id": roomID, "room": room, "body": body])
     }
 
+    // These calls deliberately bypass the generic session retry and error
+    // logging. A claim with a lost reply is ambiguous; never resend it blindly.
+    // Hub independently authenticates the owner Bearer and the device signature.
+    // A distinct MCP session for each signed command prevents concurrent
+    // worker calls from sharing mutable session/JSON-RPC state.
+    func isolatedCollaborationCommand(_ command: AgentSignedExecutorCommand) async throws
+        -> AgentExecutorCommandReply {
+        try await HubClient(cfg: cfg).collaborationExecutorCommand(command)
+    }
+
+    func collaborationCapability() async throws -> Int {
+        let result = try await callOnce(name: "collaboration_executor_status", args: [:])
+        guard result["available"] as? Bool == true,
+              let owner = optIntVal(result["owner_id"]), owner > 0 else {
+            throw HubError.badResponse("collaboration transport unavailable")
+        }
+        return owner
+    }
+
+    private func collaborationPreview(_ result: [String: Any]) throws -> AgentCollaborationPreview {
+        guard let run = result["run"] as? [String: Any] else {
+            throw HubError.badResponse("invalid collaboration run")
+        }
+        return try AgentCollaborationPreview(hubURL: cfg.hubUrl,
+            data: JSONSerialization.data(withJSONObject: run))
+    }
+
+    func reserveCollaboration(room: String, sourceMessageID: Int, mode: String,
+                              leader: String, workers: [String], reviewer: String,
+                              maxCalls: Int) async throws -> AgentCollaborationPreview {
+        try collaborationPreview(await callOnce(name: "collaboration_run_create", args: [
+            "room": room, "source_message_id": sourceMessageID, "mode": mode,
+            "leader_name": leader, "worker_names": workers, "reviewer_name": reviewer,
+            "max_calls": maxCalls, "deadline_seconds": 900
+        ]))
+    }
+
+    func readCollaboration(runID: UUID) async throws -> AgentCollaborationPreview {
+        let wire = runID.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        return try collaborationPreview(await callOnce(name: "collaboration_run_get",
+                                                        args: ["run_id": wire]))
+    }
+
+    func cancelCollaboration(runID: UUID) async throws -> AgentCollaborationPreview {
+        let wire = runID.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        // Use a new session so cancellation can run alongside an active command.
+        let isolated = HubClient(cfg: cfg)
+        let result = try await isolated.callOnce(name: "collaboration_run_cancel",
+                                                 args: ["run_id": wire])
+        return try collaborationPreview(result)
+    }
+
+    func pairCollaborationExecutor(executorID: UUID, publicKey: String,
+                                   hubURL: String) async throws {
+        guard try AgentHubMemberBindingStore.canonicalHubURL(cfg.hubUrl) == hubURL else {
+            throw HubError.badResponse("executor hub identity changed")
+        }
+        let wireID = executorID.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let reply = try await callOnce(name: "collaboration_executor_pair",
+            args: ["executor_id": wireID, "public_key": publicKey])
+        guard reply["paired"] as? Bool == true else {
+            throw HubError.badResponse("executor pairing not accepted")
+        }
+    }
+
+    func revokeCollaborationExecutor(executorID: UUID, hubURL: String) async throws -> Bool {
+        guard try AgentHubMemberBindingStore.canonicalHubURL(cfg.hubUrl) == hubURL else {
+            throw HubError.badResponse("executor hub identity changed")
+        }
+        let wireID = executorID.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let reply = try await callOnce(name: "collaboration_executor_revoke",
+                                       args: ["executor_id": wireID])
+        guard let revoked = reply["revoked"] as? Bool else {
+            throw HubError.badResponse("invalid executor revocation response")
+        }
+        return revoked
+    }
+
+    func collaborationExecutorCommand(_ command: AgentSignedExecutorCommand) async throws
+        -> AgentExecutorCommandReply {
+        guard try AgentHubMemberBindingStore.canonicalHubURL(cfg.hubUrl) == command.hubURL else {
+            throw HubError.badResponse("executor hub identity changed")
+        }
+        let reply = try await callOnce(name: "collaboration_executor_command", args: [
+            "executor_id": command.executorID, "issued_at": command.issuedAt,
+            "nonce": command.nonce, "payload": command.payload, "signature": command.signature
+        ])
+        guard let accepted = reply["accepted"] as? Bool else {
+            throw HubError.badResponse("invalid executor command response")
+        }
+        let fence = reply["fence"] as? String
+        if let fence, !accepted || !AgentExecutorCommand.validFence(fence) {
+            throw HubError.badResponse("invalid executor claim receipt")
+        }
+        let status = reply["step_status"] as? String
+        if let status, !["succeeded", "failed", "cancelled"].contains(status) {
+            throw HubError.badResponse("invalid executor step status")
+        }
+        return .init(accepted: accepted, fence: fence, stepStatus: status)
+    }
+
     func call(name: String, args: [String: Any] = [:]) async throws -> [String: Any] {
         do {
             return try await callOnce(name: name, args: args)

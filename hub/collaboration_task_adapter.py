@@ -5,6 +5,11 @@ does not dispatch Providers, expose task claims, or copy source-message content.
 Every linked task is immutable through legacy Hub task APIs until a future
 collaboration-aware execution adapter authorizes a specific transition.
 """
+import hashlib
+import hmac
+import json
+import re
+
 import collaboration_store
 
 
@@ -27,6 +32,54 @@ CREATE TABLE IF NOT EXISTS collaboration_task_mutations (
     FOREIGN KEY(run_id, step_key)
         REFERENCES collaboration_task_links(run_id, step_key) ON DELETE RESTRICT
 );
+-- Internal execution binding. Only opaque identifiers; no prompts, outputs,
+-- API credentials or local profile names are accepted by this schema.
+CREATE TABLE IF NOT EXISTS collaboration_execution_bindings (
+    run_id TEXT NOT NULL,
+    step_key TEXT NOT NULL,
+    executor_id TEXT NOT NULL CHECK(length(executor_id)=32 AND executor_id NOT GLOB '*[^0-9a-f]*'),
+    execution_id TEXT NOT NULL UNIQUE CHECK(length(execution_id)=32 AND execution_id NOT GLOB '*[^0-9a-f]*'),
+    created_at REAL NOT NULL,
+    fence_digest TEXT CHECK(fence_digest IS NULL OR
+        (length(fence_digest)=64 AND fence_digest NOT GLOB '*[^0-9a-f]*')),
+    completion_succeeded INTEGER CHECK(completion_succeeded IN (0,1)),
+    PRIMARY KEY(run_id, step_key),
+    FOREIGN KEY(run_id, step_key)
+        REFERENCES collaboration_task_links(run_id, step_key) ON DELETE RESTRICT,
+    CHECK(completion_succeeded IS NULL OR fence_digest IS NOT NULL)
+);
+CREATE TABLE IF NOT EXISTS collaboration_executor_keys (
+    executor_id TEXT PRIMARY KEY CHECK(length(executor_id)=32),
+    owner_id INTEGER NOT NULL REFERENCES members(id),
+    public_key TEXT NOT NULL CHECK(length(public_key)=64),
+    created_at REAL NOT NULL,
+    revoked_at REAL
+);
+CREATE TABLE IF NOT EXISTS collaboration_executor_nonces (
+    executor_id TEXT NOT NULL REFERENCES collaboration_executor_keys(executor_id),
+    nonce TEXT NOT NULL CHECK(length(nonce)=32),
+    expires_at REAL NOT NULL,
+    PRIMARY KEY(executor_id, nonce)
+);
+CREATE INDEX IF NOT EXISTS idx_collaboration_executor_nonce_expiry
+    ON collaboration_executor_nonces(expires_at);
+CREATE INDEX IF NOT EXISTS idx_collaboration_execution_executor
+    ON collaboration_execution_bindings(executor_id);
+CREATE TRIGGER IF NOT EXISTS collaboration_execution_identity_immutable
+BEFORE UPDATE ON collaboration_execution_bindings
+WHEN NEW.run_id != OLD.run_id OR NEW.step_key != OLD.step_key
+  OR NEW.executor_id != OLD.executor_id OR NEW.execution_id != OLD.execution_id
+  OR NEW.created_at != OLD.created_at
+  OR (OLD.fence_digest IS NOT NULL AND NEW.fence_digest IS NOT OLD.fence_digest)
+  OR (OLD.completion_succeeded IS NOT NULL AND NEW.completion_succeeded IS NOT OLD.completion_succeeded)
+BEGIN
+    SELECT RAISE(ABORT, 'collaboration execution binding is immutable');
+END;
+CREATE TRIGGER IF NOT EXISTS collaboration_execution_no_delete
+BEFORE DELETE ON collaboration_execution_bindings
+BEGIN
+    SELECT RAISE(ABORT, 'collaboration execution binding cannot be deleted');
+END;
 CREATE TRIGGER IF NOT EXISTS collaboration_task_link_validate
 BEFORE INSERT ON collaboration_task_links
 BEGIN
@@ -309,3 +362,386 @@ def task_links_snapshot(conn, run_id):
     for step in run["steps"]:
         step["task_id"] = links[step["key"]]
     return run
+
+
+# Internal only. Do not register these functions as general MCP tools.
+# The trusted entry point must authenticate the owner AND the paired executor,
+# validate local provider readiness and grants, and supply server time.
+_MAX_EXECUTOR_PARALLEL = 3
+
+
+def _opaque_id(value, label):
+    if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{32}", value) is None:
+        raise ValueError(f"invalid {label}")
+    return value
+
+
+def _require_execution_owner(conn, run_id, actor_id, actor_role):
+    _opaque_id(run_id, "run ID")
+    collaboration_store._positive_id(actor_id, "actor ID")
+    if actor_role != "owner" or not collaboration_store._is_owner_member(conn, actor_id):
+        raise PermissionError("active owner authorization required")
+    row = conn.execute(
+        "SELECT owner_id FROM collaboration_runs WHERE id=?", (run_id,)
+    ).fetchone()
+    if row is None or row[0] != actor_id:
+        raise PermissionError("run owner authorization required")
+
+
+def bind_local_execution(conn, run_id, *, actor_id, actor_role, executor_id,
+                         execution_ids, now):
+    """Bind an entire explicitly approved run to stable local IDs atomically.
+
+    The caller persists the local plan and verifies executor identity before
+    invoking this function. An executor ID is a binding, NOT a credential.
+    Replay permits only the identical mapping; it cannot change the executor,
+    reassign a step, or turn a held task into a legacy claimable task.
+    """
+    _require_write(conn)
+    _require_execution_owner(conn, run_id, actor_id, actor_role)
+    _opaque_id(executor_id, "executor ID")
+    now = collaboration_store._timestamp(now)
+    if not isinstance(execution_ids, dict) or not 1 <= len(execution_ids) <= 8:
+        raise ValueError("invalid execution mapping")
+    links = _task_ids(conn, run_id)
+    if set(execution_ids) != set(links):
+        raise ValueError("execution mapping must cover all held steps")
+    for execution_id in execution_ids.values():
+        _opaque_id(execution_id, "execution ID")
+    if len(set(execution_ids.values())) != len(execution_ids):
+        raise ValueError("duplicate execution ID")
+    existing = conn.execute(
+        "SELECT step_key,executor_id,execution_id FROM collaboration_execution_bindings "
+        "WHERE run_id=?", (run_id,)
+    ).fetchall()
+    if existing:
+        if len(existing) != len(links) or any(
+            row[1] != executor_id or execution_ids.get(row[0]) != row[2]
+            for row in existing
+        ):
+            raise ValueError("execution mapping conflicts with existing binding")
+        return True
+    if not collaboration_store._active(conn, run_id, now):
+        sync_terminal_tasks(conn, run_id, now=now)
+        return False
+    run = collaboration_store.snapshot(conn, run_id)
+    if not run or set(links) != {step["key"] for step in run["steps"]} or any(
+        step["status"] != "pending" for step in run["steps"]
+    ):
+        raise ValueError("run is not a complete pending held plan")
+    # Preflight conflicts before the first write, even if a trusted caller
+    # handles a validation error inside its encompassing transaction.
+    if any(conn.execute(
+        "SELECT 1 FROM collaboration_execution_bindings WHERE execution_id=?",
+        (execution_id,),
+    ).fetchone() for execution_id in execution_ids.values()):
+        raise ValueError("execution ID already bound to another step")
+    conn.executemany(
+        "INSERT INTO collaboration_execution_bindings"
+        "(run_id,step_key,executor_id,execution_id,created_at) VALUES(?,?,?,?,?)",
+        [(run_id, key, executor_id, execution_id, now)
+         for key, execution_id in sorted(execution_ids.items())],
+    )
+    return True
+
+
+def _bound_row(conn, run_id, step_key, executor_id, execution_id):
+    _opaque_id(executor_id, "executor ID")
+    _opaque_id(execution_id, "execution ID")
+    return conn.execute(
+        "SELECT b.fence_digest,b.completion_succeeded,s.member_id,s.status "
+        "FROM collaboration_execution_bindings b JOIN collaboration_steps s "
+        "ON s.run_id=b.run_id AND s.step_key=b.step_key "
+        "WHERE b.run_id=? AND b.step_key=? AND b.executor_id=? AND b.execution_id=?",
+        (run_id, step_key, executor_id, execution_id),
+    ).fetchone()
+
+
+def claim_bound_step(conn, run_id, step_key, *, actor_id, actor_role,
+                     executor_id, execution_id, eligible_member_ids, now):
+    """Return a fresh fence exactly once; lost claim replies are not reissued.
+
+    Holds the native task blocked. The actual Provider call belongs to the
+    local execution journal; this metadata transition does not dispatch it.
+    """
+    _require_write(conn)
+    _require_execution_owner(conn, run_id, actor_id, actor_role)
+    now = collaboration_store._timestamp(now)
+    row = _bound_row(conn, run_id, step_key, executor_id, execution_id)
+    if row is None:
+        return None
+    collaboration_store.expire_due(conn, now=now)
+    if row[0] is not None:
+        return None
+    if not collaboration_store._active(conn, run_id, now):
+        sync_terminal_tasks(conn, run_id, now=now)
+        return None
+    # Serialize across all bound runs on one executor. Also exclude simultaneous
+    # use of the same member across runs, including ledger-only running steps.
+    count = conn.execute(
+        "SELECT COUNT(*) FROM collaboration_execution_bindings b "
+        "JOIN collaboration_steps s ON s.run_id=b.run_id AND s.step_key=b.step_key "
+        "JOIN collaboration_runs r ON r.id=s.run_id "
+        "WHERE b.executor_id=? AND s.status='running' AND r.status='active'",
+        (executor_id,),
+    ).fetchone()[0]
+    if count >= _MAX_EXECUTOR_PARALLEL:
+        return None
+    if conn.execute(
+        "SELECT 1 FROM collaboration_steps s JOIN collaboration_runs r ON r.id=s.run_id "
+        "WHERE s.member_id=? AND s.status='running' AND r.status='active' LIMIT 1",
+        (row[2],),
+    ).fetchone():
+        return None
+    fence = collaboration_store._claim_step(
+        conn, run_id, step_key, member_id=row[2],
+        eligible_member_ids=eligible_member_ids, now=now, linked=True,
+    )
+    if fence is None:
+        return None
+    changed = conn.execute(
+        "UPDATE collaboration_execution_bindings SET fence_digest=? "
+        "WHERE run_id=? AND step_key=? AND fence_digest IS NULL",
+        (hashlib.sha256(fence.encode("ascii")).hexdigest(), run_id, step_key),
+    ).rowcount
+    if changed != 1:
+        raise RuntimeError("execution binding changed during claim")
+    return fence
+
+
+def finish_bound_step(conn, run_id, step_key, *, actor_id, actor_role,
+                      executor_id, execution_id, fence, succeeded, now):
+    """Accept a matching completion once; duplicate receipts are idempotent.
+
+    Never takes result content. The same original fence can acknowledge a
+    committed completion if a reply was lost, but cannot change its outcome.
+    """
+    _require_write(conn)
+    _require_execution_owner(conn, run_id, actor_id, actor_role)
+    _opaque_id(fence, "fence")
+    if type(succeeded) is not bool:
+        raise ValueError("invalid completion")
+    now = collaboration_store._timestamp(now)
+    row = _bound_row(conn, run_id, step_key, executor_id, execution_id)
+    digest = hashlib.sha256(fence.encode("ascii")).hexdigest()
+    if row is None or row[0] is None or not hmac.compare_digest(row[0], digest):
+        return False
+    if row[1] is not None:
+        return row[1] == int(succeeded)
+    accepted = collaboration_store._finish_step(
+        conn, run_id, step_key, fence=fence, succeeded=succeeded, now=now, linked=True,
+    )
+    if accepted:
+        changed = conn.execute(
+            "UPDATE collaboration_execution_bindings SET completion_succeeded=? "
+            "WHERE run_id=? AND step_key=? AND completion_succeeded IS NULL",
+            (int(succeeded), run_id, step_key),
+        ).rowcount
+        if changed != 1:
+            raise RuntimeError("execution receipt changed during completion")
+        sync_terminal_tasks(conn, run_id, now=now)
+    return accepted
+
+
+# Owner-authenticated, paired-device command protocol. Public keys only at Hub.
+# The MCP entry point is disabled by default; this module never invokes a model.
+_SIGNATURE_WINDOW = 60
+_COMMAND_DOMAIN = "pack-collaboration-executor-v1"
+
+
+def _hex(value, length, label):
+    if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{%d}" % length, value) is None:
+        raise ValueError(f"invalid {label}")
+    return value
+
+
+def _active_owner(conn, actor_id, actor_role):
+    collaboration_store._positive_id(actor_id, "actor ID")
+    if actor_role != "owner" or not collaboration_store._is_owner_member(conn, actor_id):
+        raise PermissionError("active owner authorization required")
+    row = conn.execute("SELECT COALESCE(access_mode,'full') FROM members WHERE id=?",
+                       (actor_id,)).fetchone()
+    if not row or row[0] == "readonly":
+        raise PermissionError("owner write access required")
+
+
+def pair_executor(conn, *, actor_id, actor_role, executor_id, public_key, now):
+    """Explicit owner operation; key rotation requires a new executor identity."""
+    _require_write(conn)
+    _active_owner(conn, actor_id, actor_role)
+    _opaque_id(executor_id, "executor ID")
+    _hex(public_key, 64, "public key")
+    now = collaboration_store._timestamp(now)
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key))
+    row = conn.execute(
+        "SELECT owner_id,public_key,revoked_at FROM collaboration_executor_keys WHERE executor_id=?",
+        (executor_id,),
+    ).fetchone()
+    if row:
+        if tuple(row) != (actor_id, public_key, None):
+            raise PermissionError("executor already bound or revoked")
+        return
+    conn.execute(
+        "INSERT INTO collaboration_executor_keys(executor_id,owner_id,public_key,created_at) "
+        "VALUES(?,?,?,?)", (executor_id, actor_id, public_key, now),
+    )
+
+
+def revoke_executor(conn, *, actor_id, actor_role, executor_id, now):
+    _require_write(conn)
+    _active_owner(conn, actor_id, actor_role)
+    _opaque_id(executor_id, "executor ID")
+    now = collaboration_store._timestamp(now)
+    changed = bool(conn.execute(
+        "UPDATE collaboration_executor_keys SET revoked_at=? "
+        "WHERE executor_id=? AND owner_id=? AND revoked_at IS NULL",
+        (now, executor_id, actor_id),
+    ).rowcount)
+    if changed:
+        runs = conn.execute(
+            "SELECT DISTINCT r.id FROM collaboration_runs r "
+            "JOIN collaboration_execution_bindings b ON b.run_id=r.id "
+            "WHERE b.executor_id=? AND r.owner_id=? AND r.status='active'",
+            (executor_id, actor_id),
+        ).fetchall()
+        for run in runs:
+            collaboration_store._stop(conn, run[0], "cancelled", now)
+            sync_terminal_tasks(conn, run[0], now=now)
+    return changed
+
+
+def _command_bytes(owner_id, executor_id, issued_at, nonce, payload):
+    return "\n".join((_COMMAND_DOMAIN, str(owner_id), executor_id, str(issued_at),
+                      nonce, payload)).encode("utf-8")
+
+
+def _command_payload(payload):
+    if not isinstance(payload, str) or len(payload) > 4096 or not payload.isascii():
+        raise ValueError("invalid executor payload")
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate command field")
+            result[key] = value
+        return result
+    obj = json.loads(payload, object_pairs_hook=unique_object)
+    if not isinstance(obj, dict):
+        raise ValueError("invalid executor command")
+    action = obj.get("action")
+    common = {"action", "run_id"}
+    required = {
+        "bind": common | {"execution_ids"},
+        "claim": common | {"step_key", "execution_id"},
+        "revalidate": common | {"step_key", "execution_id", "fence"},
+        "finish": common | {"step_key", "execution_id", "fence", "succeeded"},
+    }
+    if not isinstance(action, str) or action not in required or set(obj) != required[action]:
+        raise ValueError("invalid executor command fields")
+    _opaque_id(obj["run_id"], "run ID")
+    if action == "bind":
+        ids = obj["execution_ids"]
+        if not isinstance(ids, dict) or not 1 <= len(ids) <= 8:
+            raise ValueError("invalid execution mapping")
+        for key, value in ids.items():
+            if re.fullmatch(r"[a-z0-9-]{1,64}", key) is None:
+                raise ValueError("invalid step key")
+            _opaque_id(value, "execution ID")
+    else:
+        if not isinstance(obj["step_key"], str) or re.fullmatch(
+            r"[a-z0-9-]{1,64}", obj["step_key"]
+        ) is None:
+            raise ValueError("invalid step key")
+        _opaque_id(obj["execution_id"], "execution ID")
+        if action != "claim":
+            _opaque_id(obj["fence"], "fence")
+        if action == "finish" and type(obj["succeeded"]) is not bool:
+            raise ValueError("invalid completion")
+    return obj
+
+
+def execute_signed_command(conn, *, actor_id, actor_role, executor_id, issued_at,
+                           nonce, payload, signature, now):
+    """Verify a fresh device signature and perform one metadata-only transition.
+
+    All checks and nonce consumption share the same write transaction. A lost
+    claim response cannot be replayed to retrieve its fence; a fresh signed
+    finish can acknowledge a previously committed identical receipt.
+    """
+    _require_write(conn)
+    _active_owner(conn, actor_id, actor_role)
+    _opaque_id(executor_id, "executor ID")
+    _opaque_id(nonce, "nonce")
+    _hex(signature, 128, "signature")
+    now = collaboration_store._timestamp(now)
+    if type(issued_at) is not int or abs(now - issued_at) > _SIGNATURE_WINDOW:
+        raise PermissionError("expired executor signature")
+    obj = _command_payload(payload)
+    key = conn.execute(
+        "SELECT public_key FROM collaboration_executor_keys "
+        "WHERE executor_id=? AND owner_id=? AND revoked_at IS NULL",
+        (executor_id, actor_id),
+    ).fetchone()
+    if not key:
+        raise PermissionError("executor not paired")
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    try:
+        Ed25519PublicKey.from_public_bytes(bytes.fromhex(key[0])).verify(
+            bytes.fromhex(signature),
+            _command_bytes(actor_id, executor_id, issued_at, nonce, payload),
+        )
+    except InvalidSignature:
+        raise PermissionError("invalid executor signature") from None
+    conn.execute("DELETE FROM collaboration_executor_nonces WHERE expires_at<?", (now,))
+    if conn.execute(
+        "SELECT 1 FROM collaboration_executor_nonces WHERE executor_id=? AND nonce=?",
+        (executor_id, nonce),
+    ).fetchone():
+        raise PermissionError("executor signature replay")
+    conn.execute(
+        "INSERT INTO collaboration_executor_nonces(executor_id,nonce,expires_at) VALUES(?,?,?)",
+        (executor_id, nonce, issued_at + _SIGNATURE_WINDOW),
+    )
+    run_id = obj["run_id"]
+    _require_execution_owner(conn, run_id, actor_id, actor_role)
+    identity = dict(actor_id=actor_id, actor_role=actor_role, executor_id=executor_id, now=now)
+    if obj["action"] == "bind":
+        return {"accepted": bind_local_execution(
+            conn, run_id, execution_ids=obj["execution_ids"], **identity)}
+    step_key, execution_id = obj["step_key"], obj["execution_id"]
+    if obj["action"] == "claim":
+        run = collaboration_store.snapshot(conn, run_id)
+        eligible = {s["member_id"] for s in run["steps"]
+                    if collaboration_store._member_is_eligible(conn, s["member_id"], run["room_id"])}
+        fence = claim_bound_step(conn, run_id, step_key, execution_id=execution_id,
+                                 eligible_member_ids=eligible, **identity)
+        return {"accepted": fence is not None, "fence": fence}
+    if obj["action"] == "finish":
+        accepted = finish_bound_step(
+            conn, run_id, step_key, execution_id=execution_id, fence=obj["fence"],
+            succeeded=obj["succeeded"], **identity)
+        # Receipt acceptance and successful step outcome are distinct: the
+        # member may have lost eligibility before the result was committed.
+        status = conn.execute(
+            "SELECT status FROM collaboration_steps WHERE run_id=? AND step_key=?",
+            (run_id, step_key),
+        ).fetchone() if accepted else None
+        return {"accepted": accepted, "step_status": status[0] if status else None}
+    # Revalidate immediately before dispatch; never renew or allocate a fence.
+    if not collaboration_store._active(conn, run_id, now):
+        sync_terminal_tasks(conn, run_id, now=now)
+        return {"accepted": False}
+    row = _bound_row(conn, run_id, step_key, executor_id, execution_id)
+    run = collaboration_store.snapshot(conn, run_id)
+    expected = hashlib.sha256(obj["fence"].encode("ascii")).hexdigest()
+    live_fence = conn.execute(
+        "SELECT fence FROM collaboration_steps WHERE run_id=? AND step_key=?",
+        (run_id, step_key),
+    ).fetchone()
+    accepted = bool(row and row[0] and row[1] is None and row[3] == "running"
+                    and hmac.compare_digest(row[0], expected)
+                    and live_fence and live_fence[0] == obj["fence"]
+                    and collaboration_store._member_is_eligible(conn, row[2], run["room_id"]))
+    return {"accepted": accepted}

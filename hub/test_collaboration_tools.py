@@ -8,6 +8,10 @@ import sqlite3
 import tempfile
 import threading
 import time
+import uuid
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from collaboration_task_adapter import _command_bytes
 
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
@@ -59,7 +63,15 @@ def main():
             os.path.join(temp, ".dispatcher_token"), encoding="utf-8"
         ).read().strip()
         port = free_port()
-        server = hub.build_server()
+        previous_flag = os.environ.get("PACK_COLLABORATION_EXECUTOR_TRANSPORT")
+        os.environ["PACK_COLLABORATION_EXECUTOR_TRANSPORT"] = "1"
+        try:
+            server = hub.build_server()
+        finally:
+            if previous_flag is None:
+                os.environ.pop("PACK_COLLABORATION_EXECUTOR_TRANSPORT", None)
+            else:
+                os.environ["PACK_COLLABORATION_EXECUTOR_TRANSPORT"] = previous_flag
         thread = threading.Thread(
             target=server.run,
             kwargs={"transport": "http", "host": "127.0.0.1",
@@ -173,6 +185,108 @@ def main():
                 **args, "source_message_id": posted["message_id"] + 1000,
                 "max_calls": 0})
             assert "error" in invalid_budget, invalid_budget
+            # Capability is owner-only; does not reveal device metadata.
+            capability = await call(port, owner["token"], "collaboration_executor_status", {})
+            assert capability.get("available") is True, capability
+            assert capability["owner_id"] == run["owner_id"], capability
+            assert "error" in await call(port, agent["token"], "collaboration_executor_status", {})
+            assert "error" in await call(port, dispatcher_token, "collaboration_executor_status", {})
+
+            # Paired device + owner authentication through the actual MCP path.
+            signed_source = await call(port, owner["token"], "room_post", {
+                "room": "pack-main", "body": "signed execution fixture"})
+            signed_run = await call(port, owner["token"], "collaboration_run_create", {
+                **args, "source_message_id": signed_source["message_id"]})
+            rid = signed_run["run"]["id"]
+            owner_id = signed_run["run"]["owner_id"]
+            device = uuid.uuid4().hex
+            execution = uuid.uuid4().hex
+            private = Ed25519PrivateKey.generate()
+            public = private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+            pairing = {"executor_id": device, "public_key": public}
+            for token in (agent["token"], dispatcher_token):
+                denied = await call(port, token, "collaboration_executor_pair", pairing)
+                assert "error" in denied, denied
+            paired = await call(port, owner["token"], "collaboration_executor_pair", pairing)
+            assert paired.get("paired") is True, paired
+
+            def signed(obj, *, key=private, issued_at=None):
+                payload = json.dumps(obj, sort_keys=True, separators=(",", ":"))
+                issued = int(time.time()) if issued_at is None else issued_at
+                nonce = uuid.uuid4().hex
+                signature = key.sign(
+                    _command_bytes(owner_id, device, issued, nonce, payload)).hex()
+                return dict(executor_id=device, issued_at=issued, nonce=nonce,
+                            payload=payload, signature=signature)
+
+            async def command(obj, **kwargs):
+                return await call(port, owner["token"], "collaboration_executor_command",
+                                  signed(obj, **kwargs))
+
+            bind = {"action": "bind", "run_id": rid, "execution_ids": {"answer": execution}}
+            forged = await command(bind, key=Ed25519PrivateKey.generate())
+            assert "error" in forged, forged
+            expired = await command(bind, issued_at=int(time.time()) - 120)
+            assert "error" in expired, expired
+            nonowner = await call(port, agent["token"], "collaboration_executor_command",
+                                  signed(bind))
+            assert "error" in nonowner, nonowner
+            tampered = signed(bind)
+            tampered["payload"] = json.dumps({**bind, "execution_ids": {"answer": uuid.uuid4().hex}})
+            denied = await call(port, owner["token"], "collaboration_executor_command", tampered)
+            assert "error" in denied, denied
+            accepted = await command(bind)
+            assert accepted.get("accepted") is True, accepted
+            claim = {"action": "claim", "run_id": rid, "step_key": "answer",
+                     "execution_id": execution}
+            envelope = signed(claim)
+            claimed = await call(port, owner["token"], "collaboration_executor_command", envelope)
+            fence = claimed.get("fence")
+            assert claimed.get("accepted") is True and fence, claimed
+            replayed = await call(port, owner["token"], "collaboration_executor_command", envelope)
+            assert "error" in replayed, replayed
+            second = await command(claim)
+            assert second.get("accepted") is False and second.get("fence") is None, second
+            check = {**claim, "action": "revalidate", "fence": fence}
+            assert (await command(check)).get("accepted") is True
+            assert (await command({**check, "fence": uuid.uuid4().hex})).get("accepted") is False
+            finish = {**check, "action": "finish", "succeeded": True}
+            assert (await command(finish)).get("accepted") is True
+            assert (await command(finish)).get("accepted") is True
+            assert (await command({**finish, "succeeded": False})).get("accepted") is False
+            assert (await command(check)).get("accepted") is False
+            result = await call(port, owner["token"], "collaboration_run_get", {"run_id": rid})
+            assert result["run"]["status"] == "succeeded", result
+            assert result["run"]["calls_used"] == 1, result
+            assert fence not in json.dumps(result), result
+            with sqlite3.connect(hub.DB_PATH) as conn:
+                task = conn.execute("SELECT result,status FROM tasks WHERE id=?",
+                                    (signed_run["task_ids"]["answer"],)).fetchone()
+                assert task == (None, "cancelled"), task
+            # Revocation stops active plans, not just future authentication.
+            another_source = await call(port, owner["token"], "room_post", {
+                "room": "pack-main", "body": "revocation fixture"})
+            another_run = await call(port, owner["token"], "collaboration_run_create", {
+                **args, "source_message_id": another_source["message_id"]})
+            another_id = another_run["run"]["id"]
+            another_execution = uuid.uuid4().hex
+            assert (await command({"action": "bind", "run_id": another_id,
+                                   "execution_ids": {"answer": another_execution}})).get("accepted") is True
+            another_claim = {"action": "claim", "run_id": another_id, "step_key": "answer",
+                             "execution_id": another_execution}
+            another_fence = (await command(another_claim)).get("fence")
+            assert another_fence
+            revoked = await call(port, owner["token"], "collaboration_executor_revoke",
+                                 {"executor_id": device})
+            assert revoked.get("revoked") is True, revoked
+            cancelled_by_revocation = await call(port, owner["token"], "collaboration_run_get",
+                                                 {"run_id": another_id})
+            assert cancelled_by_revocation["run"]["status"] == "cancelled", cancelled_by_revocation
+            assert "error" in await command({**another_claim, "action": "finish",
+                                            "fence": another_fence, "succeeded": True})
+            assert "error" in await command(finish)
+            assert "error" in await call(port, owner["token"], "collaboration_executor_pair", pairing)
+
             return {"run_id": run["id"], "task_id": task_id}
 
         result = asyncio.run(scenario())

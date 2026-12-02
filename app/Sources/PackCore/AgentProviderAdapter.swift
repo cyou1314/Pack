@@ -1,12 +1,13 @@
 import Foundation
+import CryptoKit
 
-public enum AgentChatRole: String, Sendable {
+public enum AgentChatRole: String, Codable, Sendable {
     case system
     case user
     case assistant
 }
 
-public struct AgentChatMessage: Equatable, Sendable {
+public struct AgentChatMessage: Codable, Equatable, Sendable {
     public let role: AgentChatRole
     public let text: String
 
@@ -16,7 +17,7 @@ public struct AgentChatMessage: Equatable, Sendable {
     }
 }
 
-public struct AgentChatRequest: Equatable, Sendable {
+public struct AgentChatRequest: Codable, Equatable, Sendable {
     public let messages: [AgentChatMessage]
     public let maxOutputTokens: Int
     public let timeoutSeconds: TimeInterval
@@ -46,6 +47,7 @@ public struct AgentChatRequest: Equatable, Sendable {
 
 public struct AgentTokenUsage: Equatable, Sendable {
     public let inputTokens: Int?
+    /// Billable output tokens, including reasoning when the provider itemizes it.
     public let outputTokens: Int?
 
     public init(inputTokens: Int?, outputTokens: Int?) {
@@ -71,7 +73,7 @@ public struct AgentChatResponse: Equatable, Sendable {
     }
 }
 
-public enum AgentProviderError: Error, Equatable {
+public enum AgentProviderError: Error, Equatable, Sendable {
     case invalidRequest
     case profileNotFound
     case unsupportedMode
@@ -84,12 +86,14 @@ public enum AgentProviderError: Error, Equatable {
     case redirectRejected(String)
     case remoteFailure(String, statusCode: Int, requestID: String?)
     case transportFailure(String)
+    case requestTimedOut
     case invalidHTTPResponse
     case responseTooLarge
     case malformedResponse(String)
     case emptyResponse(String)
     case incompleteResponse(String, status: String)
     case contentBlocked(String)
+    case executionBlocked(AgentExecutionState)
 }
 
 public struct AgentHTTPRequest: Sendable {
@@ -178,7 +182,13 @@ public final class AgentURLSessionTransport: AgentHTTPTransport, @unchecked Send
             urlRequest.setValue(value, forHTTPHeaderField: name)
         }
 
-        let (data, response) = try await session.data(for: urlRequest)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: urlRequest)
+        } catch let error as URLError where error.code == .timedOut {
+            throw AgentProviderError.requestTimedOut
+        }
         guard let http = response as? HTTPURLResponse else {
             throw AgentProviderError.invalidHTTPResponse
         }
@@ -197,20 +207,165 @@ public final class AgentURLSessionTransport: AgentHTTPTransport, @unchecked Send
 public struct AgentProviderClient: Sendable {
     private let registry: AgentRegistryStore
     private let vault: AgentCredentialVault
+    private let journal: AgentExecutionJournal
+    private let costLedger: AgentCostLedger?
     private let transport: any AgentHTTPTransport
 
     public init(registry: AgentRegistryStore,
                 vault: AgentCredentialVault,
+                journal: AgentExecutionJournal,
+                costLedger: AgentCostLedger? = nil,
                 transport: any AgentHTTPTransport = AgentURLSessionTransport()) {
         self.registry = registry
         self.vault = vault
+        self.journal = journal
+        self.costLedger = costLedger
         self.transport = transport
     }
 
-    /// Sends a text-only request through the adapter selected by the registered
-    /// API profile. Native sessions and unregistered profiles never enter this path.
+    private struct FingerprintMessage: Encodable {
+        let role: String
+        let text: String
+    }
+
+    private struct FingerprintEnvelope: Encodable {
+        let adapterVersion: Int
+        let providerID: String
+        let modelID: String
+        let messages: [FingerprintMessage]
+        let maxOutputTokens: Int
+        let timeoutSeconds: TimeInterval
+    }
+
+    static func requestFingerprint(_ request: AgentChatRequest,
+                                   providerID: String,
+                                   modelID: String) throws -> String {
+        try request.validate()
+        let envelope = FingerprintEnvelope(
+            adapterVersion: 1,
+            providerID: providerID,
+            modelID: modelID,
+            messages: request.messages.map {
+                FingerprintMessage(role: $0.role.rawValue, text: $0.text)
+            },
+            maxOutputTokens: request.maxOutputTokens,
+            timeoutSeconds: request.timeoutSeconds)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let digest = SHA256.hash(data: try encoder.encode(envelope))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func storedResponse(_ response: AgentChatResponse) -> AgentExecutionStoredResponse {
+        AgentExecutionStoredResponse(
+            providerID: response.providerID,
+            modelID: response.modelID,
+            text: response.text,
+            inputTokens: response.usage.inputTokens,
+            outputTokens: response.usage.outputTokens,
+            requestID: response.requestID)
+    }
+
+    private func chatResponse(_ response: AgentExecutionStoredResponse) -> AgentChatResponse {
+        AgentChatResponse(
+            providerID: response.providerID,
+            modelID: response.modelID,
+            text: response.text,
+            usage: AgentTokenUsage(inputTokens: response.inputTokens,
+                                   outputTokens: response.outputTokens),
+            requestID: response.requestID)
+    }
+
+    private func recordPostDispatchFailure(_ error: Error,
+                                            executionID: UUID) async {
+        if error is CancellationError {
+            try? await journal.markOutcomeUnknown(
+                executionID, code: "cancelled_after_dispatch")
+            return
+        }
+        if let providerError = error as? AgentProviderError {
+            switch providerError {
+            case .transportFailure, .requestTimedOut, .invalidHTTPResponse,
+                 .responseTooLarge, .malformedResponse, .emptyResponse,
+                 .incompleteResponse, .remoteFailure:
+                try? await journal.markOutcomeUnknown(
+                    executionID, code: "transport_or_timeout_outcome_unknown")
+            default:
+                // An HTTP response or a local adapter rejection was received;
+                // this invocation is terminal and must not be silently resent.
+                try? await journal.markRejected(
+                    executionID, code: "provider_or_response_rejected")
+            }
+            return
+        }
+        // Unknown post-dispatch failures are conservatively non-retryable.
+        try? await journal.markOutcomeUnknown(
+            executionID, code: "unexpected_post_dispatch_failure")
+    }
+
+    /// Sends a text-only request through the registered official API adapter.
+    /// The caller must supply a stable ID to replay or inspect the same logical
+    /// invocation, and a new ID for each explicitly new invocation.
     public func send(_ request: AgentChatRequest,
-                     profileID: UUID) async throws -> AgentChatResponse {
+                     profileID: UUID,
+                     executionID: UUID,
+                     budgetScopeID: UUID? = nil,
+                     runBudgetLimitMicrosUSD: Int64? = nil) async throws -> AgentChatResponse {
+        try await sendOwned(request, profileID: profileID, executionID: executionID,
+                            budgetScopeID: budgetScopeID,
+                            runBudgetLimitMicrosUSD: runBudgetLimitMicrosUSD,
+                            approvedTarget: nil, beforeDispatch: nil)
+    }
+
+    // Internal collaboration entry point. A target is pinned to the reviewed
+    // provider/model; the gate runs after budget reservation and before the
+    // durable dispatch boundary. Cached replies never invoke the gate.
+    func sendApproved(_ request: AgentChatRequest, profileID: UUID,
+                      executionID: UUID, budgetScopeID: UUID,
+                      runBudgetLimitMicrosUSD: Int64,
+                      approvedTarget: AgentCollaborationRequestApproval,
+                      beforeDispatch: @escaping @Sendable () async throws -> Void) async throws -> AgentChatResponse {
+        guard approvedTarget.isValid, approvedTarget.profileID == profileID else {
+            throw AgentCollaborationBindingError.conflict
+        }
+        return try await sendOwned(request, profileID: profileID, executionID: executionID,
+                                   budgetScopeID: budgetScopeID,
+                                   runBudgetLimitMicrosUSD: runBudgetLimitMicrosUSD,
+                                   approvedTarget: approvedTarget, beforeDispatch: beforeDispatch)
+    }
+
+    private func sendOwned(_ request: AgentChatRequest, profileID: UUID,
+                           executionID: UUID, budgetScopeID: UUID?,
+                           runBudgetLimitMicrosUSD: Int64?,
+                           approvedTarget: AgentCollaborationRequestApproval?,
+                           beforeDispatch: (@Sendable () async throws -> Void)?) async throws -> AgentChatResponse {
+        guard (budgetScopeID == nil || costLedger != nil),
+              (runBudgetLimitMicrosUSD == nil || budgetScopeID != nil),
+              runBudgetLimitMicrosUSD.map({ $0 > 0 }) ?? true else {
+            throw AgentCostBudgetError.invalidPolicy
+        }
+        try await journal.claimInvocation(executionID)
+        do {
+            let response = try await sendClaimed(request, profileID: profileID,
+                                                executionID: executionID,
+                                                budgetScopeID: budgetScopeID,
+                                                runBudgetLimitMicrosUSD: runBudgetLimitMicrosUSD,
+                                                approvedTarget: approvedTarget,
+                                                beforeDispatch: beforeDispatch)
+            await journal.releaseInvocation(executionID)
+            return response
+        } catch {
+            await journal.releaseInvocation(executionID)
+            throw error
+        }
+    }
+
+    private func sendClaimed(_ request: AgentChatRequest,
+                             profileID: UUID, executionID: UUID,
+                             budgetScopeID: UUID?,
+                             runBudgetLimitMicrosUSD: Int64?,
+                             approvedTarget: AgentCollaborationRequestApproval?,
+                             beforeDispatch: (@Sendable () async throws -> Void)?) async throws -> AgentChatResponse {
         try request.validate()
         let profiles = await registry.list()
         guard let profile = profiles.first(where: { $0.id == profileID }) else {
@@ -235,19 +390,164 @@ public struct AgentProviderClient: Sendable {
             throw AgentProviderError.unsupportedProvider(profile.providerID)
         }
 
+        if let target = approvedTarget,
+           target.providerID != profile.providerID || target.modelID != modelID {
+            throw AgentCollaborationBindingError.conflict
+        }
         try Task.checkCancellation()
-        let apiKey = try await vault.read(for: profile)
-        try Task.checkCancellation()
+        let fingerprint = try Self.requestFingerprint(
+            request, providerID: profile.providerID, modelID: modelID)
+        let admission = try await journal.prepare(
+            executionID: executionID,
+            profileID: profileID,
+            providerID: profile.providerID,
+            modelID: modelID,
+            requestFingerprint: fingerprint,
+            budgetScopeID: budgetScopeID)
 
-        switch profile.providerID {
-        case "openai":
-            return try await OpenAIResponsesAdapter.send(
-                request, modelID: modelID, apiKey: apiKey, transport: transport)
-        case "gemini-api":
-            return try await GeminiInteractionsAdapter.send(
-                request, modelID: modelID, apiKey: apiKey, transport: transport)
-        default:
-            throw AgentProviderError.unsupportedProvider(profile.providerID)
+        switch admission {
+        case .replay(let saved):
+            return chatResponse(saved)
+        case .blocked(let state):
+            throw AgentProviderError.executionBlocked(state)
+        case .dispatch:
+            break
+        }
+
+        do {
+            try Task.checkCancellation()
+        } catch {
+            try? await journal.cancelBeforeDispatch(executionID)
+            throw error
+        }
+
+        let profilePolicy = profile.budgetPolicy ?? AgentBudgetPolicy.conservativeDefault
+        let policy = try AgentBudgetPolicy(
+            maxRequestMicrosUSD: profilePolicy.maxRequestMicrosUSD,
+            maxRunMicrosUSD: min(profilePolicy.maxRunMicrosUSD,
+                                 runBudgetLimitMicrosUSD ?? profilePolicy.maxRunMicrosUSD),
+            safetyMarginBasisPoints: profilePolicy.safetyMarginBasisPoints)
+        let pricing: AgentModelPricing?
+        let estimate: AgentCostEstimate?
+        if costLedger != nil {
+            try policy.validate()
+            guard let resolved = AgentModelPricingCatalog.lookup(
+                providerID: profile.providerID, modelID: modelID) else {
+                throw AgentCostBudgetError.pricingUnavailable(
+                    providerID: profile.providerID, modelID: modelID)
+            }
+            pricing = resolved
+            let inputUpperBound = try AgentCostCalculator.inputTokenUpperBound(
+                messages: request.messages)
+            if profile.providerID == "openai", inputUpperBound > OpenAIResponsesAdapter.standardInputLimit {
+                throw AgentCostBudgetError.pricingContextUnsupported
+            }
+            estimate = try AgentCostCalculator.estimate(
+                inputTokenUpperBound: inputUpperBound,
+                maxOutputTokens: Int64(request.maxOutputTokens),
+                pricing: resolved,
+                policy: policy)
+        } else {
+            // Test/custom clients without a local ledger retain adapter-only behavior.
+            pricing = nil
+            estimate = nil
+        }
+        let scopeID = budgetScopeID ?? executionID
+
+        // Credential lookup is local. Keep the record prepared if the local
+        // credential is unavailable so the same invocation can be resumed safely.
+        let apiKey = try await vault.read(for: profile)
+
+        do {
+            try Task.checkCancellation()
+        } catch {
+            try? await journal.cancelBeforeDispatch(executionID)
+            throw error
+        }
+
+        // Reserve estimated spend before crossing the remote dispatch boundary.
+        if let costLedger, let estimate {
+            try await costLedger.reserve(
+                executionID: executionID, scopeID: scopeID, profileID: profileID,
+                estimate: estimate, policy: policy)
+        }
+
+        do {
+            try Task.checkCancellation()
+        } catch {
+            if let costLedger, estimate != nil {
+                try? await costLedger.releaseBeforeDispatch(executionID: executionID)
+            }
+            try? await journal.cancelBeforeDispatch(executionID)
+            throw error
+        }
+
+        // A collaboration authorization failure is a known pre-dispatch
+        // failure. Preserve the prepared ID so an explicit recovery can
+        // revalidate it; release only this invocation's own reservation.
+        do {
+            if let beforeDispatch { try await beforeDispatch() }
+            try Task.checkCancellation()
+        } catch {
+            if let costLedger, estimate != nil {
+                try? await costLedger.releaseBeforeDispatch(executionID: executionID)
+            }
+            throw error
+        }
+
+        // This durable transition is the no-blind-retry boundary. It happens
+        // immediately before entering the provider adapter/transport path.
+        do {
+            try await journal.markDispatching(executionID)
+        } catch {
+            if let costLedger, estimate != nil {
+                try? await costLedger.releaseBeforeDispatch(executionID: executionID)
+            }
+            throw error
+        }
+
+        do {
+            try Task.checkCancellation()
+            let response: AgentChatResponse
+            switch profile.providerID {
+            case "openai":
+                response = try await OpenAIResponsesAdapter.send(
+                    request, modelID: modelID, apiKey: apiKey, transport: transport)
+            case "gemini-api":
+                response = try await GeminiInteractionsAdapter.send(
+                    request, modelID: modelID, apiKey: apiKey, transport: transport)
+            default:
+                throw AgentProviderError.unsupportedProvider(profile.providerID)
+            }
+            try await journal.markCompleted(
+                executionID, response: storedResponse(response))
+            if let costLedger, let pricing {
+                do {
+                    if let inputTokens = response.usage.inputTokens,
+                       let outputTokens = response.usage.outputTokens {
+                        let actual = try AgentCostCalculator.actualCost(
+                            inputTokens: Int64(inputTokens),
+                            outputTokens: Int64(outputTokens),
+                            pricing: pricing)
+                        try await costLedger.settle(
+                            executionID: executionID, actualMicrosUSD: actual)
+                    } else {
+                        // Missing usage is unknown spend, not a zero-cost request.
+                        try await costLedger.markUnknown(executionID: executionID)
+                    }
+                } catch {
+                    // The provider response is already durably stored. Preserve it;
+                    // an unresolved reservation remains visible for reconciliation.
+                    try? await costLedger.markUnknown(executionID: executionID)
+                }
+            }
+            return response
+        } catch {
+            await recordPostDispatchFailure(error, executionID: executionID)
+            if let costLedger, estimate != nil {
+                try? await costLedger.markUnknown(executionID: executionID)
+            }
+            throw error
         }
     }
 }
@@ -298,6 +598,10 @@ private enum AgentProviderHTTP {
 }
 
 private enum OpenAIResponsesAdapter {
+    // The priced OpenAI models apply a different rate above this threshold.
+    static let standardInputLimit: Int64 = 272_000
+    private static let standardTier = "default"
+
     private struct InputText: Encodable {
         let type = "input_text"
         let text: String
@@ -309,16 +613,25 @@ private enum OpenAIResponsesAdapter {
     }
 
     private struct RequestBody: Encodable {
+        struct PromptCacheOptions: Encodable {
+            // With no breakpoints, explicit mode disables cache writes.
+            let mode = "explicit"
+        }
+
         let model: String
         let input: [InputMessage]
         let maxOutputTokens: Int
         let store: Bool
+        let serviceTier: String
+        let promptCacheOptions = PromptCacheOptions()
 
         enum CodingKeys: String, CodingKey {
             case model
             case input
             case maxOutputTokens = "max_output_tokens"
             case store
+            case serviceTier = "service_tier"
+            case promptCacheOptions = "prompt_cache_options"
         }
     }
 
@@ -333,9 +646,18 @@ private enum OpenAIResponsesAdapter {
             let content: [Content]?
         }
         struct Usage: Decodable {
+            struct InputDetails: Decodable {
+                let cacheWriteTokens: Int?
+                enum CodingKeys: String, CodingKey {
+                    case cacheWriteTokens = "cache_write_tokens"
+                }
+            }
+
+            let inputDetails: InputDetails?
             let inputTokens: Int?
             let outputTokens: Int?
             enum CodingKeys: String, CodingKey {
+                case inputDetails = "input_tokens_details"
                 case inputTokens = "input_tokens"
                 case outputTokens = "output_tokens"
             }
@@ -345,6 +667,12 @@ private enum OpenAIResponsesAdapter {
         let model: String?
         let output: [OutputItem]?
         let usage: Usage?
+        let serviceTier: String?
+
+        enum CodingKeys: String, CodingKey {
+            case id, status, model, output, usage
+            case serviceTier = "service_tier"
+        }
     }
 
     static func send(_ request: AgentChatRequest, modelID: String, apiKey: String,
@@ -354,7 +682,8 @@ private enum OpenAIResponsesAdapter {
         }
         let body = try AgentProviderHTTP.jsonBody(
             RequestBody(model: modelID, input: messages,
-                        maxOutputTokens: request.maxOutputTokens, store: false))
+                        maxOutputTokens: request.maxOutputTokens, store: false,
+                        serviceTier: standardTier))
         let url = URL(string: "https://api.openai.com/v1/responses")!
         let httpRequest = AgentProviderHTTP.request(
             url: url, apiKeyHeader: "Authorization", apiKey: "Bearer " + apiKey,
@@ -395,17 +724,23 @@ private enum OpenAIResponsesAdapter {
         guard !text.isEmpty else {
             throw AgentProviderError.emptyResponse("openai")
         }
+        let usage = decoded.usage
+        let matchesPricing = decoded.serviceTier == standardTier &&
+            (usage?.inputDetails?.cacheWriteTokens ?? 0) == 0 &&
+            usage?.inputTokens.map { Int64($0) <= standardInputLimit } == true
         return AgentChatResponse(
             providerID: "openai",
             modelID: decoded.model ?? modelID,
             text: text,
-            usage: AgentTokenUsage(inputTokens: decoded.usage?.inputTokens,
-                                   outputTokens: decoded.usage?.outputTokens),
+            usage: AgentTokenUsage(inputTokens: matchesPricing ? usage?.inputTokens : nil,
+                                   outputTokens: matchesPricing ? usage?.outputTokens : nil),
             requestID: requestID ?? AgentProviderHTTP.safeHeader(decoded.id))
     }
 }
 
 private enum GeminiInteractionsAdapter {
+    private static let standardTier = "standard"
+
     private struct TextContent: Encodable {
         let type = "text"
         let text: String
@@ -429,6 +764,7 @@ private enum GeminiInteractionsAdapter {
         let systemInstruction: String?
         let generationConfig: GenerationConfig
         let store: Bool
+        let serviceTier: String
 
         enum CodingKeys: String, CodingKey {
             case model
@@ -436,6 +772,7 @@ private enum GeminiInteractionsAdapter {
             case systemInstruction = "system_instruction"
             case generationConfig = "generation_config"
             case store
+            case serviceTier = "service_tier"
         }
     }
 
@@ -451,9 +788,31 @@ private enum GeminiInteractionsAdapter {
         struct Usage: Decodable {
             let totalInputTokens: Int?
             let totalOutputTokens: Int?
+            let totalThoughtTokens: Int?
+            let totalTokens: Int?
+            let totalToolUseTokens: Int?
+
+            var billableOutputTokens: Int? {
+                guard let output = totalOutputTokens, output >= 0,
+                      (totalToolUseTokens ?? 0) == 0 else { return nil }
+                if let thoughts = totalThoughtTokens {
+                    guard thoughts >= 0 else { return nil }
+                    let sum = output.addingReportingOverflow(thoughts)
+                    return sum.overflow ? nil : sum.partialValue
+                }
+                // When the thought count is absent, settle only if the total
+                // establishes that there are no unaccounted output tokens.
+                guard let input = totalInputTokens, input >= 0, let totalTokens,
+                      totalTokens >= input, totalTokens - input == output else { return nil }
+                return output
+            }
+
             enum CodingKeys: String, CodingKey {
                 case totalInputTokens = "total_input_tokens"
                 case totalOutputTokens = "total_output_tokens"
+                case totalThoughtTokens = "total_thought_tokens"
+                case totalTokens = "total_tokens"
+                case totalToolUseTokens = "total_tool_use_tokens"
             }
         }
         let id: String?
@@ -461,6 +820,12 @@ private enum GeminiInteractionsAdapter {
         let model: String?
         let steps: [Step]?
         let usage: Usage?
+        let serviceTier: String?
+
+        enum CodingKeys: String, CodingKey {
+            case id, status, model, steps, usage
+            case serviceTier = "service_tier"
+        }
     }
 
     static func send(_ request: AgentChatRequest, modelID: String, apiKey: String,
@@ -488,7 +853,7 @@ private enum GeminiInteractionsAdapter {
                         systemInstruction: systemText.isEmpty ? nil : systemText,
                         generationConfig: GenerationConfig(
                             maxOutputTokens: request.maxOutputTokens),
-                        store: false))
+                        store: false, serviceTier: standardTier))
         let url = URL(string: "https://generativelanguage.googleapis.com/v1/interactions")!
         let httpRequest = AgentProviderHTTP.request(
             url: url, apiKeyHeader: "x-goog-api-key", apiKey: apiKey,
@@ -528,12 +893,13 @@ private enum GeminiInteractionsAdapter {
         guard !text.isEmpty else {
             throw AgentProviderError.emptyResponse("gemini-api")
         }
+        let usage = decoded.serviceTier == standardTier ? decoded.usage : nil
         return AgentChatResponse(
             providerID: "gemini-api",
             modelID: decoded.model ?? modelID,
             text: text,
-            usage: AgentTokenUsage(inputTokens: decoded.usage?.totalInputTokens,
-                                   outputTokens: decoded.usage?.totalOutputTokens),
+            usage: AgentTokenUsage(inputTokens: usage?.totalInputTokens,
+                                   outputTokens: usage?.billableOutputTokens),
             requestID: requestID ?? AgentProviderHTTP.safeHeader(decoded.id))
     }
 }

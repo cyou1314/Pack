@@ -55,7 +55,7 @@ CI 可以验证 Swift 编译、策略单测和包构建，但不能证明真实�
 
 ## Provider Adapter 第一阶段
 
-统一入口为 AgentProviderClient.send(request, profileID:)。调用前必须从 AgentRegistryStore 读取已登记 Profile，验证 officialAPI 模式、chat capability、模型 ID，并阻止同一 Profile 存在未解决的凭证恢复日志；随后从 AgentCredentialVault 读取 API Key。未实现 Adapter 的 Provider 在读取密钥前拒绝，不进行网络请求。
+统一入口为 `AgentProviderClient.send(request, profileID:, executionID:)`，调用方必须为每次逻辑请求提供稳定的执行 ID，不再由 Provider Client 隐式生成。调用前读取已登记 Profile，验证 officialAPI 模式、chat capability 和模型 ID；然后通过本机 `AgentExecutionJournal` 持久化请求指纹与状态。发送前先写入 `dispatching`，成功响应先落本机再返回；相同执行 ID 和相同请求会读取本机完成结果，指纹冲突会被拒绝。进程重启后遗留的 `dispatching` 和发送后的不确定传输错误会进入 `outcomeUnknown`，绝不自动重发。未实现 Adapter 的 Provider 在读取密钥前拒绝，不进行网络请求。
 
 | Profile providerID | Adapter | HTTP API | 状态 |
 |---|---|---|---|
@@ -65,6 +65,9 @@ CI 可以验证 Swift 编译、策略单测和包构建，但不能证明真实�
 | 其他 | — | — | 不允许通过 API Client |
 
 OpenAI 使用 Responses API 的 Bearer Header、role/content input 和 max_output_tokens，并显式设置 store=false。Gemini 新项目使用官方推荐的 Interactions API（稳定 v1），API Key 通过 x-goog-api-key Header 传递；system_instruction、user_input/model_output 历史步骤及 generation_config.max_output_tokens 按官方协议映射，并显式设置 store=false。两个 Adapter 都由 Pack 提供完整消息历史，不依赖服务商保存的远端会话。store=false 仅关闭响应存储/后续检索功能，不等同于服务商的 Zero Data Retention；仍须遵守服务商关于安全监控、滥用检测和数据保留的适用政策。Gemini GenerateContent 仍有官方文档；Pack 新接入优先采用 Google 当前推荐的 Interactions API，第一阶段暂不实现 GenerateContent Adapter。
+
+本机预算只按已核对的标准档结算。OpenAI 显式选择标准档，使用显式缓存模式且不设置断点，并拒绝超出短上下文定价范围的预算请求。Gemini 显式选择标准档，账务输出 token 包括单列的思考 token。服务商回执档位不符或用量不完整时保留预留金额，已成功的文本结果仍可在本机读取。
+[OpenAI Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create) · [Gemini Interactions API](https://ai.google.dev/api/interactions)
 
 公共消息协议当前只支持 system/user/assistant 纯文本。统一响应包含 provider/model/text/token usage/request ID。HTTP 401/403、429、重定向、其他非成功状态、传输失败、无文本和不完整响应被分类；不会自动重试，避免未知幂等性导致重复计费。请求使用 HTTPS 固定官方 Host、无 URL 查询密钥、无 Cookie 的临时 URLSession；重定向被拒绝。请求和响应体不写日志，API Key 不进入请求 Body；OpenAI 与 Gemini 的服务端响应存储均关闭，避免默认保留服务商侧的对话响应。
 
