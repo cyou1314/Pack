@@ -120,6 +120,21 @@ def main():
             claim = agent("task_claim", {"task_id": approved_task})
             assert claim.get("claim_token"), claim
             ct = claim["claim_token"]
+            # Historical executable v1 context keeps another Agent's unbound
+            # attachment private until it is explicitly published.
+            ordinary_peer = dispatch("member_register", {"name": "legacy-attachment-peer"})
+            assert ordinary_peer.get("token"), ordinary_peer
+            png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+            uploaded = agent("attachment_put", {"room": "pack-main", "filename": "fixture.png",
+                                                 "mime": "image/png", "data_base64": png})
+            assert uploaded.get("attachment_id"), uploaded
+            aid = uploaded["attachment_id"]
+            def peer_call(name, args):
+                return asyncio.run(call(port, ordinary_peer["token"], name, args))
+            assert "error" in peer_call("attachment_get", {"attachment_id": aid})
+            listed = peer_call("attachment_list", {"room": "pack-main"})
+            assert aid not in {a["id"] for a in listed["attachments"]}, listed
+            assert agent("attachment_get", {"attachment_id": aid}).get("data_base64") == png
             assert snapshot(conn, approved)["calls_used"] == 1
             assert "error" in agent("task_claim", {"task_id": approved_task})
             started = agent("run_start", {"task_id": approved_task, "claim_token": ct})

@@ -107,6 +107,31 @@ def main():
             assert len(run["steps"]) == 1
             task_id = run["steps"][0]["task_id"]
 
+            # Canonical metadata-only reservations do not privatize ordinary
+            # room uploads. Actual linked content remains protected.
+            png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+            uploaded = await call(port, agent["token"], "attachment_put", {
+                "room": "pack-main", "filename": "fixture.png", "mime": "image/png", "data_base64": png})
+            assert uploaded.get("attachment_id"), uploaded
+            aid = uploaded["attachment_id"]
+            fetched = await call(port, peer["token"], "attachment_get", {"attachment_id": aid})
+            assert fetched.get("data_base64") == png, fetched
+            listed = await call(port, peer["token"], "attachment_list", {"room": "pack-main"})
+            assert aid in {a["id"] for a in listed["attachments"]}, listed
+            # Synthetic historical linked attachment; no live execution path.
+            with sqlite3.connect(hub.DB_PATH) as conn:
+                card = conn.execute(
+                    "SELECT id FROM messages WHERE task_id=? AND kind='task_card'", (task_id,)
+                ).fetchone()
+                assert card
+                conn.execute("UPDATE attachments SET message_id=? WHERE id=?", (card[0], aid))
+            denied = await call(port, peer["token"], "attachment_get", {"attachment_id": aid})
+            assert "error" in denied, denied
+            hidden = await call(port, peer["token"], "attachment_list", {"room": "pack-main"})
+            assert aid not in {a["id"] for a in hidden["attachments"]}, hidden
+            owner_read = await call(port, owner["token"], "attachment_get", {"attachment_id": aid})
+            assert owner_read.get("data_base64") == png, owner_read
+
             replay = await call(
                 port, owner["token"], "collaboration_run_create", args)
             assert replay["run"]["id"] == run["id"], replay

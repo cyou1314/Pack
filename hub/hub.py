@@ -4080,9 +4080,13 @@ def build_server(*, _legacy_rehearsal=False):
                 if row["created_at"] < me["created_at"]:
                     raise ValueError("forbidden: attachment predates external member join")
             if not _collaboration_privileged(me) and _collaboration_present(conn):
-                # Unbound uploads may later be associated with a private report.
-                # Never let another Agent fetch them by guessing IDs.
-                if row["message_id"] is None and row["uploader_id"] != me["id"]:
+                # Historical v1 managed execution may attach an unbound upload
+                # to a private report. The canonical ledger creates only blocked,
+                # metadata-only reservations, so ordinary room uploads retain the
+                # existing attachment contract. Linked content is guarded below
+                # under either schema.
+                if (not _canonical_collaboration_present(conn)
+                        and row["message_id"] is None and row["uploader_id"] != me["id"]):
                     raise ValueError("forbidden: unbound attachment")
                 linked = conn.execute(
                     "SELECT task_id FROM messages WHERE id=?", (row["message_id"],)).fetchone()
@@ -4135,11 +4139,12 @@ def build_server(*, _legacy_rehearsal=False):
             q += " AND a.message_id=?"
             args.append(message_id)
         if not _collaboration_privileged(me) and _collaboration_present(conn):
-            q += (" AND (a.message_id IS NOT NULL OR a.uploader_id=?)"
-                  " AND NOT EXISTS (SELECT 1 FROM messages m "
+            if not _canonical_collaboration_present(conn):
+                q += " AND (a.message_id IS NOT NULL OR a.uploader_id=?)"
+                args.append(me["id"])
+            q += (" AND NOT EXISTS (SELECT 1 FROM messages m "
                   "JOIN collaboration_task_links l ON l.task_id=m.task_id "
                   "WHERE m.id=a.message_id)")
-            args.append(me["id"])
         q += " ORDER BY a.id ASC"
         rows = conn.execute(q, args).fetchall()
         conn.close()
