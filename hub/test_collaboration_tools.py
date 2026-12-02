@@ -58,7 +58,17 @@ def main():
         hub.BASE = temp
         hub.DB_PATH = os.path.join(temp, "pack.db")
         hub.ATTACH_DIR = os.path.join(temp, "attachments")
+        with sqlite3.connect(hub.DB_PATH) as conn:
+            conn.execute("CREATE TABLE desktop_lock(id INTEGER PRIMARY KEY CHECK(id=1), "
+                         "holder TEXT, task_id INTEGER, acquired_at REAL)")
+            conn.execute("INSERT INTO desktop_lock VALUES(1,'legacy-fixture',123,100)")
         hub.init()
+        hub.init()
+        with sqlite3.connect(hub.DB_PATH) as conn:
+            assert conn.execute("SELECT holder,task_id,acquired_at,generation,fenced "
+                                "FROM desktop_lock").fetchone() == (
+                                    "legacy-fixture", 123, 100, None, 0)
+            conn.execute("DELETE FROM desktop_lock WHERE id=1")
         dispatcher_token = open(
             os.path.join(temp, ".dispatcher_token"), encoding="utf-8"
         ).read().strip()
@@ -105,19 +115,34 @@ def main():
             assert "error" in await call(port, agent["token"], "desktop_status", {**proof, "claim_token": "wrong"})
             same = await call(port, agent["token"], "desktop_acquire", args_lock)
             assert same["generation"] == first["generation"], same
+            assert "error" in await call(port, agent["token"], "desktop_acquire",
+                                         {**args_lock, "fenced": True})
             await call(port, agent["token"], "desktop_release", args_lock)
             assert "error" in await call(port, agent["token"], "desktop_status", proof)
             assert (await call(port, agent["token"], "desktop_status", {}))["held"] is False
-            second = await call(port, agent["token"], "desktop_acquire", args_lock)
+            second = await call(port, agent["token"], "desktop_acquire",
+                                {**args_lock, "fenced": True})
             assert second["generation"] != first["generation"], second
             assert "error" in await call(port, agent["token"], "desktop_status", proof)
             proof2 = {**args_lock, "generation": second["generation"]}
-            assert (await call(port, agent["token"], "desktop_status", proof2))["verified"] is True
+            assert "error" in await call(port, agent["token"], "desktop_release", proof)
+            assert "error" in await call(port, agent["token"], "desktop_release", args_lock)
+            assert "error" in await call(port, agent["token"], "desktop_acquire", args_lock)
+            verified = await call(port, agent["token"], "desktop_status", proof2)
+            assert verified["verified"] is True and verified["fenced"] is True, verified
+            assert (await call(port, agent["token"], "desktop_release", proof2))["released"]
+            third = await call(port, agent["token"], "desktop_acquire",
+                               {**args_lock, "fenced": True})
+            proof3 = {**args_lock, "generation": third["generation"]}
+            assert "error" in await call(port, agent["token"], "desktop_release", proof2)
             with sqlite3.connect(hub.DB_PATH) as conn:
                 conn.execute("UPDATE tasks SET lease_expires=? WHERE id=?", (time.time() - 1, tid))
                 conn.commit()
-            assert "error" in await call(port, agent["token"], "desktop_status", proof2)
+            assert "error" in await call(port, agent["token"], "desktop_status", proof3)
+            assert "error" in await call(port, agent["token"], "desktop_acquire",
+                                         {**args_lock, "fenced": True})
             await call(port, dispatcher_token, "task_cancel", {"task_id": tid})
+            assert (await call(port, agent["token"], "desktop_status", {}))["held"] is False
             source = "private request: never copy this into generated task content"
             posted = await call(port, owner["token"], "room_post", {
                 "room": "pack-main", "body": source})

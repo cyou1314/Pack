@@ -53,9 +53,33 @@ test('stop while verification pending never returns a ticket', async () => {
   const pending=session.begin(request);
   await assert.rejects(session.begin(request),{code:'verification_busy'});
   session.stop();
-  resolve(proof);
   await assert.rejects(pending,{code:'hub_authorization_lost'});
+  resolve(proof);
   assert.equal(session.status().phase,'idle');
+});
+
+test('unresponsive transport times out, aborts, and revokes without retry', async () => {
+  let signal, calls = 0;
+  const session = new DesktopHubSession({ grant, generation, verificationTimeoutMs: 10,
+    verify: (_binding, options) => {
+      calls++;
+      signal = options.signal;
+      return new Promise(() => {});
+    } });
+  await assert.rejects(session.begin(request), { code: 'hub_authorization_lost' });
+  assert.equal(signal.aborted, true);
+  assert.equal(session.status().checking, false);
+  await assert.rejects(session.begin(request), { code: 'session_inactive' });
+  assert.equal(calls, 1);
+});
+
+test('supervised binding requires affirmative Hub fence', async () => {
+  const legacy = new DesktopHubSession({ grant, generation, requireFence: true,
+    verify: async () => proof });
+  await assert.rejects(legacy.begin(request), { code: 'hub_authorization_lost' });
+  const fenced = new DesktopHubSession({ grant, generation, requireFence: true,
+    verify: async () => ({ ...proof, fenced: true }) });
+  fenced.finish((await fenced.begin(request)).ticket);
 });
 
 test('expiry during verification rejects late proof', async () => {

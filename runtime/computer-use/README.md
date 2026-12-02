@@ -53,13 +53,15 @@ Idempotent acquire retains it; legacy held locks have no generation and are not
 eligible for local authorization until released. No-argument desktop_status keeps
 its old shape. With task_id, claim_token, generation, it checks the authenticated
 member, live task claim, unexpired lease and exact generation in one read-only query.
-No read can renew or reacquire a lock. DesktopHubSession consumes a trusted transport
-callback before each operation and on explicit revalidation; mismatch, lost connection
-or expiry revokes the local session, aborting pending operations. It does not acquire
-or release locks itself, and does not expose claim tokens to its caller or persist
-credentials. The supervisor must supply bounded RPC timeouts and poll during work;
-this is not a push revocation channel. A proof is a point-in-time check, not atomic
-with the subsequent OS action. Existing legacy users can release/force-release the
-Hub lock without waiting for local quiescence; do not enable any real backend until
-cross-process supervision, fenced release/hand-over, and continuous stop/deadline
-handling are in place. No Agent or App wiring is enabled by this slice.
+No read can renew or reacquire a lock. A supervised client opts into a fenced
+acquisition and passes the exact generation when releasing it. The old acquire
+and release calls remain available for legacy Muse locks. Dispatcher force release
+and task lifecycle changes still revoke the Hub lock and cannot confirm local
+process quiescence.
+
+DesktopHubSession uses a trusted transport before each operation and on
+revalidation. A mismatch, lost connection, verification timeout or expiry revokes
+the session and aborts pending work. The callback receives an AbortSignal so it
+can cancel transport work. Claim tokens remain private to the transport.
+Proofs describe Hub ownership at the time of verification. Local supervision,
+target checks and process quiescence are required before enabling a real driver.
