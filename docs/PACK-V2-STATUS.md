@@ -1,6 +1,6 @@
 # Pack v2 状态与实施基线
 
-更新时间：2026-12-02。以下状态覆盖 PR #74 与 PR #75 的堆叠开发分支。
+更新时间：2026-12-02。以下状态覆盖基于 PR #74 与 PR #75 的开发分支。
 
 ## 1. 产品目标
 
@@ -17,12 +17,12 @@ Agent 接入必须保留两种明确模式，添加 Agent 时由用户选择：
 
 | 验收项 | 已有证据与状态 | 正式验收缺口 |
 |---|---|---|
-| Hub 基础能力 | CI 通过。SQLite、任务生命周期、MCP、备份和 staging 回归 | 专用 Mac 安装后的服务健康与通信 |
+| Hub 基础能力 | 默认注册 79 个 MCP 工具。SQLite、任务生命周期、备份和 staging 回归已有 CI 覆盖 | 专用 Mac 安装后的服务健康与通信 |
 | Runtime 执行 | CI 通过。执行、超时、取消及退出处理有自动化覆盖 | 与固定 Engine 的实装联动 |
 | 本机持久化与恢复 | CI 通过。Journal、结果完整性、请求归档和进程互斥 | 签名 App 的异常退出恢复与跨版本验收 |
 | API 预算与成本 | CI 通过。精确模型价格、预留、结算和未知用量控制 | 实际账单及并行运行预算验收 |
 | 多 Agent 协作 | 默认关闭的实验能力。DAG、内部调度、签名通道、工作区与 UI 有测试 | 全局及 Provider 限流、崩溃恢复、真实协作验收 |
-| Agent Registry | CI 通过。Profile、模式、能力与凭证引用的隔离有测试 | 实际签名环境中的注册和凭证生命周期 |
+| Agent Registry | Profile、模式、能力与凭证引用的隔离有测试。AgentHubMemberBinding 将 Profile 绑定到指定 Hub 的成员身份 | 实际签名环境中的注册和凭证生命周期 |
 | Native Account | 已实现入口。ChatGPT 与 Gemini 网页对话路径为受限实验，豆包为手动入口 | 真实登录、独立账号、站点变更及退出验收 |
 | Official API | CI 通过。OpenAI 和 Gemini 文本 Adapter、Vault 接口和错误路径有测试 | 真实模型、凭证及用量验收 |
 | Provider 兼容性 | 开发中。Muse 兼容路径保留，其他候选按实际支持情况登记 | 服务商官方接口核对及各账号路径验收 |
@@ -53,6 +53,8 @@ Agent 接入必须保留两种明确模式，添加 Agent 时由用户选择：
 
 当前 App 已接入 AgentRegistry、候选 Provider Catalog、版本化 Profile 存储、Keychain Vault 及 Agent 管理界面。Native Account 使用 Provider Account 上下文，Official API 使用 Pack Workspace 上下文。实际账号和签名环境仍待验收。
 
+`AgentHubMemberBinding` 保存本地 Profile 与规范化 Hub 地址、成员 ID 和成员名的绑定。配对和解绑由用户显式操作。成员令牌按绑定保存在设备专属 Keychain。协作审阅和模拟桌面授权复用已验证的成员身份。
+
 ### Agent Adapter 层
 
 统一接口至少应表达：
@@ -72,7 +74,8 @@ Native Adapter 与 API Adapter 必须是不同实现，不得用 API Key 冒充�
 
 ### Hub / Runtime / Engine 层
 
-- Hub 负责身份、任务状态机、协作、审计、配置和持久化。
+- Hub 负责身份、任务状态机、协作、审计、配置和持久化。默认工具包含 `collaboration_run_create`、`collaboration_run_get` 和 `collaboration_run_cancel`。
+- `collaboration_policy` 生成受限 DAG，`collaboration_store` 保存计划和步骤，`collaboration_task_adapter` 维护原生阻塞占位及签名执行回执。签名执行器通道默认关闭。提示词和结果正文保存在本机。
 - Runtime 负责 Agent 生命周期、任务执行、超时、重试和恢复。
 - Engine 负责隔离的浏览器/桌面自动化及本机 IPC。
 - Provider 业务逻辑不得散落在 SwiftUI View 或通用任务状态机中。
