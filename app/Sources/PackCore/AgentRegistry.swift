@@ -5,11 +5,24 @@ public struct AgentProvider: Equatable, Sendable {
     public let id: String
     public let displayName: String
     public let modes: Set<AgentConnectionMode>
-    public init(id: String, displayName: String, modes: Set<AgentConnectionMode>) {
+    public let capabilitiesByMode: [AgentConnectionMode: Set<AgentCapability>]
+
+    public init(id: String, displayName: String, modes: Set<AgentConnectionMode>,
+                capabilitiesByMode: [AgentConnectionMode: Set<AgentCapability>] = [:]) {
         self.id = id
         self.displayName = displayName
         self.modes = modes
+        self.capabilitiesByMode = capabilitiesByMode
     }
+}
+
+/// Metadata safe to hand to the trusted local capability broker.
+/// A declaration carries no grant, credential reference or provider context.
+public struct AgentComputerUseDeclaration: Encodable, Equatable, Sendable {
+    public let profileId: UUID
+    public let mode: AgentConnectionMode
+    public let providerSupportsComputerUse: Bool
+    public let profileDeclaresComputerUse: Bool
 }
 
 public enum AgentProviderCatalog {
@@ -84,6 +97,16 @@ public struct AgentRegistry: Sendable {
     /// separate operations requiring an explicit user decision.
     public mutating func remove(id: UUID) throws {
         guard records.removeValue(forKey: id) != nil else { throw AgentRegistryError.unknownProfile }
+    }
+
+    public func computerUseDeclaration(profileID: UUID) throws -> AgentComputerUseDeclaration {
+        guard let profile = records[profileID] else { throw AgentRegistryError.unknownProfile }
+        let provider = providers.first { $0.id == profile.providerID }
+        return AgentComputerUseDeclaration(
+            profileId: profile.id, mode: profile.mode,
+            providerSupportsComputerUse: provider?.capabilitiesByMode[profile.mode]?.contains(.computerUse) == true,
+            profileDeclaresComputerUse: profile.enabledCapabilities.contains(.computerUse)
+        )
     }
 
     /// Directory name only; callers must enforce private storage and one writer.

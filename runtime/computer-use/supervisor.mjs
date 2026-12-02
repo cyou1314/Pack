@@ -45,8 +45,10 @@ export class DesktopSupervisor {
     this.#limits = { pollMs, hubTimeoutMs, operationTimeoutMs, drainTimeoutMs };
   }
 
-  async start(grant, hub) {
+  async start(grant, hub, { signal } = {}) {
     if (this.#state) deny(this.#state.phase === 'recovery_required' ? 'recovery_required' : 'desktop_busy');
+    if (signal !== undefined && !(signal instanceof AbortSignal)) deny('invalid_grant');
+    if (signal?.aborted) deny('session_inactive');
     if (!(this.#driver instanceof ComputerUseDriver)) deny('desktop_driver_disabled');
     if (typeof hub?.acquire !== 'function' || typeof hub.verify !== 'function' ||
         typeof hub.release !== 'function') deny('invalid_hub_binding');
@@ -66,7 +68,11 @@ export class DesktopSupervisor {
       lease: this.#leaseFactory(id), generation: null, proof: null,
     };
     this.#state = state;
+    state.ownerSignal = signal;
+    state.ownerStop = () => this.#drain(state);
+    signal?.addEventListener('abort', state.ownerStop, { once: true });
     state.expiry = setTimeout(() => this.#drain(state), snapshot.durationMs);
+    if (signal?.aborted) this.#drain(state);
     try {
       const acquired = await this.#hubCall(state, 'acquire', { taskId: identity.taskId, fenced: true },
         state.controller.signal);
@@ -145,7 +151,9 @@ export class DesktopSupervisor {
     }
   }
 
-  stop() {
+  stop(session) {
+    if (session !== undefined && this.#state?.session !== session)
+      return Promise.reject(new DesktopPolicyError('session_inactive'));
     return this.#state ? this.#drain(this.#state) : Promise.resolve(this.status());
   }
 
@@ -241,6 +249,7 @@ export class DesktopSupervisor {
     state.phase = 'draining';
     clearTimeout(state.expiry);
     clearTimeout(state.pollTimer);
+    state.ownerSignal?.removeEventListener('abort', state.ownerStop);
     state.stopping = Promise.resolve().then(() => this.#finishDrain(state));
     state.controller.abort();
     state.proof?.stop();

@@ -1,8 +1,7 @@
-# Computer Use: local authorization primitive (experimental)
+# Computer Use (simulated runtime)
 
-First incremental implementation after local API execution reliability. No desktop
-operation is executable through this module: it is an in-process state machine
-for a future trusted Pack desktop adapter, not an Agent tool or IPC endpoint.
+The Runtime modules provide local authorization, Hub fencing, host supervision
+and a simulated driver. Pack has no enabled real desktop adapter or Agent tool.
 
 - Keep the existing Hub `desktop_acquire` / `desktop_release` coordination
   mechanism, including its external-member restrictions. The local primitive
@@ -23,25 +22,17 @@ for a future trusted Pack desktop adapter, not an Agent tool or IPC endpoint.
 - Time is monotonic. Expiry is checked on policy calls; the host must
   independently schedule deadlines and enforce returned remainingMs while
   a backend operation runs. There is no background timer in this primitive.
-- The trusted host must check current Hub lock/task ownership before each
-  operation, revoke on lost authorization, verify actual window and process
-  identity at action time, enforce per-action payload/output bounds and show
-  owner-visible activity and stop controls. No such integration exists yet.
+- The supervisor checks current Hub lock/task ownership before each operation
+  and revokes on lost authorization. The driver checks the simulated window
+  and process identity and enforces payload/output bounds. Owner-visible
+  activity and stop controls still need App integration.
 - Status contains only phase, in-flight flag and remaining action count.
   No screenshot, typed text, UI content, model output or tokens are persisted
   or sent to Hub by this module.
 
-This is not a cross-process lease or a security boundary against arbitrary code
-inside the runtime. A single trusted supervisor must own the gate, enforce
-process-tree quiescence across crash/restart, and coordinate with existing
-desktop users before any real backend is enabled. Any unknown outcome must
-block handover pending reconciliation; no automatic action replay.
-
-Next: trusted Hub lease adapter and revocation, host-side deadline/stop
-supervision, fake backend integration, explicit local UI approval, then
-macOS TCC and target-window isolation acceptance on synthetic data. Do not
-install a new backend, request TCC permissions, or enable real Agent desktop
-operations as part of this slice.
+The in-process policy relies on host supervision for cross-process exclusivity.
+A production runtime still needs owner approval wiring, coordination with
+legacy desktop users and macOS acceptance on synthetic data.
 
 Test: `node --test runtime/tests/computer-use-session.test.mjs`.
 The existing Runtime CI test glob includes this file.
@@ -121,3 +112,24 @@ The existing bounded process runner can require evidence that its group is
 empty before reporting completion. A surviving group or an inconclusive
 probe must keep control in recovery. A production adapter must prevent
 processes from escaping that group and separately confirm OS-side activity.
+
+## Agent capability binding
+
+The Swift Agent registry exports a small declaration based on provider mode
+support and the existing Profile capability set. The declaration contains
+only Profile ID, connection mode and the two capability flags. Production
+catalog entries leave desktop support absent. Native and API account storage
+and credentials remain separate.
+
+The local JavaScript broker first checks that the trusted scheduler marked
+the task as requiring a desktop. A headless task returns without resolving
+Hub bindings or taking a host lease. For a desktop task, Pack supplies the
+local owner grant and resolves the authenticated Profile, member and current
+task claim. The broker sends only the three fenced desktop coordination
+calls over an authenticated, one-attempt, cancellation-aware transport.
+It returns a scoped local handle. An expired handle cannot run operations
+or stop a newer session. Publication still requires Pack's existing local
+approval/export path. The broker has no group publishing endpoint and is
+currently exercised with simulated providers, a simulated Hub transport,
+and a simulated desktop. No provider or group gains desktop authority
+from declaring this feature.

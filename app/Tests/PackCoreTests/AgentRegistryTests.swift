@@ -64,6 +64,35 @@ final class AgentRegistryTests: XCTestCase {
         }
     }
 
+    func testDesktopCapabilityDeclarationIsModeSpecificAndContainsNoCredentials() throws {
+        let provider = AgentProvider(id: "fixture", displayName: "Fixture",
+                                     modes: [.nativeAccount, .officialAPI],
+                                     capabilitiesByMode: [.nativeAccount: [.computerUse]])
+        var registry = AgentRegistry(providers: [provider])
+        var personal = native(key: "fixture-native-credential-reference")
+        personal.providerID = provider.id
+        try registry.insert(personal)
+        var official = api(key: "fixture-api-credential-reference")
+        official.providerID = provider.id
+        official.enabledCapabilities.insert(.computerUse)
+        try registry.insert(official)
+
+        let personalDeclaration = try registry.computerUseDeclaration(profileID: personal.id)
+        XCTAssertTrue(personalDeclaration.providerSupportsComputerUse)
+        XCTAssertFalse(personalDeclaration.profileDeclaresComputerUse)
+        let officialDeclaration = try registry.computerUseDeclaration(profileID: official.id)
+        XCTAssertFalse(officialDeclaration.providerSupportsComputerUse)
+        XCTAssertTrue(officialDeclaration.profileDeclaresComputerUse)
+        XCTAssertEqual(officialDeclaration.mode, .officialAPI)
+
+        let value = try XCTUnwrap(JSONSerialization.jsonObject(
+            with: JSONEncoder().encode(personalDeclaration)) as? [String: Any])
+        XCTAssertEqual(Set(value.keys),
+                       ["profileId", "mode", "providerSupportsComputerUse", "profileDeclaresComputerUse"])
+        XCTAssertEqual(value["profileId"] as? String, personal.id.uuidString)
+        XCTAssertThrowsError(try registry.computerUseDeclaration(profileID: UUID()))
+    }
+
     func testStoreRejectsSymlinkAndNonPrivateDirectory() throws {
         let fm = FileManager.default
         let directory = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
