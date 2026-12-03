@@ -38,6 +38,19 @@ python3.12 installer/engine-lock.py create \
 
 目前没有实际外部 Engine 产物可供核验，因此仓库不提供伪造的 `engine.lock.json`。
 
+## 单独核验 Engine 载荷
+
+收到 Engine 产物和已审核的锁之后，可以先在 macOS 上运行：
+
+```bash
+PACK_BUILD_PYTHON_ROOT="/path/to/python-3.12" \
+PACK_BUILD_ENGINE="/path/to/pack-headless-l2" \
+PACK_BUILD_ENGINE_LOCK="/path/to/engine.lock.json" \
+bash installer/build-dmg.sh --check-engine
+```
+
+预检读取现有文件，验证锁中的 SHA-256、L2 静态标记、Electron Cookie 加密 Fuse 和代码签名，成功时输出锁中的 Engine 源码 commit。这个入口无需 Hub venv，不创建 staging 目录或 DMG。完整构建继续核验 Python 与 Hub 依赖，以及复制到 staging 后的 Engine。
+
 ## 执行
 
 ```bash
