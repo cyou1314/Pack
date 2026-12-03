@@ -825,6 +825,9 @@ struct AgentManagementView: View {
     @State private var isSendingTest = false
     @State private var testConversationGeneration = 0
     @State private var showExecutionHistory = false
+#if DEBUG
+    @State private var showDesktopFixture = false
+#endif
     @State private var showSendConfirmation = false
     @State private var showDisconnectConfirmation = false
     @State private var showDeleteConfirmation = false
@@ -848,6 +851,12 @@ struct AgentManagementView: View {
             addNativeProfileSection
             Button("查看本机已完成结果…") { showExecutionHistory = true }
             .sheet(isPresented: $showExecutionHistory) { AgentExecutionHistoryView() }
+#if DEBUG
+            if AgentDesktopFixtureModel.isEnabled {
+                Button("Computer Use 模拟会话测试…") { showDesktopFixture = true }
+                    .sheet(isPresented: $showDesktopFixture) { AgentDesktopFixtureView() }
+            }
+#endif
 
             if let recovery = model.pendingRecoveryState {
                 recoverySection(recovery)

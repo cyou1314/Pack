@@ -21,6 +21,10 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+      - name: Set up Node for desktop Hub wire test
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Install CI dependencies
         run: python -m pip install --disable-pip-version-check -r hub/requirements-ci.txt
       - name: Shell syntax
@@ -50,12 +54,14 @@ jobs:
           python hub/test_collaboration_store.py
           python hub/test_collaboration_task_adapter.py
           python hub/test_collaboration_tools.py
+          python hub/test_desktop_runtime_transport.py
           python installer/test_manager_paths.py
           python installer/test_engine_lock.py
           python -m py_compile runtime/l2-handoff/prepare-electron.py runtime/l2-handoff/verify-electron.py runtime/l2-handoff/test_prepare_electron.py runtime/l2-handoff/test_verify_electron.py
           python runtime/l2-handoff/test_prepare_electron.py
           python runtime/l2-handoff/test_verify_electron.py
           bash app/test-make-bundle.sh
+          python app/test_prepare_desktop_smoke.py
       - name: Default staging regression
         run: PY=python ./run-all-suites.sh
 
@@ -87,6 +93,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+      - name: Set up Node for simulated App integration
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
@@ -100,13 +110,20 @@ jobs:
       - name: App bundle output path safety
         run: bash app/test-make-bundle.sh
       - name: Swift unit tests
-        run: swift test --package-path app
-      - name: Swift app bundle build
         run: |
-          STAGE="$(mktemp -d "${TMPDIR:-/tmp}/pack-app-ci.XXXXXX")"
+          export PACK_DESKTOP_FIXTURE_TEST_NODE="$(command -v node)"
+          test -x "$PACK_DESKTOP_FIXTURE_TEST_NODE"
+          swift test --package-path app
+      - name: Swift App authenticated desktop integration
+        run: python hub/test_desktop_swift_app.py
+      - name: Independent macOS read-only helper tests
+        run: swift test --package-path app/desktop-test-helper
+      - name: Prepare and verify permission-free desktop smoke bundles
+        run: |
+          bash -n app/prepare-desktop-smoke.sh
+          STAGE="$(mktemp -d "${TMPDIR:-/tmp}/pack-desktop-smoke-ci.XXXXXX")"
           trap 'rm -rf "$STAGE"' EXIT
-          bash app/make-bundle.sh "$STAGE/Pack.app"
-          test -x "$STAGE/Pack.app/Contents/MacOS/PackApp"
+          TMPDIR="$STAGE" bash app/prepare-desktop-smoke.sh
 
   browser:
     name: Browser / Chromium isolation
