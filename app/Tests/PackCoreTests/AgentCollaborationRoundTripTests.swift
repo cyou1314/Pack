@@ -52,8 +52,8 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let action: String
     }
 
-    // Bind an ephemeral loopback port before starting the actual MCP server.
-    // Publish the ready file only after the server completes startup.
+    // Bind the Pack loopback port exclusively before starting the MCP server.
+    // A port conflict fails before any fixture credentials are used.
     private static let hubFixture = """
     import os
     import socket
@@ -79,7 +79,7 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
                 ready.replace("port")
 
     with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
+        listener.bind(("127.0.0.1", 8794))
         app = hub.build_server().http_app(path="/mcp", transport="streamable-http")
         config = uvicorn.Config(app, log_level="warning", timeout_graceful_shutdown=2)
         FixtureServer(config).run(sockets=[listener])
