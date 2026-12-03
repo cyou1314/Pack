@@ -19,8 +19,15 @@ private final class AgentManagementModel: ObservableObject {
     @Published var statusMessage = ""
     @Published var errorMessage = ""
 
+    // One process-wide lease and the same journal/ledger for the independent
+    // test dialog and future canonical collaboration coordinator. The separate
+    // legacy accounts UI keeps its own directory; no implicit migration.
+    private var workspaceLease: AgentWorkspaceLease?
     private var registry: AgentRegistryStore?
     private var providerClient: AgentProviderClient?
+    private var executionJournal: AgentExecutionJournal?
+    private var costLedger: AgentCostLedger?
+    private var collaborationWorkspace: AgentCollaborationWorkspace?
     private var agentDirectory: URL?
     private var hubBindingStore: AgentHubMemberBindingStore?
     private let vault = AgentCredentialVault()
@@ -68,12 +75,35 @@ private final class AgentManagementModel: ObservableObject {
             attributes: [.posixPermissions: 0o700])
         try validateDirectory(agentDirectory, requirePrivate: true)
 
+        let lease = try AgentWorkspaceLease(directory: agentDirectory)
         let store = try AgentRegistryStore(directory: agentDirectory)
-        let client = AgentProviderClient(registry: store, vault: vault)
+        let journal = try AgentExecutionJournal(directory: agentDirectory)
+        let ledger = try AgentCostLedger(directory: agentDirectory)
+        let client = AgentProviderClient(registry: store, vault: vault,
+                                         journal: journal, costLedger: ledger)
+        self.workspaceLease = lease
         self.agentDirectory = agentDirectory
         registry = store
         providerClient = client
+        executionJournal = journal
+        costLedger = ledger
         return (store, client)
+    }
+
+    // Construct lazily; this does not pair a device or execute a task.
+    // The UI transport and explicit owner review are a separate WP2 slice.
+    func collaborationServices() throws -> AgentCollaborationWorkspace {
+        if let collaborationWorkspace { return collaborationWorkspace }
+        let (registry, client) = try services()
+        let bindings = try bindingServices()
+        guard let agentDirectory, let executionJournal else {
+            throw AgentRegistryError.unsafeStorage
+        }
+        let workspace = try AgentCollaborationWorkspace(directory: agentDirectory,
+            registry: registry, memberBindings: bindings, vault: vault,
+            journal: executionJournal, client: client)
+        collaborationWorkspace = workspace
+        return workspace
     }
 
     private func bindingServices() throws -> AgentHubMemberBindingStore {
@@ -571,7 +601,7 @@ private final class AgentManagementModel: ObservableObject {
         let (_, client) = try services()
         return try await client.send(
             AgentChatRequest(messages: messages, maxOutputTokens: 1024),
-            profileID: profileID)
+            profileID: profileID, executionID: UUID())
     }
 
     static func describe(_ error: Error) -> String {
@@ -621,6 +651,23 @@ private final class AgentManagementModel: ObservableObject {
             case .credentialCleanupRequired: return "配置提交失败且凭证清理未完成；请勿重复添加，先处理恢复状态"
             }
         }
+        if let error = error as? AgentCostBudgetError {
+            switch error {
+            case .pricingUnavailable: return "此模型尚无核准费率，未发送请求。"
+            case .pricingContextUnsupported: return "输入超出核准价格范围，未发送请求。"
+            case .requestBudgetExceeded, .runBudgetExceeded: return "超出本机预算，未发送请求。"
+            default: return "费用预算或计量校验失败；请核对本机记录。"
+            }
+        }
+        if let error = error as? AgentWorkspaceLeaseError {
+            switch error {
+            case .alreadyOpen: return "另一个 Pack 实例已打开此工作区。请先关闭其他实例。"
+            default: return "无法安全打开 Agent 工作区。"
+            }
+        }
+        if error is AgentExecutionJournalError || error is AgentCostLedgerError {
+            return "本机日志或预算账本校验失败；请核对记录，不要盲目重试。"
+        }
         if let error = error as? AgentProviderError {
             switch error {
             case .invalidRequest: return "请求内容无效或超出限制"
@@ -635,13 +682,15 @@ private final class AgentManagementModel: ObservableObject {
                 return retryAfter.map { "服务商限流，请在 \($0) 后重试" } ?? "服务商限流，请稍后重试"
             case .redirectRejected: return "服务商请求发生重定向，已出于凭证安全拒绝"
             case .remoteFailure(_, let status, _): return "服务商返回 HTTP \(status)"
-            case .transportFailure: return "网络请求失败，请检查网络和服务商可用性"
+            case .transportFailure: return "网络请求失败；服务商可能已执行，Pack 不会自动重发"
+            case .requestTimedOut: return "请求超时；服务商可能已执行，Pack 不会自动重发"
             case .invalidHTTPResponse: return "服务商返回了无效的 HTTP 响应"
             case .responseTooLarge: return "服务商响应超过大小限制"
             case .malformedResponse: return "服务商响应格式无法识别"
             case .emptyResponse: return "服务商没有返回可显示的文本"
             case .incompleteResponse(_, let status): return "服务商响应未完成（\(status)）"
             case .contentBlocked: return "服务商阻止了该内容"
+            case .executionBlocked: return "该执行记录已被保护，不能重复发送；请核对本机记录与服务商账单。"
             }
         }
         return "操作失败：\(String(describing: error))"
