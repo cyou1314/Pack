@@ -299,7 +299,7 @@ actor HubClient {
     func reserveCollaboration(room: String, sourceMessageID: Int, mode: String,
                               leader: String, workers: [String], reviewer: String,
                               maxCalls: Int) async throws -> AgentCollaborationPreview {
-        try collaborationPreview(await callOnce(name: "collaboration_run_create", args: [
+        try collaborationPreview(await canonicalCallOnce(name: "collaboration_run_create", args: [
             "room": room, "source_message_id": sourceMessageID, "mode": mode,
             "leader_name": leader, "worker_names": workers, "reviewer_name": reviewer,
             "max_calls": maxCalls, "deadline_seconds": 900
@@ -308,7 +308,7 @@ actor HubClient {
 
     func readCollaboration(runID: UUID) async throws -> AgentCollaborationPreview {
         let wire = runID.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        return try collaborationPreview(await callOnce(name: "collaboration_run_get",
+        return try collaborationPreview(await canonicalCallOnce(name: "collaboration_run_get",
                                                         args: ["run_id": wire]))
     }
 
