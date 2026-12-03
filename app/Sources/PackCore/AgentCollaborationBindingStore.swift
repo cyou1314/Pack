@@ -66,6 +66,9 @@ struct AgentLocalCollaborationStepBinding: Codable, Equatable, Sendable {
     let requestApproval: AgentCollaborationRequestApproval?
     /// Private claim receipt; never include it in a room message or public snapshot.
     var fence: String?
+    // Optional for backwards-compatible decoding of the original snapshot.
+    // A persisted attempt is never cleared on a lost publication receipt.
+    var publicationAttempted: Bool? = nil
 }
 
 struct AgentLocalCollaborationBinding: Codable, Equatable, Sendable {
@@ -213,6 +216,29 @@ actor AgentCollaborationBindingStore {
         try persist(next)
     }
 
+    /// Persist before any room publication. A lost response or process crash
+    /// does not permit a second publication of the same execution.
+    func reservePublication(plan: AgentHubCollaborationPlan, stepKey: String,
+                            executionID: UUID) throws {
+        guard !storageFailed else { throw AgentCollaborationBindingError.unsafeStorage }
+        var next = snapshot
+        guard let r = next.runs.firstIndex(where: { $0.plan == plan }),
+              let s = next.runs[r].steps.firstIndex(where: {
+                  $0.key == stepKey && $0.executionID == executionID
+              }),
+              let final = plan.steps.first(where: { $0.key == stepKey }),
+              ["answer", "synthesis"].contains(final.role),
+              next.runs[r].steps[s].requestApproval != nil,
+              next.runs[r].steps[s].fence != nil else {
+            throw AgentCollaborationBindingError.missingBinding
+        }
+        guard next.runs[r].steps[s].publicationAttempted != true else {
+            throw AgentCollaborationBindingError.conflict
+        }
+        next.runs[r].steps[s].publicationAttempted = true
+        try persist(next)
+    }
+
     func binding(hubURL: String, runID: UUID) throws -> AgentLocalCollaborationBinding? {
         guard !storageFailed else { throw AgentCollaborationBindingError.unsafeStorage }
         return snapshot.runs.first { $0.plan.hubURL == hubURL && $0.plan.runID == runID }
@@ -287,7 +313,10 @@ actor AgentCollaborationBindingStore {
                       step.allowedDependencyOutputs.isSubset(of: source.after),
                       executions.insert(step.executionID).inserted,
                       step.requestApproval.map({ $0.isValid && $0.profileID == step.profileID }) ?? true,
-                      step.fence.map({ validHex($0, count: 32) }) ?? true else {
+                      step.fence.map({ validHex($0, count: 32) }) ?? true,
+                      step.publicationAttempted != true ||
+                        (["answer", "synthesis"].contains(source.role) &&
+                         step.requestApproval != nil && step.fence != nil) else {
                     throw AgentCollaborationBindingError.unsafeStorage
                 }
             }

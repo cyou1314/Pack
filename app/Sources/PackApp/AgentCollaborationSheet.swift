@@ -27,6 +27,7 @@ final class AgentCollaborationViewModel: ObservableObject {
     @Published private(set) var running = false
     @Published private(set) var cancelling = false
     @Published private(set) var note = ""
+    @Published private(set) var publicationReview: AgentCollaborationPublicationReview?
     @Published var prompts: [String: String] = [:]
     @Published private(set) var restoredRequests: [String: AgentChatRequest]?
     @Published var grants: [String: Set<String>] = [:]
@@ -211,6 +212,7 @@ final class AgentCollaborationViewModel: ObservableObject {
         guard !targetCurrent else { return }
         available = false
         review = nil
+        publicationReview = nil
         execution?.cancel()
         note = "群聊或连接已变化。本机已请求停止；已发送的请求或 Hub 认领仍需核对。"
     }
@@ -271,6 +273,55 @@ final class AgentCollaborationViewModel: ObservableObject {
         await refreshLocal()
     }
 
+    func preparePublication(runID: UUID, stepKey: String) async {
+        guard available, targetCurrent, !busy, !running, !cancelling,
+              publicationReview == nil, let client, let workspace, let ownerID else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let remote = try await client.readCollaboration(runID: runID)
+            guard targetCurrent, remote.roomID == target.roomID, remote.ownerID == ownerID,
+                  remote.runID == runID else { throw CancellationError() }
+            let review = try await workspace.preparePublication(remote, stepKey: stepKey)
+            guard targetCurrent, !Task.isCancelled else { throw CancellationError() }
+            publicationReview = review
+            note = "请审阅以下完整最终结果，确认后才会发布。"
+        } catch {
+            note = "最终结果未通过本机记录及 Hub 回执校验，或已有发布尝试；未发送。"
+        }
+    }
+
+    func discardPublication() { if !busy { publicationReview = nil } }
+
+    func confirmPublication() async {
+        guard available, targetCurrent, !busy, !running, !cancelling,
+              let review = publicationReview, let client, let workspace, let ownerID else { return }
+        busy = true
+        defer { busy = false; publicationReview = nil }
+        do {
+            let remote = try await client.readCollaboration(runID: review.runID)
+            guard targetCurrent, remote.roomID == target.roomID, remote.ownerID == ownerID,
+                  remote.runID == review.runID else { throw CancellationError() }
+            let publication = try await workspace.authorizePublication(review, preview: remote)
+            // The persisted attempt remains consumed even when scope changes
+            // after this point. Never automatically resend a possible write.
+            guard targetCurrent, !Task.isCancelled else {
+                note = "连接已变化，已保留发布尝试标记。请核对原群聊。"
+                await refreshLocal()
+                return
+            }
+            let outcome = await state.publishAgentReply(publication, to: target)
+            switch outcome {
+            case .published(let id): note = "最终结果已发布 · 消息 #\(id)"
+            case .notSent: note = "未发布，已保留尝试标记。请核对原群聊，不会自动重发。"
+            case .uncertain: note = "发布回执不确定；请核对原群聊，不会自动重发。"
+            }
+        } catch {
+            note = "发布授权或持久化失败，未发送；请核对本机记录和群聊。"
+        }
+        await refreshLocal()
+    }
+
     func refreshLocal() async {
         guard let workspace else { return }
         do {
@@ -323,6 +374,7 @@ struct AgentCollaborationSheet: View {
                     if let preview = model.preview { planSection(preview) }
                     if let review = model.review { reviewSection(review) }
                     localResults
+                    if let publication = model.publicationReview { publicationSection(publication) }
                 }
             }
         }
@@ -404,7 +456,7 @@ struct AgentCollaborationSheet: View {
                     }.disabled(parsedRunID == nil)
                 }
             }
-            .disabled(!model.available || !model.targetCurrent || model.busy || model.running || model.cancelling || model.review != nil)
+            .disabled(!model.available || !model.targetCurrent || model.busy || model.running || model.cancelling || model.review != nil || model.publicationReview != nil)
         }
     }
 
@@ -476,6 +528,23 @@ struct AgentCollaborationSheet: View {
         }
     }
 
+    private func publicationSection(_ review: AgentCollaborationPublicationReview) -> some View {
+        GroupBox("最终结果发布确认") {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("目标群聊：\(model.target.room) · #\(model.target.roomID)")
+                Text("仅发送下方完整结果和来源标记；不会附带原始请求、凭证或其他步骤的结果。发送后成员可读取。").font(.caption)
+                Text(verbatim: review.publication.body).textSelection(.enabled)
+                HStack {
+                    Button("取消") { model.discardPublication() }.disabled(model.busy)
+                    Spacer()
+                    Button("确认发布") { Task { await model.confirmPublication() } }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(model.busy || model.running || !model.targetCurrent)
+                }
+            }
+        }
+    }
+
     private var localResults: some View {
         GroupBox("本机执行记录与结果（不上传）") {
             VStack(alignment: .leading, spacing: 8) {
@@ -487,6 +556,16 @@ struct AgentCollaborationSheet: View {
                             Text("\(step.id)：\(step.state?.rawValue ?? "尚未开始")")
                             if let response = step.response {
                                 Text(verbatim: response.text).textSelection(.enabled)
+                                if step.publicationAttempted {
+                                    Text("已保留发布尝试，请核对原群聊。").font(.caption)
+                                } else if ["answer", "synthesis"].contains(step.id), step.state == .completed {
+                                    Button("审阅最终结果并发布…") {
+                                        Task { await model.preparePublication(runID: run.id, stepKey: step.id) }
+                                    }
+                                    .disabled(!model.available || !model.targetCurrent || model.busy ||
+                                              model.running || model.cancelling || model.review != nil ||
+                                              model.publicationReview != nil)
+                                }
                             }
                         }
                         Button("读取原任务") { Task { await model.read(runID: run.id) } }
