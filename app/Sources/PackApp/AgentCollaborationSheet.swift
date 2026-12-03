@@ -186,7 +186,7 @@ final class AgentCollaborationViewModel: ObservableObject {
 
     func prepareReview() async {
         guard available, targetCurrent, !busy, !running, let preview, let workspace,
-              preview.status == "active",
+              publicationReview == nil, preview.status == "active",
               sources.contains(where: { $0.id == preview.sourceMessageID }),
               let dollars = Double(budgetUSD), dollars.isFinite,
               dollars > 0, dollars <= 10_000 else {
@@ -223,7 +223,7 @@ final class AgentCollaborationViewModel: ObservableObject {
 
     func execute() {
         guard available, targetCurrent, !busy, !running, !cancelling,
-              preview?.status == "active", let review, let workspace, let client,
+              publicationReview == nil, preview?.status == "active", let review, let workspace, let client,
               sources.contains(where: { $0.id == review.preview.sourceMessageID }) else { return }
         running = true
         note = "执行中。结果仅保存在本机。"
@@ -275,7 +275,7 @@ final class AgentCollaborationViewModel: ObservableObject {
 
     func preparePublication(runID: UUID, stepKey: String) async {
         guard available, targetCurrent, !busy, !running, !cancelling,
-              publicationReview == nil, let client, let workspace, let ownerID else { return }
+              review == nil, publicationReview == nil, let client, let workspace, let ownerID else { return }
         busy = true
         defer { busy = false }
         do {
