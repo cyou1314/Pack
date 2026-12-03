@@ -1,0 +1,246 @@
+import Foundation
+import XCTest
+@testable import PackApp
+@testable import PackCore
+
+private actor CollaborationFixtureSecrets: AgentSecretBackend {
+    private var values: [String: Data] = [:]
+
+    func insert(account: String, secret: Data) throws {
+        guard values[account] == nil else { throw AgentVaultError.duplicate }
+        values[account] = secret
+    }
+
+    func read(account: String) throws -> Data {
+        guard let value = values[account] else { throw AgentVaultError.missing }
+        return value
+    }
+
+    func replace(account: String, secret: Data) throws {
+        _ = try read(account: account)
+        values[account] = secret
+    }
+
+    func remove(account: String) throws {
+        _ = try read(account: account)
+        values.removeValue(forKey: account)
+    }
+}
+
+private actor CollaborationFixtureProvider: AgentHTTPTransport {
+    static let result = "COLLABORATION_ROUND_TRIP_RESULT"
+    private(set) var calls = 0
+
+    func send(_ request: AgentHTTPRequest) async throws -> AgentHTTPResponse {
+        calls += 1
+        let response = """
+        {"id":"fixture-response","status":"completed","model":"gpt-6.2-sol",
+         "output":[{"type":"message","content":[{"type":"output_text","text":"\(Self.result)"}]}],
+         "service_tier":"default","usage":{"input_tokens":12,"output_tokens":7}}
+        """
+        return .init(statusCode: 200, headers: [:], body: Data(response.utf8))
+    }
+}
+
+final class AgentCollaborationRoundTripTests: XCTestCase {
+    private enum Interrupt: Error {
+        case beforeHubCompletion
+        case afterPublicationCommit
+    }
+
+    private struct CommandAction: Decodable {
+        let action: String
+    }
+
+    // Bind the Pack loopback port exclusively before starting the MCP server.
+    // A port conflict fails before any fixture credentials are used.
+    private static let hubFixture = """
+    import os
+    import socket
+    import sys
+    from pathlib import Path
+
+    import uvicorn
+
+    sys.path.insert(0, sys.argv[1])
+    import hub
+
+    hub.BASE = os.getcwd()
+    hub.DB_PATH = os.path.join(hub.BASE, "pack.db")
+    hub.ATTACH_DIR = os.path.join(hub.BASE, "attachments")
+    hub.init()
+
+    class FixtureServer(uvicorn.Server):
+        async def startup(self, sockets=None):
+            await super().startup(sockets=sockets)
+            if self.started:
+                ready = Path("port.tmp")
+                ready.write_text(str(sockets[0].getsockname()[1]), encoding="utf-8")
+                ready.replace("port")
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 8794))
+        app = hub.build_server().http_app(path="/mcp", transport="streamable-http")
+        config = uvicorn.Config(app, log_level="warning", timeout_graceful_shutdown=2)
+        FixtureServer(config).run(sockets=[listener])
+    """
+
+    func testApprovedSingleProviderRunRecoversAndPublishesOnlyOnce() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard environment["GITHUB_ACTIONS"] == "true" || environment["PACK_TEST_COLLABORATION_E2E"] == "1" else {
+            throw XCTSkip("Requires the Hub Python dependencies. Enable PACK_TEST_COLLABORATION_E2E=1 to run locally.")
+        }
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PackCollaborationRoundTrip-" + UUID().uuidString, isDirectory: true)
+        let hubDirectory = directory.appendingPathComponent("Hub", isDirectory: true)
+        let workspaceDirectory = directory.appendingPathComponent("Workspace", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        for child in [hubDirectory, workspaceDirectory] {
+            try FileManager.default.createDirectory(at: child, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+        }
+
+        let hubSource = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("hub")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["python3", "-c", Self.hubFixture, hubSource.path]
+        process.currentDirectoryURL = hubDirectory
+        process.environment = [
+            "PATH": environment["PATH"] ?? "/usr/bin:/bin",
+            "HOME": hubDirectory.path,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PACK_COLLABORATION_EXECUTOR_TRANSPORT": "1"
+        ]
+        try process.run()
+        defer {
+            if process.isRunning { process.terminate() }
+            process.waitUntilExit()
+        }
+        let endpoint = try await fixtureEndpoint(hubDirectory, process: process)
+        let dispatcherToken = try String(contentsOf: hubDirectory.appendingPathComponent(".dispatcher_token"),
+                                         encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let dispatcher = HubClient(cfg: .init(hubUrl: endpoint, token: dispatcherToken, ownerToken: nil))
+        let ownerRegistration = try await dispatcher.call(name: "member_register", args: ["name": "owner"])
+        let member = try await dispatcher.call(name: "member_register", args: ["name": "fixture-agent"])
+        let ownerToken = try XCTUnwrap(ownerRegistration["token"] as? String)
+        let memberID = try XCTUnwrap(member["member_id"] as? Int)
+        let owner = HubClient(cfg: .init(hubUrl: endpoint, token: ownerToken, ownerToken: ownerToken))
+        let ownerID = try await owner.collaborationCapability()
+        let source = try await owner.call(name: "room_post", args: ["room": "pack-main", "body": "Fixture source"])
+        let sourceID = try XCTUnwrap(source["message_id"] as? Int)
+        let preview = try await owner.reserveCollaboration(room: "pack-main", sourceMessageID: sourceID,
+            mode: "focus", leader: "fixture-agent", workers: [], reviewer: "", maxCalls: 1)
+        XCTAssertEqual(preview.ownerID, ownerID)
+        XCTAssertEqual(preview.steps.map(\.key), ["answer"])
+        XCTAssertEqual(preview.steps.first?.memberID, memberID)
+        XCTAssertEqual(preview.callsUsed, 0)
+
+        let profileID = UUID()
+        let profile = AgentProfile(id: profileID, providerID: "openai", displayName: "Fixture provider",
+            mode: .officialAPI, modelID: "gpt-6.2-sol",
+            credentialReference: .forProfile(id: profileID, mode: .officialAPI),
+            contextBoundary: .packWorkspace, memoryBoundary: .packManaged, enabledCapabilities: [.chat])
+        let secrets = CollaborationFixtureSecrets()
+        let vault = AgentCredentialVault(backend: secrets)
+        let registry = try AgentRegistryStore(directory: workspaceDirectory)
+        try await registry.provisionAPIProfile(profile, apiKey: "fixture-only-provider-key", vault: vault)
+        let links = try AgentHubMemberBindingStore(directory: workspaceDirectory)
+        try await links.insert(.init(profileID: profileID, hubURL: endpoint,
+                                     memberID: memberID, memberName: "fixture-agent"), profile: profile)
+        let provider = CollaborationFixtureProvider()
+        let workspace = try openWorkspace(workspaceDirectory, secrets: secrets, provider: provider)
+        let request = AgentChatRequest(messages: [.init(role: .user, text: "LOCAL_REQUEST_FIXTURE")])
+        let review = try await workspace.review(preview, requests: ["answer": request],
+                                                grants: [:], maxRunMicrosUSD: 500_000)
+        let beforeApproval = await provider.calls
+        XCTAssertEqual(beforeApproval, 0)
+        let pair: AgentCollaborationWorkspace.Pair = { id, publicKey in
+            try await owner.pairCollaborationExecutor(executorID: id, publicKey: publicKey, hubURL: endpoint)
+        }
+
+        // Interrupt after the local result is durable but before the Hub receives finish.
+        do {
+            _ = try await workspace.executeApproved(review, pair: pair) { signed in
+                let command = try JSONDecoder().decode(CommandAction.self, from: Data(signed.payload.utf8))
+                if command.action == "finish" { throw Interrupt.beforeHubCompletion }
+                return try await owner.collaborationExecutorCommand(signed)
+            }
+            XCTFail("Expected the simulated interruption before Hub completion")
+        } catch Interrupt.beforeHubCompletion { }
+        let pending = try await owner.readCollaboration(runID: preview.runID)
+        XCTAssertEqual(pending.status, "active")
+        XCTAssertEqual(pending.callsUsed, 1)
+        let afterInterruption = await provider.calls
+        XCTAssertEqual(afterInterruption, 1)
+
+        let recovered = try openWorkspace(workspaceDirectory, secrets: secrets, provider: provider)
+        let restoredRequests = try await recovered.savedRequests(for: pending)
+        let resumedReview = try await recovered.review(pending, requests: XCTUnwrap(restoredRequests),
+                                                        grants: [:], maxRunMicrosUSD: 500_000)
+        let resumed = try await recovered.executeApproved(resumedReview, pair: pair) { signed in
+            try await owner.collaborationExecutorCommand(signed)
+        }
+        XCTAssertEqual(resumed.values.map(\.text), [CollaborationFixtureProvider.result])
+        let afterResume = await provider.calls
+        XCTAssertEqual(afterResume, 1, "Resume should replay Hub metadata only")
+        let complete = try await owner.readCollaboration(runID: preview.runID)
+        XCTAssertEqual(complete.status, "succeeded")
+        XCTAssertEqual(complete.callsUsed, 1)
+
+        let publication = try await recovered.preparePublication(complete, stepKey: "answer")
+        XCTAssertTrue(publication.publication.body.contains(CollaborationFixtureProvider.result))
+        XCTAssertFalse(publication.publication.body.contains("LOCAL_REQUEST_FIXTURE"))
+        let confirmed = try await recovered.authorizePublication(publication, preview: complete)
+        do {
+            let receipt = try await owner.publishAgentReply(roomID: complete.roomID, room: "pack-main",
+                                                            body: confirmed.body)
+            _ = try XCTUnwrap(receipt["message_id"] as? Int)
+            throw Interrupt.afterPublicationCommit  // The App loses the receipt after the Hub commits.
+        } catch Interrupt.afterPublicationCommit { }
+
+        let reopened = try openWorkspace(workspaceDirectory, secrets: secrets, provider: provider)
+        let fresh = try await owner.readCollaboration(runID: preview.runID)
+        do {
+            _ = try await reopened.authorizePublication(publication, preview: fresh)
+            XCTFail("A reopened workspace must not authorize a second send after a lost receipt")
+        } catch AgentCollaborationWorkspaceError.publicationUnavailable { }
+        let history = try await owner.call(name: "room_read_new", args: ["room": "pack-main"])
+        let messages = try XCTUnwrap(history["messages"] as? [[String: Any]])
+        let matching = messages.filter {
+            ($0["body"] as? String)?.contains(CollaborationFixtureProvider.result) == true
+        }
+        XCTAssertEqual(matching.count, 1)
+        XCTAssertEqual(matching.first?["body"] as? String, confirmed.body)
+        XCTAssertEqual(matching.first?["author"] as? String, "owner")
+        XCTAssertEqual(matching.first?["kind"] as? String, "chat")
+    }
+
+    private func fixtureEndpoint(_ directory: URL, process: Process) async throws -> String {
+        for _ in 0..<150 {
+            if let value = try? String(contentsOf: directory.appendingPathComponent("port"), encoding: .utf8),
+               let port = Int(value), (1...65_535).contains(port) {
+                return "http://127.0.0.1:\(port)/mcp"
+            }
+            guard process.isRunning else { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        throw NSError(domain: "PackCollaborationFixture", code: 1,
+                      userInfo: [NSLocalizedDescriptionKey: "Isolated Hub did not start; check Hub CI dependencies"])
+    }
+
+    private func openWorkspace(_ directory: URL, secrets: CollaborationFixtureSecrets,
+                               provider: CollaborationFixtureProvider) throws -> AgentCollaborationWorkspace {
+        let registry = try AgentRegistryStore(directory: directory)
+        let vault = AgentCredentialVault(backend: secrets)
+        let journal = try AgentExecutionJournal(directory: directory)
+        let client = AgentProviderClient(registry: registry, vault: vault, journal: journal,
+            costLedger: try AgentCostLedger(directory: directory), transport: provider)
+        return try AgentCollaborationWorkspace(directory: directory, registry: registry,
+            memberBindings: AgentHubMemberBindingStore(directory: directory), vault: vault,
+            journal: journal, client: client, secretBackend: secrets)
+    }
+}
