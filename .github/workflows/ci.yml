@@ -61,6 +61,7 @@ jobs:
           python runtime/l2-handoff/test_prepare_electron.py
           python runtime/l2-handoff/test_verify_electron.py
           bash app/test-make-bundle.sh
+          python app/test_prepare_desktop_smoke.py
       - name: Default staging regression
         run: PY=python ./run-all-suites.sh
 
