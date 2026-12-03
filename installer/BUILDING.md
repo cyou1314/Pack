@@ -9,7 +9,7 @@ DMG 由 `installer/build-dmg.sh` 生成。构建脚本会打包：
 - 固定依赖锁对应的 Python 3.12 运行时；
 - 外部自研 Engine 的 `headless.cjs`、`gateway-page.js`、`package.json` 与 `Electron.app`。
 
-**Engine 源码目前不在 Pack Git 仓库中，也没有配置 Git submodule。** 默认从 `~/pack-headless-l2` 读取。因此仅克隆 Pack 仓库还不能独立构建完整 DMG；这属于当前发布可复现性缺口，不应通过复制未知版本的 Engine 来绕过。
+**`pack-headless-l2` 是基于 Muse4AI 桌面核心构建的 Pack 无头载荷。** Pack 历史施工新增了 `desktop/src/main/headless.ts`，L2 打包脚本以此为入口加入本机会话交接。安装器默认从 `~/pack-headless-l2` 读取这些已构建文件。该派生源码和经审核的实际产物锁仍需固定到发布流程，单独克隆 Pack 或当前 Muse4AI 上游都无法完成这条 DMG 构建链。[无头入口施工记录](../docs/history/HEADLESS-STEP1-BRIEF.md) · [L2 构建说明](../runtime/l2-handoff/README.md) · [Engine 方案](../docs/ENGINE-OPTIONS.md)
 
 ## 构建输入
 
@@ -62,4 +62,4 @@ bash installer/build-dmg.sh "/path/to/output/Pack-local-installer.dmg"
 
 
 The Hub payload includes the internal collaboration modules `collaboration_policy.py`, `collaboration_store.py` and
-`collaboration_task_adapter.py` alongside `hub.py`. Keep both in the DMG staging copy, install copy list, reinstall validation list and uninstall ownership list; the Hub imports them at startup.
+`collaboration_task_adapter.py` alongside `hub.py`. Keep all three in the DMG staging copy, install copy list, reinstall validation list and uninstall ownership list; the Hub imports them at startup.
