@@ -21,7 +21,16 @@ Google 文档：[Gemini Apps](https://support.google.com/gemini/answer/13275745)
 
 Agent Registry 元数据存放于 `~/Library/Application Support/Pack/Agents/`，专用目录创建时设置 0700 权限；发现目录为符号链接或权限不满足要求时拒绝读写，不自动 chmod 或迁移现有数据。API Key 仅写入 Data Protection Keychain。测试对话默认只存在当前设置窗口的内存中；经群主另行审阅确认的单条助手回复可以发布至 Hub 群聊；每次真实请求前显示费用确认，成功后显示 token 用量。测试请求使用统一 AgentProviderClient，不读取 Pack 主群聊上下文，不共享 Muse 或原生账号的上下文和记忆。
 
-UI 的“本机密钥已保存”只表示 Keychain 中存在，不代表服务商已认证。断开只删除本机密钥副本，不撤销服务商侧 Key；删除 Profile 必须先断开且确认凭证缺失。安全恢复 UI 只允许用户确认 credentialAbsent / registeredCredentialAvailable / registeredCredentialMissing 状态；orphanCredentialPresent 和 identityConflict 保留并阻止写操作，不会自动接管或删除。
+UI 的“本机密钥已保存”只表示 Keychain 中存在，不代表服务商已认证。断开只删除本机密钥副本，不撤销服务商侧 Key；删除 Profile 必须先断开且确认凭证缺失。安全恢复 UI 支持确认 credentialAbsent / registeredCredentialAvailable / registeredCredentialMissing。orphanCredentialPresent 可在重新输入匹配的 API Key 后显式接管或清除，identityConflict 保留待核验。具体流程见[孤立凭证显式处置](#孤立凭证显式处置)。
+
+## 官方 API Agent 的 Hub 成员绑定
+
+在设置页打开官方 API Agent，连接到目标 Hub 后，可以在「Hub 群聊身份绑定」中选择「登记为 Hub Agent」。绑定按 Agent Profile UUID 和 Hub 地址存储。独立成员令牌保存在此 Mac 的专用 Keychain 命名空间，Provider API Key 仍用于各自的 API 请求。
+
+- **登记回执不完整**时，切换到对应 Hub 并选择「核对并清理未完成登记」。如果核对找到登记成员，确认清理会移除该成员，其未完成任务按 Hub 规则回收。如果成员不存在，清除本机待处理记录。
+- **解除已登记绑定**时，在对应 Hub 确认「解除并移除 Hub 成员」。Provider API Key 继续保存在此 Mac。断开 API Key 或删除 Profile 前，需先处理该 Profile 在各 Hub 的绑定或待核对登记。
+
+成员绑定与群主审阅转发是两个入口。绑定本身只建立成员身份，主线的协作任务卡仍是占位。更多验收项见 [Pack v2 状态](PACK-V2-STATUS.md)。
 
 ## macOS 原生账号会话第一阶段
 
@@ -41,7 +50,7 @@ UI 的“本机密钥已保存”只表示 Keychain 中存在，不代表服务�
 
 新 Hub 工具 `room_publish_agent_reply` 仅允许 owner，复用访问模式和外部成员闸门；写入时原子校验房间 ID/名称/未归档状态及 owner 当前凭证与访问模式。以普通 chat 写入，审计只记录房间和消息 ID，不记录回复内容。正文与来源标记合计最多 20,000 Unicode scalar（与 Python 字符长度一致），超长直接拒绝，不截断、不分拆。Pack 不附带请求 Prompt、账户标签、凭证引用、Cookie、其他历史或工具输出；回复本身可能包含敏感信息，仍需用户完整审阅。普通群聊消息遵循现有成员可见性和处理规则。
 
-目标或连接在确认前变化则不发送；提交使用单次调用，不重试可能已写入的请求。没有可靠回执时提示结果不确定，必须到目标房间核对。该机制不是跨重启幂等协议，也不授予 Agent Hub token、成员身份、任务认领或自动广播能力；旧 Hub 缺少新工具时不会回退到其他写接口。仍需真实 Mac 验证两个入口的确认、取消和回执体验。
+目标或连接在确认前变化则不发送；提交使用单次调用，不重试可能已写入的请求。没有可靠回执时提示结果不确定，必须到目标房间核对。该发布入口由群主发起。Agent 的成员身份须[单独登记](#官方-api-agent-的-hub-成员绑定)；该发布流程遇到回执不明时，需要到房间核对。旧 Hub 缺少新工具时不会回退到其他写接口。仍需真实 Mac 验证两个入口的确认、取消和回执体验。
 
 ### 本机网页对话控制（受限实验）
 

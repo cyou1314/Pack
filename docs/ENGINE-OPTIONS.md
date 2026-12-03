@@ -12,6 +12,17 @@
 
 决策：先评估 Playwright 作为 Pack Browser Driver 基础，agent-browser 作为 CLI 候选，Peekaboo 作为独立桌面工具。不要引入完整的第三方 Agent 编排栈替换 Pack Hub。现有 Muse Engine 保留，不删除，不以开源组件声称兼容其 IPC。
 
+## 现有 Muse Engine 与 MuseLink（2026-12-03）
+
+Pack DMG 中的 `pack-headless-l2` 是在 Muse4AI 桌面核心上加入 Pack 无头入口和本机 L2 会话交接后的派生载荷。历史施工记录将 `desktop/src/main/headless.ts` 列为项目新增文件。此次核对的 Muse4AI 上游 commit `696877f87` 中没有这一入口，Pack 的构建脚本还检查入口的初始化与关闭钩子。实际打包用的派生源码版本和产物锁仍需找回并审核。[无头入口施工记录](history/HEADLESS-STEP1-BRIEF.md) · [Pack 构建脚本](../runtime/l2-handoff/build-headless.mjs) · [Muse4AI 上游快照](https://github.com/andrew-babo/muse4ai/tree/696877f877e6363ade5b67589f171c985f6fba63)
+
+| 候选 | 擅长的链路 | 在 Pack 中的用途 |
+|---|---|---|
+| [Muse4AI](https://github.com/andrew-babo/muse4ai/tree/696877f877e6363ade5b67589f171c985f6fba63) | 通过 REST/MCP 将聊天、生成、作业查询和取消交给 Muse。上游 README 以 Windows 为目标平台。 | 继续作为现有 Muse 执行链的源码基础。发布前应固定包含 Pack 无头入口的派生版本，并验证 macOS 构建、签名和 L2 交接。 |
+| [MuseLink v0.5.0](https://github.com/Aenvo/MuseLink/releases/tag/v0.5.0) | 让 Muse 按设备和授权目录访问电脑上的文件。支持每个 Muse 独立令牌，并发布了 macOS 通用 DMG。上游文档把沙箱命令执行列在 Windows 能力下。 | 可作为日后跨设备文件连接的候选。本次查阅的上游接口与发行说明未提供 Pack 安装器所需的 Muse 作业执行及 L2 交接契约。 |
+
+**判断：** 延续 Pack 现有 Muse 执行链，优先找回并固化 Muse4AI 派生 Engine。若 Pack 后续需要让 Muse 跨机器整理授权目录中的素材，再单独评估 MuseLink 的文件能力与权限模型。当前结论来自 GitHub 源码、历史记录和发行说明，真机运行待验收。
+
 ## 接入边界
 
 - Pack Registry 用 UUID 分配每个 Native Profile 的独立浏览器目录；用户自行登录，不导入默认个人浏览器 Cookie，不绕过服务商登录或访问限制。
