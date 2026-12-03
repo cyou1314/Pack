@@ -155,22 +155,42 @@ actions and requires both a terminal idle receipt and process exit before allowi
 another grant. Unknown outcomes are not retried. This is not yet the real App-to-Hub
 claim binding, signed helper or live desktop backend. Do not enable real control.
 
-From an isolated repository checkout on a Mac, use Node 22 and run:
+### First Mac smoke test (no system permissions)
+
+From an isolated checkout at the exact passing CI commit, sign in to a
+dedicated macOS 14+ test account with Node 22 and Xcode command-line tools
+available. From the repository root, run:
+
 ```sh
-export PACK_DESKTOP_FIXTURE=1
-export PACK_DESKTOP_FIXTURE_NODE="$(command -v node)"
-export PACK_DESKTOP_FIXTURE_REPO="$(pwd -P)"
-STAGE="$(mktemp -d "${TMPDIR:-/tmp}/pack-fixture.XXXXXX")"
-bash app/make-bundle.sh "$STAGE/Pack.app"
-"$STAGE/Pack.app/Contents/MacOS/PackApp"
+bash app/prepare-desktop-smoke.sh
 ```
 
-Use a dedicated synthetic test account. In Agent Management, open the Computer Use
-fixture, decline authorization (no child starts), then confirm, observe, stop and
-confirm the UI returns idle only after exit. Reopen with a fresh explicit grant.
-No Accessibility, Screen Recording or Automation permission is required. A
-same-boot leftover marker must not be deleted blindly; verify that all fixture
-processes have exited and use a reboot for the existing lease recovery model.
+This prepares and strictly verifies the debug App and both independent test
+bundles in a fresh temporary directory. It verifies that the helper rejects
+action commands and its non-prompting permission check returns only two
+booleans. Either Boolean value is a snapshot, not a test outcome; do not
+grant any permissions if a value is false. No apps are opened by the script.
+A permission prompt is unexpected: decline it and record which step showed it.
+
+Run the launch command emitted by the script. In Agent Management, open
+the Computer Use fixture and verify these checkpoints in order:
+
+1. Decline authorization: the view stays idle and the read button is disabled.
+2. Grant explicitly: the view reaches active. Use the simulated read and check
+   that it displays a receipt.
+3. Stop: new reads are disabled; the view returns to idle after exit.
+4. Grant again and stop once more: the fresh session does not reuse the
+   previous grant or operation.
+
+Record the commit, macOS version, architecture, the four outcomes and whether
+a permission prompt appeared. Do not include any account or window content.
+Quit the test App and remove the temporary bundle directory printed by the
+script when done. Do not blindly delete a same-boot lease marker; follow the
+existing reboot recovery model if exit cannot be confirmed.
+
+This is an opt-in GUI smoke test on physical macOS using simulated desktop
+data. It does not verify native window reads, permission grants, screenshots,
+desktop mutation or any production Agent integration.
 
 Runtime subprocess tests: `node --test runtime/tests/computer-use-app-fixture.test.mjs`.
 GUI interaction and signed test helper require separate Mac acceptance.
@@ -270,18 +290,9 @@ verified association between the authorized AX element and its `SCWindow.windowI
 Until then, capture is denied. See [AppKit windowNumber](https://developer.apple.com/documentation/appkit/nswindow/windownumber)
 and [ScreenCaptureKit windowID](https://developer.apple.com/documentation/screencapturekit/scwindow/windowid).
 
-Build in a new output directory on an isolated Mac:
-```sh
-swift test --package-path app/desktop-test-helper
-STAGE="$(mktemp -d "${TMPDIR:-/tmp}/pack-desktop-helper.XXXXXX")"
-bash app/desktop-test-helper/build-test-helper.sh "$STAGE/Helper.app"
-bash app/desktop-test-helper/build-test-helper.sh --window "$STAGE/Fixture.app"
-codesign --verify --strict "$STAGE/Helper.app" "$STAGE/Fixture.app"
-"$STAGE/Helper.app/Contents/MacOS/PackDesktopTestHelper" --preflight
-```
-Ad-hoc signing is the default, matching the development App; supply an existing
-explicit PACK_DESKTOP_TEST_SIGN_IDENTITY only on a dedicated Mac if needed.
-CI verifies both bundle builds and ad-hoc signatures, plus the helper’s
-rejection of action commands. TCC grant behavior requires a GUI acceptance run. Expect a JSON pair of booleans; no permission prompt should appear.
-No permission needs to be granted in this slice. Exit by letting the preflight
-process terminate; no background process or new permission is required.
+The first Mac smoke preparation above builds and verifies both bundles.
+The helper package can also be tested separately with
+`swift test --package-path app/desktop-test-helper`. CI runs the same smoke
+preparation entry point plus these unit tests. Actual TCC grant behavior and
+native window operation acceptance remain separate; do not grant permissions
+for the first smoke test.
