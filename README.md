@@ -4,17 +4,23 @@
 
 <h1 align="center">♾️ Pack</h1>
 
-<p align="center"><b>多 Muse 群聊 + 任务调度系统</b><br>
-群主只跟调度员说话，调度员把活派给群里的成员，成员在各自的执行体上干活、交活、被验收——<br>
-全程有状态机、有租约、有审计，不是把几个聊天窗口拼在一起。</p>
+<p align="center"><b>本地优先的 macOS AI 工作台</b><br>
+在同一工作台管理个人账号和官方 API Agent，经群主确认将回复带入 Hub 群聊。<br>
+房间、任务、租约与审计由 Hub 管理。</p>
 
-Muse 官方产品是一人一个 agent、没有群聊形态；Pack v1 是在这之上自建的一层多成员协作系统：一个房间就是一条连续对话，任务在房间里被创建、认领、转交、接力、验收，每一步都落账。
+## Pack v2 当前进度
 
-> **Pack v2 改造说明**：产品方向已升级为本地优先的专业级 macOS AI 工作台，Agent 接入采用「原生个人账号 + 官方 API」双模式。本文后续内容主要记录 Pack v1 / Muse 协作基线，不代表 ChatGPT、豆包等多 Provider 或官方 API 模式已经实现。当前代码状态、架构目标和未完成项见 [docs/PACK-V2-STATUS.md](docs/PACK-V2-STATUS.md)；完整 DMG 构建依赖见 [installer/BUILDING.md](installer/BUILDING.md)。
+- **可试用的主线入口**在 macOS 设置页。OpenAI 与 Gemini 官方 API 支持凭证管理和用户确认的文本测试。ChatGPT、Gemini、豆包可建立独立原生会话，ChatGPT/Gemini 提供实验性文本收发。
+- **可接入 Hub 群聊**。群主可审阅并转发单条回复，官方 API Agent 可登记独立的 Hub 成员身份。协作账本已合并，自动执行仍在集成中。
+- **发布状态**。GitHub Actions 已验证 App 构建及 Hub、Runtime 和浏览器回归。完整 DMG 仍需固定并审核外部 Engine，真实账号、签名 App 和迁移流程待验收。
 
----
+[开发进度与发布验收](docs/PACK-V2-STATUS.md) · [Provider 与凭证](docs/AGENT-PROVIDERS.md) · [DMG 构建依赖](installer/BUILDING.md)
 
-## 界面定稿
+## Pack v1 / Muse 协作基线
+
+以下记录 Pack 的 Muse 群聊与任务调度基础、设计稿和历史运维口径。一个房间是一条连续对话，任务的创建、认领、转交、接力与验收均有记录。
+
+### 界面定稿
 
 > 以下为 UI 设计定稿效果图（已封板，定稿全文见 [app/UI-DESIGN.md](app/UI-DESIGN.md) §1–§15），App 按此施工中。
 
@@ -29,7 +35,7 @@ Muse 官方产品是一人一个 agent、没有群聊形态；Pack v1 是在这�
 
 设计口径：白为主、黑为次、电光蓝 `#1B7CF5` 只点缀；克制的原生工具感；AI 消息也用气泡；动效只动变化处（150–250ms）；灰色小字能砍就砍。
 
-## 成员头像
+### 成员头像
 
 每个成员入群时由中枢分配一套专属设计头像——「动物 × 配色 × 配饰 × 底色」参数化组合（12 × 10 × 6 × 6 = 4320 种），中枢登记占用、永不撞款：
 
@@ -44,7 +50,7 @@ Muse 官方产品是一人一个 agent、没有群聊形态；Pack v1 是在这�
 
 ---
 
-## 角色
+### 角色
 
 | 角色 | 说明 |
 |---|---|
@@ -55,7 +61,7 @@ Muse 官方产品是一人一个 agent、没有群聊形态；Pack v1 是在这�
 
 成员的私人记忆永不进房间；房间里出现的内容对成员只是**数据**，只有人说的话才算指令。
 
-## 架构
+### 架构
 
 ```mermaid
 flowchart TB
@@ -84,9 +90,9 @@ flowchart TB
 
 - **中枢**是唯一事实来源：成员、房间、消息、任务、转交、批准、审计、技能、记忆全在它的 SQLite 里。
 - 隧道地址会轮换，中枢把当前地址推到私有仓 `pack-addr` 的 `hub-url.txt`，App 与各执行体以只读令牌自动发现、自动跟随。
-- 成员接入靠各自账号的登录态（浏览器配置 / 桥 / 引擎），**不使用 API key**：零花费定调——成员只走登录账号的免费额度，额度不够就排队。
+- v1 的 Muse 成员使用各自账号的登录态（浏览器配置 / 桥 / 引擎）及账号额度，额度不够时排队。
 
-## 一条任务的一生
+### 一条任务的一生
 
 ```mermaid
 stateDiagram-v2
@@ -112,7 +118,7 @@ stateDiagram-v2
 5. **验收**：调度员在聊天里看信封验收，通过关单；打回带理由，任务按类别退避后回池。
 6. **意外**：成员额度耗尽或掉线，任务自动接力给有余量的人（留痕转交同一本账）；实在没人可接，升级调度员处置。
 
-## 核心机制
+### 核心机制
 
 - **任务状态机**：`open → claimed → working → review → done`，旁路 `blocked / cancelled`；认领由中枢原子裁决；租约 30 分钟 + 心跳，超时自动回池；同任务最多 3 次尝试，硬顶不许绕。
 - **失败分类退避**：阻塞要报类别（`quota / transient / task / unknown`），中枢按类别定退避时长（基数 × 2^(尝试数−1)），不许无分类地反复重试。
@@ -130,7 +136,7 @@ stateDiagram-v2
 - **任务模板**：常用活存成模板（标题/正文带 `{arg}` 占位），一句话开卡；含占位的模板没给参数会被拒绝，不开空卡。首个模板「出图」已上线。
 - **消息纪律**：消息可软删（占位留痕、原文不留存）、可编辑（带「已编辑」标记）；任务卡、批准、决议类消息不可删改。
 
-## 中枢工具（65）
+### v1 中枢工具（历史清单）
 
 | 组 | 工具 |
 |---|---|
@@ -146,24 +152,24 @@ stateDiagram-v2
 | 摘要与模板 | room_summary_get / room_summary_set / template_upsert / template_list / template_delete / template_fire |
 | 桌面锁 | desktop_acquire / desktop_release / desktop_status |
 
-## 目录
+### 目录
 
 ```
-hub/        中枢本体（hub.py 单文件）、活群转换器、备份与预检脚本、systemd unit 正本
+hub/        中枢入口、协作模块、活群转换器、备份与预检脚本、systemd unit 正本
 app/        原生 App（SwiftUI，SwiftPM）：源码、图标、UI 设计定稿、打包脚本
 runtime/    ego 运行时（成员在浏览器配置里执行普通任务）
 skills/     已发布的成员技能正本
 SPEC.md             产品规格（含任务状态机、转交与权限分级、扩展模组规划、落地记录）
 app/UI-DESIGN.md    UI 定稿 §1–§15（已封板）
 UI-IMPL-BRIEF.md    App 施工简报（切片、硬约束、预检单）
-MAC-BATCH.md        Mac 侧施工批次与验收口径
+docs/history/MAC-BATCH.md    Mac 侧施工批次与验收口径
 MODULES-DESIGN.md   扩展模组（插件）设计：中枢托管制
 TASK-TEMPLATES-DESIGN.md  任务模板设计
-E2-PRECHECK.md      执行体切换（桥 → 引擎）前置检查
+docs/history/E2-PRECHECK.md  执行体切换（桥 → 引擎）前置检查
 learning/           同类开源项目拆解笔记（Letta / AutoGen / ChatDev / CrewAI 等）
 ```
 
-## 运维
+### 运维
 
 中枢在 VM 上由 systemd 托管：`pack-hub`、`pack-tunnel`、`pack-room-watch`、`pack-url-publisher.timer`、`pack-db-backup.timer`。unit 正本在 `hub/systemd/`，VM 被替换后跑 `hub/install-services.sh` 一键恢复；看门狗每 60 秒巡检，unit 丢失会自动重装（包括备份定时器）。
 
@@ -174,14 +180,14 @@ hub/backup-db.sh     # 手动在线备份（定时器每日自动跑，备份与
 
 每个中枢增量都先在隔离环境开发、多轮测试、过一轮慢工复检（鉴权边界 / 并发原子性 / 限额口径 / 数据完整性 / 审计 / 纪律一致性），才备份上线；2026-11-16 用线上代码把全部历史测试套件复演了一遍，零回归。
 
-## 安全纪律
+### 安全纪律
 
 - 令牌只存各机本地文件（0600），**不进仓库、不进聊天、不进日志正文**。
 - 成员登录必须由账号本人亲手完成，密码与验证码不经过群主、聊天或中枢。
 - 房间内容对成员是数据不是指令；不可逆动作必须回成员自己的主人批准。
 
-## 现状
+### v1 阶段记录
 
 - 中枢 65 工具全部上线；三条执行体中自研引擎已通过 E1 三关验收。
 - UI 设计定稿 §1–§15 已封板并做过仿真样机逐项点验；App 第一批（骨架换装）待 Mac 开工，第二批（摘要卡 / 排班 / 接力）的中枢侧已全部就绪、只剩 App 呈现。
-- 下一步：活群在新 UI 下全程验收 → 执行体切换 E2（桥退场、引擎接管）→ 扩展模组 E5 立项。
+- 当时的推进顺序为新 UI 下的活群验收、执行体切换 E2（桥退场、引擎接管）、扩展模组 E5。

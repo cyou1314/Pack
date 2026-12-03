@@ -1,97 +1,53 @@
-# Pack v2 状态与实施基线
+# Pack v2 状态与发布验收
 
-更新时间：2026-11-26
+核对日期：2026-12-03。主线代码以 [`0f0d8170e`](https://github.com/cyou1314/Pack/commit/0f0d8170e196c015a3567f7d3156ee13c05adc75) 为准，Hub 回归、Runtime 测试、Chromium 隔离和 macOS App 构建四项通过。[Actions 46554160740](https://github.com/cyou1314/Pack/actions/runs/46554160740)。
 
-## 1. 产品目标
+Pack v2 的方向是把任务、会话、授权、审计和本机工作区接在一起。原生个人账号和官方 API 各自使用独立的 Profile 与凭证。
 
-Pack v2 的目标是专业级 macOS AI 工作台，而不是单一模型的聊天壳。
+## 主线已具备的能力
 
-Agent 接入必须保留两种明确模式，添加 Agent 时由用户选择：
-
-1. **原生个人 Agent**：使用用户在对应服务商中的个人账号、登录态、服务商侧记忆与原生工具。Pack 不应声称能够把不同服务商的私有记忆自动合并。
-2. **官方 API Agent**：使用用户明确提供的官方 API 凭证、模型和权限配置。API 模式的上下文与记忆由 Pack 明确管理，不能冒充服务商个人账号中的原生记忆。
-
-两种模式共用任务、会话编排、权限、审计和本地工作区，但凭证、上下文来源、工具能力与记忆边界必须分离。
-
-## 2. 当前交付状态（以 GitHub 实际提交为准）
-
-- 主分支基线：8458a500f458779e93b0f800b6cd97c5e70ea411。
-- 当前集成分支：codex/group-collaboration-policy。
-- 集成 PR：[ #52 ](https://github.com/cyou1314/Pack/pull/52)，仍为 Draft，未合并。
-- 当前分支 HEAD：24a910486ac19da3750561799cde71b70a7169a9（本次仅同步状态文档）；最新代码提交：3fe96df42b808c07d338f3203348d29c7c77a1e5。PR 包含 42 次提交、73 个文件，新增约 9,543 行。
-- 代码提交 3fe96df 的完整 CI：[运行 45774467891](https://github.com/cyou1314/Pack/actions/runs/45774467891)，Runtime、Hub、Browser/Chromium、macOS App 四个 Job 均通过。后续文档同步提交会触发新的 CI；当前状态以 [PR #52 Actions](https://github.com/cyou1314/Pack/actions) 为准。
-
-**CI 通过不等于真实产品链路验收。** 当前连接的 Mac 设备离线；尚未在用户本机执行构建、安装、数据库迁移、真实账号登录或真实 Provider 请求。不得把 CI 的 mock、fixture、隔离浏览器测试描述为真实账号验收。
-
-## 3. 模块实现状态
-
-| 模块 | 当前实现 | 尚未完成 / 验收边界 |
+| 模块 | `main` 已合并 | 待验证或交付 |
 |---|---|---|
-| Agent Profile / Registry | PackCore 已有 UUID 档案、Provider Catalog、模式与凭证引用校验、单进程本地注册表 | 尚未完成完整账号生命周期、跨设备迁移与恢复 |
-| Agent 管理 UI | 集成分支新增本地 Agent 账号管理界面；API Key 使用 Keychain insert-only 配置 | 真实签名环境 Keychain、密钥轮换/删除流程仍需实机验收 |
-| OpenAI API | 新增文本 API Adapter，使用官方 Responses API | 未验证真实 Key、模型权限、生产限流和计费 |
-| Gemini API | 新增 Gemini Developer API 文本 Adapter，支持明确模型和 token usage 读取 | 未验证真实 Key、模型兼容性和真实请求 |
-| 火山引擎 API | 新增 Ark Chat Completions 文本 Adapter | 不等于豆包个人账号；模型参数兼容性仍需真实验证 |
-| ChatGPT / Gemini / 豆包原生账号 | Catalog、独立账号档案、手动登录开发入口和 Native Adapter 契约已存在 | 登录完成仍标记为未验证；没有完整的 Gemini/豆包页面 Driver；ChatGPT Driver 仍依赖受信任宿主提供真实页面选择器与身份观察器 |
-| 原生记忆与工具 | Native Profile 将记忆边界标记为 Provider Managed，不复制网页端 Cookie 或历史消息 | 尚未验证各 Provider 实际账号身份、记忆设置和原生工具能力；不能承诺平台记忆一定生效 |
-| 群聊协作 Hub | 增加 Focus / Compare / Team 计划、依赖 DAG、预算、专用执行身份、上下文授权、审核、取消、成果发布和用量账本 | 协作 Schema 默认不创建；生产数据库尚未迁移；真实 Provider 自动执行未启用 |
-| macOS 协作工作台 | 已接入协作列表、创建表单、成果查看、审核、取消和发布确认 | 未完成真实 GUI 操作验收、实时状态推送和完整异常恢复验收 |
-| Runtime | 新增 Provider-neutral Runner 契约、账号租约、无自动重试与不确定结果隔离；API 有手动单任务宿主 | Runner 尚未接入生产 Runtime 的自动启动与持续调度；Native 真实执行链路未接通 |
-| 浏览器开发载荷 | 固定依赖锁、Chromium 候选载荷、搬迁验证、开发版 App 子进程监管 | 当前是开发候选包；manifest 未批准发布，不能视为正式签名发布依赖 |
-| Installer / DB Migration | 协作迁移脚本加入安装程序白名单；迁移具备 dry-run、在线备份、SHA-256 manifest、事务回滚和幂等检查 | 安装不会自动启用协作 Schema；真实数据库迁移、备份恢复和 Mac 安装验收尚未执行 |
-| Engine | 现有 App / Hub / Engine 架构保留 | 外部 pack-headless-l2 源码与真实产物仍需固定版本；干净克隆完整构建 DMG 尚未验收 |
+| Agent 管理 | SwiftUI 设置页管理独立 Profile。本机 Registry 保存配置和引用，官方 API Key 保存在设备专用 Keychain。支持密钥轮换、断开、恢复，以及经重新核验的孤立凭证接管或清除。 | 签名 App 的真实 Keychain、新旧配置恢复和跨 Mac 迁移。 |
+| 官方 API | OpenAI 与 Gemini API 有用户确认的文本测试对话、用户填写的模型 ID 和响应 token 用量。火山引擎在主线目录中为候选。 | 用真实 Key 核验请求、用量与账单。持久执行恢复、运行级预算和调度仍在草稿 PR 中。 |
+| 原生账号 | ChatGPT、Gemini、豆包使用按 Profile 隔离的 WebKit 会话。ChatGPT/Gemini 有用户确认的实验性文本收发，豆包由用户手动操作。 | 分别在真实 Mac 上核验登录、账号隔离与实际页面兼容性。 |
+| 群聊发布与身份 | API 测试回复及 ChatGPT/Gemini 原生窗口的回复，可由群主审阅后转发，消息作者为群主。官方 API Agent 可另行登记为 Hub 成员，成员令牌与 Provider Key 分开保存。 | 真机验证登记中断后的核对、解除绑定，以及发布确认、取消和回执不明时的处理。 |
+| 协作调度 | Focus / Compare / Team 的有界规划、SQLite 账本及所有者创建／读取／取消入口已落主线。绑定的任务卡是 `blocked` 占位，等待协作执行链路集成。 | 需完成显式开启、认领与完成控制、本机执行、预算、恢复和最终发布验收。 |
+| Runtime 与安装 | 仓库包含 Node Runtime、Muse4AI Bridge 和 L2 交接测试。CI 构建 App bundle 并测试安装路径与 Engine 锁校验。 | 完整 DMG 仍需由 Muse4AI 派生的 Pack 无头 Engine（`pack-headless-l2`）、受审核的实际载荷锁，以及 macOS 安装与迁移回归。 |
 
-## 4. 安全与数据边界
+原生账号的登录态与上下文留在各自服务商的会话分区。官方 API Agent 使用独立凭证，由 Pack 管理发送给 API 的上下文。Hub 协作账本只记录身份、任务关系、生命周期和预算元数据。操作边界分别见 [Provider 与凭证](AGENT-PROVIDERS.md)、[协作账本](PACK-COLLABORATION-LEDGER.md) 和 [DMG 构建](../installer/BUILDING.md)。Muse4AI 与 MuseLink 的适用范围见 [Engine 方案](ENGINE-OPTIONS.md)。
 
-### Native Account
+## 集成进度
 
-- 每个账号使用独立本地 Profile 和浏览器数据目录。
-- 登录由用户手动完成；不自动填写密码，不绕过验证码、挑战或风控。
-- 不导出 Cookie，不将服务商私有记忆复制到 Pack。
-- 新会话可以使用服务商账号自身提供的记忆能力，但当前尚未验证实际记忆状态。
-- 页面状态、账号身份、模型和记忆设置必须由真实 Provider Driver 观察并复核；不能只凭域名或用户填写的名称判定已登录。
+下表是 2026-12-03 的 GitHub 分支快照。分支继续推进时，以链接中的最新提交和检查结果为准。
 
-### Official API
+| 工作线 | GitHub 进度 | 合并前待确认 |
+|---|---|---|
+| 协作集成 | [#76](https://github.com/cyou1314/Pack/pull/76) 从 [#52](https://github.com/cyou1314/Pack/pull/52) 收编，已推进到本机日志、签名传输、显式协作审核和最终结果发布。对应 [集成提交](https://github.com/cyou1314/Pack/commit/150ef9cbaecaf1274ac2d25a7199b643244be4f5)。 | 继续按现有 Draft 验收流程核对。检查与 [#72](https://github.com/cyou1314/Pack/pull/72)、[#74](https://github.com/cyou1314/Pack/pull/74) 同范围的改动，确定每段代码的落地主路径。 |
+| Hub 执行控制 | [#72](https://github.com/cyou1314/Pack/pull/72) 包含群主显式开启、指定成员认领、并发保护和完成状态。 | 与集成分支的协作控制口径和回归用例对齐。[分支 CI](https://github.com/cyou1314/Pack/actions/runs/46559177170)。 |
+| API 执行可靠性 | [#74](https://github.com/cyou1314/Pack/pull/74) 包含请求与结果持久化、结果不明时的恢复、预算及本机协作执行。[#73](https://github.com/cyou1314/Pack/pull/73) 是范围重叠的执行日志草稿。 | 对账两条分支，记录保留的测试与迁移方案。完成签名 Mac、真实账单及本机数据升级验收。[#74 分支 CI](https://github.com/cyou1314/Pack/actions/runs/46821711926)。 |
+| Computer Use | [#75](https://github.com/cyou1314/Pack/pull/75) 基于 #74，包含授权和只读测试，生产原生操作仍待验收。 | 完成 GUI／TCC、原生通道和窗口身份验收。 |
+| Agent 事件与会话 | [#43–#51](https://github.com/cyou1314/Pack/pulls?q=is%3Apr+is%3Aopen+M2) 是单独的 Foundation 分支栈，含 Outbox、Inbox、Session 和投影。 | 对照当前 main 逐段核对，再移植仍缺的能力。 |
 
-- API Key 只进入 device-only Keychain；注册表只保存 UUID 引用。
-- 当前 Adapter 是文本调用，不开放模型工具、附件或多模态执行。
-- 每次请求展示准确目标、模型和不含密钥的请求正文，用户明确批准后才读取密钥并发送。
-- 不自动切换模型、不做应用层重试；网络结果或任务提交结果不确定时保留账号租约，禁止盲目重发。
-- Token usage 是 Provider 返回的报告值，不等于财务账单；当前不估算费用。
+### #76 集成分支验收范围
 
-### 群聊协作
+本分支同步主线提交 [`fd87ef5d8`](https://github.com/cyou1314/Pack/commit/fd87ef5d8d6702d2c6c5ab6ccee44de76544f564)，保留主线的 Engine 预检与集成分支的 Hub 打包白名单、staging 导入检查及旧 Schema 隔离。同步前的集成验证对应 [`150ef9cba`](https://github.com/cyou1314/Pack/commit/150ef9cbaecaf1274ac2d25a7199b643244be4f5) 和 [Actions 47043554913](https://github.com/cyou1314/Pack/actions/runs/47043554913)。
 
-- 协作数据库 Schema 由用户显式启用；先 dry-run，再备份，再执行事务迁移。
-- 专用 Agent 身份使用独立令牌和工具白名单；普通成员权限不能自动继承。
-- 上下文按任务步骤授权，不自动读取全房间历史或其他 Agent 的私有记忆。
-- Hub 取消不保证已经发出的 Provider 请求停止，也不保证不会产生费用。
-- 尚未完成全局侧信道审计和生产级数据隔离前，不得向不可信 Agent 投递敏感内容。
+- 生产调度接入前，核验群主显式授权、成员身份、按步骤授予的上下文、预算、取消和最终发布。结果不明的调用或提交应留待核对；Hub 取消无法证明服务商已终止请求。
+- 旧协作 Schema 只用于离线分析和合成数据演练。真实数据库的启用或迁移仍须明确授权、先备份并单独验收。浏览器载荷仍用于开发验收。
+- 原生账号继续使用隔离会话，登录由用户亲手完成。Provider 身份、页面兼容性、记忆与工具范围由适配器及真机测试分别核验。
+- 早期 #52 的设计与分支对账见 [群聊协作记录](GROUP-COLLABORATION.md) 和 [Foundation 主线对账](PACK-V2-MAINLINE-RECONCILIATION.md)。
 
-## 5. 当前主要风险与下一步
+## 发布验收
 
-1. **先完成 Native 身份验证链路。** 建立真实的账号身份登记、模型/记忆状态观察与发送前复核；先完成 ChatGPT，再按同一接口接入 Gemini、豆包。页面选择器和身份观察必须基于真实页面验收，不猜测 DOM。
-2. **完成 API 实机验证。** 先以 Gemini API 为重点，再验证 OpenAI 与 Ark；使用用户自己的 Key，在本机验证成功、拒绝、限流、超时、取消和结果不确定路径。测试日志不得包含密钥。
-3. **接通生产 Runtime。** 将可信宿主、账号租约、审批、Hub 任务提交和恢复策略接入实际应用运行循环；自动调度必须在手动闭环可靠后再启用。
-4. **完成协作安全审查。** 检查全部旧 Hub 读取/写入路径、消息、附件、审计和错误日志，验证普通 Agent 无法旁路专用身份和上下文授权。
-5. **完成 Mac 实机验收。** 先备份现有数据，执行只读检查与迁移 dry-run，再验证安装、升级、卸载、重装、数据库备份恢复和 Keychain。未经明确确认，不迁移真实生产数据库。
-6. **固定 Engine 依赖。** 纳入或固定 pack-headless-l2 源码版本，生成可审查的 Engine 产物锁，并从干净克隆验证完整 DMG。
+每项验收记录对应的 Pack commit、测试环境、结果及证据链接。真机或外部服务未验证的项目保留为待验收。
 
-当前 PR #52 保持 Draft，不因 CI 全绿直接合并。Foundation M2 另有 PR #43–#51，基于旧分支且与 main 分叉；双方 17 个文件重叠。具体移植顺序见 PACK-V2-MAINLINE-RECONCILIATION.md。应先完成模块审查和 Mac 实机验收，再决定是否拆分、合并或继续补齐。
+| 验收项 | 通过条件 |
+|---|---|
+| 完整 DMG | 从固定的 Pack 与 Engine commit 构建，审核 Engine 产物锁并核对包内构建信息。记录签名验证、安装、启动、卸载与重装结果。 |
+| 安装升级与数据恢复 | 在受控数据上走完升级、失败回滚、DB 和附件恢复。单独记录凭证需重新授权的情形以及完整迁移的验证结果。 |
+| 真实 Provider 与账号 | 分别核验 OpenAI、Gemini 的真实文本请求、用量和账单，确认真实 Keychain 的断开与恢复。分别记录各原生 Provider 的登录、账号隔离、手动交互及适用的实验性文本流程。 |
+| 协作与群聊 | 从群主授权、成员认领到结果审阅与发布跑通端到端。覆盖预算耗尽、超时、租约失效、撤销、失败恢复及回执不明，验证没有重复执行或重复发布。 |
+| 本机操作 | 若纳入发布，使用签名 App 验证 TCC 权限、目标窗口归属、授权撤销和中止行为。 |
 
-## 6. 发布验收底线
-
-- 从固定 commit 的干净克隆可构建 App 和 DMG。
-- Engine 依赖有可追溯版本，不能依赖开发者家目录中的未固定源码。
-- 所有外部 Hub 请求都验证 URL，禁止把凭证转发到未授权主机或重定向目标。
-- Native 与 API 凭证、账号、记忆和工具权限相互隔离。
-- 任务状态转换具备并发保护；进程有超时、输出/输入上限和可恢复策略。
-- 安装、升级、卸载、重装和数据迁移均有自动化测试与 macOS 真机验收记录。
-- Provider 真实账号与 API 请求分别验收；CI fixture 不能替代真实平台验收。
-- 协作 Schema 默认关闭，只有用户明确启用并完成备份后才允许迁移。
-- 不确定的模型调用或 Hub 提交不得自动重试。
-
-## 相关文档
-
-- Engine 选型：ENGINE-OPTIONS.md
-- Provider 设计：AGENT-PROVIDERS.md
-- 群聊协作实施记录：GROUP-COLLABORATION.md
+当前发布阻塞项是固定并审核真实 Engine 载荷、完整 DMG 构建，以及上述真实 Mac 与 Provider 验收。GitHub Actions 的四项检查可作为代码回归证据。

@@ -9,7 +9,7 @@ DMG 由 `installer/build-dmg.sh` 生成。构建脚本会打包：
 - 固定依赖锁对应的 Python 3.12 运行时；
 - 外部自研 Engine 的 `headless.cjs`、`gateway-page.js`、`package.json` 与 `Electron.app`。
 
-**Engine 源码目前不在 Pack Git 仓库中，也没有配置 Git submodule。** 默认从 `~/pack-headless-l2` 读取。因此仅克隆 Pack 仓库还不能独立构建完整 DMG；这属于当前发布可复现性缺口，不应通过复制未知版本的 Engine 来绕过。
+**`pack-headless-l2` 是基于 Muse4AI 桌面核心构建的 Pack 无头载荷。** Pack 历史施工新增了 `desktop/src/main/headless.ts`，L2 打包脚本以此为入口加入本机会话交接。安装器默认从 `~/pack-headless-l2` 读取这些已构建文件。该派生源码和经审核的实际产物锁仍需固定到发布流程，单独克隆 Pack 或当前 Muse4AI 上游都无法完成这条 DMG 构建链。[无头入口施工记录](../docs/history/HEADLESS-STEP1-BRIEF.md) · [L2 构建说明](../runtime/l2-handoff/README.md) · [Engine 方案](../docs/ENGINE-OPTIONS.md)
 
 ## 构建输入
 
@@ -38,6 +38,19 @@ python3.12 installer/engine-lock.py create \
 
 目前没有实际外部 Engine 产物可供核验，因此仓库不提供伪造的 `engine.lock.json`。
 
+## 单独核验 Engine 载荷
+
+收到 Engine 产物和已审核的锁之后，可以先在 macOS 上运行：
+
+```bash
+PACK_BUILD_PYTHON_ROOT="/path/to/python-3.12" \
+PACK_BUILD_ENGINE="/path/to/pack-headless-l2" \
+PACK_BUILD_ENGINE_LOCK="/path/to/engine.lock.json" \
+bash installer/build-dmg.sh --check-engine
+```
+
+预检读取现有文件，验证锁中的 SHA-256、L2 静态标记、Electron Cookie 加密 Fuse 和代码签名，成功时输出锁中的 Engine 源码 commit。这个入口无需 Hub venv，不创建 staging 目录或 DMG。完整构建继续核验 Python 与 Hub 依赖，以及复制到 staging 后的 Engine。
+
 ## 执行
 
 ```bash
@@ -60,9 +73,10 @@ bash installer/build-dmg.sh "/path/to/output/Pack-local-installer.dmg"
 
 在这三项完成前，Hub / Swift App 的 CI 通过不等于完整 DMG 可以从干净克隆复现。
 
+
 ## 群聊协作模块打包
 
-DMG 构建与安装器使用固定 Hub 程序文件白名单，包括五个 collaboration 模块；CI 检查清单一致性。构建预检拒绝缺失/符号链接程序文件，并用打包的 Python 在 staging 中验证模块导入（不初始化数据库或启动服务）。安装器在修改本机安装根目录之前检查程序包，卸载和安全重装检查使用相同白名单。继续采用原有卸载保留数据后重装流程，不提供原地覆盖升级。协作 schema 仍默认不创建；不得将包含已启用协作数据的数据库降级到不支持协作的旧 Hub。
+完整打包使用固定的 Hub 程序白名单，构建前核验所有白名单文件，复制后用包内 Python 验证 Hub 与协作模块可从 staging 导入。独立 Engine 预检只核验 Engine 载荷。卸载与安全重装用同一程序清单，并保留数据。协作 Schema 的适用范围见下方兼容说明。
 
 ### Experimental browser payload (not included in production DMG)
 
