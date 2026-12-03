@@ -6,21 +6,32 @@ if [[ $# -ne 0 ]]; then
   echo 'Usage: bash app/prepare-desktop-smoke.sh' >&2
   exit 2
 fi
-if [[ $(uname -s) != Darwin ]] || (( $(sw_vers -productVersion | cut -d. -f1) < 14 )); then
+if [[ $(uname -s) != Darwin ]]; then
   echo 'Requires macOS 14 or later.' >&2
+  exit 2
+fi
+if ! VERSION="$(sw_vers -productVersion 2>/dev/null)" ||
+    [[ ! "$VERSION" =~ ^[0-9]{1,3}(\.[0-9]+){0,2}$ ]] || (( 10#${VERSION%%.*} < 14 )); then
+  echo 'Requires macOS 14 or later; could not confirm a supported macOS version.' >&2
   exit 2
 fi
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 NODE="$(command -v node || true)"
-if [[ "$NODE" != /* || ! -x "$NODE" ]] || [[ $("$NODE" -p 'process.versions.node.split(".")[0]') != 22 ]]; then
+if [[ "$NODE" != /* || ! -x "$NODE" ]] ||
+    ! NODE_MAJOR="$("$NODE" -p 'process.versions.node.split(".")[0]' 2>/dev/null)" ||
+    [[ "$NODE_MAJOR" != 22 ]]; then
   echo 'Requires Node.js 22 on PATH.' >&2
   exit 2
 fi
-xcrun --find swift >/dev/null
+if ! xcrun --find swift >/dev/null 2>&1; then
+  echo 'Requires Xcode Command Line Tools with Swift available.' >&2
+  exit 2
+fi
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/pack-desktop-smoke.XXXXXX")"
-STAGE="$(cd "$STAGE" && pwd -P)"
 KEEP=0
 trap 'if [[ "$KEEP" == 0 ]]; then rm -rf -- "$STAGE"; fi' EXIT
+CANONICAL_STAGE="$(cd "$STAGE" && pwd -P)"
+STAGE="$CANONICAL_STAGE"
 
 bash "$ROOT/app/make-bundle.sh" "$STAGE/Pack.app"
 PACK_DESKTOP_TEST_SIGN_IDENTITY=- bash "$ROOT/app/desktop-test-helper/build-test-helper.sh" "$STAGE/Helper.app"
