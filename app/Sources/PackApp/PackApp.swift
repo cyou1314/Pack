@@ -42,6 +42,9 @@ enum AgentHubBindingOperationError: LocalizedError {
 
 @MainActor
 final class AppState: ObservableObject {
+    let nativeLoginSupervisor = NativeLoginProcessSupervisor()
+    @Published var manualPresence: [UUID: ManualPresenceSnapshot] = [:]
+    var manualPresenceJobs: [UUID: Task<Void,Never>] = [:]
     @Published var messages: [RoomMessage] = []
     @Published var tasks: [PackTask] = []
     @Published var members: [MemberInfo] = []
@@ -202,7 +205,7 @@ final class AppState: ObservableObject {
     private var manualHubURLSaved = false
     private var lastHubDiscoveryUptime: TimeInterval?
     private var discoveryInProgress = false
-    private var clientGeneration = 0
+    @Published private(set) var clientGeneration = 0
     private var roomCatalogClientGeneration: Int?
     private var consecutiveRefreshFailures = 0
     private let hubDiscoveryInterval: TimeInterval = 60
@@ -830,6 +833,28 @@ final class AppState: ObservableObject {
         showCatalog = false; catalogArgument = ""
     }
 
+    var collaborationScope: String { "\(clientGeneration):\(roomGeneration):\(currentRoom)" }
+    var collaborationOwnerAvailable: Bool { connected && ownerClient != nil }
+    var collaborationHubAddress: String { storedHubURL }
+
+    func executorEnrollmentTransport(scope: String) throws -> AgentEnrollmentTransport {
+        guard scope == collaborationScope, collaborationOwnerAvailable, let ownerClient else {
+            throw HubError.badResponse("owner identity unavailable")
+        }
+        return AgentEnrollmentTransport(owner:ownerClient,url:storedHubURL)
+    }
+
+    func collaborationOwnerRequest<T: Decodable>(_ name: String, args: [String: Any],
+                                                  scope: String, as type: T.Type) async throws -> T {
+        guard scope == collaborationScope, collaborationOwnerAvailable, let ownerClient else {
+            throw HubError.badResponse("collaboration owner unavailable")
+        }
+        let bytes = try await ownerClient.ownerWorkspaceCall(name: name, args: args)
+        guard !Task.isCancelled, scope == collaborationScope, collaborationOwnerAvailable,
+              self.ownerClient === ownerClient else { throw CancellationError() }
+        return try JSONDecoder().decode(type, from: bytes)
+    }
+
     func selectRoom(_ room: String) {
         guard room != currentRoom else { selection = "room"; return }
         if let last = messages.last?.id { lastSeenByRoom[currentRoom] = last; UserDefaults.standard.set(lastSeenByRoom, forKey: "pack.lastSeen") }
@@ -1076,6 +1101,19 @@ final class AppState: ObservableObject {
         return AgentRoomReplyTarget(roomID: room.id, room: room.name,
                                     hubURL: storedHubURL, clientGeneration: clientGeneration,
                                     roomGeneration: roomGeneration)
+    }
+
+    /// Capture an independent owner connection for this explicit sheet.
+    /// It does not follow later discovery redirects or room selections.
+    func collaborationClient(for target: AgentRoomReplyTarget) throws -> HubClient {
+        guard agentReplyTarget() == target,
+              var config = PackConfig.load().config,
+              let token = config.ownerToken, !token.isEmpty,
+              config.hubUrl == target.hubURL else {
+            throw HubError.badResponse("collaboration target changed")
+        }
+        config.token = token
+        return HubClient(cfg: config)
     }
 
     /// Current Hub endpoint used to scope device-local Agent bindings.

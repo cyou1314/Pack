@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Verify installer test mode never points at the user's real LaunchAgents."""
+import ast
 import json
 import os
 import pathlib
+import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -36,16 +39,155 @@ def inspect(env):
     return json.loads(result.stdout)
 
 
+def check_hub_program_manifest():
+    source = ast.parse((HERE / "manager.py").read_text(encoding="utf-8"))
+    matches = [node for node in source.body if isinstance(node, ast.Assign)
+               and any(isinstance(x, ast.Name) and x.id == "HUB_PROGRAM_FILES"
+                       for x in node.targets)]
+    assert len(matches) == 1
+    names = ast.literal_eval(matches[0].value)
+    expected = {"hub.py", "room_watch.py", "backup-db.sh", "verify-backup.sh", "collaboration_policy.py", "collaboration_store.py", "collaboration_legacy_v1.py", "collaboration_task_adapter.py", "collaboration_dispatch.py", "collaboration_guard.py", "collaboration_context.py", "collaboration_migrate.py", "collaboration_connection_binding.py", "collaboration_identity_inventory.py", "collaboration_compact_handoff.py", "collaboration_handoff_migration.py", "agent_execution_control.py", "registry_binding_migration.py", "registry_claim_capacity.py", "agent_registry_shadow.py", "registry_offline_chain.py", "registry_v1_port.py", "registry_v2_v3_port.py", "registry_task_refs.py", "registry_ddl_compare.py", "registry_event_v4_v5_port.py", "registry_consumer_v6_port.py", "registry_session_v7_port.py"}
+    assert set(names) == expected and len(names) == len(expected), names
+    shell = (HERE / "build-dmg.sh").read_text(encoding="utf-8")
+    match = re.search(r"^HUB_PROGRAM_FILES=\(([^\n]*)\)$", shell, re.MULTILINE)
+    assert match and tuple(shlex.split(match.group(1))) == names, match
+    hub_dir = HERE.parent / "hub"
+    for name in names:
+        path = hub_dir / name
+        assert path.is_file() and not path.is_symlink(), path
+
+    # Every local Python import reachable from hub.py / room_watch.py or an
+    # allowlisted module must itself be in the packaged program allowlist.
+    local_modules = {path.stem for path in hub_dir.glob("*.py")}
+    packaged_modules = {pathlib.Path(name).stem for name in names if name.endswith(".py")}
+    for filename in ("hub.py", "room_watch.py", *(n for n in names if n.endswith(".py"))):
+        tree = ast.parse((hub_dir / filename).read_text(encoding="utf-8"))
+        missing = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                module = node.module.split(".")[0]
+                if module in local_modules and module not in packaged_modules:
+                    missing.add(module)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    module = alias.name.split(".")[0]
+                    if module in local_modules and module not in packaged_modules:
+                        missing.add(module)
+        assert not missing, f"{filename} has unbundled local imports: {sorted(missing)}"
+
+    # Exercise real collaboration ledger operations using only the staged
+    # program payload. This catches transitive imports that source-tree tests
+    # can accidentally satisfy from files absent from the DMG.
+    import shutil
+    with tempfile.TemporaryDirectory(prefix="pack-staged-hub-payload-") as tmp:
+        staged = pathlib.Path(tmp) / "hub"
+        staged.mkdir()
+        for name in names:
+            if name.endswith(".py"):
+                shutil.copy2(hub_dir / name, staged / name)
+        script = r"""
+import importlib, pathlib, sqlite3
+import hub
+for module in (
+    "agent_execution_control", "agent_registry_shadow",
+    "collaboration_compact_handoff", "collaboration_connection_binding",
+    "collaboration_context", "collaboration_dispatch", "collaboration_guard",
+    "collaboration_handoff_migration", "collaboration_identity_inventory",
+    "collaboration_migrate", "collaboration_policy", "collaboration_store",
+    "collaboration_task_adapter", "collaboration_legacy_v1",
+    "registry_binding_migration", "registry_claim_capacity",
+    "registry_consumer_v6_port", "registry_ddl_compare",
+    "registry_event_v4_v5_port", "registry_offline_chain",
+    "registry_session_v7_port", "registry_task_refs",
+    "registry_v1_port", "registry_v2_v3_port",
+):
+    importlib.import_module(module)
+import collaboration_store
+from collaboration_compact_handoff import inspect_handoff
+from collaboration_handoff_migration import validate_handoff_extension
+from registry_binding_migration import validate_binding_extension
+from agent_execution_control import require_execution
+
+assert pathlib.Path(hub.__file__).resolve().parent == pathlib.Path(__import__("os").environ["PACK_STAGED_HUB"]).resolve()
+conn = sqlite3.connect(":memory:")
+hub.REGISTRY_EXECUTION_ENABLED = False
+assert hub._registry_execution_gate(
+    conn, 1, ("executor", "openai", "api", "opaque-ref")) is None
+# Exercise the canonical main ledger contract, not the older #52 API.
+# A staged payload must not admit anonymous or non-owner source requests.
+conn.execute("PRAGMA foreign_keys=ON")
+conn.executescript('''
+    CREATE TABLE members(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL,
+        role TEXT NOT NULL, removed_at REAL, kind TEXT, bound_room_id INTEGER,
+        access_mode TEXT);
+    CREATE TABLE rooms(id INTEGER PRIMARY KEY, archived_at REAL);
+    CREATE TABLE messages(id INTEGER PRIMARY KEY, room_id INTEGER NOT NULL,
+        author_id INTEGER NOT NULL, kind TEXT NOT NULL, deleted_at REAL, edited_at REAL);
+    CREATE TABLE hub_settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    INSERT INTO members VALUES(1,'owner','member',NULL,NULL,NULL,NULL),
+        (2,'executor-a','member',NULL,NULL,NULL,NULL),
+        (3,'other-agent','member',NULL,NULL,NULL,NULL);
+    INSERT INTO rooms VALUES(1,NULL);
+    INSERT INTO messages VALUES(1,1,1,'chat',NULL,NULL),
+        (2,1,3,'chat',NULL,NULL);
+''')
+collaboration_store.initialize(conn)
+with collaboration_store.write_transaction(conn):
+    args = dict(room_id=1, source_message_id=1, owner_id=1,
+        deadline=100.0, now=1.0, actor_role="owner", mode="focus",
+        eligible_member_ids={2, 3}, leader_id=2, max_calls=1)
+    try:
+        collaboration_store.create_run(conn, **dict(args, source_message_id=2))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("non-owner source was accepted")
+    run_id = collaboration_store.create_run(conn, **args)
+    assert collaboration_store.claim_step(
+        conn, run_id, "answer", member_id=3, eligible_member_ids={2, 3}, now=2.0) is None
+    fence = collaboration_store.claim_step(
+        conn, run_id, "answer", member_id=2, eligible_member_ids={2, 3}, now=2.0)
+    assert fence
+    assert collaboration_store.claim_step(
+        conn, run_id, "answer", member_id=2, eligible_member_ids={2, 3}, now=2.0) is None
+    assert collaboration_store.finish_step(
+        conn, run_id, "answer", fence=fence, succeeded=True, now=3.0)
+assert collaboration_store.snapshot(conn, run_id)["status"] == "succeeded"
+assert collaboration_store.snapshot(conn, run_id)["calls_used"] == 1
+assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+assert inspect_handoff(conn, task_id=1, owner_id=1) is None
+assert validate_handoff_extension(conn) is False
+assert validate_binding_extension(conn) is False
+try:
+    require_execution(conn, member_id=1, account_ref="opaque-ref", feature_enabled=False)
+except PermissionError as exc:
+    assert str(exc) == "agent_execution_feature_disabled"
+else:
+    raise AssertionError("default-off Agent execution unexpectedly enabled")
+conn.close()
+"""
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(staged)
+        env["PACK_STAGED_HUB"] = str(staged)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["PYTHONNOUSERSITE"] = "1"
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", script], cwd=tmp, env=env,
+            text=True, capture_output=True)
+        assert result.returncode == 0, result.stderr
+
+    return names
+
+
 def main():
-    build_script = (HERE / "build-dmg.sh").read_text(encoding="utf-8")
+    hub_program_files = check_hub_program_manifest()
     local_install = (HERE.parent / "local" / "install-local.sh").read_text(encoding="utf-8")
     local_uninstall = (HERE.parent / "local" / "uninstall-local.sh").read_text(encoding="utf-8")
-    for module in ("collaboration_policy.py", "collaboration_store.py", "collaboration_task_adapter.py"):
-        assert module in build_script, f"DMG payload omits {module}"
-        assert module in local_install, f"local installer omits {module}"
-        assert module in local_uninstall, f"local uninstaller omits {module}"
+    for script in (local_install, local_uninstall):
+        local_manifest = re.search(r"^HUB_PROGRAM_FILES=\(([^\n]*)\)$", script, re.MULTILINE)
+        assert local_manifest and tuple(shlex.split(local_manifest.group(1))) == hub_program_files, local_manifest
     with tempfile.TemporaryDirectory(prefix="pack-installer-path-test-") as tmp:
-        home = pathlib.Path(tmp)
+        home = pathlib.Path(tmp).resolve()
         test_root = home / "commander-work" / "isolated-installer-check"
         env = os.environ.copy()
         env["HOME"] = str(home)
@@ -157,18 +299,38 @@ def main():
         (bundle / "python" / "bin").mkdir(parents=True)
         (bundle / "python" / "bin" / "python3").write_text("#!/bin/sh\n")
         (bundle / "hub").mkdir()
-        for name in ("hub.py", "room_watch.py", "backup-db.sh", "verify-backup.sh",
-                     "collaboration_policy.py", "collaboration_store.py", "collaboration_task_adapter.py"):
+        for name in hub_program_files:
             (bundle / "hub" / name).write_text("# fixture\n")
         (bundle / "engine" / "app").mkdir(parents=True)
         (bundle / "engine" / "app" / "headless.cjs").write_text("// fixture\n")
         (bundle / "engine" / "Electron.app" / "Contents" / "MacOS").mkdir(parents=True)
         (bundle / "engine" / "Electron.app" / "Contents" / "MacOS" / "Electron").write_text("fixture\n")
         transaction_env = env.copy()
+        # Keep transaction assertions independent of the path/ownership fixtures
+        # above, which deliberately created directories under test_root.
+        transaction_env["PACK_INSTALL_TEST_ROOT"] = str(
+            home / "commander-work" / "isolated-installer-transaction")
         transaction_env["PACK_TEST_BUNDLE"] = str(bundle)
         transaction_script = r"""
 import asyncio, json, os, pathlib, shutil, types, manager
 manager.BUNDLE = pathlib.Path(os.environ["PACK_TEST_BUNDLE"])
+# Incomplete or symlinked payloads must fail before touching the install root.
+for module in ("collaboration_guard.py", "collaboration_task_adapter.py", "collaboration_legacy_v1.py"):
+    missing = manager.BUNDLE / "hub" / module
+    original = missing.read_text()
+    missing.unlink()
+    for symlink in (False, True):
+        if symlink:
+            missing.symlink_to(manager.BUNDLE / "hub" / "hub.py")
+        try:
+            manager.install()
+        except SystemExit as exc:
+            assert "Missing or unsafe Hub program file" in str(exc), exc
+        else:
+            raise AssertionError("unsafe Hub payload accepted")
+        assert not manager.base.exists()
+    missing.unlink()
+    missing.write_text(original)
 manager.available = lambda port: True
 loaded = set()
 def fake_ctl(*args, check=True):
@@ -224,6 +386,8 @@ assert not (manager.agents / (manager.labels["hub"] + ".plist")).exists()
 assert not (manager.agents / (manager.labels["watch"] + ".plist")).exists()
 assert (manager.hub / ".owner_token").read_text() == "owner-token"
 assert manager.config.is_file()
+assert all((manager.hub / name).is_file() for name in manager.HUB_PROGRAM_FILES)
+(manager.hub / "attachments" / "preserved.txt").write_text("attachment-fixture")
 # Simulate SIGKILL: the durable journal remains in the installing phase.
 state["phase"] = "installing"
 manager.save_install_state(state)
@@ -237,10 +401,7 @@ manager.uninstall()
 state = manager.load_install_state()
 assert state["phase"] == "uninstalled", state
 assert not (manager.hub / "python").exists()
-assert not (manager.hub / "hub.py").exists()
-assert not (manager.hub / "collaboration_policy.py").exists()
-assert not (manager.hub / "collaboration_store.py").exists()
-assert not (manager.hub / "collaboration_task_adapter.py").exists()
+assert all(not (manager.hub / name).exists() for name in manager.HUB_PROGRAM_FILES)
 assert not (manager.engine / "app").exists()
 assert not (manager.engine / "Electron.app").exists()
 assert (manager.hub / "attachments").is_dir()
@@ -300,6 +461,17 @@ attachments_path.unlink()
 saved_attachments.rename(attachments_path)
 assert list(external_attachments.iterdir()) == []
 
+# A partially removed collaboration module must block an unsafe reinstall.
+leftover = manager.hub / "collaboration_store.py"
+leftover.write_text("old-program")
+try:
+    manager.validate_reinstall_data()
+except SystemExit as exc:
+    assert "program files still exist" in str(exc), exc
+else:
+    raise AssertionError("stale collaboration module accepted")
+leftover.unlink()
+
 manager.install()
 assert manager.base.stat().st_mode & 0o777 == 0o700
 state = manager.load_install_state()
@@ -312,6 +484,8 @@ assert (manager.hub / "python").is_dir()
 assert (manager.engine / "app").is_dir()
 assert manager.socket_dir.is_dir()
 assert len(loaded) == 4, loaded
+assert all((manager.hub / name).is_file() for name in manager.HUB_PROGRAM_FILES)
+assert (manager.hub / "attachments" / "preserved.txt").read_text() == "attachment-fixture"
 manager.uninstall()
 state = manager.load_install_state()
 assert state["phase"] == "uninstalled", state
@@ -319,6 +493,8 @@ assert not (manager.hub / "python").exists()
 assert not (manager.engine / "app").exists()
 assert (manager.hub / "pack.db").read_text() == "database-fixture"
 assert manager.config.read_text() == saved_config
+assert all(not (manager.hub / name).exists() for name in manager.HUB_PROGRAM_FILES)
+assert (manager.hub / "attachments" / "preserved.txt").read_text() == "attachment-fixture"
 assert not loaded, loaded
 """
         transaction = subprocess.run(

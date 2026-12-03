@@ -74,5 +74,18 @@ bash installer/build-dmg.sh "/path/to/output/Pack-local-installer.dmg"
 在这三项完成前，Hub / Swift App 的 CI 通过不等于完整 DMG 可以从干净克隆复现。
 
 
-The Hub payload includes the internal collaboration modules `collaboration_policy.py`, `collaboration_store.py` and
-`collaboration_task_adapter.py` alongside `hub.py`. Keep all three in the DMG staging copy, install copy list, reinstall validation list and uninstall ownership list; the Hub imports them at startup.
+## 群聊协作模块打包
+
+完整打包使用固定的 Hub 程序白名单，构建前核验所有白名单文件，复制后用包内 Python 验证 Hub 与协作模块可从 staging 导入。独立 Engine 预检只核验 Engine 载荷。卸载与安全重装用同一程序清单，并保留数据。协作 Schema 的适用范围见下方兼容说明。
+
+### Experimental browser payload (not included in production DMG)
+
+Browser CI pins the checked-in npm lock and builds an isolated candidate using `stage-browser-candidate.sh NEW_DIRECTORY BROWSER_CACHE NODE_BINARY` with already installed, trusted development dependencies. `browser-payload.py create/verify --payload DIR --lock FILE --revision FULL_COMMIT --architecture arm64` inventories the exact payload and detects changes. Candidate reports explicitly have release_approved:false; do not substitute them for the approved Engine lock or install them on a user's Mac. Independent binary provenance, code-signing, redistribution notices, both target architectures, installer transaction integration and production feature gating remain required.
+
+For opt-in GUI testing only, use `bash app/make-browser-dev-bundle.sh /absolute/new/PackNativeDev.app CANDIDATE_DIRECTORY CANDIDATE_MANIFEST`. It verifies the same revision and local architecture before/after copying and signing, reserves a new destination, and enables the developer-only fixed bundled launch path. No production DMG changes or automatic dependency installation. The bundle shares Pack's existing identity/data; quit normal Pack before opening. The candidate must be explicitly trusted by the developer; ad-hoc signatures are not publisher assurance.
+
+### Collaboration schema compatibility (integration branch)
+
+The current Hub initializes the canonical owner-scoped metadata ledger and immutable blocked task links. The previous #52 v1 ledger is preserved verbatim as `collaboration_legacy_v1.py` for offline migration analysis and isolated synthetic regression rehearsals only. It is a different schema, not an upgrade to the canonical ledger. Do not run its migration on a production Hub database. The legacy migration CLI refuses apply; a dry run reports compatibility without writing. Normal Hub init and serve reject the old or mixed schema; the internal Python rehearsal entry used by the legacy tests is not a CLI, environment flag or MCP tool. No live executable collaboration is enabled by the adoption branch.
+
+The Hub program-only payload is the explicit 28-file `HUB_PROGRAM_FILES` allowlist in `installer/manager.py`, `installer/build-dmg.sh`, and the two local install/uninstall scripts. It includes the canonical `collaboration_task_adapter.py`, frozen compatibility code and experimental registry modules. The installer verifies the exact allowlist and rejects missing/symlinked files. Staged payload smoke testing exercises the canonical ledger's owner/source/member provenance and single reservation. The historical v1 migration, dispatch and MCP tests run separately on disposable synthetic databases; they do not certify an upgrade of a real database or live activation of the experimental path.

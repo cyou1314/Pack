@@ -8,6 +8,9 @@ OUT="${1:-$HOME/commander-work/Pack-local-installer.dmg}"
 ENGINE_LOCK="${PACK_BUILD_ENGINE_LOCK:-$ROOT/installer/engine.lock.json}"
 fail() { echo "Pack DMG preflight failed: $*" >&2; exit 1; }
 
+# Explicit Hub program allowlist shared with manager.py and the local scripts.
+HUB_PROGRAM_FILES=(hub.py room_watch.py backup-db.sh verify-backup.sh collaboration_policy.py collaboration_store.py collaboration_legacy_v1.py collaboration_task_adapter.py collaboration_dispatch.py collaboration_guard.py collaboration_context.py collaboration_migrate.py collaboration_connection_binding.py collaboration_identity_inventory.py collaboration_compact_handoff.py collaboration_handoff_migration.py agent_execution_control.py registry_binding_migration.py registry_claim_capacity.py agent_registry_shadow.py registry_offline_chain.py registry_v1_port.py registry_v2_v3_port.py registry_task_refs.py registry_ddl_compare.py registry_event_v4_v5_port.py registry_consumer_v6_port.py registry_session_v7_port.py)
+
 check_engine() {
   local payload="$1" lock="$2" contract
   "$PYROOT/bin/python3" "$ROOT/installer/engine-lock.py" verify --engine "$payload" --lock "$lock" ||
@@ -34,6 +37,9 @@ if [ "${1:-}" = "--check-engine" ]; then
   exit 0
 fi
 
+for f in "${HUB_PROGRAM_FILES[@]}"; do
+  [ -f "$ROOT/hub/$f" ] && [ ! -L "$ROOT/hub/$f" ] || fail "missing or unsafe Hub program file: $f"
+done
 for cmd in rsync ditto codesign hdiutil swift git; do
   command -v "$cmd" >/dev/null 2>&1 || fail "missing macOS build tool: $cmd"
 done
@@ -69,7 +75,7 @@ rsync -a --exclude='site-packages' --exclude='__pycache__' "$PYROOT/lib/python3.
 rsync -a "$PYROOT/bin/python3.12" "$STAGE/python/bin/"
 ln -s python3.12 "$STAGE/python/bin/python3"
 rsync -a --exclude='pip' --exclude='pip-*' --exclude='__pycache__' "$VENV/lib/python3.12/site-packages/" "$STAGE/python/lib/python3.12/site-packages/"
-for f in hub.py room_watch.py backup-db.sh verify-backup.sh collaboration_policy.py collaboration_store.py collaboration_task_adapter.py; do cp "$ROOT/hub/$f" "$STAGE/hub/$f"; done
+for f in "${HUB_PROGRAM_FILES[@]}"; do cp "$ROOT/hub/$f" "$STAGE/hub/$f"; done
 for f in headless.cjs gateway-page.js package.json; do cp "$ENGINE/app/$f" "$STAGE/engine/app/$f"; done
 ditto "$ENGINE/Electron.app" "$STAGE/engine/Electron.app"
 check_engine "$STAGE/engine" "$STAGE/engine.lock.json" >/dev/null
@@ -81,6 +87,9 @@ ln -s /Applications "$STAGE/Applications"
 # The hub and engine payload must contain no user databases, tokens or sessions.
 if find "$STAGE/hub" "$STAGE/engine" \( -name 'pack.db*' -o -name 'Cookies' -o -name 'vault.json' -o -name '.dispatcher_token' -o -name '*.sqlite*' -o -name 'Partitions' \) -print | grep -q .; then echo 'Unexpected user data in payload.' >&2; exit 1; fi
 env -i HOME="$STAGE" PATH=/nonexistent PYTHONNOUSERSITE=1 "$STAGE/python/bin/python3" -c 'import fastmcp,sqlite3,ssl; assert fastmcp.__version__ == "4.1.8"'
+# Verify imports from the staged Hub without initializing a database, starting
+# services or writing bytecode into the bundle.
+env -i HOME="$STAGE" PATH=/nonexistent PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$STAGE/hub" "$STAGE/python/bin/python3" -B -c 'import hub, collaboration_policy, collaboration_store, collaboration_task_adapter, collaboration_dispatch, collaboration_guard, collaboration_context'
 mkdir -p "$(dirname "$OUT")"
 hdiutil create -srcfolder "$STAGE" -volname 'Pack 本地版' -format UDZO "$OUT"
 printf 'Built %s\nStaging directory: %s\n' "$OUT" "$STAGE"

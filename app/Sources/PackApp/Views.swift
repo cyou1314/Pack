@@ -187,6 +187,11 @@ private struct ParameterAvatar: View {
 
 struct ContentView: View {
     @StateObject private var state = AppState()
+    private struct CanonicalCollaborationTarget: Identifiable {
+        let id = UUID()
+        let target: AgentRoomReplyTarget
+    }
+    @State private var canonicalCollaborationTarget: CanonicalCollaborationTarget?
     var body: some View {
         HStack(spacing: 0) {
             Sidebar(state: state)
@@ -196,6 +201,19 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 CenterHeader(state: state)
                 Rectangle().fill(PackStyle.line).frame(height: 1)
+                if state.selection == "room" || state.selection == "collaboration" {
+                    HStack {
+                        Spacer()
+                        Button("本机协作（实验）…") {
+                            if let target = state.agentReplyTarget() {
+                                canonicalCollaborationTarget = .init(target: target)
+                            }
+                        }
+                        .disabled(state.agentReplyTarget() == nil)
+                    }
+                    .padding(.horizontal, DesignTokens.shellHeaderInset)
+                    .padding(.vertical, 4)
+                }
                 if state.connectionFailed {
                     Text("中枢连接已断开 · 正在重连")
                         .font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.amber)
@@ -219,6 +237,9 @@ struct ContentView: View {
                         case "approvals": ApprovalsView(state: state)
                         case "settings": SettingsView(state: state)
                         case "members": MemberDirectory(state: state)
+                        case "agent-accounts": AgentAccountsView(state: state)
+                        case "collaboration": CollaborationWorkspaceView(state: state)
+                            .id(state.collaborationScope)
                         default: RoomView(state: state)
                             .id(state.currentRoom)
                             .transition(.asymmetric(insertion: .move(edge: .trailing).combined(with: .opacity), removal: .move(edge: .leading).combined(with: .opacity)))
@@ -237,6 +258,9 @@ struct ContentView: View {
         .background {
             Button("搜索") { state.showSearch = true }.keyboardShortcut("k", modifiers: .command)
                 .frame(width: DesignTokens.searchShortcutHiddenSize, height: DesignTokens.searchShortcutHiddenSize).opacity(DesignTokens.searchShortcutHiddenOpacity)
+        }
+        .sheet(item: $canonicalCollaborationTarget) { captured in
+            AgentCollaborationSheet(state: state, target: captured.target)
         }
         .sheet(isPresented: $state.showSearch) { SearchPanel(state: state) }
         .sheet(isPresented: $state.showCreateTask) { CreateTaskView(state: state) }
@@ -324,7 +348,9 @@ private struct Sidebar: View {
             row("approvals", "收件箱", "tray")
             row("room", "对话", "bubble.left.and.bubble.right")
             row("tasks", "任务板", "square.grid.2x2")
+            row("collaboration", "协作", "person.3")
             row("members", "成员", "person.2")
+            row("agent-accounts", "Agent 账号", "person.crop.rectangle")
             if state.showSidebar {
                 HStack { Text("房间"); Spacer() }.font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.subText).padding(.top, DesignTokens.shellInset)
                 ForEach(state.rooms) { room in
@@ -430,7 +456,7 @@ private struct CenterHeader: View {
     @ObservedObject var state: AppState
     var body: some View {
         HStack(spacing: DesignTokens.shellGap) {
-            Text(state.selection == "tasks" ? "任务板" : state.selection == "members" ? "成员" : state.selection == "settings" ? "设置" : state.selection == "approvals" ? "收件箱" : state.currentRoom).font(DesignTokens.shellHeaderTitle)
+            Text(state.selection == "agent-accounts" ? "Agent 账号" : state.selection == "collaboration" ? "协作 · " + state.currentRoom : state.selection == "tasks" ? "任务板" : state.selection == "members" ? "成员" : state.selection == "settings" ? "设置" : state.selection == "approvals" ? "收件箱" : state.currentRoom).font(DesignTokens.shellHeaderTitle)
             Spacer()
             if !state.pendingApprovals.isEmpty { Pill(title: "待批准 \(state.pendingApprovals.count)", color: PackStyle.amber) }
         }.padding(.horizontal, DesignTokens.shellHeaderInset).frame(height: DesignTokens.shellHeaderHeight)

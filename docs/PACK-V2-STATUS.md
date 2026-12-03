@@ -29,6 +29,15 @@ Pack v2 的方向是把任务、会话、授权、审计和本机工作区接在
 | Computer Use | [#75](https://github.com/cyou1314/Pack/pull/75) 基于 #74，包含授权和只读测试，生产原生操作仍待验收。 | 完成 GUI／TCC、原生通道和窗口身份验收。 |
 | Agent 事件与会话 | [#43–#51](https://github.com/cyou1314/Pack/pulls?q=is%3Apr+is%3Aopen+M2) 是单独的 Foundation 分支栈，含 Outbox、Inbox、Session 和投影。 | 对照当前 main 逐段核对，再移植仍缺的能力。 |
 
+### #76 集成分支验收范围
+
+本分支同步主线提交 [`fd87ef5d8`](https://github.com/cyou1314/Pack/commit/fd87ef5d8d6702d2c6c5ab6ccee44de76544f564)，保留主线的 Engine 预检与集成分支的 Hub 打包白名单、staging 导入检查及旧 Schema 隔离。同步前的集成验证对应 [`150ef9cba`](https://github.com/cyou1314/Pack/commit/150ef9cbaecaf1274ac2d25a7199b643244be4f5) 和 [Actions 47043554913](https://github.com/cyou1314/Pack/actions/runs/47043554913)。
+
+- 生产调度接入前，核验群主显式授权、成员身份、按步骤授予的上下文、预算、取消和最终发布。结果不明的调用或提交应留待核对；Hub 取消无法证明服务商已终止请求。
+- 旧协作 Schema 只用于离线分析和合成数据演练。真实数据库的启用或迁移仍须明确授权、先备份并单独验收。浏览器载荷仍用于开发验收。
+- 原生账号继续使用隔离会话，登录由用户亲手完成。Provider 身份、页面兼容性、记忆与工具范围由适配器及真机测试分别核验。
+- 早期 #52 的设计与分支对账见 [群聊协作记录](GROUP-COLLABORATION.md) 和 [Foundation 主线对账](PACK-V2-MAINLINE-RECONCILIATION.md)。
+
 ## 发布验收
 
 每项验收记录对应的 Pack commit、测试环境、结果及证据链接。真机或外部服务未验证的项目保留为待验收。

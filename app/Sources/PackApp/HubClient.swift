@@ -110,6 +110,7 @@ actor HubClient {
     private var cfg: PackConfig
     private var sessionId: String?
     private var rpcId = 0
+    private let canonicalCollaboration: Bool
     private let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
@@ -118,7 +119,10 @@ actor HubClient {
         return URLSession(configuration: configuration, delegate: NoHubRedirects(), delegateQueue: nil)
     }()
 
-    init(cfg: PackConfig) { self.cfg = cfg }
+    init(cfg: PackConfig, canonicalCollaboration: Bool = false) {
+        self.cfg = cfg
+        self.canonicalCollaboration = canonicalCollaboration
+    }
 
     // Discovery is coordinated by AppState so both identities use the same
     // persisted address, throttle and manual-override rule.
@@ -141,6 +145,9 @@ actor HubClient {
         if let sid = sessionId { req.setValue(sid, forHTTPHeaderField: "mcp-session-id") }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, resp) = try await session.data(for: req)
+        if canonicalCollaboration, data.count > 1_048_576 {
+            throw HubError.badResponse("canonical collaboration response too large")
+        }
         guard let http = resp as? HTTPURLResponse else { throw HubError.badResponse("no http response") }
         if isNotification { return (data, http) }
         if http.statusCode != 200 { throw HubError.badResponse("http \(http.statusCode)") }
@@ -149,7 +156,8 @@ actor HubClient {
 
     private func rpc(method: String, params: [String: Any]) async throws -> [String: Any] {
         rpcId += 1
-        let body: [String: Any] = ["jsonrpc": "2.0", "id": rpcId, "method": method, "params": params]
+        let expectedID = rpcId
+        let body: [String: Any] = ["jsonrpc": "2.0", "id": expectedID, "method": method, "params": params]
         let (data, http) = try await post(body: body, isNotification: false)
         if let sid = http.value(forHTTPHeaderField: "mcp-session-id") { sessionId = sid }
         // Streamable HTTP may answer with SSE framing; take the data: line if so.
@@ -161,6 +169,10 @@ actor HubClient {
         }
         guard let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] else {
             throw HubError.badResponse("unparseable response")
+        }
+        if canonicalCollaboration,
+           (obj["jsonrpc"] as? String != "2.0" || optIntVal(obj["id"]) != expectedID) {
+            throw HubError.badResponse("canonical collaboration RPC identity mismatch")
         }
         if let err = obj["error"] as? [String: Any] {
             throw HubError.badResponse((err["message"] as? String) ?? "rpc error")
@@ -195,10 +207,166 @@ actor HubClient {
         return [:]
     }
 
+    // Dedicated execution never replays a mutation on session/transport error.
+    // Do not route through the legacy reconnect/retry and logging path.
+    func collaborationCallOnce(name: String, arguments: Data) async throws -> Data {
+        let allowed: Set<String> = ["collaboration_executor_info", "collaboration_executor_identity", "task_claim",
+            "collaboration_context_get", "run_start", "task_complete", "task_block", "task_list", "heartbeat",
+            "collaboration_presence_start", "collaboration_presence_renew", "collaboration_presence_stop"]
+        guard allowed.contains(name),
+              let args = try JSONSerialization.jsonObject(with: arguments) as? [String: Any] else {
+            throw HubError.badResponse("invalid collaboration call")
+        }
+        let result = try await callOnce(name: name, args: args)
+        return try JSONSerialization.data(withJSONObject: result)
+    }
+
+    // Owner workspace uses its own credential, never logs private tool
+    // errors or retries publication automatically. Legacy Hub remains valid.
+    func ownerWorkspaceCall(name: String, args: [String: Any]) async throws -> Data {
+        let allowed: Set<String> = ["collaboration_workspace", "collaboration_result_get",
+                                    "collaboration_usage_get", "collaboration_publish", "collaboration_route_preview",
+                                    "collaboration_create", "collaboration_request_lookup",
+                                    "collaboration_review", "collaboration_review_batch", "collaboration_cancel", "collaboration_status",
+                                    "collaboration_instance_info", "collaboration_executor_status",
+                                    "collaboration_executor_provision", "collaboration_executor_revoke"]
+        guard allowed.contains(name) else { throw HubError.badResponse("invalid workspace call") }
+        do {
+            let result = try await callOnce(name: name, args: args)
+            let data = try JSONSerialization.data(withJSONObject: result)
+            guard data.count <= 1_048_576 else { throw HubError.badResponse("workspace response too large") }
+            return data
+        } catch {
+            // Reset the MCP session for the next explicit user action only.
+            sessionId = nil
+            throw HubError.badResponse("workspace request failed")
+        }
+    }
+
     // Explicit owner publication must not retry a potentially committed write.
     func publishAgentReply(roomID: Int, room: String, body: String) async throws -> [String: Any] {
         try await callOnce(name: "room_publish_agent_reply",
                            args: ["room_id": roomID, "room": room, "body": body])
+    }
+
+    /// Single-use canonical collaboration session. No general call retry,
+    /// no raw error logging, and no legacy task claim/publication tools.
+    private func canonicalCallOnce(name: String, args: [String: Any]) async throws -> [String: Any] {
+        guard Self.canonicalCollaborationTools.contains(name) else {
+            throw HubError.badResponse("invalid canonical collaboration operation")
+        }
+        try Task.checkCancellation()
+        do {
+            let isolated = HubClient(cfg: cfg, canonicalCollaboration: true)
+            let result = try await isolated.callOnce(name: name, args: args)
+            try Task.checkCancellation()
+            return result
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw HubError.badResponse("canonical collaboration request failed; reconcile before retry")
+        }
+    }
+
+    private static let canonicalCollaborationTools: Set<String> = [
+        "collaboration_executor_status", "collaboration_run_create", "collaboration_run_get",
+        "collaboration_run_cancel", "collaboration_executor_pair", "collaboration_executor_revoke",
+        "collaboration_executor_command"
+    ]
+
+    func isolatedCollaborationCommand(_ command: AgentSignedExecutorCommand) async throws
+        -> AgentExecutorCommandReply {
+        try await collaborationExecutorCommand(command)
+    }
+
+    func collaborationCapability() async throws -> Int {
+        let result = try await canonicalCallOnce(name: "collaboration_executor_status", args: [:])
+        guard result["available"] as? Bool == true,
+              let owner = optIntVal(result["owner_id"]), owner > 0 else {
+            throw HubError.badResponse("collaboration transport unavailable")
+        }
+        return owner
+    }
+
+    private func collaborationPreview(_ result: [String: Any]) throws -> AgentCollaborationPreview {
+        guard let run = result["run"] as? [String: Any] else {
+            throw HubError.badResponse("invalid collaboration run")
+        }
+        return try AgentCollaborationPreview(hubURL: cfg.hubUrl,
+            data: JSONSerialization.data(withJSONObject: run))
+    }
+
+    func reserveCollaboration(room: String, sourceMessageID: Int, mode: String,
+                              leader: String, workers: [String], reviewer: String,
+                              maxCalls: Int) async throws -> AgentCollaborationPreview {
+        try collaborationPreview(await canonicalCallOnce(name: "collaboration_run_create", args: [
+            "room": room, "source_message_id": sourceMessageID, "mode": mode,
+            "leader_name": leader, "worker_names": workers, "reviewer_name": reviewer,
+            "max_calls": maxCalls, "deadline_seconds": 900
+        ]))
+    }
+
+    func readCollaboration(runID: UUID) async throws -> AgentCollaborationPreview {
+        let wire = runID.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        return try collaborationPreview(await canonicalCallOnce(name: "collaboration_run_get",
+                                                        args: ["run_id": wire]))
+    }
+
+    func cancelCollaboration(runID: UUID) async throws -> AgentCollaborationPreview {
+        let wire = runID.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        // canonicalCallOnce always captures a fresh single-use session.
+        let result = try await canonicalCallOnce(name: "collaboration_run_cancel",
+                                                 args: ["run_id": wire])
+        return try collaborationPreview(result)
+    }
+
+    func pairCollaborationExecutor(executorID: UUID, publicKey: String,
+                                   hubURL: String) async throws {
+        guard try AgentHubMemberBindingStore.canonicalHubURL(cfg.hubUrl) == hubURL else {
+            throw HubError.badResponse("executor hub identity changed")
+        }
+        let wireID = executorID.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let reply = try await canonicalCallOnce(name: "collaboration_executor_pair",
+            args: ["executor_id": wireID, "public_key": publicKey])
+        guard reply["paired"] as? Bool == true else {
+            throw HubError.badResponse("executor pairing not accepted")
+        }
+    }
+
+    func revokeCollaborationExecutor(executorID: UUID, hubURL: String) async throws -> Bool {
+        guard try AgentHubMemberBindingStore.canonicalHubURL(cfg.hubUrl) == hubURL else {
+            throw HubError.badResponse("executor hub identity changed")
+        }
+        let wireID = executorID.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let reply = try await canonicalCallOnce(name: "collaboration_executor_revoke",
+                                       args: ["executor_id": wireID])
+        guard let revoked = reply["revoked"] as? Bool else {
+            throw HubError.badResponse("invalid executor revocation response")
+        }
+        return revoked
+    }
+
+    func collaborationExecutorCommand(_ command: AgentSignedExecutorCommand) async throws
+        -> AgentExecutorCommandReply {
+        guard try AgentHubMemberBindingStore.canonicalHubURL(cfg.hubUrl) == command.hubURL else {
+            throw HubError.badResponse("executor hub identity changed")
+        }
+        let reply = try await canonicalCallOnce(name: "collaboration_executor_command", args: [
+            "executor_id": command.executorID, "issued_at": command.issuedAt,
+            "nonce": command.nonce, "payload": command.payload, "signature": command.signature
+        ])
+        guard let accepted = reply["accepted"] as? Bool else {
+            throw HubError.badResponse("invalid executor command response")
+        }
+        let fence = reply["fence"] as? String
+        if let fence, !accepted || !AgentExecutorCommand.validFence(fence) {
+            throw HubError.badResponse("invalid executor claim receipt")
+        }
+        let status = reply["step_status"] as? String
+        if let status, !["succeeded", "failed", "cancelled"].contains(status) {
+            throw HubError.badResponse("invalid executor step status")
+        }
+        return .init(accepted: accepted, fence: fence, stepStatus: status)
     }
 
     func call(name: String, args: [String: Any] = [:]) async throws -> [String: Any] {
