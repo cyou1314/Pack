@@ -187,6 +187,11 @@ private struct ParameterAvatar: View {
 
 struct ContentView: View {
     @StateObject private var state = AppState()
+    private struct CanonicalCollaborationTarget: Identifiable {
+        let id = UUID()
+        let target: AgentRoomReplyTarget
+    }
+    @State private var canonicalCollaborationTarget: CanonicalCollaborationTarget?
     var body: some View {
         HStack(spacing: 0) {
             Sidebar(state: state)
@@ -196,6 +201,19 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 CenterHeader(state: state)
                 Rectangle().fill(PackStyle.line).frame(height: 1)
+                if state.selection == "room" || state.selection == "collaboration" {
+                    HStack {
+                        Spacer()
+                        Button("本机协作（实验）…") {
+                            if let target = state.agentReplyTarget() {
+                                canonicalCollaborationTarget = .init(target: target)
+                            }
+                        }
+                        .disabled(state.agentReplyTarget() == nil)
+                    }
+                    .padding(.horizontal, DesignTokens.shellHeaderInset)
+                    .padding(.vertical, 4)
+                }
                 if state.connectionFailed {
                     Text("中枢连接已断开 · 正在重连")
                         .font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.amber)
@@ -240,6 +258,9 @@ struct ContentView: View {
         .background {
             Button("搜索") { state.showSearch = true }.keyboardShortcut("k", modifiers: .command)
                 .frame(width: DesignTokens.searchShortcutHiddenSize, height: DesignTokens.searchShortcutHiddenSize).opacity(DesignTokens.searchShortcutHiddenOpacity)
+        }
+        .sheet(item: $canonicalCollaborationTarget) { captured in
+            AgentCollaborationSheet(state: state, target: captured.target)
         }
         .sheet(isPresented: $state.showSearch) { SearchPanel(state: state) }
         .sheet(isPresented: $state.showCreateTask) { CreateTaskView(state: state) }

@@ -1103,6 +1103,19 @@ final class AppState: ObservableObject {
                                     roomGeneration: roomGeneration)
     }
 
+    /// Capture an independent owner connection for this explicit sheet.
+    /// It does not follow later discovery redirects or room selections.
+    func collaborationClient(for target: AgentRoomReplyTarget) throws -> HubClient {
+        guard agentReplyTarget() == target,
+              var config = PackConfig.load().config,
+              let token = config.ownerToken, !token.isEmpty,
+              config.hubUrl == target.hubURL else {
+            throw HubError.badResponse("collaboration target changed")
+        }
+        config.token = token
+        return HubClient(cfg: config)
+    }
+
     /// Current Hub endpoint used to scope device-local Agent bindings.
     var agentBindingHubURL: String { storedHubURL }
 

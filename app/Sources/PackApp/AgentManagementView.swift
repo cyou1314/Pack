@@ -2,7 +2,7 @@ import SwiftUI
 import PackCore
 
 @MainActor
-private final class AgentManagementModel: ObservableObject {
+final class AgentManagementModel: ObservableObject {
     static let shared = AgentManagementModel()
 
     private init() {}
