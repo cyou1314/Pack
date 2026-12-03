@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -85,6 +86,81 @@ class EngineLockTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("missing approved Engine lock", result.stderr)
         self.assertFalse(output.exists())
+
+    def engine_preflight_environment(self, *, include_handoff=True, encrypt_cookies=True):
+        if include_handoff:
+            headless = self.engine / "app/headless.cjs"
+            headless.write_text("PACK_L2_SOCKET_DIR handoff.sock com.cyou.pack.l2-handoff\n")
+        framework = self.bundle / "Contents/Frameworks/Electron Framework.framework/Electron Framework"
+        framework.parent.mkdir(parents=True)
+        fuse = ord("1") if encrypt_cookies else ord("0")
+        framework.write_bytes(b"dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX" + bytes((1, 2, 0, fuse)))
+
+        python_root = self.root / "Python"
+        (python_root / "bin").mkdir(parents=True)
+        (python_root / "bin/python3").symlink_to(sys.executable)
+        tool_dir = self.root / "Tools"
+        tool_dir.mkdir()
+        codesign = tool_dir / "codesign"
+        codesign.write_text('#!/bin/sh\nexit "$PACK_TEST_CODESIGN_EXIT"\n')
+        codesign.chmod(0o755)
+        staging_root = self.root / "Staging"
+        staging_root.mkdir()
+        engine_lock.create(self.engine, self.lock, self.rev)
+
+        return dict(
+            os.environ,
+            PATH=os.pathsep.join((str(tool_dir), os.defpath)),
+            TMPDIR=str(staging_root),
+            PACK_BUILD_ENGINE=str(self.engine),
+            PACK_BUILD_ENGINE_LOCK=str(self.lock),
+            PACK_BUILD_PYTHON_ROOT=str(python_root),
+            PACK_BUILD_VENV=str(self.root / "Missing venv"),
+            PACK_TEST_CODESIGN_EXIT="0",
+        )
+
+    def run_engine_preflight(self, env):
+        script = Path(__file__).resolve().with_name("build-dmg.sh")
+        return subprocess.run(
+            ["bash", str(script), "--check-engine"], env=env, cwd=self.root,
+            capture_output=True, text=True, timeout=10,
+        )
+
+    def test_engine_preflight_passes_without_staging(self):
+        env = self.engine_preflight_environment()
+        result = self.run_engine_preflight(env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(self.rev, result.stdout)
+        self.assertEqual(list(Path(env["TMPDIR"]).iterdir()), [])
+        self.assertFalse((self.root / "--check-engine").exists())
+
+    def test_engine_preflight_rejects_payload_different_from_lock(self):
+        env = self.engine_preflight_environment()
+        (self.engine / "app/gateway-page.js").write_text("different bytes\n")
+        result = self.run_engine_preflight(env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not match lock", result.stderr)
+        self.assertEqual(list(Path(env["TMPDIR"]).iterdir()), [])
+
+    def test_engine_preflight_rejects_missing_handoff_even_when_locked(self):
+        env = self.engine_preflight_environment(include_handoff=False)
+        result = self.run_engine_preflight(env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing L2 handoff contract string", result.stderr)
+
+    def test_engine_preflight_rejects_disabled_cookie_encryption_even_when_locked(self):
+        env = self.engine_preflight_environment(encrypt_cookies=False)
+        result = self.run_engine_preflight(env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cookie encryption fuse is not enabled", result.stderr)
+
+    def test_engine_preflight_rejects_invalid_signature(self):
+        env = self.engine_preflight_environment()
+        env["PACK_TEST_CODESIGN_EXIT"] = "1"
+        result = self.run_engine_preflight(env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("signature verification failed", result.stderr)
+        self.assertEqual(list(Path(env["TMPDIR"]).iterdir()), [])
 
     def test_app_file_must_not_be_symlink(self):
         app = self.engine / "app/headless.cjs"
