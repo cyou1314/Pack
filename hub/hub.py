@@ -3510,15 +3510,30 @@ def build_server(*, _legacy_rehearsal=False):
             conn.close()
 
     @mcp.tool
-    def collaboration_run_get(run_id: str) -> dict:
-        """Read a collaboration run and its task IDs within the caller's room scope."""
+    def collaboration_run_get(run_id: str = "", task_id: int = 0, room_id: int = 0) -> dict:
+        """Read a run by ID, or open a linked task card in the owner's current room."""
         me = authenticate()
         require(me)
-        if not isinstance(run_id, str) or len(run_id) != 32:
-            raise ValueError("invalid collaboration run ID")
         conn = db()
         try:
             from collaboration_task_adapter import task_links_snapshot
+            if task_id or room_id:
+                if (run_id or task_id <= 0 or room_id <= 0 or me["name"] != "owner"
+                        or _is_external(me)):
+                    raise ValueError("invalid collaboration task lookup")
+                linked = conn.execute(
+                    """SELECT l.run_id FROM collaboration_task_links l
+                       JOIN collaboration_runs r ON r.id=l.run_id
+                       JOIN rooms rm ON rm.id=r.room_id
+                       WHERE l.task_id=? AND r.room_id=? AND r.owner_id=?
+                         AND rm.archived_at IS NULL""",
+                    (task_id, room_id, me["id"]),
+                ).fetchone()
+                if linked is None:
+                    raise ValueError("collaboration task unavailable in this room")
+                run_id = linked["run_id"]
+            if not isinstance(run_id, str) or len(run_id) != 32:
+                raise ValueError("invalid collaboration run ID")
             row = conn.execute(
                 "SELECT room_id FROM collaboration_runs WHERE id=?", (run_id,)
             ).fetchone()
@@ -5895,6 +5910,17 @@ def build_server(*, _legacy_rehearsal=False):
             ahead[a["id"]] = seen.get(g, 0)
             seen[g] = seen.get(g, 0) + 1
         protected = _collaboration_protected_tasks(conn, (x["id"] for x in rows), me)
+        collaboration_steps = {}
+        if rows and not _legacy_rehearsal and me["name"] == "owner" and not _is_external(me):
+            ids = [x["id"] for x in rows]
+            placeholders = ",".join("?" for _ in ids)
+            collaboration_steps = dict(conn.execute(
+                "SELECT l.task_id,s.status FROM collaboration_task_links l "
+                "JOIN collaboration_steps s ON s.run_id=l.run_id AND s.step_key=l.step_key "
+                "JOIN collaboration_runs r ON r.id=l.run_id "
+                f"WHERE r.owner_id=? AND l.task_id IN ({placeholders})",
+                [me["id"], *ids],
+            ).fetchall())
         conn.close()
         out = []
         for x in rows:
@@ -5917,6 +5943,8 @@ def build_server(*, _legacy_rehearsal=False):
                 d.update(title="Collaboration task", body="[Use collaboration_context_get after claim]",
                          result=None, envelope=None, review_note=None)
                 d["collaboration_context_required"] = True
+            if d["id"] in collaboration_steps:
+                d["collaboration_step_status"] = collaboration_steps[d["id"]]
             out.append(d)
         return {"tasks": out}
 

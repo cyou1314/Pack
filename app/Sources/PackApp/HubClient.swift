@@ -312,6 +312,15 @@ actor HubClient {
                                                         args: ["run_id": wire]))
     }
 
+    func readCollaboration(taskID: Int, roomID: Int) async throws -> AgentCollaborationPreview {
+        let preview = try collaborationPreview(await canonicalCallOnce(name: "collaboration_run_get",
+            args: ["task_id": taskID, "room_id": roomID]))
+        guard preview.roomID == roomID, preview.steps.contains(where: { $0.taskID == taskID }) else {
+            throw HubError.badResponse("collaboration task does not match the current room")
+        }
+        return preview
+    }
+
     func cancelCollaboration(runID: UUID) async throws -> AgentCollaborationPreview {
         let wire = runID.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         // canonicalCallOnce always captures a fresh single-use session.

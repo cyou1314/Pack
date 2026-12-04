@@ -138,6 +138,13 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         XCTAssertEqual(preview.steps.map(\.key), ["answer"])
         XCTAssertEqual(preview.steps.first?.memberID, memberID)
         XCTAssertEqual(preview.callsUsed, 0)
+        let taskID = try XCTUnwrap(preview.steps.first?.taskID)
+        let openedCard = try await owner.readCollaboration(taskID: taskID, roomID: preview.roomID)
+        XCTAssertEqual(openedCard, preview)
+        do {
+            _ = try await owner.readCollaboration(taskID: taskID, roomID: preview.roomID + 1)
+            XCTFail("A task card must not open across room boundaries")
+        } catch is HubError { }
 
         let profileID = UUID()
         let profile = AgentProfile(id: profileID, providerID: "openai", displayName: "Fixture provider",
@@ -171,7 +178,7 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
             }
             XCTFail("Expected the simulated interruption before Hub completion")
         } catch Interrupt.beforeHubCompletion { }
-        let pending = try await owner.readCollaboration(runID: preview.runID)
+        let pending = try await owner.readCollaboration(taskID: taskID, roomID: preview.roomID)
         XCTAssertEqual(pending.status, "active")
         XCTAssertEqual(pending.callsUsed, 1)
         let afterInterruption = await provider.calls
@@ -190,6 +197,10 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let complete = try await owner.readCollaboration(runID: preview.runID)
         XCTAssertEqual(complete.status, "succeeded")
         XCTAssertEqual(complete.callsUsed, 1)
+        let board = try await owner.call(name: "task_list", args: ["room": "pack-main"])
+        let boardRows = try XCTUnwrap(board["tasks"] as? [[String: Any]])
+        let completedCard = try XCTUnwrap(boardRows.first { $0["id"] as? Int == taskID })
+        XCTAssertEqual(completedCard["collaboration_step_status"] as? String, "succeeded")
 
         let publication = try await recovered.preparePublication(complete, stepKey: "answer")
         XCTAssertTrue(publication.publication.body.contains(CollaborationFixtureProvider.result))

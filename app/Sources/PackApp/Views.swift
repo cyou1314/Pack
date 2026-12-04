@@ -190,8 +190,15 @@ struct ContentView: View {
     private struct CanonicalCollaborationTarget: Identifiable {
         let id = UUID()
         let target: AgentRoomReplyTarget
+        let entry: AgentCollaborationEntry
     }
     @State private var canonicalCollaborationTarget: CanonicalCollaborationTarget?
+
+    private func openCollaboration(_ entry: AgentCollaborationEntry) {
+        guard let target = state.agentReplyTarget() else { return }
+        canonicalCollaborationTarget = .init(target: target, entry: entry)
+    }
+
     var body: some View {
         HStack(spacing: 0) {
             Sidebar(state: state)
@@ -204,11 +211,7 @@ struct ContentView: View {
                 if state.selection == "room" || state.selection == "collaboration" {
                     HStack {
                         Spacer()
-                        Button("本机协作（实验）…") {
-                            if let target = state.agentReplyTarget() {
-                                canonicalCollaborationTarget = .init(target: target)
-                            }
-                        }
+                        Button("本机协作（实验）…") { openCollaboration(.room) }
                         .disabled(state.agentReplyTarget() == nil)
                     }
                     .padding(.horizontal, DesignTokens.shellHeaderInset)
@@ -228,7 +231,7 @@ struct ContentView: View {
                         ScrollView {
                             VStack(alignment: .leading, spacing: 16) {
                                 Button { state.selectedTaskId = nil } label: { Label("返回任务板", systemImage: "arrow.left").font(.system(size: 12, weight: .medium)) }.buttonStyle(.plain).foregroundStyle(PackStyle.accent)
-                                TaskDetail(state: state, task: task)
+                                TaskDetail(state: state, task: task) { openCollaboration(.task(task.id)) }
                             }.frame(maxWidth: 740).frame(maxWidth: .infinity).padding(24)
                         }
                     } else {
@@ -240,7 +243,7 @@ struct ContentView: View {
                         case "agent-accounts": AgentAccountsView(state: state)
                         case "collaboration": CollaborationWorkspaceView(state: state)
                             .id(state.collaborationScope)
-                        default: RoomView(state: state)
+                        default: RoomView(state: state) { openCollaboration(.source($0)) }
                             .id(state.currentRoom)
                             .transition(.asymmetric(insertion: .move(edge: .trailing).combined(with: .opacity), removal: .move(edge: .leading).combined(with: .opacity)))
                         }
@@ -259,8 +262,8 @@ struct ContentView: View {
             Button("搜索") { state.showSearch = true }.keyboardShortcut("k", modifiers: .command)
                 .frame(width: DesignTokens.searchShortcutHiddenSize, height: DesignTokens.searchShortcutHiddenSize).opacity(DesignTokens.searchShortcutHiddenOpacity)
         }
-        .sheet(item: $canonicalCollaborationTarget) { captured in
-            AgentCollaborationSheet(state: state, target: captured.target)
+        .sheet(item: $canonicalCollaborationTarget, onDismiss: { Task { await state.refresh() } }) { captured in
+            AgentCollaborationSheet(state: state, target: captured.target, entry: captured.entry)
         }
         .sheet(isPresented: $state.showSearch) { SearchPanel(state: state) }
         .sheet(isPresented: $state.showCreateTask) { CreateTaskView(state: state) }
@@ -465,6 +468,7 @@ private struct CenterHeader: View {
 
 private struct RoomView: View {
     @ObservedObject var state: AppState
+    let startCollaboration: (Int) -> Void
     private var visibleMessages: [RoomMessage] { state.messages.filter { !["task_card", "report", "question_answer"].contains($0.kind) } }
     var body: some View {
         VStack(spacing: 0) {
@@ -492,6 +496,13 @@ private struct RoomView: View {
                         HStack { Rectangle().fill(DesignTokens.hairline).frame(height: DesignTokens.boardLine); Text("未读消息").font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.subText); Rectangle().fill(DesignTokens.hairline).frame(height: DesignTokens.boardLine) }
                     }
                     MessageOperations(state: state, message: message)
+                        .contextMenu {
+                            if message.kind == "chat", message.author == "owner", !message.deleted,
+                               state.agentReplyTarget() != nil,
+                               ProcessInfo.processInfo.environment["PACK_EXPERIMENTAL_COLLABORATION_UI"] == "1" {
+                                Button("用这条消息发起协作…") { startCollaboration(message.id) }
+                            }
+                        }
                         .transition(.opacity.combined(with: .offset(y: DesignTokens.motionOffset)))
                         .overlay(RoundedRectangle(cornerRadius: DesignTokens.radiusCard).stroke(state.highlightedMessageId == message.id ? DesignTokens.blue : Color.clear, lineWidth: DesignTokens.boardHighlightLine).allowsHitTesting(false))
                         .id(message.id)
@@ -1180,7 +1191,7 @@ private struct TaskBoard: View {
                 let width = max(0, (geometry.size.width - DesignTokens.boardGap * 3) / 4)
                 HStack(alignment: .top, spacing: DesignTokens.boardGap) {
                     ForEach(groups, id: \.0) { title, statuses in
-                        let items = filtered.filter { statuses.contains($0.status) }
+                        let items = filtered.filter { statuses.contains($0.boardStatus) }
                         VStack(alignment: .leading, spacing: DesignTokens.boardGap) {
                             HStack { Text(title).font(DesignTokens.fontTitle); Text("\(items.count)").font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.subText); Spacer(minLength: 0) }
                             ScrollView(.vertical) {
@@ -1579,6 +1590,7 @@ private struct MemberLoginShell: View {
 private struct TaskDetail: View {
     @ObservedObject var state: AppState
     let task: PackTask
+    let openCollaboration: () -> Void
     @FocusState private var reasonFocused: Bool
     var body: some View {
         VStack(alignment: .leading, spacing: DesignTokens.detailSpacing) {
@@ -1588,7 +1600,11 @@ private struct TaskDetail: View {
                 Spacer()
                 Text(task.statusLabel).font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.subText)
             }
-            if !["done", "cancelled"].contains(task.status) {
+            if task.isCollaborationTask {
+                Button("打开协作任务…", action: openCollaboration)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(state.agentReplyTarget() == nil)
+            } else if !["done", "cancelled"].contains(task.status) {
                 Button(task.urgent ? "取消加急" : "标为加急") { state.setTaskUrgent(task) }
                     .buttonStyle(.bordered).disabled(state.urgentUpdating.contains(task.id))
             }
