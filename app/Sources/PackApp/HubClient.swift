@@ -271,7 +271,8 @@ actor HubClient {
     private static let canonicalCollaborationTools: Set<String> = [
         "collaboration_executor_status", "collaboration_run_create", "collaboration_run_get",
         "collaboration_run_cancel", "collaboration_executor_pair", "collaboration_executor_revoke",
-        "collaboration_executor_command", "collaboration_run_publish", "collaboration_run_return"
+        "collaboration_executor_command", "collaboration_run_publish", "collaboration_run_return",
+        "collaboration_run_skills"
     ]
 
     func isolatedCollaborationCommand(_ command: AgentSignedExecutorCommand) async throws
@@ -319,6 +320,20 @@ actor HubClient {
         let wire = runID.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         return try collaborationPreview(await canonicalCallOnce(name: "collaboration_run_get",
                                                         args: ["run_id": wire]))
+    }
+
+    func readCollaborationSkills(_ preview: AgentCollaborationPreview) async throws -> AgentCollaborationSkills {
+        let wireID = preview.runID.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let result: [String: Any]
+        do {
+            result = try await canonicalCallOnce(name: "collaboration_run_skills",
+                args: ["run_id": wireID, "room_id": preview.roomID])
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw AgentCollaborationSkillError.unavailable
+        }
+        return try AgentCollaborationSkills(data: JSONSerialization.data(withJSONObject: result), preview: preview)
     }
 
     func readCollaboration(taskID: Int, roomID: Int) async throws -> AgentCollaborationPreview {

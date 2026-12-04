@@ -296,6 +296,8 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         XCTAssertEqual(matching.first?["kind"] as? String, "chat")
         try await verifyCompareFlow(owner: owner, dispatcher: dispatcher, pair: pair, endpoint: endpoint,
                                     directory: workspaceDirectory, secrets: secrets, provider: provider)
+        try await verifySkillChangeBlocksDispatch(owner: owner, dispatcher: dispatcher, pair: pair,
+            directory: workspaceDirectory, secrets: secrets, provider: provider)
         try await verifyTeamRevision(owner: owner, dispatcher: dispatcher, pair: pair, endpoint: endpoint,
                                      directory: workspaceDirectory, secrets: secrets, provider: provider)
     }
@@ -323,7 +325,12 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let catalog = fixture.catalog
         let original = try await catalog.version(reference: fixture.originalCompareReference)
         let template = original.template
-        let source = try await owner.call(name: "room_post", args: ["room": "pack-main", "body": "Compare fixture source"])
+        let skillName = "证据复核"
+        let instruction = "FIXTURE_SKILL_EVIDENCE_V1"
+        _ = try await dispatcher.call(name: "skill_publish", args: ["name": skillName, "body": instruction])
+        _ = try await dispatcher.call(name: "skill_assign", args: ["name": skillName, "member_name": "fixture-gemini"])
+        let source = try await owner.call(name: "room_post",
+            args: ["room": "pack-main", "body": "Compare fixture source 【技能：\(skillName)】"])
         let sourceID = try XCTUnwrap(source["message_id"] as? Int)
         let plan = try await owner.reserveCollaboration(room: "pack-main", sourceMessageID: sourceID,
             mode: template.mode, leader: "fixture-agent", workers: ["fixture-gemini"], reviewer: "", maxCalls: 3,
@@ -343,7 +350,20 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         XCTAssertEqual(final.role, "synthesis")
         let inputs = ["analysis-0": "OPENAI_ANALYZE_FIXTURE", "analysis-1": "GEMINI_ANALYZE_FIXTURE",
                       "final": "SYNTHESIZE_FIXTURE"]
-        let review = try await ws.review(plan, requests: workflowRequests(template, plan: plan, inputs: inputs),
+        let skills = try await owner.readCollaborationSkills(plan)
+        let requests = try skills.applying(to: workflowRequests(template, plan: plan, inputs: inputs))
+        let instructed = try XCTUnwrap(requests["analysis-1"]?.messages.first)
+        XCTAssertEqual(instructed.role, .system)
+        XCTAssertTrue(instructed.text.contains("「\(skillName)」v1"))
+        XCTAssertEqual(requests["analysis-0"]?.messages.count, 1)
+        XCTAssertEqual(requests["final"]?.messages.count, 1)
+        let token = try XCTUnwrap(member["token"] as? String)
+        let memberClient = HubClient(cfg: .init(hubUrl: endpoint, token: token, ownerToken: nil))
+        do {
+            _ = try await memberClient.readCollaborationSkills(plan)
+            XCTFail("A member must not open owner-scoped skill previews")
+        } catch AgentCollaborationSkillError.unavailable { }
+        let review = try await ws.review(plan, requests: requests,
                                          grants: ["final": ["analysis-1"]], maxRunMicrosUSD: template.budgetMicrosUSD)
         let results = try await ws.executeApproved(review, pair: pair) { signed in
             try await owner.collaborationExecutorCommand(signed)
@@ -355,6 +375,10 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         ])
         let bodies = await provider.bodies
         XCTAssertEqual(bodies.count, 4)
+        let requestsWithSkill = bodies.filter { $0.contains(instruction) }
+        XCTAssertEqual(requestsWithSkill.count, 1)
+        XCTAssertTrue(requestsWithSkill.first?.contains("system_instruction") == true)
+        XCTAssertTrue(requestsWithSkill.first?.contains("GEMINI_ANALYZE_FIXTURE") == true)
         let synthesis = try XCTUnwrap(bodies.last)
         XCTAssertTrue(synthesis.contains("SYNTHESIZE_FIXTURE"))
         XCTAssertTrue(synthesis.contains(CollaborationFixtureProvider.geminiAnalysis))
@@ -373,6 +397,48 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         XCTAssertEqual(reopened.workflowRef, original.id)
         let pinned = try await catalog.version(reference: XCTUnwrap(reopened.workflowRef))
         XCTAssertEqual(pinned, original)
+    }
+
+    private func verifySkillChangeBlocksDispatch(owner: HubClient, dispatcher: HubClient,
+                                                 pair: @escaping AgentCollaborationWorkspace.Pair, directory: URL,
+                                                 secrets: CollaborationFixtureSecrets,
+                                                 provider: CollaborationFixtureProvider) async throws {
+        let name = "交付测试技能"
+        _ = try await dispatcher.call(name: "skill_publish", args: ["name": name, "body": "FIXTURE_SKILL_ORIGINAL"])
+        let source = try await owner.call(name: "room_post",
+            args: ["room": "pack-main", "body": "Revision guard 【技能：\(name)】"])
+        let sourceID = try XCTUnwrap(source["message_id"] as? Int)
+        let plan = try await owner.reserveCollaboration(room: "pack-main", sourceMessageID: sourceID,
+            mode: "focus", leader: "fixture-agent", workers: [], reviewer: "", maxCalls: 1)
+        do {
+            _ = try await owner.readCollaborationSkills(plan)
+            XCTFail("An explicitly referenced skill needs at least one assigned member")
+        } catch {
+            XCTAssertEqual(error as? AgentCollaborationSkillError, .unassigned([name]))
+        }
+        _ = try await dispatcher.call(name: "skill_assign", args: ["name": name, "member_name": "fixture-agent"])
+        let skills = try await owner.readCollaborationSkills(plan)
+        let requests = try skills.applying(to: [
+            "answer": .init(messages: [.init(role: .user, text: "SKILL_REVISION_TEST")])
+        ])
+        let ws = try openWorkspace(directory, secrets: secrets, provider: provider)
+        let approval = try await ws.review(plan, requests: requests, grants: [:], maxRunMicrosUSD: 500_000)
+
+        _ = try await dispatcher.call(name: "skill_publish", args: ["name": name, "body": "FIXTURE_SKILL_UPDATED"])
+        let before = await provider.calls
+        do {
+            _ = try await ws.executeApproved(approval, pair: pair) { signed in
+                try await owner.collaborationExecutorCommand(signed)
+            }
+            XCTFail("The reviewed skill version changed before dispatch")
+        } catch {
+            XCTAssertEqual(error as? AgentCollaborationCoordinatorError, .authorizationRevoked)
+        }
+        let after = await provider.calls
+        XCTAssertEqual(after, before)
+        let saved = try await ws.savedRequests(for: plan)
+        XCTAssertEqual(saved, requests)
+        _ = try await owner.cancelCollaboration(runID: plan.runID)
     }
 
     private func verifyTeamRevision(owner: HubClient, dispatcher: HubClient,
