@@ -286,7 +286,7 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
     }
 
     private func verifyCompareFlow(owner: HubClient, dispatcher: HubClient,
-                                   pair: AgentCollaborationWorkspace.Pair, endpoint: String, directory: URL,
+                                   pair: @escaping AgentCollaborationWorkspace.Pair, endpoint: String, directory: URL,
                                    secrets: CollaborationFixtureSecrets, provider: CollaborationFixtureProvider)
         async throws {
         let member = try await dispatcher.call(name: "member_register", args: ["name": "fixture-gemini"])
@@ -320,7 +320,8 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let results = try await ws.executeApproved(review, pair: pair) { signed in
             try await owner.collaborationExecutorCommand(signed)
         }
-        XCTAssertEqual(Set(results.values.map(\.text)), [
+        let resultTexts = Set(results.values.map { $0.text })
+        XCTAssertEqual(resultTexts, [
             CollaborationFixtureProvider.openAIAnalysis, CollaborationFixtureProvider.geminiAnalysis,
             CollaborationFixtureProvider.synthesis
         ])
