@@ -8,6 +8,7 @@ struct AgentExtensionCenterView: View {
 
     private let catalog = AgentWorkflowCatalog()
     @State private var entries: [AgentWorkflowVersion] = []
+    @State private var skills: [String] = []
     @State private var roomVersions: [AgentRoomExtension] = []
     @State private var target: AgentRoomReplyTarget?
     @State private var editor: Edit?
@@ -54,7 +55,7 @@ struct AgentExtensionCenterView: View {
         .padding(16)
         .task { await refresh() }
         .sheet(item: $editor) { edit in
-            AgentExtensionEditorView(catalog: catalog, draft: edit.draft) { saved in
+            AgentExtensionEditorView(catalog: catalog, knownSkills: skills, draft: edit.draft) { saved in
                 editor = nil
                 entries.removeAll { $0.template.id == saved.template.id }
                 entries.append(saved)
@@ -137,6 +138,7 @@ struct AgentExtensionCenterView: View {
             guard state.agentReplyTarget() == room, !Task.isCancelled else { return }
             target = room
             roomVersions = roomReleases
+            skills = (try? await state.extensionSkillNames()) ?? []
         } catch {
             if status.isEmpty { status = "当前 Hub 暂时无法读取房间扩展。" }
         }
@@ -191,6 +193,7 @@ struct AgentExtensionCenterView: View {
 @MainActor
 private struct AgentExtensionEditorView: View {
     let catalog: AgentWorkflowCatalog
+    let knownSkills: [String]
     let onSave: (AgentWorkflowVersion) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var draft: AgentExtensionDraft
@@ -201,8 +204,10 @@ private struct AgentExtensionEditorView: View {
     @State private var busy = false
     @State private var status = ""
 
-    init(catalog: AgentWorkflowCatalog, draft: AgentExtensionDraft, onSave: @escaping (AgentWorkflowVersion) -> Void) {
+    init(catalog: AgentWorkflowCatalog, knownSkills: [String], draft: AgentExtensionDraft,
+         onSave: @escaping (AgentWorkflowVersion) -> Void) {
         self.catalog = catalog
+        self.knownSkills = knownSkills
         self.onSave = onSave
         _draft = State(initialValue: draft)
         _budget = State(initialValue: String(format: "%.6f", Double(draft.budgetMicrosUSD) / 1_000_000))
@@ -224,7 +229,20 @@ private struct AgentExtensionEditorView: View {
             Form {
                 TextField("功能名称", text: $draft.name)
                 TextField("输入框名称", text: $draft.inputLabel)
-                TextField("Hub 技能名称（用顿号分隔）", text: $skillNames)
+                HStack {
+                    TextField("Hub 技能（用顿号分隔）", text: $skillNames)
+                    if !knownSkills.isEmpty {
+                        Menu("添加技能") {
+                            ForEach(knownSkills, id: \.self) { skill in
+                                Button(skill) {
+                                    let selected = configured?.skillNames ?? []
+                                    guard !selected.contains(skill) else { return }
+                                    skillNames = (selected + [skill]).joined(separator: "、")
+                                }
+                            }
+                        }
+                    }
+                }
                 Picker("协作方式", selection: $draft.mode) {
                     Text("单 Agent").tag("focus")
                     Text("独立对比").tag("compare")

@@ -3493,7 +3493,7 @@ def build_server(*, _legacy_rehearsal=False):
                     "WHERE room_id=? AND source_message_id=?",
                     (room_id, source_message_id),
                 ).fetchone()
-                extension_input = conn.execute(
+                extension_input = None if _legacy_rehearsal else conn.execute(
                     """SELECT i.workflow_ref,i.body_sha256,m.body,e.active_ref
                        FROM collaboration_extension_inputs i
                        JOIN messages m ON m.id=i.message_id
@@ -3733,7 +3733,7 @@ def build_server(*, _legacy_rehearsal=False):
                             raise ValueError("active extension version changed")
                         if item is None and conn.execute(
                             "SELECT COUNT(*) FROM collaboration_room_extensions WHERE room_id=?", (room_id,),
-                        ).fetchone()[0] >= 64:
+                        ).fetchone()[0] >= 256:
                             raise ValueError("extension activation limit reached")
                         previous = active or previous
                         conn.execute(
