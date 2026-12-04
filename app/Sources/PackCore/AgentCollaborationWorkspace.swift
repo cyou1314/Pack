@@ -330,8 +330,16 @@ package actor AgentCollaborationWorkspace {
     /// Review only the final, verified result of a successfully completed
     /// owner-scoped run. Never turn a local partial result into a final reply.
     package func preparePublication(_ preview: AgentCollaborationPreview,
-                                    stepKey: String, receiptBacked: Bool = false)
+                                    stepKey: String, receiptBacked: Bool = false,
+                                    workflow: AgentWorkflowVersion? = nil)
         async throws -> AgentCollaborationPublicationReview {
+        if let reference = preview.workflowRef, AgentWorkflowVersion.split(reference) != nil {
+            guard let workflow, workflow.id == reference, workflow.template.mode == preview.mode else {
+                throw AgentCollaborationWorkspaceError.publicationUnavailable
+            }
+        } else if workflow != nil {
+            throw AgentCollaborationWorkspaceError.publicationUnavailable
+        }
         guard !active, preview.status == "succeeded", !preview.returnedForRevision,
               preview.steps.allSatisfy({ $0.status == "succeeded" }),
               preview.finalDeliveryStep?.key == stepKey,
@@ -348,7 +356,8 @@ package actor AgentCollaborationWorkspace {
               let response = record.response, response.providerID == approval.providerID else {
             throw AgentCollaborationWorkspaceError.publicationUnavailable
         }
-        let publication = try AgentReplyPublication(collaborationStepKey: stepKey, response: response)
+        let publication = try AgentReplyPublication(collaborationStepKey: stepKey, response: response,
+                                                    workflow: workflow?.template)
         return .init(runID: preview.runID, stepKey: stepKey, executionID: step.executionID,
                      publication: publication, receiptBacked: receiptBacked)
     }
@@ -357,9 +366,10 @@ package actor AgentCollaborationWorkspace {
     /// An immutable review is rechecked before persisting the attempt. This
     /// method performs no network operation and never sends result text.
     package func authorizePublication(_ review: AgentCollaborationPublicationReview,
-                                      preview: AgentCollaborationPreview) async throws -> AgentReplyPublication {
+                                      preview: AgentCollaborationPreview,
+                                      workflow: AgentWorkflowVersion? = nil) async throws -> AgentReplyPublication {
         let fresh = try await preparePublication(preview, stepKey: review.stepKey,
-                                                 receiptBacked: review.receiptBacked)
+                                                 receiptBacked: review.receiptBacked, workflow: workflow)
         guard fresh.runID == review.runID, fresh.executionID == review.executionID,
               fresh.publication.body == review.publication.body else {
             throw AgentCollaborationWorkspaceError.publicationUnavailable

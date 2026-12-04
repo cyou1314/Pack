@@ -21,10 +21,12 @@ public struct AgentReplyPublication: Identifiable, Equatable, Sendable {
 
     /// Use the recorded provider/model and stable step key, not a mutable
     /// display name, account label or credential from a current profile.
-    package init(collaborationStepKey: String, response: AgentExecutionStoredResponse) throws {
+    package init(collaborationStepKey: String, response: AgentExecutionStoredResponse,
+                 workflow: AgentWorkflowTemplate? = nil) throws {
+        let reply = try workflow?.extensionDelivery(response.text) ?? response.text
         try self.init(label: "协作步骤 " + collaborationStepKey,
             provider: response.providerID, mode: "官方 API", model: response.modelID,
-            reply: response.text)
+            reply: reply)
     }
 
     private init(label: String, provider: String, mode: String, model: String?, reply: String) throws {

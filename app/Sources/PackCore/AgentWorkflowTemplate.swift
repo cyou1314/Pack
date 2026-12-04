@@ -57,7 +57,8 @@ package struct AgentWorkflowTemplate: Codable, Equatable, Identifiable, Sendable
 
     package func prompt(role: String, source: String) -> String? {
         guard let instruction = instructions[role], !source.isEmpty else { return nil }
-        return instruction + "\n\n本次任务输入：\n" + source
+        let delivery = role == Self.roles(for: mode).last ? deliveryInstruction : nil
+        return instruction + "\n\n本次任务输入：\n" + source + (delivery.map { "\n" + $0 } ?? "")
     }
 
 }
@@ -112,6 +113,10 @@ package struct AgentWorkflowCatalog: Sendable {
     private struct Document: Codable {
         let schemaVersion: Int
         let templates: [AgentWorkflowTemplate]
+
+        var needsStructuredSchema: Bool {
+            templates.contains { $0.extensionConfig?.requiresStructuredCatalog == true }
+        }
     }
 
     private static let maxBlobSize = 512 * 1024
@@ -185,7 +190,10 @@ package struct AgentWorkflowCatalog: Sendable {
 
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        var bytes = try encoder.encode(Document(schemaVersion: 1, templates: current.templates + [version]))
+        // Older editors reject schema 2 before writing. They would otherwise
+        // discard unknown form metadata when re-encoding the whole document.
+        let schema = version.extensionConfig?.requiresStructuredCatalog == true ? 2 : current.schemaVersion
+        var bytes = try encoder.encode(Document(schemaVersion: schema, templates: current.templates + [version]))
         bytes.append(0x0a)
         guard bytes.count <= Self.maxBlobSize else { throw AgentWorkflowCatalogError.invalidCatalog }
 
@@ -221,7 +229,8 @@ package struct AgentWorkflowCatalog: Sendable {
               let bytes = Data(base64Encoded: blob.content, options: .ignoreUnknownCharacters),
               bytes.count == blob.size, Self.gitBlobSHA(bytes) == blob.sha,
               let catalog = try? JSONDecoder().decode(Document.self, from: bytes),
-              catalog.schemaVersion == 1, catalog.templates.count <= 256,
+              (1...2).contains(catalog.schemaVersion), catalog.templates.count <= 256,
+              catalog.schemaVersion == 2 || !catalog.needsStructuredSchema,
               catalog.templates.allSatisfy(\.isValid),
               Set(catalog.templates.map(\.id)).count == catalog.templates.count else {
             throw AgentWorkflowCatalogError.invalidCatalog
