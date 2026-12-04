@@ -650,6 +650,16 @@ struct AgentCollaborationSheet: View {
                             Text("\(step.id)：\(step.state?.rawValue ?? "尚未开始")")
                             if let response = step.response {
                                 Text(verbatim: response.text).textSelection(.enabled)
+                                Text("指定模型 \(step.requestedModelID ?? "未记录") · 返回模型 \(response.reportedModelID ?? "未报告")")
+                                    .font(.caption).textSelection(.enabled)
+                                Text("输入 \(response.inputTokens.map(String.init) ?? "—") · 输出 \(response.outputTokens.map(String.init) ?? "—") tokens")
+                                    .font(.caption)
+                                if let cost = step.cost {
+                                    let amount = cost.actualMicrosUSD.map {
+                                        String(format: "估算 $%.6f", Double($0) / 1_000_000)
+                                    } ?? "费用待核实"
+                                    Text("\(amount) · 计价版本 \(cost.pricingVersion)").font(.caption)
+                                }
                                 if step.publicationAttempted && !step.receiptBackedPublication {
                                     Text("旧版发布回执待核对。").font(.caption)
                                 }

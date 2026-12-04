@@ -155,6 +155,8 @@ package struct AgentCollaborationLocalStep: Identifiable, Sendable {
     package let allowedDependencyOutputs: Set<String>
     package let state: AgentExecutionState?
     package let response: AgentExecutionStoredResponse?
+    package let requestedModelID: String?
+    package let cost: AgentCostReservation?
     package let publicationAttempted: Bool
     package let receiptBackedPublication: Bool
 }
@@ -344,6 +346,8 @@ package actor AgentCollaborationWorkspace {
         let bindings = try await store.allBindings(hubURL: canonical)
         var runs: [AgentCollaborationLocalRun] = []
         for binding in bindings {
+            let reservations = await client.collaborationCostReservations(scopeID: binding.budgetScopeID)
+            let costs = Dictionary(uniqueKeysWithValues: reservations.map { ($0.executionID, $0) })
             var steps: [AgentCollaborationLocalStep] = []
             for step in binding.steps {
                 let record = await journal.record(step.executionID)
@@ -353,6 +357,8 @@ package actor AgentCollaborationWorkspace {
                     executionID: step.executionID, allowedDependencyOutputs: step.allowedDependencyOutputs,
                     state: matches ? record?.state : nil,
                     response: matches ? record?.response : nil,
+                                   requestedModelID: step.requestApproval?.modelID,
+                                   cost: costs[step.executionID],
                     publicationAttempted: step.publicationAttempted == true,
                                    receiptBackedPublication: step.receiptBackedPublication == true))
             }
