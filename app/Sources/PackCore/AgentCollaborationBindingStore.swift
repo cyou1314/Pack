@@ -19,6 +19,7 @@ struct AgentHubCollaborationPlan: Codable, Equatable, Sendable {
     let deadline: Date
     let steps: [AgentHubCollaborationStep]
     var workflowRef: String? = nil
+    var revisionOf: String? = nil
 }
 
 /// Fingerprint of the exact base request and selected provider/model reviewed

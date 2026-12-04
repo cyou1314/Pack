@@ -28,6 +28,8 @@ package struct AgentCollaborationPreview: Equatable, Sendable {
         let mode: String
         let publicationMessageID: Int?
         let workflowRef: String?
+        let returnedForRevision: Bool?
+        let revisionOf: String?
         let steps: [Step]
         enum CodingKeys: String, CodingKey {
             case id, roomID = "room_id", sourceMessageID = "source_message_id"
@@ -35,6 +37,8 @@ package struct AgentCollaborationPreview: Equatable, Sendable {
             case deadline, status, mode, steps
             case publicationMessageID = "publication_message_id"
             case workflowRef = "workflow_ref"
+            case returnedForRevision = "returned_for_revision"
+            case revisionOf = "revision_of"
         }
     }
 
@@ -50,6 +54,8 @@ package struct AgentCollaborationPreview: Equatable, Sendable {
     package let mode: String
     package let publicationMessageID: Int?
     package let workflowRef: String?
+    package let returnedForRevision: Bool
+    package let revisionOf: String?
     package let steps: [Step]
 
     package init(hubURL: String, data: Data) throws {
@@ -88,6 +94,8 @@ package struct AgentCollaborationPreview: Equatable, Sendable {
             throw AgentCollaborationWorkspaceError.invalidPreview
         }
         workflowRef = wire.workflowRef
+        returnedForRevision = wire.returnedForRevision ?? false
+        revisionOf = wire.revisionOf
         steps = wire.steps.sorted { $0.key < $1.key }
         guard steps.allSatisfy({ Set($0.after).count == $0.after.count }) else {
             throw AgentCollaborationWorkspaceError.invalidPreview
@@ -105,7 +113,7 @@ package struct AgentCollaborationPreview: Equatable, Sendable {
               maxCalls: maxCalls, deadline: deadline, steps: steps.map {
                   .init(key: $0.key, taskID: $0.taskID, memberID: $0.memberID,
                         role: $0.role, after: Set($0.after))
-              }, workflowRef: workflowRef)
+              }, workflowRef: workflowRef, revisionOf: revisionOf)
     }
 }
 
@@ -337,7 +345,7 @@ package actor AgentCollaborationWorkspace {
     package func preparePublication(_ preview: AgentCollaborationPreview,
                                     stepKey: String, receiptBacked: Bool = false)
         async throws -> AgentCollaborationPublicationReview {
-        guard !active, preview.status == "succeeded",
+        guard !active, preview.status == "succeeded", !preview.returnedForRevision,
               preview.steps.allSatisfy({ $0.status == "succeeded" }),
               preview.finalDeliveryStep?.key == stepKey,
               let binding = try await store.binding(hubURL: preview.hubURL, runID: preview.runID),

@@ -68,6 +68,15 @@ CREATE TABLE IF NOT EXISTS collaboration_workflow_references (
     run_id TEXT PRIMARY KEY REFERENCES collaboration_runs(id) ON DELETE RESTRICT,
     workflow_ref TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS collaboration_delivery_returns (
+    run_id TEXT PRIMARY KEY REFERENCES collaboration_runs(id) ON DELETE RESTRICT,
+    returned_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS collaboration_revisions (
+    run_id TEXT PRIMARY KEY REFERENCES collaboration_runs(id) ON DELETE RESTRICT,
+    previous_run_id TEXT NOT NULL REFERENCES collaboration_delivery_returns(run_id) ON DELETE RESTRICT,
+    CHECK(run_id <> previous_run_id)
+);
 CREATE INDEX IF NOT EXISTS idx_collaboration_active_deadline
     ON collaboration_runs(deadline) WHERE status='active';
 CREATE INDEX IF NOT EXISTS idx_collaboration_pending_steps

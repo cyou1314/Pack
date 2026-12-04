@@ -141,7 +141,7 @@ final class AgentCollaborationViewModel: ObservableObject {
     }
 
     func reserve(sourceID: Int, mode: String, leader: UUID?, workers: Set<UUID>,
-                 reviewer: UUID?, workflow: AgentWorkflowTemplate?) async {
+                 reviewer: UUID?, workflow: AgentWorkflowTemplate?, revisionOf: UUID?) async {
         guard available, Self.localOptIn, targetCurrent, !busy, !running, let client, let ownerID,
               let source = sources.first(where: { $0.id == sourceID }),
               let leader, let lead = candidates.first(where: { $0.id == leader }) else { return }
@@ -169,7 +169,7 @@ final class AgentCollaborationViewModel: ObservableObject {
             let result = try await client.reserveCollaboration(room: target.room,
                 sourceMessageID: source.id, mode: mode, leader: lead.binding.memberName,
                 workers: peers.map { $0.binding.memberName },
-                reviewer: check?.binding.memberName ?? "", maxCalls: calls, workflowRef: workflow?.id)
+                reviewer: check?.binding.memberName ?? "", maxCalls: calls, workflowRef: workflow?.id, revisionOf: revisionOf)
             let selected = Set([lead.binding.memberID] + peers.map { $0.binding.memberID }
                 + (check.map { [$0.binding.memberID] } ?? []))
             guard targetCurrent, result.roomID == target.roomID,
@@ -211,7 +211,9 @@ final class AgentCollaborationViewModel: ObservableObject {
                 note = "任务不属于当前已确认的群聊。"; return
             }
             try await install(result)
-            if let messageID = result.publicationMessageID {
+            if result.returnedForRevision {
+                note = "交付已打回。可用新的群主消息发起修订。"
+            } else if let messageID = result.publicationMessageID {
                 note = "最终结果已发布 · 消息 #\(messageID)"
             } else if result.status == "succeeded" {
                 note = "任务已完成。可审阅本机保存的结果。"
@@ -384,6 +386,32 @@ final class AgentCollaborationViewModel: ObservableObject {
         await refreshLocal()
     }
 
+    func returnDelivery() async {
+        guard available, Self.localOptIn, targetCurrent, !busy, !running, !cancelling,
+              let preview, preview.status == "succeeded", preview.publicationMessageID == nil,
+              !preview.returnedForRevision, let client else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            try await client.returnCollaboration(runID: preview.runID, roomID: target.roomID, room: target.room)
+            publicationReview = nil
+            await refreshRemoteStatus()
+            note = "交付已打回。可用新的群主消息发起修订。"
+        } catch {
+            await refreshRemoteStatus()
+            if self.preview?.returnedForRevision == true { publicationReview = nil }
+            note = "请以原任务上的打回状态为准。"
+        }
+    }
+
+    func openRevision(_ previous: AgentCollaborationPreview) {
+        guard !busy, preview == previous, previous.returnedForRevision, targetCurrent else { return }
+        preview = nil
+        publicationReview = nil
+        review = nil
+        note = "选择新的群主消息作为修订输入，重新确认 Agent 和预算。"
+    }
+
     func preparePublication(runID: UUID, stepKey: String) async {
         guard available, targetCurrent, !busy, !running, !cancelling,
               review == nil, publicationReview == nil, let client, let workspace, let ownerID else { return }
@@ -480,6 +508,8 @@ struct AgentCollaborationSheet: View {
     @AppStorage(AgentCollaborationViewModel.optInKey) private var localOptIn = false
     @State private var workflowRef: String?
     @State private var workflowEditor: WorkflowEditorRequest?
+    @State private var revisionSource: AgentCollaborationPreview?
+    @State private var confirmReturn = false
 
     private struct WorkflowEditorRequest: Identifiable {
         let id = UUID()
@@ -549,6 +579,12 @@ struct AgentCollaborationSheet: View {
                 workflowEditor = nil
             }
         }
+        .confirmationDialog("把这份交付打回修订？", isPresented: $confirmReturn, titleVisibility: .visible) {
+            Button("确认打回", role: .destructive) { Task { await model.returnDelivery() } }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("本次结果会保留在本机。新的修订任务需要重新确认执行和发布。")
+        }
         .onChange(of: state.collaborationScope) { _, _ in model.stopLocalIfScopeChanged() }
         .onChange(of: state.connected) { _, _ in model.stopLocalIfScopeChanged() }
         .onDisappear { model.stopLocalOnDisappear() }
@@ -609,7 +645,7 @@ struct AgentCollaborationSheet: View {
                     ForEach(model.workflows) { template in
                         Text("\(template.name) · v\(template.version)").tag(Optional(template.id))
                     }
-                }
+                }.disabled(revisionSource != nil)
                 if let template = chosenWorkflow {
                     Text("需要 \(template.workerCount) 个独立参与 Agent。群主消息作为本次输入。")
                         .font(.caption)
@@ -622,7 +658,7 @@ struct AgentCollaborationSheet: View {
                     if let template = chosenWorkflow {
                         Button("编辑并保存新版本…") { workflowEditor = .init(template: template) }
                     }
-                }.disabled(model.busy || model.workflowReadFailed)
+                }.disabled(model.busy || model.workflowReadFailed || revisionSource != nil)
             }
         }
     }
@@ -630,9 +666,16 @@ struct AgentCollaborationSheet: View {
     private var setup: some View {
         GroupBox("任务预留与恢复") {
             VStack(alignment: .leading, spacing: 8) {
+                if let previous = revisionSource {
+                    Text("修订任务 · \(previous.runID.uuidString.prefix(8))").font(.caption)
+                    Button("返回原任务") {
+                        revisionSource = nil
+                        Task { await model.read(runID: previous.runID) }
+                    }
+                }
                 Picker("群主消息", selection: $sourceID) {
-                    Text("选择原始消息").tag(0)
-                    ForEach(model.sources) { message in
+                    Text(revisionSource == nil ? "选择原始消息" : "选择新的修订消息").tag(0)
+                    ForEach(model.sources.filter { $0.id > (revisionSource?.sourceMessageID ?? 0) }) { message in
                         Text("#\(message.id) " + String(message.body.prefix(64))).tag(message.id)
                     }
                 }
@@ -640,7 +683,7 @@ struct AgentCollaborationSheet: View {
                     Text("单 Agent").tag("focus")
                     Text("独立对比").tag("compare")
                     Text("分工与审查").tag("team")
-                }.disabled(chosenWorkflow != nil)
+                }.disabled(chosenWorkflow != nil || revisionSource != nil)
                     .onChange(of: mode) { _, _ in workers = []; reviewer = nil }
                 Picker("负责人", selection: $leader) {
                     Text("选择 Agent").tag(UUID?.none)
@@ -667,7 +710,8 @@ struct AgentCollaborationSheet: View {
                 }
                 Button("预留任务卡（不调用模型）") {
                     Task { await model.reserve(sourceID: sourceID, mode: mode, leader: leader,
-                                               workers: workers, reviewer: reviewer, workflow: chosenWorkflow) }
+                                               workers: workers, reviewer: reviewer, workflow: chosenWorkflow,
+                                               revisionOf: revisionSource?.runID) }
                 }.disabled(sourceID == 0 || leader == nil || model.preview != nil ||
                            (chosenWorkflow.map { $0.workerCount != workers.count } ?? false) ||
                            (mode == "team" && (workers.isEmpty || reviewer == nil)) ||
@@ -693,6 +737,7 @@ struct AgentCollaborationSheet: View {
                 if let template = model.workflow(for: plan) {
                     Text("\(template.name) · v\(template.version)").font(.caption)
                 }
+                if let previous = plan.revisionOf { Text("修订自 \(previous.prefix(8))").font(.caption) }
                 TextField("本次共享预算（美元，估算上限）", text: $model.budgetUSD)
                     .disabled(model.review != nil || model.running || model.busy || model.restoredRequests != nil)
                 ForEach(plan.steps) { step in
@@ -735,6 +780,23 @@ struct AgentCollaborationSheet: View {
                 }
                 if let messageID = preview.publicationMessageID {
                     Text("已发布到群聊 · 消息 #\(messageID)")
+                } else if preview.returnedForRevision {
+                    Text("已打回待修订")
+                    if model.sources.contains(where: { $0.id > preview.sourceMessageID }) {
+                        Button("发起修订…") {
+                            revisionSource = preview
+                            workflowRef = preview.workflowRef
+                            mode = preview.mode
+                            sourceID = 0
+                            workers = []
+                            reviewer = nil
+                            model.openRevision(preview)
+                        }
+                        .disabled(model.busy || !model.available ||
+                                  (preview.workflowRef != nil && model.workflow(for: preview) == nil))
+                    } else {
+                        Text("请先在原群聊写一条修订要求，再打开此任务。").font(.caption)
+                    }
                 } else if let finalKey = preview.finalDeliveryStep?.key,
                           let final = model.localRuns.first(where: { $0.id == preview.runID })?.steps.first(where: {
                               $0.id == finalKey && $0.state == .completed
@@ -799,7 +861,9 @@ struct AgentCollaborationSheet: View {
                 Text("仅发送下方完整结果和来源标记；不会附带原始请求、凭证或其他步骤的结果。发送后成员可读取。").font(.caption)
                 Text(verbatim: review.publication.body).textSelection(.enabled)
                 HStack {
-                    Button("取消") { model.discardPublication() }.disabled(model.busy)
+                    Button("返回") { model.discardPublication() }.disabled(model.busy)
+                    Button("打回修订…", role: .destructive) { confirmReturn = true }
+                        .disabled(model.busy || !model.targetCurrent)
                     Spacer()
                     Button("确认发布") { Task { await model.confirmPublication() } }
                         .buttonStyle(.borderedProminent)
