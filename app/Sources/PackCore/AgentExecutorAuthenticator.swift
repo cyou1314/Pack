@@ -9,6 +9,7 @@ public enum AgentExecutorAuthenticationError: Error, Equatable {
 public enum AgentExecutorCommand: Sendable {
     case bind(runID: UUID, executionIDs: [String: UUID])
     case claim(runID: UUID, stepKey: String, executionID: UUID)
+    case recoverClaim(runID: UUID, stepKey: String, executionID: UUID)
     case revalidate(runID: UUID, stepKey: String, executionID: UUID, fence: String)
     case finish(runID: UUID, stepKey: String, executionID: UUID, fence: String, succeeded: Bool)
 
@@ -29,6 +30,8 @@ public enum AgentExecutorCommand: Sendable {
                       "execution_ids": ids.mapValues(Self.wireID)]
         case .claim(let run, let step, let id):
             object = try stepFields("claim", run, step, id)
+        case .recoverClaim(let run, let step, let id):
+            object = try stepFields("recover_claim", run, step, id)
         case .revalidate(let run, let step, let id, let fence):
             guard Self.validFence(fence) else { throw AgentExecutorAuthenticationError.invalidCommand }
             object = try stepFields("revalidate", run, step, id)

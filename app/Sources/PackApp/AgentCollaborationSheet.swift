@@ -283,7 +283,7 @@ final class AgentCollaborationViewModel: ObservableObject {
             } catch is CancellationError {
                 self.note = "本机执行已请求停止；已发出的服务商请求可能仍计费。"
             } catch {
-                self.note = "执行停止。请核对本机日志及 Hub 状态；不要创建新任务盲目重试。"
+                self.note = "执行中断。请打开原任务并审阅请求后继续；结果不明的模型调用需要先核对。"
             }
             await self.refreshLocal()
             await self.refreshRemoteStatus()

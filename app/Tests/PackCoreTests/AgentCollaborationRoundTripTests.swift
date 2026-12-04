@@ -44,6 +44,7 @@ private actor CollaborationFixtureProvider: AgentHTTPTransport {
 
 final class AgentCollaborationRoundTripTests: XCTestCase {
     private enum Interrupt: Error {
+        case lostClaimReceipt
         case beforeHubCompletion
     }
 
@@ -168,9 +169,30 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
             try await owner.pairCollaborationExecutor(executorID: id, publicKey: publicKey, hubURL: endpoint)
         }
 
-        // Interrupt after the local result is durable but before the Hub receives finish.
+        // Hub commits the claim, but the executor never receives the fence.
         do {
             _ = try await workspace.executeApproved(review, pair: pair) { signed in
+                let command = try JSONDecoder().decode(CommandAction.self, from: Data(signed.payload.utf8))
+                let reply = try await owner.collaborationExecutorCommand(signed)
+                if command.action == "claim", reply.accepted { throw Interrupt.lostClaimReceipt }
+                return reply
+            }
+            XCTFail("Expected to lose the claim receipt after the Hub accepted it")
+        } catch Interrupt.lostClaimReceipt { }
+        let claimed = try await owner.readCollaboration(taskID: taskID, roomID: preview.roomID)
+        XCTAssertEqual(claimed.steps.first?.status, "running")
+        XCTAssertEqual(claimed.callsUsed, 1)
+        let callsBeforeRecovery = await provider.calls
+        XCTAssertEqual(callsBeforeRecovery, 0)
+
+        // Reopen the task, recover the claim, then interrupt after the result
+        // is durable but before the Hub receives finish.
+        let afterClaim = try openWorkspace(workspaceDirectory, secrets: secrets, provider: provider)
+        let originalRequests = try await afterClaim.savedRequests(for: claimed)
+        let afterClaimReview = try await afterClaim.review(claimed, requests: XCTUnwrap(originalRequests),
+                                                           grants: [:], maxRunMicrosUSD: 500_000)
+        do {
+            _ = try await afterClaim.executeApproved(afterClaimReview, pair: pair) { signed in
                 let command = try JSONDecoder().decode(CommandAction.self, from: Data(signed.payload.utf8))
                 if command.action == "finish" { throw Interrupt.beforeHubCompletion }
                 return try await owner.collaborationExecutorCommand(signed)
