@@ -3439,7 +3439,7 @@ def build_server(*, _legacy_rehearsal=False):
                 or type(deadline_seconds) is not int
                 or not 60 <= deadline_seconds <= 3600
                 or not isinstance(workflow_ref, str)
-                or (workflow_ref and not re.fullmatch(r"[a-f0-9]{32}:[1-9][0-9]{0,5}", workflow_ref))
+                or (workflow_ref and not re.fullmatch(r"[a-f0-9]{32}:[1-9][0-9]{0,5}(?:@[a-f0-9]{40})?", workflow_ref))
                 or not isinstance(revision_of, str)
                 or (revision_of and not re.fullmatch(r"[a-f0-9]{32}", revision_of))):
             raise ValueError("invalid collaboration reservation arguments")

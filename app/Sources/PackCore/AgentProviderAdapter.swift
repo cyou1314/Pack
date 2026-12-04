@@ -131,7 +131,7 @@ public protocol AgentHTTPTransport: Sendable {
     func send(_ request: AgentHTTPRequest) async throws -> AgentHTTPResponse
 }
 
-private final class AgentRejectRedirectsDelegate: NSObject, URLSessionTaskDelegate {
+final class AgentRejectRedirectsDelegate: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession,
                     task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse,

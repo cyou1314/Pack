@@ -37,11 +37,14 @@ final class AgentCollaborationViewModel: ObservableObject {
     private var client: HubClient?
     private var ownerID: Int?
     private var execution: Task<Void, Never>?
+    private let workflowCatalog = AgentWorkflowCatalog()
+    private var historicalWorkflow: AgentWorkflowVersion?
 
     @Published private(set) var candidates: [Candidate] = []
     @Published private(set) var agentChecks: [AgentCheck] = []
-    @Published private(set) var workflows = AgentWorkflowTemplate.builtIns
+    @Published private(set) var workflows: [AgentWorkflowVersion] = []
     @Published private(set) var workflowReadFailed = false
+    @Published private(set) var loadingWorkflows = false
     @Published private(set) var preview: AgentCollaborationPreview?
     @Published private(set) var review: AgentCollaborationReview?
     @Published private(set) var localRuns: [AgentCollaborationLocalRun] = []
@@ -79,7 +82,6 @@ final class AgentCollaborationViewModel: ObservableObject {
             let workspace = try agents.collaborationServices()
             self.workspace = workspace
             await refreshLocal()
-            await refreshWorkflows()
             await agents.refresh()
             guard targetCurrent else { throw CancellationError() }
             let hub = try AgentHubMemberBindingStore.canonicalHubURL(target.hubURL)
@@ -120,34 +122,35 @@ final class AgentCollaborationViewModel: ObservableObject {
         }
     }
 
-    private func refreshWorkflows() async {
-        guard let workspace else { return }
+    func refreshWorkflows() async {
+        guard !loadingWorkflows else { return }
+        loadingWorkflows = true
+        defer { loadingWorkflows = false }
         do {
-            workflows = try await workspace.workflowTemplates()
+            workflows = try await workflowCatalog.latest()
             workflowReadFailed = false
+        } catch is CancellationError {
+            return
         } catch {
             workflowReadFailed = true
         }
     }
 
-    func saveWorkflow(name: String, mode: String, workerCount: Int,
-                      instructions: [String: String], budgetMicrosUSD: Int64,
-                      revising: String?) async throws -> AgentWorkflowTemplate {
-        guard let workspace else { throw AgentWorkflowTemplateError.unsafeStorage }
-        let saved = try await workspace.saveWorkflow(name: name, mode: mode, workerCount: workerCount,
-            instructions: instructions, budgetMicrosUSD: budgetMicrosUSD, revising: revising)
-        await refreshWorkflows()
-        return saved
+    var workflowChoices: [AgentWorkflowVersion] {
+        guard let historicalWorkflow, !workflows.contains(where: { $0.id == historicalWorkflow.id }) else {
+            return workflows
+        }
+        return workflows + [historicalWorkflow]
     }
 
     func reserve(sourceID: Int, mode: String, leader: UUID?, workers: Set<UUID>,
-                 reviewer: UUID?, workflow: AgentWorkflowTemplate?, revisionOf: UUID?) async {
+                 reviewer: UUID?, workflow: AgentWorkflowVersion?, revisionOf: UUID?) async {
         guard available, Self.localOptIn, targetCurrent, !busy, !running, let client, let ownerID,
               let source = sources.first(where: { $0.id == sourceID }),
               let leader, let lead = candidates.first(where: { $0.id == leader }) else { return }
         let peers = candidates.filter { workers.contains($0.id) }
-        if let workflow, workflow.mode != mode || workflow.workerCount != peers.count {
-            note = "此工作流需要 \(workflow.workerCount) 个参与 Agent。"
+        if let template = workflow?.template, template.mode != mode || template.workerCount != peers.count {
+            note = "此工作流需要 \(template.workerCount) 个参与 Agent。"
             return
         }
         let check = candidates.first { $0.id == reviewer }
@@ -222,7 +225,7 @@ final class AgentCollaborationViewModel: ObservableObject {
             } else if restoredRequests != nil {
                 note = "已恢复原授权请求、预算和依赖授权，请审阅后继续。"
             } else if result.workflowRef != nil, workflow(for: result) == nil {
-                note = "本机缺少这次任务所用的工作流版本。"
+                note = "暂时无法读取这次任务在 GitHub 上锁定的模板版本。"
             } else if sources.contains(where: { $0.id == result.sourceMessageID }) {
                 note = "请审阅将发给服务商的请求与预算。"
             } else {
@@ -239,7 +242,10 @@ final class AgentCollaborationViewModel: ObservableObject {
         guard let workspace else { throw AgentCollaborationWorkspaceError.bindingChanged }
         await refreshLocal()
         let restored = try await workspace.savedRequests(for: value)
-        guard targetCurrent else { throw CancellationError() }
+        if let reference = value.workflowRef, !workflowChoices.contains(where: { $0.id == reference }) {
+            historicalWorkflow = try? await workflowCatalog.version(reference: reference)
+        }
+        guard targetCurrent, !Task.isCancelled else { throw CancellationError() }
         preview = value
         let text = sources.first(where: { $0.id == value.sourceMessageID })?.body ?? ""
         let template = workflow(for: value)
@@ -278,7 +284,7 @@ final class AgentCollaborationViewModel: ObservableObject {
     }
 
     func workflow(for preview: AgentCollaborationPreview) -> AgentWorkflowTemplate? {
-        workflows.first { $0.id == preview.workflowRef && $0.mode == preview.mode }
+        workflowChoices.first { $0.id == preview.workflowRef && $0.template.mode == preview.mode }?.template
     }
 
     var hasRequestSource: Bool {
@@ -507,14 +513,8 @@ struct AgentCollaborationSheet: View {
     @State private var runIDText = ""
     @AppStorage(AgentCollaborationViewModel.optInKey) private var localOptIn = false
     @State private var workflowRef: String?
-    @State private var workflowEditor: WorkflowEditorRequest?
     @State private var revisionSource: AgentCollaborationPreview?
     @State private var confirmReturn = false
-
-    private struct WorkflowEditorRequest: Identifiable {
-        let id = UUID()
-        let template: AgentWorkflowTemplate?
-    }
 
     let entry: AgentCollaborationEntry
 
@@ -570,14 +570,12 @@ struct AgentCollaborationSheet: View {
                 if model.preview == nil, case .task(let taskID) = entry { await model.read(taskID: taskID) }
             }
         }
+        .task { await model.refreshWorkflows() }
         .onChange(of: workflowRef) { _, _ in
-            if let chosenWorkflow { mode = chosenWorkflow.mode; workers = []; reviewer = nil }
+            if let chosenWorkflow { mode = chosenWorkflow.template.mode; workers = []; reviewer = nil }
         }
-        .sheet(item: $workflowEditor) { request in
-            AgentWorkflowEditor(model: model, template: request.template) { saved in
-                workflowRef = saved.id
-                workflowEditor = nil
-            }
+        .onChange(of: model.workflows) { _, _ in
+            if revisionSource == nil, workflowRef != nil, chosenWorkflow == nil { workflowRef = nil }
         }
         .confirmationDialog("把这份交付打回修订？", isPresented: $confirmReturn, titleVisibility: .visible) {
             Button("确认打回", role: .destructive) { Task { await model.returnDelivery() } }
@@ -612,8 +610,8 @@ struct AgentCollaborationSheet: View {
         return UUID(uuidString: formatted)
     }
 
-    private var chosenWorkflow: AgentWorkflowTemplate? {
-        model.workflows.first { $0.id == workflowRef }
+    private var chosenWorkflow: AgentWorkflowVersion? {
+        model.workflowChoices.first { $0.id == workflowRef }
     }
 
     private var readiness: some View {
@@ -642,23 +640,24 @@ struct AgentCollaborationSheet: View {
             VStack(alignment: .leading, spacing: 8) {
                 Picker("模板", selection: $workflowRef) {
                     Text("手动配置").tag(String?.none)
-                    ForEach(model.workflows) { template in
-                        Text("\(template.name) · v\(template.version)").tag(Optional(template.id))
+                    ForEach(model.workflowChoices) { entry in
+                        Text("\(entry.template.name) · v\(entry.template.version)").tag(Optional(entry.id))
                     }
                 }.disabled(revisionSource != nil)
-                if let template = chosenWorkflow {
+                if let template = chosenWorkflow?.template {
                     Text("需要 \(template.workerCount) 个独立参与 Agent。群主消息作为本次输入。")
                         .font(.caption)
                 }
                 if model.workflowReadFailed {
-                    Text("本机模板库暂不可读取。").font(.caption)
+                    Text("暂时无法读取 GitHub 模板目录。").font(.caption)
                 }
                 HStack {
-                    Button("新建模板…") { workflowEditor = .init(template: nil) }
-                    if let template = chosenWorkflow {
-                        Button("编辑并保存新版本…") { workflowEditor = .init(template: template) }
+                    Link("在 GitHub 编辑模板", destination: AgentWorkflowCatalog.editURL)
+                    Button(model.loadingWorkflows ? "读取中…" : "从 GitHub 刷新") {
+                        Task { await model.refreshWorkflows() }
                     }
-                }.disabled(model.busy || model.workflowReadFailed || revisionSource != nil)
+                    .disabled(model.loadingWorkflows)
+                }
             }
         }
     }
@@ -713,7 +712,7 @@ struct AgentCollaborationSheet: View {
                                                workers: workers, reviewer: reviewer, workflow: chosenWorkflow,
                                                revisionOf: revisionSource?.runID) }
                 }.disabled(sourceID == 0 || leader == nil || model.preview != nil ||
-                           (chosenWorkflow.map { $0.workerCount != workers.count } ?? false) ||
+                           (chosenWorkflow.map { $0.template.workerCount != workers.count } ?? (workflowRef != nil)) ||
                            (mode == "team" && (workers.isEmpty || reviewer == nil)) ||
                            (mode == "compare" && workers.isEmpty))
                 HStack {
@@ -910,3 +909,10 @@ struct AgentCollaborationSheet: View {
         }
     }
 }
+
+private func workflowBudgetMicros(_ value: String) -> Int64? {
+    guard let dollars = Double(value), dollars.isFinite, dollars > 0, dollars <= 10_000 else { return nil }
+    let amount = Int64((dollars * 1_000_000).rounded())
+    return amount > 0 ? amount : nil
+}
+

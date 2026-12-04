@@ -90,7 +90,7 @@ package struct AgentCollaborationPreview: Equatable, Sendable {
         status = wire.status
         mode = wire.mode
         publicationMessageID = wire.publicationMessageID
-        guard wire.workflowRef.map(AgentWorkflowTemplate.validReference) ?? true else {
+        guard wire.workflowRef.map(AgentWorkflowVersion.validReference) ?? true else {
             throw AgentCollaborationWorkspaceError.invalidPreview
         }
         workflowRef = wire.workflowRef
@@ -188,7 +188,6 @@ package actor AgentCollaborationWorkspace {
     private let client: AgentProviderClient
     private let store: AgentCollaborationBindingStore
     private let approvedRequests: AgentApprovedRequestStore
-    private let workflowCatalog: AgentWorkflowCatalog
     private let secretBackend: any AgentSecretBackend
     private var active = false
 
@@ -203,19 +202,7 @@ package actor AgentCollaborationWorkspace {
         self.client = client
         self.store = try AgentCollaborationBindingStore(directory: directory)
         self.approvedRequests = AgentApprovedRequestStore(directory: directory)
-        self.workflowCatalog = AgentWorkflowCatalog(directory: directory)
         self.secretBackend = secretBackend
-    }
-
-    package func workflowTemplates() throws -> [AgentWorkflowTemplate] {
-        try workflowCatalog.list()
-    }
-
-    package func saveWorkflow(name: String, mode: String, workerCount: Int,
-                              instructions: [String: String], budgetMicrosUSD: Int64,
-                              revising: String?) throws -> AgentWorkflowTemplate {
-        try workflowCatalog.save(name: name, mode: mode, workerCount: workerCount,
-                                 instructions: instructions, budgetMicrosUSD: budgetMicrosUSD, revising: revising)
     }
 
     /// Only restore against the exact owner-scoped live plan; no execution,

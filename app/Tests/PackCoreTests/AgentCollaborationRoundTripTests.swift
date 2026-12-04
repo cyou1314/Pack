@@ -319,21 +319,19 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
                                      memberName: "fixture-gemini"), profile: profile)
 
         let ws = try openWorkspace(directory, secrets: secrets, provider: provider)
-        let library = try await ws.workflowTemplates()
-        let template = try XCTUnwrap(library.first { $0.mode == "compare" })
+        let fixture = try AgentWorkflowGitHubFixture()
+        let catalog = fixture.catalog
+        let original = try await catalog.version(reference: fixture.originalCompareReference)
+        let template = original.template
         let source = try await owner.call(name: "room_post", args: ["room": "pack-main", "body": "Compare fixture source"])
         let sourceID = try XCTUnwrap(source["message_id"] as? Int)
         let plan = try await owner.reserveCollaboration(room: "pack-main", sourceMessageID: sourceID,
             mode: template.mode, leader: "fixture-agent", workers: ["fixture-gemini"], reviewer: "", maxCalls: 3,
-            workflowRef: template.id)
-        let update = try await ws.saveWorkflow(name: template.name, mode: template.mode, workerCount: template.workerCount,
-            instructions: template.instructions, budgetMicrosUSD: 650_000, revising: template.id)
-        XCTAssertEqual(update.version, template.version + 1)
-        XCTAssertNotEqual(update.id, template.id)
-        let reopenedWorkspace = try openWorkspace(directory, secrets: secrets, provider: provider)
-        let savedVersions = try await reopenedWorkspace.workflowTemplates()
-        XCTAssertTrue(savedVersions.contains(template))
-        XCTAssertTrue(savedVersions.contains(update))
+            workflowRef: original.id)
+        let latest = try await catalog.latest()
+        let update = try XCTUnwrap(latest.first { $0.template.mode == "compare" })
+        XCTAssertEqual(update.template.version, template.version + 1)
+        XCTAssertNotEqual(update.id, original.id)
         do {
             _ = try await owner.reserveCollaboration(room: "pack-main", sourceMessageID: sourceID,
                 mode: template.mode, leader: "fixture-agent", workers: ["fixture-gemini"], reviewer: "", maxCalls: 3,
@@ -372,7 +370,9 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
             executionID: delivery.executionID, roomID: completed.roomID, room: "pack-main", body: confirmed.body)
         let reopened = try await owner.readCollaboration(taskID: final.taskID, roomID: plan.roomID)
         XCTAssertEqual(reopened.publicationMessageID, messageID)
-        XCTAssertEqual(reopened.workflowRef, template.id)
+        XCTAssertEqual(reopened.workflowRef, original.id)
+        let pinned = try await catalog.version(reference: XCTUnwrap(reopened.workflowRef))
+        XCTAssertEqual(pinned, original)
     }
 
     private func verifyTeamRevision(owner: HubClient, dispatcher: HubClient,
@@ -393,8 +393,10 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         try await links.insert(.init(profileID: id, hubURL: endpoint, memberID: memberID,
                                      memberName: "fixture-worker"), profile: profile)
         let ws = try openWorkspace(directory, secrets: secrets, provider: provider)
-        let library = try await ws.workflowTemplates()
-        let template = try XCTUnwrap(library.first { $0.mode == "team" })
+        let catalog = try AgentWorkflowGitHubFixture().catalog
+        let library = try await catalog.latest()
+        let team = try XCTUnwrap(library.first { $0.template.mode == "team" })
+        let template = team.template
 
         func runTeam(finalInput: String, predecessor: UUID? = nil)
             async throws -> (AgentCollaborationPreview, AgentCollaborationPublicationReview) {
@@ -402,7 +404,7 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
             let sourceID = try XCTUnwrap(source["message_id"] as? Int)
             let plan = try await owner.reserveCollaboration(room: "pack-main", sourceMessageID: sourceID,
                 mode: template.mode, leader: "fixture-agent", workers: ["fixture-worker"], reviewer: "fixture-gemini",
-                maxCalls: 3, workflowRef: template.id, revisionOf: predecessor)
+                maxCalls: 3, workflowRef: team.id, revisionOf: predecessor)
             let final = try XCTUnwrap(plan.finalDeliveryStep)
             let inputs = ["work-0": "TEAM_WORK_FIXTURE", "review": "TEAM_REVIEW_FIXTURE", "final": finalInput]
             let approval = try await ws.review(plan, requests: workflowRequests(template, plan: plan, inputs: inputs),
@@ -432,7 +434,7 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let (revised, delivery) = try await runTeam(finalInput: "TEAM_FINAL_REVISED_FIXTURE", predecessor: first.runID)
         XCTAssertNotEqual(revised.runID, first.runID)
         XCTAssertEqual(revised.revisionOf, first.runID.uuidString.replacingOccurrences(of: "-", with: "").lowercased())
-        XCTAssertEqual(revised.workflowRef, template.id)
+        XCTAssertEqual(revised.workflowRef, team.id)
         let bodies = await provider.bodies
         let reviewerInput = try XCTUnwrap(bodies.last(where: { $0.contains("TEAM_REVIEW_FIXTURE") }))
         XCTAssertTrue(reviewerInput.contains(CollaborationFixtureProvider.teamWorker))
