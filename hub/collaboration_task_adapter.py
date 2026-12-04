@@ -366,6 +366,22 @@ def task_links_snapshot(conn, run_id):
         raise RuntimeError("collaboration run has no complete native task binding")
     for step in run["steps"]:
         step["task_id"] = links[step["key"]]
+    reference = conn.execute(
+        "SELECT workflow_ref FROM collaboration_workflow_references WHERE run_id=?",
+        (run_id,),
+    ).fetchone()
+    if reference is not None:
+        run["workflow_ref"] = reference["workflow_ref"]
+    returned = conn.execute(
+        "SELECT 1 FROM collaboration_delivery_returns WHERE run_id=?", (run_id,),
+    ).fetchone()
+    if returned:
+        run["returned_for_revision"] = True
+    revision = conn.execute(
+        "SELECT previous_run_id FROM collaboration_revisions WHERE run_id=?", (run_id,),
+    ).fetchone()
+    if revision:
+        run["revision_of"] = revision["previous_run_id"]
     return run
 
 

@@ -32,6 +32,10 @@ private actor CollaborationFixtureProvider: AgentHTTPTransport {
     static let openAIAnalysis = "PRIVATE_OPENAI_ANALYSIS"
     static let geminiAnalysis = "AUTHORIZED_GEMINI_ANALYSIS"
     static let synthesis = "COMPARE_FINAL_DELIVERY"
+    static let teamWorker = "TEAM_WORKER_OUTPUT"
+    static let teamReview = "TEAM_REVIEW_OUTPUT"
+    static let teamDraft = "TEAM_DRAFT_DELIVERY"
+    static let teamRevised = "TEAM_REVISED_DELIVERY"
     private(set) var calls = 0
     private(set) var bodies: [String] = []
 
@@ -40,9 +44,10 @@ private actor CollaborationFixtureProvider: AgentHTTPTransport {
         let body = String(decoding: request.body, as: UTF8.self)
         bodies.append(body)
         if request.url.host == "generativelanguage.googleapis.com" {
+            let output = body.contains("TEAM_REVIEW_FIXTURE") ? Self.teamReview : Self.geminiAnalysis
             let response = """
             {"id":"gemini-fixture","status":"completed","model":"gemini-4-carbon","service_tier":"standard",
-             "steps":[{"type":"model_output","content":[{"type":"text","text":"\(Self.geminiAnalysis)"}]}],
+             "steps":[{"type":"model_output","content":[{"type":"text","text":"\(output)"}]}],
              "usage":{"total_input_tokens":12,"total_output_tokens":7,"total_tokens":19}}
             """
             return .init(statusCode: 200, headers: [:], body: Data(response.utf8))
@@ -51,6 +56,9 @@ private actor CollaborationFixtureProvider: AgentHTTPTransport {
         let result: String
         if body.contains("SYNTHESIZE_FIXTURE") { result = Self.synthesis }
         else if body.contains("OPENAI_ANALYZE_FIXTURE") { result = Self.openAIAnalysis }
+        else if body.contains("TEAM_FINAL_REVISED_FIXTURE") { result = Self.teamRevised }
+        else if body.contains("TEAM_FINAL_FIRST_FIXTURE") { result = Self.teamDraft }
+        else if body.contains("TEAM_WORK_FIXTURE") { result = Self.teamWorker }
         else { result = Self.result }
         let response = """
         {"id":"fixture-response","status":"completed","model":"gpt-6.2-sol",
@@ -180,6 +188,11 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let provider = CollaborationFixtureProvider()
         let workspace = try openWorkspace(workspaceDirectory, secrets: secrets, provider: provider)
         let request = AgentChatRequest(messages: [.init(role: .user, text: "LOCAL_REQUEST_FIXTURE")])
+        do {
+            _ = try await workspace.review(preview, requests: ["answer": request],
+                                           grants: [:], maxRunMicrosUSD: 1)
+            XCTFail("An unaffordable step should be reported before approval")
+        } catch AgentCostBudgetError.runBudgetExceeded { }
         let review = try await workspace.review(preview, requests: ["answer": request],
                                                 grants: [:], maxRunMicrosUSD: 500_000)
         let beforeApproval = await provider.calls
@@ -283,6 +296,8 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         XCTAssertEqual(matching.first?["kind"] as? String, "chat")
         try await verifyCompareFlow(owner: owner, dispatcher: dispatcher, pair: pair, endpoint: endpoint,
                                     directory: workspaceDirectory, secrets: secrets, provider: provider)
+        try await verifyTeamRevision(owner: owner, dispatcher: dispatcher, pair: pair, endpoint: endpoint,
+                                     directory: workspaceDirectory, secrets: secrets, provider: provider)
     }
 
     private func verifyCompareFlow(owner: HubClient, dispatcher: HubClient,
@@ -303,20 +318,33 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         try await links.insert(.init(profileID: id, hubURL: endpoint, memberID: memberID,
                                      memberName: "fixture-gemini"), profile: profile)
 
+        let ws = try openWorkspace(directory, secrets: secrets, provider: provider)
+        let fixture = try AgentWorkflowGitHubFixture()
+        let catalog = fixture.catalog
+        let original = try await catalog.version(reference: fixture.originalCompareReference)
+        let template = original.template
         let source = try await owner.call(name: "room_post", args: ["room": "pack-main", "body": "Compare fixture source"])
         let sourceID = try XCTUnwrap(source["message_id"] as? Int)
         let plan = try await owner.reserveCollaboration(room: "pack-main", sourceMessageID: sourceID,
-            mode: "compare", leader: "fixture-agent", workers: ["fixture-gemini"], reviewer: "", maxCalls: 3)
+            mode: template.mode, leader: "fixture-agent", workers: ["fixture-gemini"], reviewer: "", maxCalls: 3,
+            workflowRef: original.id)
+        let latest = try await catalog.latest()
+        let update = try XCTUnwrap(latest.first { $0.template.mode == "compare" })
+        XCTAssertEqual(update.template.version, template.version + 1)
+        XCTAssertNotEqual(update.id, original.id)
+        do {
+            _ = try await owner.reserveCollaboration(room: "pack-main", sourceMessageID: sourceID,
+                mode: template.mode, leader: "fixture-agent", workers: ["fixture-gemini"], reviewer: "", maxCalls: 3,
+                workflowRef: update.id)
+            XCTFail("A retry cannot change a task's pinned workflow version")
+        } catch is HubError { }
         let final = try XCTUnwrap(plan.finalDeliveryStep)
         XCTAssertEqual(final.key, "final")
         XCTAssertEqual(final.role, "synthesis")
-        let request: (String) -> AgentChatRequest = { .init(messages: [.init(role: .user, text: $0)]) }
-        let ws = try openWorkspace(directory, secrets: secrets, provider: provider)
-        let review = try await ws.review(plan, requests: [
-            "analysis-0": request("OPENAI_ANALYZE_FIXTURE"),
-            "analysis-1": request("GEMINI_ANALYZE_FIXTURE"),
-            "final": request("SYNTHESIZE_FIXTURE"),
-        ], grants: ["final": ["analysis-1"]], maxRunMicrosUSD: 500_000)
+        let inputs = ["analysis-0": "OPENAI_ANALYZE_FIXTURE", "analysis-1": "GEMINI_ANALYZE_FIXTURE",
+                      "final": "SYNTHESIZE_FIXTURE"]
+        let review = try await ws.review(plan, requests: workflowRequests(template, plan: plan, inputs: inputs),
+                                         grants: ["final": ["analysis-1"]], maxRunMicrosUSD: template.budgetMicrosUSD)
         let results = try await ws.executeApproved(review, pair: pair) { signed in
             try await owner.collaborationExecutorCommand(signed)
         }
@@ -342,6 +370,96 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
             executionID: delivery.executionID, roomID: completed.roomID, room: "pack-main", body: confirmed.body)
         let reopened = try await owner.readCollaboration(taskID: final.taskID, roomID: plan.roomID)
         XCTAssertEqual(reopened.publicationMessageID, messageID)
+        XCTAssertEqual(reopened.workflowRef, original.id)
+        let pinned = try await catalog.version(reference: XCTUnwrap(reopened.workflowRef))
+        XCTAssertEqual(pinned, original)
+    }
+
+    private func verifyTeamRevision(owner: HubClient, dispatcher: HubClient,
+                                    pair: @escaping AgentCollaborationWorkspace.Pair, endpoint: String,
+                                    directory: URL, secrets: CollaborationFixtureSecrets,
+                                    provider: CollaborationFixtureProvider) async throws {
+        let member = try await dispatcher.call(name: "member_register", args: ["name": "fixture-worker"])
+        let memberID = try XCTUnwrap(member["member_id"] as? Int)
+        let id = UUID()
+        let profile = AgentProfile(id: id, providerID: "openai", displayName: "Worker fixture",
+            mode: .officialAPI, modelID: "gpt-6.2-sol",
+            credentialReference: .forProfile(id: id, mode: .officialAPI),
+            contextBoundary: .packWorkspace, memoryBoundary: .packManaged, enabledCapabilities: [.chat])
+        let registry = try AgentRegistryStore(directory: directory)
+        try await registry.provisionAPIProfile(profile, apiKey: "fixture-only-worker-key",
+                                               vault: AgentCredentialVault(backend: secrets))
+        let links = try AgentHubMemberBindingStore(directory: directory)
+        try await links.insert(.init(profileID: id, hubURL: endpoint, memberID: memberID,
+                                     memberName: "fixture-worker"), profile: profile)
+        let ws = try openWorkspace(directory, secrets: secrets, provider: provider)
+        let catalog = try AgentWorkflowGitHubFixture().catalog
+        let library = try await catalog.latest()
+        let team = try XCTUnwrap(library.first { $0.template.mode == "team" })
+        let template = team.template
+
+        func runTeam(finalInput: String, predecessor: UUID? = nil)
+            async throws -> (AgentCollaborationPreview, AgentCollaborationPublicationReview) {
+            let source = try await owner.call(name: "room_post", args: ["room": "pack-main", "body": finalInput])
+            let sourceID = try XCTUnwrap(source["message_id"] as? Int)
+            let plan = try await owner.reserveCollaboration(room: "pack-main", sourceMessageID: sourceID,
+                mode: template.mode, leader: "fixture-agent", workers: ["fixture-worker"], reviewer: "fixture-gemini",
+                maxCalls: 3, workflowRef: team.id, revisionOf: predecessor)
+            let final = try XCTUnwrap(plan.finalDeliveryStep)
+            let inputs = ["work-0": "TEAM_WORK_FIXTURE", "review": "TEAM_REVIEW_FIXTURE", "final": finalInput]
+            let approval = try await ws.review(plan, requests: workflowRequests(template, plan: plan, inputs: inputs),
+                grants: ["review": ["work-0"], "final": ["review"]], maxRunMicrosUSD: template.budgetMicrosUSD)
+            _ = try await ws.executeApproved(approval, pair: pair) { signed in
+                try await owner.collaborationExecutorCommand(signed)
+            }
+            let complete = try await owner.readCollaboration(taskID: final.taskID, roomID: plan.roomID)
+            XCTAssertEqual(complete.status, "succeeded")
+            XCTAssertEqual(complete.callsUsed, 3)
+            return (complete, try await ws.preparePublication(complete, stepKey: final.key, receiptBacked: true))
+        }
+
+        let (first, draft) = try await runTeam(finalInput: "TEAM_FINAL_FIRST_FIXTURE")
+        XCTAssertTrue(draft.publication.body.contains(CollaborationFixtureProvider.teamDraft))
+        try await owner.returnCollaboration(runID: first.runID, roomID: first.roomID, room: "pack-main")
+        try await owner.returnCollaboration(runID: first.runID, roomID: first.roomID, room: "pack-main")
+        let returned = try await owner.readCollaboration(runID: first.runID)
+        XCTAssertTrue(returned.returnedForRevision)
+        XCTAssertNil(returned.publicationMessageID)
+        do {
+            _ = try await owner.publishCollaboration(runID: first.runID, executionID: draft.executionID,
+                 roomID: first.roomID, room: "pack-main", body: draft.publication.body)
+            XCTFail("A returned result must not be published")
+        } catch is HubError { }
+
+        let (revised, delivery) = try await runTeam(finalInput: "TEAM_FINAL_REVISED_FIXTURE", predecessor: first.runID)
+        XCTAssertNotEqual(revised.runID, first.runID)
+        XCTAssertEqual(revised.revisionOf, first.runID.uuidString.replacingOccurrences(of: "-", with: "").lowercased())
+        XCTAssertEqual(revised.workflowRef, team.id)
+        let bodies = await provider.bodies
+        let reviewerInput = try XCTUnwrap(bodies.last(where: { $0.contains("TEAM_REVIEW_FIXTURE") }))
+        XCTAssertTrue(reviewerInput.contains(CollaborationFixtureProvider.teamWorker))
+        let finalInput = try XCTUnwrap(bodies.last)
+        XCTAssertTrue(finalInput.contains(CollaborationFixtureProvider.teamReview))
+        XCTAssertFalse(finalInput.contains(CollaborationFixtureProvider.teamWorker))
+        XCTAssertTrue(delivery.publication.body.contains(CollaborationFixtureProvider.teamRevised))
+        let confirmed = try await ws.authorizePublication(delivery, preview: revised)
+        let messageID = try await owner.publishCollaboration(runID: revised.runID,
+            executionID: delivery.executionID, roomID: revised.roomID, room: "pack-main", body: confirmed.body)
+        let published = try await owner.readCollaboration(runID: revised.runID)
+        XCTAssertEqual(published.publicationMessageID, messageID)
+        do {
+            try await owner.returnCollaboration(runID: revised.runID, roomID: revised.roomID, room: "pack-main")
+            XCTFail("A published result cannot be returned")
+        } catch is HubError { }
+    }
+
+    private func workflowRequests(_ template: AgentWorkflowTemplate, plan: AgentCollaborationPreview,
+                                  inputs: [String: String]) throws -> [String: AgentChatRequest] {
+        try Dictionary(uniqueKeysWithValues: plan.steps.map { step in
+            let input = try XCTUnwrap(inputs[step.key])
+            let text = try XCTUnwrap(template.prompt(role: step.role, source: input))
+            return (step.key, AgentChatRequest(messages: [.init(role: .user, text: text)]))
+        })
     }
 
     private func fixtureEndpoint(_ directory: URL, process: Process) async throws -> String {

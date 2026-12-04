@@ -144,7 +144,7 @@ struct AgentCollaborationCoordinator: Sendable {
             response = .init(providerID: stored.providerID, modelID: stored.modelID,
                              text: stored.text,
                              usage: .init(inputTokens: stored.inputTokens, outputTokens: stored.outputTokens),
-                             requestID: stored.requestID)
+                             requestID: stored.requestID, reportedModelID: stored.reportedModelID)
         } else {
             do {
                 response = try await client.sendApproved(

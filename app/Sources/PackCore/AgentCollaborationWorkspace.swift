@@ -27,12 +27,18 @@ package struct AgentCollaborationPreview: Equatable, Sendable {
         let status: String
         let mode: String
         let publicationMessageID: Int?
+        let workflowRef: String?
+        let returnedForRevision: Bool?
+        let revisionOf: String?
         let steps: [Step]
         enum CodingKeys: String, CodingKey {
             case id, roomID = "room_id", sourceMessageID = "source_message_id"
             case ownerID = "owner_id", maxCalls = "max_calls", callsUsed = "calls_used"
             case deadline, status, mode, steps
             case publicationMessageID = "publication_message_id"
+            case workflowRef = "workflow_ref"
+            case returnedForRevision = "returned_for_revision"
+            case revisionOf = "revision_of"
         }
     }
 
@@ -47,6 +53,9 @@ package struct AgentCollaborationPreview: Equatable, Sendable {
     package let status: String
     package let mode: String
     package let publicationMessageID: Int?
+    package let workflowRef: String?
+    package let returnedForRevision: Bool
+    package let revisionOf: String?
     package let steps: [Step]
 
     package init(hubURL: String, data: Data) throws {
@@ -81,6 +90,12 @@ package struct AgentCollaborationPreview: Equatable, Sendable {
         status = wire.status
         mode = wire.mode
         publicationMessageID = wire.publicationMessageID
+        guard wire.workflowRef.map(AgentWorkflowVersion.validReference) ?? true else {
+            throw AgentCollaborationWorkspaceError.invalidPreview
+        }
+        workflowRef = wire.workflowRef
+        returnedForRevision = wire.returnedForRevision ?? false
+        revisionOf = wire.revisionOf
         steps = wire.steps.sorted { $0.key < $1.key }
         guard steps.allSatisfy({ Set($0.after).count == $0.after.count }) else {
             throw AgentCollaborationWorkspaceError.invalidPreview
@@ -98,7 +113,7 @@ package struct AgentCollaborationPreview: Equatable, Sendable {
               maxCalls: maxCalls, deadline: deadline, steps: steps.map {
                   .init(key: $0.key, taskID: $0.taskID, memberID: $0.memberID,
                         role: $0.role, after: Set($0.after))
-              })
+              }, workflowRef: workflowRef, revisionOf: revisionOf)
     }
 }
 
@@ -130,6 +145,7 @@ package struct AgentCollaborationReviewStep: Identifiable, Equatable, Sendable {
     package let modelID: String
     package let request: AgentChatRequest
     package let allowedDependencyOutputs: Set<String>
+    package let baseHoldMicrosUSD: Int64?
     package var id: String { key }
 }
 
@@ -155,6 +171,8 @@ package struct AgentCollaborationLocalStep: Identifiable, Sendable {
     package let allowedDependencyOutputs: Set<String>
     package let state: AgentExecutionState?
     package let response: AgentExecutionStoredResponse?
+    package let requestedModelID: String?
+    package let cost: AgentCostReservation?
     package let publicationAttempted: Bool
     package let receiptBackedPublication: Bool
 }
@@ -217,6 +235,9 @@ package actor AgentCollaborationWorkspace {
         }
         let bindings = await memberBindings.list()
         let profiles = await registry.list()
+        let saved = try await store.binding(hubURL: preview.hubURL, runID: preview.runID)
+        // Existing approvals must still be recoverable if budget/rates changed.
+        // Execution itself always revalidates remaining budget before dispatch.
         var reviewed: [AgentCollaborationReviewStep] = []
         for step in preview.steps {
             let matches = bindings.filter { $0.hubURL == preview.hubURL && $0.memberID == step.memberID }
@@ -224,7 +245,7 @@ package actor AgentCollaborationWorkspace {
                   let profile = profiles.first(where: { $0.id == link.profileID }),
                   profile.mode == .officialAPI, profile.enabledCapabilities.contains(.chat),
                   let model = profile.modelID,
-                  AgentModelPricingCatalog.lookup(providerID: profile.providerID, modelID: model) != nil,
+                  let pricing = AgentModelPricingCatalog.lookup(providerID: profile.providerID, modelID: model),
                   try await registry.apiCredentialAvailability(id: profile.id, vault: vault) == .available,
                   let request = requests[step.key] else {
                 throw AgentCollaborationWorkspaceError.profileUnavailable
@@ -235,11 +256,24 @@ package actor AgentCollaborationWorkspace {
             }
             _ = try AgentCollaborationRequestApproval(profileID: profile.id,
                 providerID: profile.providerID, modelID: model, request: request)
+            let baseHold: Int64?
+            if saved == nil {
+                let policy = try AgentProviderClient.budgetPolicy(profile: profile, ceiling: maxRunMicrosUSD)
+                let estimate = try AgentProviderClient.estimateBaseRequest(request, pricing: pricing, policy: policy)
+                guard estimate.reservedMicrosUSD <= policy.maxRunMicrosUSD else {
+                    throw AgentCostBudgetError.runBudgetExceeded(reservedMicrosUSD: 0,
+                        requestedMicrosUSD: estimate.reservedMicrosUSD, limitMicrosUSD: policy.maxRunMicrosUSD)
+                }
+                baseHold = estimate.reservedMicrosUSD
+            } else {
+                baseHold = nil
+            }
             reviewed.append(.init(key: step.key, memberID: step.memberID, profileID: profile.id,
                                   displayName: profile.displayName, providerID: profile.providerID,
-                                  modelID: model, request: request, allowedDependencyOutputs: allowed))
+                                  modelID: model, request: request, allowedDependencyOutputs: allowed,
+                                  baseHoldMicrosUSD: baseHold))
         }
-        if let saved = try await store.binding(hubURL: preview.hubURL, runID: preview.runID) {
+        if let saved {
             guard saved.plan == preview.plan, saved.maxRunMicrosUSD == maxRunMicrosUSD,
                   saved.steps.count == reviewed.count else {
                 throw AgentCollaborationWorkspaceError.bindingChanged
@@ -298,7 +332,7 @@ package actor AgentCollaborationWorkspace {
     package func preparePublication(_ preview: AgentCollaborationPreview,
                                     stepKey: String, receiptBacked: Bool = false)
         async throws -> AgentCollaborationPublicationReview {
-        guard !active, preview.status == "succeeded",
+        guard !active, preview.status == "succeeded", !preview.returnedForRevision,
               preview.steps.allSatisfy({ $0.status == "succeeded" }),
               preview.finalDeliveryStep?.key == stepKey,
               let binding = try await store.binding(hubURL: preview.hubURL, runID: preview.runID),
@@ -344,6 +378,8 @@ package actor AgentCollaborationWorkspace {
         let bindings = try await store.allBindings(hubURL: canonical)
         var runs: [AgentCollaborationLocalRun] = []
         for binding in bindings {
+            let reservations = await client.collaborationCostReservations(scopeID: binding.budgetScopeID)
+            let costs = Dictionary(uniqueKeysWithValues: reservations.map { ($0.executionID, $0) })
             var steps: [AgentCollaborationLocalStep] = []
             for step in binding.steps {
                 let record = await journal.record(step.executionID)
@@ -353,6 +389,8 @@ package actor AgentCollaborationWorkspace {
                     executionID: step.executionID, allowedDependencyOutputs: step.allowedDependencyOutputs,
                     state: matches ? record?.state : nil,
                     response: matches ? record?.response : nil,
+                                   requestedModelID: step.requestApproval?.modelID,
+                                   cost: costs[step.executionID],
                     publicationAttempted: step.publicationAttempted == true,
                                    receiptBackedPublication: step.receiptBackedPublication == true))
             }

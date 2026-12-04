@@ -271,7 +271,7 @@ actor HubClient {
     private static let canonicalCollaborationTools: Set<String> = [
         "collaboration_executor_status", "collaboration_run_create", "collaboration_run_get",
         "collaboration_run_cancel", "collaboration_executor_pair", "collaboration_executor_revoke",
-        "collaboration_executor_command", "collaboration_run_publish"
+        "collaboration_executor_command", "collaboration_run_publish", "collaboration_run_return"
     ]
 
     func isolatedCollaborationCommand(_ command: AgentSignedExecutorCommand) async throws
@@ -298,12 +298,21 @@ actor HubClient {
 
     func reserveCollaboration(room: String, sourceMessageID: Int, mode: String,
                               leader: String, workers: [String], reviewer: String,
-                              maxCalls: Int) async throws -> AgentCollaborationPreview {
-        try collaborationPreview(await canonicalCallOnce(name: "collaboration_run_create", args: [
+                              maxCalls: Int, workflowRef: String? = nil,
+                              revisionOf: UUID? = nil) async throws -> AgentCollaborationPreview {
+        var args: [String: Any] = [
             "room": room, "source_message_id": sourceMessageID, "mode": mode,
             "leader_name": leader, "worker_names": workers, "reviewer_name": reviewer,
             "max_calls": maxCalls, "deadline_seconds": 900
-        ]))
+        ]
+        let previous = revisionOf.map { $0.uuidString.replacingOccurrences(of: "-", with: "").lowercased() }
+        if let workflowRef { args["workflow_ref"] = workflowRef }
+        if let previous { args["revision_of"] = previous }
+        let preview = try collaborationPreview(await canonicalCallOnce(name: "collaboration_run_create", args: args))
+        guard preview.workflowRef == workflowRef, preview.revisionOf == previous else {
+            throw HubError.badResponse("collaboration workflow version does not match")
+        }
+        return preview
     }
 
     func readCollaboration(runID: UUID) async throws -> AgentCollaborationPreview {
@@ -319,6 +328,16 @@ actor HubClient {
             throw HubError.badResponse("collaboration task does not match the current room")
         }
         return preview
+    }
+
+    func returnCollaboration(runID: UUID, roomID: Int, room: String) async throws {
+        let id = runID.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let receipt = try await canonicalCallOnce(name: "collaboration_run_return",
+            args: ["run_id": id, "room_id": roomID, "room": room])
+        guard receipt["run_id"] as? String == id, optIntVal(receipt["room_id"]) == roomID,
+              receipt["returned_for_revision"] as? Bool == true else {
+            throw HubError.badResponse("collaboration return receipt does not match")
+        }
     }
 
     func publishCollaboration(runID: UUID, executionID: UUID, roomID: Int,

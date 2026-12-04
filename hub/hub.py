@@ -3414,7 +3414,8 @@ def build_server(*, _legacy_rehearsal=False):
     def collaboration_run_create(room: str, source_message_id: int, mode: str,
                                  leader_name: str, worker_names: list[str] = [],
                                  reviewer_name: str = "", max_calls: int = 5,
-                                 deadline_seconds: int = 900) -> dict:
+                                 deadline_seconds: int = 900, workflow_ref: str = "",
+                                 revision_of: str = "") -> dict:
         """Owner-only: reserve a bounded collaboration DAG as blocked Hub task cards.
 
         This creates metadata-only placeholders. It does not call Providers,
@@ -3436,7 +3437,11 @@ def build_server(*, _legacy_rehearsal=False):
                 or not isinstance(reviewer_name, str)
                 or type(max_calls) is not int or not 1 <= max_calls <= 8
                 or type(deadline_seconds) is not int
-                or not 60 <= deadline_seconds <= 3600):
+                or not 60 <= deadline_seconds <= 3600
+                or not isinstance(workflow_ref, str)
+                or (workflow_ref and not re.fullmatch(r"[a-f0-9]{32}:[1-9][0-9]{0,5}(?:@[a-f0-9]{40})?", workflow_ref))
+                or not isinstance(revision_of, str)
+                or (revision_of and not re.fullmatch(r"[a-f0-9]{32}", revision_of))):
             raise ValueError("invalid collaboration reservation arguments")
         if len(worker_names) > 3 or len(set([leader_name] + worker_names
                                            + ([reviewer_name] if reviewer_name else []))) != (
@@ -3484,10 +3489,21 @@ def build_server(*, _legacy_rehearsal=False):
                 # Preserve the first deadline on idempotent retries of the same
                 # source message; the ledger still rejects any changed plan.
                 existing = conn.execute(
-                    "SELECT deadline FROM collaboration_runs "
+                    "SELECT id,deadline FROM collaboration_runs "
                     "WHERE room_id=? AND source_message_id=?",
                     (room_id, source_message_id),
                 ).fetchone()
+                if revision_of:
+                    predecessor = conn.execute(
+                        """SELECT COALESCE(w.workflow_ref, '') AS workflow_ref
+                           FROM collaboration_delivery_returns d
+                           JOIN collaboration_runs r ON d.run_id=r.id
+                           LEFT JOIN collaboration_workflow_references w ON w.run_id=r.id
+                           WHERE r.id=? AND r.room_id=? AND r.owner_id=? AND r.source_message_id<?""",
+                        (revision_of, room_id, me["id"], source_message_id),
+                    ).fetchone()
+                    if predecessor is None or predecessor["workflow_ref"] != workflow_ref:
+                        raise ValueError("revision requires a returned task in this room with the same workflow")
                 deadline = (existing["deadline"] if existing
                             else now + deadline_seconds)
                 run_id, task_ids = create_run_with_tasks(
@@ -3500,6 +3516,30 @@ def build_server(*, _legacy_rehearsal=False):
                     reviewer_id=selected_ids[reviewer_name] if reviewer_name else None,
                     max_calls=max_calls, deadline=deadline,
                 )
+                if existing:
+                    saved_ref = conn.execute(
+                        "SELECT workflow_ref FROM collaboration_workflow_references WHERE run_id=?",
+                        (run_id,),
+                    ).fetchone()
+                    if (saved_ref["workflow_ref"] if saved_ref else "") != workflow_ref:
+                        raise ValueError("this task already uses a different workflow version")
+                    saved_revision = conn.execute(
+                        "SELECT previous_run_id FROM collaboration_revisions WHERE run_id=?",
+                        (run_id,),
+                    ).fetchone()
+                    if (saved_revision["previous_run_id"] if saved_revision else "") != revision_of:
+                        raise ValueError("this task already uses a different revision history")
+                else:
+                    if workflow_ref:
+                        conn.execute(
+                            "INSERT INTO collaboration_workflow_references(run_id,workflow_ref) VALUES(?,?)",
+                            (run_id, workflow_ref),
+                        )
+                    if revision_of:
+                        conn.execute(
+                            "INSERT INTO collaboration_revisions(run_id,previous_run_id) VALUES(?,?)",
+                            (run_id, revision_of),
+                        )
                 audit(conn, me["name"], "collaboration_run_reserve",
                       f"run {run_id} room {room_id} source {source_message_id} "
                       f"steps={len(task_ids)} mode={mode}")
@@ -3628,6 +3668,36 @@ def build_server(*, _legacy_rehearsal=False):
                 conn.close()
 
         @mcp.tool
+        def collaboration_run_return(run_id: str, room_id: int, room: str) -> dict:
+            """Record the owner's decision to return an unpublished result for revision."""
+            if not re.fullmatch(r"[a-f0-9]{32}", run_id) or room_id <= 0 or not room:
+                raise ValueError("invalid collaboration return")
+            me = authenticate()
+            from collaboration_store import write_transaction
+            conn = db()
+            try:
+                with write_transaction(conn):
+                    _executor_owner(conn, me)
+                    eligible = conn.execute(
+                        """SELECT 1 FROM collaboration_runs r JOIN rooms rm ON rm.id=r.room_id
+                           WHERE r.id=? AND r.owner_id=? AND r.status='succeeded'
+                             AND rm.id=? AND rm.name=? AND rm.archived_at IS NULL
+                             AND NOT EXISTS(SELECT 1 FROM collaboration_run_publications p WHERE p.run_id=r.id)""",
+                        (run_id, me["id"], room_id, room),
+                    ).fetchone()
+                    if eligible is None:
+                        raise ValueError("collaboration result cannot be returned in this room")
+                    changed = conn.execute(
+                        "INSERT OR IGNORE INTO collaboration_delivery_returns(run_id,returned_at) VALUES(?,?)",
+                        (run_id, time.time()),
+                    ).rowcount
+                    if changed:
+                        audit(conn, me["name"], "collaboration_result_return", f"run_id={run_id} room_id={room_id}")
+                return {"run_id": run_id, "room_id": room_id, "returned_for_revision": True}
+            finally:
+                conn.close()
+
+        @mcp.tool
         def collaboration_run_publish(run_id: str, execution_id: str, room_id: int,
                                       room: str, body: str) -> dict:
             """Publish the owner's reviewed final text once and return the durable receipt."""
@@ -3651,7 +3721,8 @@ def build_server(*, _legacy_rehearsal=False):
                            WHERE r.id=? AND r.owner_id=? AND r.status='succeeded'
                              AND rm.id=? AND rm.name=? AND rm.archived_at IS NULL
                              AND s.role IN ('answer','synthesis') AND s.status='succeeded'
-                             AND b.execution_id=? AND b.completion_succeeded=1""",
+                             AND b.execution_id=? AND b.completion_succeeded=1
+                             AND NOT EXISTS(SELECT 1 FROM collaboration_delivery_returns d WHERE d.run_id=r.id)""",
                         (run_id, me["id"], room_id, room, execution_id),
                     ).fetchone()
                     if eligible is None:

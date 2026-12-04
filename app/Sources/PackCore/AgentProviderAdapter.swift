@@ -59,14 +59,17 @@ public struct AgentTokenUsage: Equatable, Sendable {
 public struct AgentChatResponse: Equatable, Sendable {
     public let providerID: String
     public let modelID: String
+    /// Explicit provider metadata. modelID may be a display fallback.
+    public let reportedModelID: String?
     public let text: String
     public let usage: AgentTokenUsage
     public let requestID: String?
 
     public init(providerID: String, modelID: String, text: String,
-                usage: AgentTokenUsage, requestID: String?) {
+                usage: AgentTokenUsage, requestID: String?, reportedModelID: String? = nil) {
         self.providerID = providerID
         self.modelID = modelID
+        self.reportedModelID = reportedModelID
         self.text = text
         self.usage = usage
         self.requestID = requestID
@@ -128,7 +131,7 @@ public protocol AgentHTTPTransport: Sendable {
     func send(_ request: AgentHTTPRequest) async throws -> AgentHTTPResponse
 }
 
-private final class AgentRejectRedirectsDelegate: NSObject, URLSessionTaskDelegate {
+final class AgentRejectRedirectsDelegate: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession,
                     task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse,
@@ -296,7 +299,7 @@ public struct AgentProviderClient: Sendable {
             text: response.text,
             inputTokens: response.usage.inputTokens,
             outputTokens: response.usage.outputTokens,
-            requestID: response.requestID)
+            requestID: response.requestID, reportedModelID: response.reportedModelID)
     }
 
     private func chatResponse(_ response: AgentExecutionStoredResponse) -> AgentChatResponse {
@@ -306,7 +309,28 @@ public struct AgentProviderClient: Sendable {
             text: response.text,
             usage: AgentTokenUsage(inputTokens: response.inputTokens,
                                    outputTokens: response.outputTokens),
-            requestID: response.requestID)
+            requestID: response.requestID, reportedModelID: response.reportedModelID)
+    }
+
+    static func budgetPolicy(profile: AgentProfile, ceiling: Int64?) throws -> AgentBudgetPolicy {
+        let policy = profile.budgetPolicy ?? AgentBudgetPolicy.conservativeDefault
+        return try AgentBudgetPolicy(maxRequestMicrosUSD: policy.maxRequestMicrosUSD,
+            maxRunMicrosUSD: min(policy.maxRunMicrosUSD, ceiling ?? policy.maxRunMicrosUSD),
+            safetyMarginBasisPoints: policy.safetyMarginBasisPoints)
+    }
+
+    static func estimateBaseRequest(_ request: AgentChatRequest, pricing: AgentModelPricing,
+                                    policy: AgentBudgetPolicy) throws -> AgentCostEstimate {
+        let inputUpperBound = try AgentCostCalculator.inputTokenUpperBound(messages: request.messages)
+        if pricing.providerID == "openai", inputUpperBound > OpenAIResponsesAdapter.standardInputLimit {
+            throw AgentCostBudgetError.pricingContextUnsupported
+        }
+        return try AgentCostCalculator.estimate(inputTokenUpperBound: inputUpperBound,
+            maxOutputTokens: Int64(request.maxOutputTokens), pricing: pricing, policy: policy)
+    }
+
+    package func collaborationCostReservations(scopeID: UUID) async -> [AgentCostReservation] {
+        await costLedger?.snapshot(scopeID: scopeID) ?? []
     }
 
     private func recordPostDispatchFailure(_ error: Error,
@@ -460,12 +484,7 @@ public struct AgentProviderClient: Sendable {
             throw error
         }
 
-        let profilePolicy = profile.budgetPolicy ?? AgentBudgetPolicy.conservativeDefault
-        let policy = try AgentBudgetPolicy(
-            maxRequestMicrosUSD: profilePolicy.maxRequestMicrosUSD,
-            maxRunMicrosUSD: min(profilePolicy.maxRunMicrosUSD,
-                                 runBudgetLimitMicrosUSD ?? profilePolicy.maxRunMicrosUSD),
-            safetyMarginBasisPoints: profilePolicy.safetyMarginBasisPoints)
+        let policy = try Self.budgetPolicy(profile: profile, ceiling: runBudgetLimitMicrosUSD)
         let pricing: AgentModelPricing?
         let estimate: AgentCostEstimate?
         if costLedger != nil {
@@ -476,16 +495,7 @@ public struct AgentProviderClient: Sendable {
                     providerID: profile.providerID, modelID: modelID)
             }
             pricing = resolved
-            let inputUpperBound = try AgentCostCalculator.inputTokenUpperBound(
-                messages: request.messages)
-            if profile.providerID == "openai", inputUpperBound > OpenAIResponsesAdapter.standardInputLimit {
-                throw AgentCostBudgetError.pricingContextUnsupported
-            }
-            estimate = try AgentCostCalculator.estimate(
-                inputTokenUpperBound: inputUpperBound,
-                maxOutputTokens: Int64(request.maxOutputTokens),
-                pricing: resolved,
-                policy: policy)
+            estimate = try Self.estimateBaseRequest(request, pricing: resolved, policy: policy)
         } else {
             // Test/custom clients without a local ledger retain adapter-only behavior.
             pricing = nil
@@ -565,7 +575,8 @@ public struct AgentProviderClient: Sendable {
                 executionID, response: storedResponse(response))
             if let costLedger, let pricing {
                 do {
-                    if let inputTokens = response.usage.inputTokens,
+                    if response.reportedModelID == pricing.modelID,
+                       let inputTokens = response.usage.inputTokens,
                        let outputTokens = response.usage.outputTokens {
                         let actual = try AgentCostCalculator.actualCost(
                             inputTokens: Int64(inputTokens),
@@ -574,7 +585,7 @@ public struct AgentProviderClient: Sendable {
                         try await costLedger.settle(
                             executionID: executionID, actualMicrosUSD: actual)
                     } else {
-                        // Missing usage is unknown spend, not a zero-cost request.
+                        // Keep the hold when the reported model or usage cannot substantiate this rate.
                         try await costLedger.markUnknown(executionID: executionID)
                     }
                 } catch {
@@ -785,7 +796,8 @@ private enum OpenAIResponsesAdapter {
             text: text,
             usage: AgentTokenUsage(inputTokens: matchesPricing ? usage?.inputTokens : nil,
                                    outputTokens: matchesPricing ? usage?.outputTokens : nil),
-            requestID: requestID ?? AgentProviderHTTP.safeHeader(decoded.id))
+            requestID: requestID ?? AgentProviderHTTP.safeHeader(decoded.id),
+            reportedModelID: decoded.model)
     }
 }
 
@@ -962,7 +974,8 @@ private enum GeminiInteractionsAdapter {
             text: text,
             usage: AgentTokenUsage(inputTokens: usage?.totalInputTokens,
                                    outputTokens: usage?.billableOutputTokens),
-            requestID: requestID ?? AgentProviderHTTP.safeHeader(decoded.id))
+            requestID: requestID ?? AgentProviderHTTP.safeHeader(decoded.id),
+            reportedModelID: decoded.model)
     }
 }
 
@@ -1070,6 +1083,7 @@ private enum VolcengineChatAdapter {
         let usage = decoded.usage?.valid == true ? decoded.usage : nil
         return AgentChatResponse(providerID: provider, modelID: decoded.model, text: text,
             usage: .init(inputTokens: usage?.prompt_tokens, outputTokens: usage?.completion_tokens),
-            requestID: requestID ?? AgentProviderHTTP.safeHeader(decoded.id))
+            requestID: requestID ?? AgentProviderHTTP.safeHeader(decoded.id),
+            reportedModelID: decoded.model)
     }
 }

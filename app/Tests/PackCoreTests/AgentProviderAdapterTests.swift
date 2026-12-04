@@ -994,14 +994,17 @@ final class AgentProviderAdapterTests: XCTestCase {
     }
 
     func testGeminiSettlementCountsThoughtsAndPreservesUncertainReservations() async throws {
-        let examples: [(String, Int64?)] = [
-            (#"{"total_input_tokens":20,"total_output_tokens":9,"total_thought_tokens":5}"#, 360),
-            (#"{"total_input_tokens":20,"total_output_tokens":9,"total_tokens":29}"#, 260),
-            (#"{"total_input_tokens":20,"total_output_tokens":9,"total_tokens":34}"#, nil)
+        let examples: [(String?, String, Int64?)] = [
+            ("gemini-4-carbon", #"{"total_input_tokens":20,"total_output_tokens":9,"total_thought_tokens":5}"#, 360),
+            ("gemini-4-carbon", #"{"total_input_tokens":20,"total_output_tokens":9,"total_tokens":29}"#, 260),
+            ("gemini-4-carbon", #"{"total_input_tokens":20,"total_output_tokens":9,"total_tokens":34}"#, nil),
+            ("gemini-4-argon", #"{"total_input_tokens":20,"total_output_tokens":9,"total_tokens":29}"#, nil),
+            (nil, #"{"total_input_tokens":20,"total_output_tokens":9,"total_tokens":29}"#, nil)
         ]
-        for (usage, expectedCost) in examples {
+        for (reportedModel, usage, expectedCost) in examples {
+            let modelField = reportedModel.map { ",\"model\":\"\($0)\"" } ?? ""
             let payload = """
-            {"status":"completed","service_tier":"standard",
+            {"status":"completed","service_tier":"standard"\(modelField),
              "steps":[{"type":"model_output","content":[{"type":"text","text":"fixture"}]}],
              "usage":\(usage)}
             """
@@ -1019,8 +1022,15 @@ final class AgentProviderAdapterTests: XCTestCase {
             XCTAssertEqual(response.text, "fixture")
             let reservations = await ledger.snapshot(scopeID: id)
             let reservation = try XCTUnwrap(reservations.first)
+            XCTAssertEqual(response.reportedModelID, reportedModel)
+            XCTAssertEqual(response.modelID, reportedModel ?? "gemini-4-carbon")
             XCTAssertEqual(reservation.actualMicrosUSD, expectedCost)
             XCTAssertEqual(reservation.state, expectedCost == nil ? .unknown : .settled)
+            let replay = try await client.send(.init(messages: [.init(role: .user, text: "fixture")]),
+                                               profileID: profile.id, executionID: id)
+            XCTAssertEqual(replay.reportedModelID, reportedModel)
+            let calls = await transport.callCount()
+            XCTAssertEqual(calls, 1)
         }
     }
 

@@ -16,15 +16,19 @@ public struct AgentExecutionStoredResponse: Codable, Equatable, Sendable {
     public let inputTokens: Int?
     public let outputTokens: Int?
     public let requestID: String?
+    /// Historical results without explicit provenance decode as nil.
+    public let reportedModelID: String?
 
     public init(providerID: String, modelID: String, text: String,
-                inputTokens: Int?, outputTokens: Int?, requestID: String?) {
+                inputTokens: Int?, outputTokens: Int?, requestID: String?,
+                reportedModelID: String? = nil) {
         self.providerID = providerID
         self.modelID = modelID
         self.text = text
         self.inputTokens = inputTokens
         self.outputTokens = outputTokens
         self.requestID = requestID
+        self.reportedModelID = reportedModelID
     }
 }
 
