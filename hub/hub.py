@@ -3493,6 +3493,21 @@ def build_server(*, _legacy_rehearsal=False):
                     "WHERE room_id=? AND source_message_id=?",
                     (room_id, source_message_id),
                 ).fetchone()
+                extension_input = None if _legacy_rehearsal else conn.execute(
+                    """SELECT i.workflow_ref,i.body_sha256,m.body,e.active_ref
+                       FROM collaboration_extension_inputs i
+                       JOIN messages m ON m.id=i.message_id
+                       LEFT JOIN collaboration_room_extensions e
+                         ON e.room_id=i.room_id AND e.family_id=substr(i.workflow_ref,1,32)
+                       WHERE i.message_id=? AND i.room_id=? AND i.owner_id=?""",
+                    (source_message_id, room_id, me["id"]),
+                ).fetchone()
+                if extension_input is not None and (
+                    extension_input["workflow_ref"] != workflow_ref
+                    or (existing is None and extension_input["active_ref"] != workflow_ref)
+                    or hashlib.sha256(extension_input["body"].encode("utf-8")).hexdigest() != extension_input["body_sha256"]
+                ):
+                    raise ValueError("extension input or active version changed")
                 if revision_of:
                     predecessor = conn.execute(
                         """SELECT COALESCE(w.workflow_ref, '') AS workflow_ref
@@ -3664,6 +3679,117 @@ def build_server(*, _legacy_rehearsal=False):
             try:
                 _executor_owner(conn, me)
                 return {"available": True, "owner_id": me["id"]}
+            finally:
+                conn.close()
+
+        def _extension_room(conn, me, room_id):
+            _executor_owner(conn, me)
+            if room_id <= 0 or not conn.execute(
+                "SELECT 1 FROM rooms WHERE id=? AND archived_at IS NULL", (room_id,),
+            ).fetchone():
+                raise ValueError("extension room unavailable")
+
+        def _extension_ref(ref, family_id):
+            return re.fullmatch(r"[a-f0-9]{32}:[1-9][0-9]{0,5}@[a-f0-9]{40}", ref) and ref.startswith(family_id + ":")
+
+        @mcp.tool
+        def collaboration_extension_list(room_id: int) -> dict:
+            """Read the enabled and previous extension release in a room."""
+            me = authenticate()
+            conn = db()
+            try:
+                _extension_room(conn, me, room_id)
+                rows = conn.execute(
+                    "SELECT family_id,active_ref,previous_ref FROM collaboration_room_extensions "
+                    "WHERE room_id=? ORDER BY family_id", (room_id,),
+                )
+                return {"room_id": room_id, "extensions": [dict(row) for row in rows]}
+            finally:
+                conn.close()
+
+        @mcp.tool
+        def collaboration_extension_set(room_id: int, family_id: str, workflow_ref: str,
+                                        expected_ref: str = "") -> dict:
+            """Owner activates a Git-pinned release, with a conditional update."""
+            if (not re.fullmatch(r"[a-f0-9]{32}", family_id)
+                    or (workflow_ref and not _extension_ref(workflow_ref, family_id))
+                    or (expected_ref and not _extension_ref(expected_ref, family_id))):
+                raise ValueError("invalid extension reference")
+            me = authenticate()
+            from collaboration_store import write_transaction
+            conn = db()
+            try:
+                with write_transaction(conn):
+                    _extension_room(conn, me, room_id)
+                    item = conn.execute(
+                        "SELECT active_ref,previous_ref FROM collaboration_room_extensions "
+                        "WHERE room_id=? AND family_id=?", (room_id, family_id),
+                    ).fetchone()
+                    active = item["active_ref"] if item else None
+                    previous = item["previous_ref"] if item else None
+                    next_ref = workflow_ref or None
+                    if next_ref != active:
+                        if (active or "") != expected_ref:
+                            raise ValueError("active extension version changed")
+                        if item is None and conn.execute(
+                            "SELECT COUNT(*) FROM collaboration_room_extensions WHERE room_id=?", (room_id,),
+                        ).fetchone()[0] >= 256:
+                            raise ValueError("extension activation limit reached")
+                        previous = active or previous
+                        conn.execute(
+                            """INSERT INTO collaboration_room_extensions(room_id,family_id,active_ref,previous_ref)
+                               VALUES(?,?,?,?) ON CONFLICT(room_id,family_id)
+                               DO UPDATE SET active_ref=excluded.active_ref,previous_ref=excluded.previous_ref""",
+                            (room_id, family_id, next_ref, previous),
+                        )
+                        audit(conn, me["name"], "collaboration_extension_set", f"room_id={room_id} family_id={family_id}")
+                return {"room_id": room_id, "family_id": family_id, "active_ref": next_ref, "previous_ref": previous}
+            finally:
+                conn.close()
+
+        @mcp.tool
+        def collaboration_extension_input(room_id: int, workflow_ref: str, operation_id: str, body: str) -> dict:
+            """Post a confirmed form input once as the owner, without running the Provider."""
+            family_id = workflow_ref.split(":", 1)[0]
+            if (not _extension_ref(workflow_ref, family_id)
+                    or not re.fullmatch(r"[a-f0-9]{32}", operation_id) or not body.strip()
+                    or len(body.encode("utf-8")) > 16384):
+                raise ValueError("invalid extension input")
+            me = authenticate()
+            from collaboration_store import write_transaction
+            digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+            conn = db()
+            try:
+                with write_transaction(conn):
+                    _extension_room(conn, me, room_id)
+                    prior = conn.execute(
+                        "SELECT owner_id,workflow_ref,message_id,body_sha256 FROM collaboration_extension_inputs "
+                        "WHERE room_id=? AND operation_id=?", (room_id, operation_id),
+                    ).fetchone()
+                    if prior:
+                        if (prior["owner_id"] != me["id"] or prior["workflow_ref"] != workflow_ref
+                                or not hmac.compare_digest(prior["body_sha256"], digest)):
+                            raise ValueError("extension input retry differs")
+                        mid = prior["message_id"]
+                    else:
+                        active = conn.execute(
+                            "SELECT 1 FROM collaboration_room_extensions "
+                            "WHERE room_id=? AND family_id=? AND active_ref=?", (room_id, family_id, workflow_ref),
+                        ).fetchone()
+                        if not active:
+                            raise ValueError("extension version is not active")
+                        mid = conn.execute(
+                            "INSERT INTO messages(room_id,author_id,kind,body,created_at) VALUES(?,?,'chat',?,?)",
+                            (room_id, me["id"], body, time.time()),
+                        ).lastrowid
+                        conn.execute(
+                            """INSERT INTO collaboration_extension_inputs
+                               (room_id,operation_id,owner_id,workflow_ref,message_id,body_sha256) VALUES(?,?,?,?,?,?)""",
+                            (room_id, operation_id, me["id"], workflow_ref, mid, digest),
+                        )
+                        audit(conn, me["name"], "collaboration_extension_input",
+                              f"room_id={room_id} message_id={mid} family_id={family_id}")
+                return {"room_id": room_id, "workflow_ref": workflow_ref, "message_id": mid}
             finally:
                 conn.close()
 

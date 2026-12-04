@@ -816,6 +816,15 @@ final class AppState: ObservableObject {
         }
     }
 
+    func extensionSkillNames() async throws -> [String] {
+        guard let client else { throw HubError.badResponse("skill catalog unavailable") }
+        let result = try await client.call(name: "skill_list")
+        guard let rows = result["skills"] as? [[String: Any]] else {
+            throw HubError.badResponse("invalid skill catalog")
+        }
+        return rows.compactMap { $0["name"] as? String }.sorted()
+    }
+
     func loadCatalog(_ kind: String) {
         guard let client else { return }
         catalogKind = kind; catalogItems = []; catalogNote = "加载中…"; showCatalog = true

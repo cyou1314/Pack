@@ -300,6 +300,8 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
             directory: workspaceDirectory, secrets: secrets, provider: provider)
         try await verifyTeamRevision(owner: owner, dispatcher: dispatcher, pair: pair, endpoint: endpoint,
                                      directory: workspaceDirectory, secrets: secrets, provider: provider)
+        try await verifyExtensionRoomFlow(owner: owner, pair: pair, roomID: preview.roomID,
+                                          directory: workspaceDirectory, secrets: secrets, provider: provider)
     }
 
     private func verifyCompareFlow(owner: HubClient, dispatcher: HubClient,
@@ -517,6 +519,71 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
             try await owner.returnCollaboration(runID: revised.runID, roomID: revised.roomID, room: "pack-main")
             XCTFail("A published result cannot be returned")
         } catch is HubError { }
+    }
+
+    private func verifyExtensionRoomFlow(owner: HubClient, pair: @escaping AgentCollaborationWorkspace.Pair,
+                                         roomID: Int, directory: URL, secrets: CollaborationFixtureSecrets,
+                                         provider: CollaborationFixtureProvider) async throws {
+        var draft = AgentExtensionDraft()
+        draft.name = "Fixture extension"
+        draft.instructions = ["answer": "Deliver one verified result."]
+        let original = try draft.definition()
+        let first = AgentWorkflowVersion(template: original, blobSHA: String(repeating: "a", count: 40))
+        let body = try original.extensionSource(input: "EXTENSION_FORM_FIXTURE")
+        let initial = try await owner.roomExtensions(roomID: roomID)
+        XCTAssertTrue(initial.isEmpty)
+        do {
+            _ = try await owner.postExtensionInput(roomID: roomID, reference: first.id, operationID: UUID(), body: body)
+            XCTFail("A saved extension must be enabled before a user can launch it")
+        } catch is HubError { }
+
+        let active = try await owner.setRoomExtension(roomID: roomID, familyKey: original.familyKey,
+                                                      reference: first.id, expected: nil)
+        XCTAssertEqual(active.activeReference, first.id)
+        let operation = UUID()
+        let source = try await owner.postExtensionInput(roomID: roomID, reference: first.id,
+                                                        operationID: operation, body: body)
+        let replayed = try await owner.postExtensionInput(roomID: roomID, reference: first.id,
+                                                          operationID: operation, body: body)
+        XCTAssertEqual(source, replayed)
+        do {
+            _ = try await owner.postExtensionInput(roomID: roomID, reference: first.id,
+                                                   operationID: operation, body: body + " changed")
+            XCTFail("A repeated form submission must match the original body")
+        } catch is HubError { }
+
+        var revision = AgentExtensionDraft(from: original)
+        revision.instructions["answer"] = "Use a revised delivery rule."
+        let second = AgentWorkflowVersion(template: try revision.definition(), blobSHA: String(repeating: "b", count: 40))
+        let switched = try await owner.setRoomExtension(roomID: roomID, familyKey: original.familyKey,
+                                                        reference: second.id, expected: first.id)
+        XCTAssertEqual(switched.previousReference, first.id)
+        do {
+            _ = try await owner.reserveCollaboration(room: "pack-main", sourceMessageID: source,
+                mode: "focus", leader: "fixture-agent", workers: [], reviewer: "", maxCalls: 1, workflowRef: second.id)
+            XCTFail("A new active version must not replace an already submitted form version")
+        } catch is HubError { }
+        let restored = try await owner.setRoomExtension(roomID: roomID, familyKey: original.familyKey,
+                                                        reference: switched.previousReference, expected: second.id)
+        XCTAssertEqual(restored.activeReference, first.id)
+
+        let plan = try await owner.reserveCollaboration(room: "pack-main", sourceMessageID: source,
+            mode: "focus", leader: "fixture-agent", workers: [], reviewer: "", maxCalls: 1, workflowRef: first.id)
+        XCTAssertEqual(plan.workflowRef, first.id)
+        let prompt = try XCTUnwrap(original.prompt(role: "answer", source: body))
+        let ws = try openWorkspace(directory, secrets: secrets, provider: provider)
+        let request = AgentChatRequest(messages: [.init(role: .user, text: prompt)])
+        let review = try await ws.review(plan, requests: ["answer": request], grants: [:],
+                                         maxRunMicrosUSD: original.budgetMicrosUSD)
+        let before = await provider.calls
+        _ = try await ws.executeApproved(review, pair: pair) { signed in
+            try await owner.collaborationExecutorCommand(signed)
+        }
+        let after = await provider.calls
+        XCTAssertEqual(after, before + 1)
+        let complete = try await owner.readCollaboration(runID: plan.runID)
+        XCTAssertEqual(complete.status, "succeeded")
+        XCTAssertEqual(complete.workflowRef, first.id)
     }
 
     private func workflowRequests(_ template: AgentWorkflowTemplate, plan: AgentCollaborationPreview,

@@ -243,6 +243,11 @@ struct ContentView: View {
                         case "agent-accounts": AgentAccountsView(state: state)
                         case "collaboration": CollaborationWorkspaceView(state: state)
                             .id(state.collaborationScope)
+                        case "extensions":
+                            AgentExtensionCenterView(state: state) { target, sourceID, version in
+                                guard target == state.agentReplyTarget() else { return }
+                                openCollaboration(.extensionSource(sourceID, version))
+                            }.id(state.collaborationScope)
                         default: RoomView(state: state) { openCollaboration(.source($0)) }
                             .id(state.currentRoom)
                             .transition(.asymmetric(insertion: .move(edge: .trailing).combined(with: .opacity), removal: .move(edge: .leading).combined(with: .opacity)))
@@ -352,6 +357,7 @@ private struct Sidebar: View {
             row("room", "对话", "bubble.left.and.bubble.right")
             row("tasks", "任务板", "square.grid.2x2")
             row("collaboration", "协作", "person.3")
+            row("extensions", "扩展中心", "puzzlepiece.extension")
             row("members", "成员", "person.2")
             row("agent-accounts", "Agent 账号", "person.crop.rectangle")
             if state.showSidebar {
@@ -459,7 +465,7 @@ private struct CenterHeader: View {
     @ObservedObject var state: AppState
     var body: some View {
         HStack(spacing: DesignTokens.shellGap) {
-            Text(state.selection == "agent-accounts" ? "Agent 账号" : state.selection == "collaboration" ? "协作 · " + state.currentRoom : state.selection == "tasks" ? "任务板" : state.selection == "members" ? "成员" : state.selection == "settings" ? "设置" : state.selection == "approvals" ? "收件箱" : state.currentRoom).font(DesignTokens.shellHeaderTitle)
+            Text(state.selection == "agent-accounts" ? "Agent 账号" : state.selection == "extensions" ? "扩展中心" : state.selection == "collaboration" ? "协作 · " + state.currentRoom : state.selection == "tasks" ? "任务板" : state.selection == "members" ? "成员" : state.selection == "settings" ? "设置" : state.selection == "approvals" ? "收件箱" : state.currentRoom).font(DesignTokens.shellHeaderTitle)
             Spacer()
             if !state.pendingApprovals.isEmpty { Pill(title: "待批准 \(state.pendingApprovals.count)", color: PackStyle.amber) }
         }.padding(.horizontal, DesignTokens.shellHeaderInset).frame(height: DesignTokens.shellHeaderHeight)
