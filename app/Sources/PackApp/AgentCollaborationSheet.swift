@@ -55,6 +55,7 @@ final class AgentCollaborationViewModel: ObservableObject {
     @Published private(set) var cancelling = false
     @Published private(set) var note = ""
     @Published private(set) var publicationReview: AgentCollaborationPublicationReview?
+    @Published private(set) var publicationFormatProblem: UUID?
     @Published var prompts: [String: String] = [:]
     @Published private(set) var restoredRequests: [String: AgentChatRequest]?
     @Published var grants: [String: Set<String>] = [:]
@@ -238,6 +239,7 @@ final class AgentCollaborationViewModel: ObservableObject {
 
     private func install(_ value: AgentCollaborationPreview) async throws {
         // Clear the previous plan before a potentially failing restore.
+        publicationFormatProblem = nil
         preview = nil
         review = nil
         restoredRequests = nil
@@ -285,8 +287,12 @@ final class AgentCollaborationViewModel: ObservableObject {
         return source.isEmpty ? "" : instruction + "\n\n任务：\n" + source
     }
 
+    private func workflowVersion(for preview: AgentCollaborationPreview) -> AgentWorkflowVersion? {
+        workflowChoices.first { $0.id == preview.workflowRef && $0.template.mode == preview.mode }
+    }
+
     func workflow(for preview: AgentCollaborationPreview) -> AgentWorkflowTemplate? {
-        workflowChoices.first { $0.id == preview.workflowRef && $0.template.mode == preview.mode }?.template
+        workflowVersion(for: preview)?.template
     }
 
     var hasRequestSource: Bool {
@@ -448,13 +454,19 @@ final class AgentCollaborationViewModel: ObservableObject {
                 note = "最终结果已发布 · 消息 #\(messageID)"
                 return
             }
-            let review = try await workspace.preparePublication(remote, stepKey: stepKey, receiptBacked: true)
+            let workflow = workflowVersion(for: remote)
+            let review = try await workspace.preparePublication(remote, stepKey: stepKey, receiptBacked: true,
+                                                                workflow: workflow)
             guard targetCurrent, !Task.isCancelled else { throw CancellationError() }
             preview = remote
+            publicationFormatProblem = nil
             publicationReview = review
             note = "请审阅以下完整最终结果，确认后才会发布。"
+        } catch AgentExtensionFormError.invalidOutput(let expected) {
+            publicationFormatProblem = runID
+            note = "最终结果未填齐 \(expected) 个栏目。可查看原文并打回修订。"
         } catch {
-            note = "最终结果未通过本机记录及 Hub 回执校验，或已有发布尝试；未发送。"
+            note = "暂时无法核对本机结果、工作流版本或 Hub 回执。"
         }
     }
 
@@ -475,7 +487,8 @@ final class AgentCollaborationViewModel: ObservableObject {
                 note = "最终结果已发布 · 消息 #\(messageID)"
                 return
             }
-            publication = try await workspace.authorizePublication(review, preview: remote)
+            publication = try await workspace.authorizePublication(review, preview: remote,
+                                                                   workflow: workflowVersion(for: remote))
         } catch {
             note = "未能确认发布授权。请在原任务重新打开结果审阅。"
             return
@@ -832,6 +845,9 @@ struct AgentCollaborationSheet: View {
                           }) {
                     if final.publicationAttempted && !final.receiptBackedPublication {
                         Text("这次发布使用旧版协议，请在原群聊核对。")
+                    } else if model.publicationFormatProblem == preview.runID {
+                        Button("打回修订…", role: .destructive) { confirmReturn = true }
+                            .disabled(model.busy || !model.targetCurrent)
                     } else {
                         Button(final.publicationAttempted ? "核对发布状态…" : "审阅结果并发布…") {
                             Task { await model.preparePublication(runID: preview.runID, stepKey: final.id) }

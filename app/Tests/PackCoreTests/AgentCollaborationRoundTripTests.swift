@@ -36,6 +36,7 @@ private actor CollaborationFixtureProvider: AgentHTTPTransport {
     static let teamReview = "TEAM_REVIEW_OUTPUT"
     static let teamDraft = "TEAM_DRAFT_DELIVERY"
     static let teamRevised = "TEAM_REVISED_DELIVERY"
+    static let extensionDelivery = #"["Verified","Fixture source","No open items"]"#
     private(set) var calls = 0
     private(set) var bodies: [String] = []
 
@@ -54,15 +55,18 @@ private actor CollaborationFixtureProvider: AgentHTTPTransport {
         }
         XCTAssertEqual(request.url.host, "api.openai.com")
         let result: String
-        if body.contains("SYNTHESIZE_FIXTURE") { result = Self.synthesis }
+        if body.contains("EXTENSION_MALFORMED_FIXTURE") { result = "Too few sections" }
+        else if body.contains("EXTENSION_FORM_FIXTURE") { result = Self.extensionDelivery }
+        else if body.contains("SYNTHESIZE_FIXTURE") { result = Self.synthesis }
         else if body.contains("OPENAI_ANALYZE_FIXTURE") { result = Self.openAIAnalysis }
         else if body.contains("TEAM_FINAL_REVISED_FIXTURE") { result = Self.teamRevised }
         else if body.contains("TEAM_FINAL_FIRST_FIXTURE") { result = Self.teamDraft }
         else if body.contains("TEAM_WORK_FIXTURE") { result = Self.teamWorker }
         else { result = Self.result }
+        let encodedResult = String(decoding: try JSONEncoder().encode(result), as: UTF8.self)
         let response = """
         {"id":"fixture-response","status":"completed","model":"gpt-6.2-sol",
-         "output":[{"type":"message","content":[{"type":"output_text","text":"\(result)"}]}],
+         "output":[{"type":"message","content":[{"type":"output_text","text":\(encodedResult)}]}],
          "service_tier":"default","usage":{"input_tokens":12,"output_tokens":7}}
         """
         return .init(statusCode: 200, headers: [:], body: Data(response.utf8))
@@ -389,9 +393,10 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let completed = try await owner.readCollaboration(taskID: final.taskID, roomID: plan.roomID)
         XCTAssertEqual(completed.status, "succeeded")
         XCTAssertEqual(completed.callsUsed, 3)
-        let delivery = try await ws.preparePublication(completed, stepKey: final.key, receiptBacked: true)
+        let delivery = try await ws.preparePublication(completed, stepKey: final.key,
+                                                      receiptBacked: true, workflow: original)
         XCTAssertTrue(delivery.publication.body.contains(CollaborationFixtureProvider.synthesis))
-        let confirmed = try await ws.authorizePublication(delivery, preview: completed)
+        let confirmed = try await ws.authorizePublication(delivery, preview: completed, workflow: original)
         let messageID = try await owner.publishCollaboration(runID: completed.runID,
             executionID: delivery.executionID, roomID: completed.roomID, room: "pack-main", body: confirmed.body)
         let reopened = try await owner.readCollaboration(taskID: final.taskID, roomID: plan.roomID)
@@ -483,7 +488,8 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
             let complete = try await owner.readCollaboration(taskID: final.taskID, roomID: plan.roomID)
             XCTAssertEqual(complete.status, "succeeded")
             XCTAssertEqual(complete.callsUsed, 3)
-            return (complete, try await ws.preparePublication(complete, stepKey: final.key, receiptBacked: true))
+            return (complete, try await ws.preparePublication(complete, stepKey: final.key,
+                                                               receiptBacked: true, workflow: team))
         }
 
         let (first, draft) = try await runTeam(finalInput: "TEAM_FINAL_FIRST_FIXTURE")
@@ -510,7 +516,7 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         XCTAssertTrue(finalInput.contains(CollaborationFixtureProvider.teamReview))
         XCTAssertFalse(finalInput.contains(CollaborationFixtureProvider.teamWorker))
         XCTAssertTrue(delivery.publication.body.contains(CollaborationFixtureProvider.teamRevised))
-        let confirmed = try await ws.authorizePublication(delivery, preview: revised)
+        let confirmed = try await ws.authorizePublication(delivery, preview: revised, workflow: team)
         let messageID = try await owner.publishCollaboration(runID: revised.runID,
             executionID: delivery.executionID, roomID: revised.roomID, room: "pack-main", body: confirmed.body)
         let published = try await owner.readCollaboration(runID: revised.runID)
@@ -524,12 +530,14 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
     private func verifyExtensionRoomFlow(owner: HubClient, pair: @escaping AgentCollaborationWorkspace.Pair,
                                          roomID: Int, directory: URL, secrets: CollaborationFixtureSecrets,
                                          provider: CollaborationFixtureProvider) async throws {
-        var draft = AgentExtensionDraft()
-        draft.name = "Fixture extension"
-        draft.instructions = ["answer": "Deliver one verified result."]
-        let original = try draft.definition()
-        let first = AgentWorkflowVersion(template: original, blobSHA: String(repeating: "a", count: 40))
-        let body = try original.extensionSource(input: "EXTENSION_FORM_FIXTURE")
+        let host = ExtensionGitHubFixture()
+        let catalog = AgentWorkflowCatalog(fetch: { try await host.read($0) }, write: { try await host.update($0) })
+        let token = "fixture_github_token_only"
+        let first = try await catalog.save(.documentReviewExample(), token: token)
+        let original = first.template
+        let fields = try XCTUnwrap(original.extensionConfig?.inputFields)
+        let body = try original.extensionSource(values: [fields[0].id: "EXTENSION_FORM_FIXTURE ACTUAL_RUN_INPUT",
+                                                         fields[1].id: "Cite the source"])
         let initial = try await owner.roomExtensions(roomID: roomID)
         XCTAssertTrue(initial.isEmpty)
         do {
@@ -552,9 +560,21 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
             XCTFail("A repeated form submission must match the original body")
         } catch is HubError { }
 
+        let plan = try await owner.reserveCollaboration(room: "pack-main", sourceMessageID: source,
+            mode: "focus", leader: "fixture-agent", workers: [], reviewer: "", maxCalls: 1, workflowRef: first.id)
+        XCTAssertEqual(plan.workflowRef, first.id)
+        let ws = try openWorkspace(directory, secrets: secrets, provider: provider)
+        let prompt = try XCTUnwrap(original.prompt(role: "answer", source: body))
+        XCTAssertTrue(prompt.contains("【资料内容】\nEXTENSION_FORM_FIXTURE"))
+        XCTAssertTrue(prompt.contains("【输出语言】\n中文"))
+        let request = AgentChatRequest(messages: [.init(role: .user, text: prompt)])
+        let review = try await ws.review(plan, requests: ["answer": request], grants: [:],
+                                         maxRunMicrosUSD: original.budgetMicrosUSD)
+
         var revision = AgentExtensionDraft(from: original)
-        revision.instructions["answer"] = "Use a revised delivery rule."
-        let second = AgentWorkflowVersion(template: try revision.definition(), blobSHA: String(repeating: "b", count: 40))
+        revision.inputFields[2].defaultValue = "English"
+        revision.outputSections[1].title = "Sources"
+        let second = try await catalog.save(revision, token: token)
         let switched = try await owner.setRoomExtension(roomID: roomID, familyKey: original.familyKey,
                                                         reference: second.id, expected: first.id)
         XCTAssertEqual(switched.previousReference, first.id)
@@ -563,27 +583,63 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
                 mode: "focus", leader: "fixture-agent", workers: [], reviewer: "", maxCalls: 1, workflowRef: second.id)
             XCTFail("A new active version must not replace an already submitted form version")
         } catch is HubError { }
-        let restored = try await owner.setRoomExtension(roomID: roomID, familyKey: original.familyKey,
-                                                        reference: switched.previousReference, expected: second.id)
-        XCTAssertEqual(restored.activeReference, first.id)
 
-        let plan = try await owner.reserveCollaboration(room: "pack-main", sourceMessageID: source,
-            mode: "focus", leader: "fixture-agent", workers: [], reviewer: "", maxCalls: 1, workflowRef: first.id)
-        XCTAssertEqual(plan.workflowRef, first.id)
-        let prompt = try XCTUnwrap(original.prompt(role: "answer", source: body))
-        let ws = try openWorkspace(directory, secrets: secrets, provider: provider)
-        let request = AgentChatRequest(messages: [.init(role: .user, text: prompt)])
-        let review = try await ws.review(plan, requests: ["answer": request], grants: [:],
-                                         maxRunMicrosUSD: original.budgetMicrosUSD)
         let before = await provider.calls
         _ = try await ws.executeApproved(review, pair: pair) { signed in
             try await owner.collaborationExecutorCommand(signed)
         }
         let after = await provider.calls
         XCTAssertEqual(after, before + 1)
-        let complete = try await owner.readCollaboration(runID: plan.runID)
-        XCTAssertEqual(complete.status, "succeeded")
-        XCTAssertEqual(complete.workflowRef, first.id)
+        let completed = try await owner.readCollaboration(runID: plan.runID)
+        XCTAssertEqual(completed.status, "succeeded")
+        XCTAssertEqual(completed.workflowRef, first.id)
+        do {
+            _ = try await ws.preparePublication(completed, stepKey: "answer", receiptBacked: true, workflow: second)
+            XCTFail("Publishing with the active version must fail when the run is pinned to another version")
+        } catch AgentCollaborationWorkspaceError.publicationUnavailable { }
+        let historical = try await catalog.version(reference: first.id)
+        let delivery = try await ws.preparePublication(completed, stepKey: "answer",
+                                                       receiptBacked: true, workflow: historical)
+        XCTAssertTrue(delivery.publication.body.contains("【依据】\nFixture source"))
+        XCTAssertFalse(delivery.publication.body.contains("【Sources】"))
+        let confirmed = try await ws.authorizePublication(delivery, preview: completed, workflow: historical)
+        let published = try await owner.publishCollaboration(runID: completed.runID, executionID: delivery.executionID,
+                                                             roomID: roomID, room: "pack-main", body: confirmed.body)
+        let remote = try await owner.readCollaboration(runID: completed.runID)
+        XCTAssertEqual(remote.publicationMessageID, published)
+
+        let newInput = try second.template.extensionSource(values: [fields[0].id: "EXTENSION_MALFORMED_FIXTURE"])
+        XCTAssertTrue(newInput.contains("【输出语言】\nEnglish"))
+        let newSource = try await owner.postExtensionInput(roomID: roomID, reference: second.id,
+                                                           operationID: UUID(), body: newInput)
+        let newPlan = try await owner.reserveCollaboration(room: "pack-main", sourceMessageID: newSource,
+            mode: "focus", leader: "fixture-agent", workers: [], reviewer: "", maxCalls: 1, workflowRef: second.id)
+        let requests = try workflowRequests(second.template, plan: newPlan, inputs: ["answer": newInput])
+        let newReview = try await ws.review(newPlan, requests: requests, grants: [:],
+                                            maxRunMicrosUSD: second.template.budgetMicrosUSD)
+        _ = try await ws.executeApproved(newReview, pair: pair) { signed in
+            try await owner.collaborationExecutorCommand(signed)
+        }
+        let malformed = try await owner.readCollaboration(runID: newPlan.runID)
+        XCTAssertEqual(malformed.status, "succeeded")
+        do {
+            _ = try await ws.preparePublication(malformed, stepKey: "answer", receiptBacked: true, workflow: second)
+            XCTFail("The structured result has the wrong shape and must not be publishable")
+        } catch AgentExtensionFormError.invalidOutput(expected: 3) { }
+        XCTAssertNil(malformed.publicationMessageID)
+        try await owner.returnCollaboration(runID: malformed.runID, roomID: roomID, room: "pack-main")
+        let returned = try await owner.readCollaboration(runID: malformed.runID)
+        XCTAssertTrue(returned.returnedForRevision)
+
+        let restored = try await owner.setRoomExtension(roomID: roomID, familyKey: original.familyKey,
+                                                        reference: switched.previousReference, expected: second.id)
+        XCTAssertEqual(restored.activeReference, first.id)
+        let restoredTemplate = try await catalog.version(reference: XCTUnwrap(restored.activeReference))
+        XCTAssertEqual(restoredTemplate.template, original)
+        let restoredInput = try restoredTemplate.template.extensionSource(values: [fields[0].id: "Rollback fixture"])
+        XCTAssertTrue(restoredInput.contains("【输出语言】\n中文"))
+        _ = try await owner.postExtensionInput(roomID: roomID, reference: restoredTemplate.id,
+                                               operationID: UUID(), body: restoredInput)
     }
 
     private func workflowRequests(_ template: AgentWorkflowTemplate, plan: AgentCollaborationPreview,

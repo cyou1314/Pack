@@ -40,8 +40,12 @@ struct AgentExtensionCenterView: View {
                 Text("当前房间：\(state.currentRoom)").foregroundStyle(.secondary)
                 Spacer()
                 Button("从 GitHub 刷新") { Task { await refresh() } }
-                Button("新建扩展…") { editor = .init(draft: .init()) }
-                    .buttonStyle(.borderedProminent)
+                Button("用资料审阅示例创建…") { editor = .init(draft: .documentReviewExample()) }
+                Button("新建扩展…") {
+                    var draft = AgentExtensionDraft()
+                    draft.inputFields = [.init(label: "任务资料", kind: .paragraph)]
+                    editor = .init(draft: draft)
+                }.buttonStyle(.borderedProminent)
             }.disabled(busy)
             if busy { ProgressView().controlSize(.small) }
             if !status.isEmpty { Text(status).font(.caption).textSelection(.enabled) }
@@ -200,6 +204,7 @@ private struct AgentExtensionEditorView: View {
     @State private var budget: String
     @State private var skillNames: String
     @State private var previewInput = ""
+    @State private var previewValues: [UUID: String] = [:]
     @State private var token = ""
     @State private var busy = false
     @State private var status = ""
@@ -228,7 +233,8 @@ private struct AgentExtensionEditorView: View {
             Text("编辑扩展").font(.headline)
             Form {
                 TextField("功能名称", text: $draft.name)
-                TextField("输入框名称", text: $draft.inputLabel)
+                inputEditor
+                outputEditor
                 HStack {
                     TextField("Hub 技能（用顿号分隔）", text: $skillNames)
                     if !knownSkills.isEmpty {
@@ -261,13 +267,28 @@ private struct AgentExtensionEditorView: View {
                         set: { draft.instructions[role] = $0 }), axis: .vertical)
                         .lineLimit(2...5)
                 }
-                TextField("预览用输入", text: $previewInput, axis: .vertical).lineLimit(2...4)
-                if let configured, let template = try? configured.definition(),
-                   let body = try? template.extensionSource(input: previewInput) {
-                    extensionRequestPreview(template, source: body)
+                Section("试填与预览") {
+                    if let configured, let template = try? configured.definition() {
+                        AgentExtensionFormFields(config: template.extensionConfig,
+                                                 legacyInput: $previewInput, values: $previewValues)
+                        let result = extensionFormSource(template, input: previewInput, values: previewValues)
+                        switch result {
+                        case .success(let source):
+                            extensionRequestPreview(template, source: source)
+                        case .failure(let error):
+                            Text(extensionFormMessage(error)).font(.caption).foregroundStyle(.secondary)
+                        }
+                        if let columns = template.extensionConfig?.outputSections {
+                            LabeledContent("交付栏目", value: columns.map(\.title).joined(separator: " · "))
+                        }
+                        Button("重置试填") { previewInput = ""; previewValues = [:] }
+                    } else {
+                        Text("请填写名称和角色指令，检查字段、选项、默认值及栏目名称。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 SecureField("GitHub 令牌（此仓库 Contents 写权限）", text: $token)
-                Text("模板会提交到公开的 Pack 目录。预览用输入和令牌仅用于本窗口。")
+                Text("模板及默认值会提交到公开的 Pack 目录。试填内容和令牌仅用于本窗口。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             .disabled(busy)
@@ -281,6 +302,77 @@ private struct AgentExtensionEditorView: View {
             }
         }.padding(16).frame(minWidth: 560, minHeight: 490)
             .interactiveDismissDisabled(busy)
+    }
+
+    private var inputEditor: some View {
+        Section("表单字段") {
+            if draft.inputFields.isEmpty {
+                TextField("单一输入框名称", text: $draft.inputLabel)
+            }
+            ForEach($draft.inputFields) { $field in
+                let id = field.id
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        TextField("字段名称", text: $field.label)
+                        Button("上移") { moveField(id) }
+                            .disabled(draft.inputFields.first?.id == id)
+                        Button("删除", role: .destructive) {
+                            draft.inputFields.removeAll { $0.id == id }
+                            previewValues.removeValue(forKey: id)
+                        }
+                    }
+                    Picker("类型", selection: Binding(get: { field.kind }, set: { kind in
+                        field.kind = kind
+                        field.options = []
+                        field.defaultValue = ""
+                        previewValues.removeValue(forKey: id)
+                    })) {
+                        ForEach(AgentExtensionInputField.Kind.allCases) { kind in
+                            Text(kind.displayName).tag(kind)
+                        }
+                    }
+                    Toggle("必填", isOn: $field.required)
+                    if field.kind == .choice {
+                        TextField("选项，每行一项", text: Binding(
+                            get: { field.options.joined(separator: "\n") },
+                            set: { field.options = $0.components(separatedBy: .newlines) }), axis: .vertical)
+                            .lineLimit(2...5)
+                    }
+                    TextField("默认值", text: $field.defaultValue)
+                }.buttonStyle(.borderless)
+            }
+            Button("添加字段") { draft.inputFields.append(.init(label: "")) }
+                .disabled(draft.inputFields.count >= AgentExtensionDraft.fieldLimit)
+        }
+    }
+
+    private var outputEditor: some View {
+        Section("结果格式") {
+            if draft.outputSections.isEmpty {
+                Text("自由文本").foregroundStyle(.secondary)
+            }
+            ForEach($draft.outputSections) { $section in
+                let id = section.id
+                HStack {
+                    TextField("栏目名称", text: $section.title)
+                    Button("上移") { moveSection(id) }
+                        .disabled(draft.outputSections.first?.id == id)
+                    Button("删除", role: .destructive) { draft.outputSections.removeAll { $0.id == id } }
+                }.buttonStyle(.borderless)
+            }
+            Button("添加栏目") { draft.outputSections.append(.init(title: "")) }
+                .disabled(draft.outputSections.count >= AgentExtensionDraft.sectionLimit)
+        }
+    }
+
+    private func moveField(_ id: UUID) {
+        guard let index = draft.inputFields.firstIndex(where: { $0.id == id }), index > 0 else { return }
+        draft.inputFields.swapAt(index, index - 1)
+    }
+
+    private func moveSection(_ id: UUID) {
+        guard let index = draft.outputSections.firstIndex(where: { $0.id == id }), index > 0 else { return }
+        draft.outputSections.swapAt(index, index - 1)
     }
 
     private func save() async {
@@ -310,6 +402,7 @@ private struct AgentExtensionRunView: View {
     let onConfirmed: (Int) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var input = ""
+    @State private var values: [UUID: String] = [:]
     @State private var pending: (id: UUID, body: String)?
     @State private var busy = false
     @State private var status = ""
@@ -318,12 +411,18 @@ private struct AgentExtensionRunView: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("\(version.template.name) · v\(version.template.version)").font(.headline)
             Text("目标房间：\(target.room)").font(.caption)
-            TextField(version.template.extensionConfig?.inputLabel ?? "任务资料", text: $input, axis: .vertical)
-                .lineLimit(3...7)
-                .disabled(busy || pending != nil)
-            let body = pending?.body ?? (try? version.template.extensionSource(input: input))
-            if let body {
-                extensionRequestPreview(version.template, source: body)
+            let result = extensionFormSource(version.template, input: input, values: values)
+            let body = pending?.body ?? (try? result.get())
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    AgentExtensionFormFields(config: version.template.extensionConfig, legacyInput: $input, values: $values)
+                        .disabled(busy || pending != nil)
+                    if let body {
+                        extensionRequestPreview(version.template, source: body)
+                    } else if case .failure(let error) = result {
+                        Text(extensionFormMessage(error)).font(.caption).foregroundStyle(.secondary)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
             }
             if !status.isEmpty { Text(status).font(.caption) }
             HStack {
@@ -354,6 +453,68 @@ private struct AgentExtensionRunView: View {
         } catch {
             status = "发布回执待核对。请确认房间仍启用此版本，继续时将沿用同一次提交。"
         }
+    }
+}
+
+private extension AgentExtensionInputField.Kind {
+    var displayName: String {
+        switch self {
+        case .shortText: return "短文本"
+        case .paragraph: return "多行文本"
+        case .choice: return "下拉选项"
+        }
+    }
+}
+
+private struct AgentExtensionFormFields: View {
+    let config: AgentExtensionConfiguration?
+    @Binding var legacyInput: String
+    @Binding var values: [UUID: String]
+
+    var body: some View {
+        if let fields = config?.inputFields {
+            ForEach(fields) { field in
+                let label = field.required ? field.label + "（必填）" : field.label
+                let value = Binding(get: { values[field.id] ?? field.defaultValue },
+                                    set: { values[field.id] = $0 })
+                switch field.kind {
+                case .shortText:
+                    TextField(label, text: value)
+                case .paragraph:
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(label).font(.caption)
+                        TextField(field.label, text: value, axis: .vertical).lineLimit(3...7)
+                    }
+                case .choice:
+                    Picker(label, selection: value) {
+                        Text("请选择").tag("")
+                        ForEach(field.options, id: \.self) { Text($0).tag($0) }
+                    }
+                }
+            }
+        } else {
+            TextField(config?.inputLabel ?? "任务资料", text: $legacyInput, axis: .vertical).lineLimit(3...7)
+        }
+    }
+}
+
+private func extensionFormSource(_ template: AgentWorkflowTemplate, input: String,
+                                 values: [UUID: String]) -> Result<String, Error> {
+    Result {
+        if let fields = template.extensionConfig?.inputFields {
+            let currentIDs = Set(fields.map(\.id))
+            return try template.extensionSource(values: values.filter { currentIDs.contains($0.key) })
+        }
+        return try template.extensionSource(input: input)
+    }
+}
+
+private func extensionFormMessage(_ error: Error) -> String {
+    switch error as? AgentExtensionFormError {
+    case .required(let label): return "请填写「\(label)」。"
+    case .invalidField(let label): return "请检查「\(label)」的选项、长度或换行。"
+    case .inputTooLarge: return "表单内容太长，请缩短后再试。"
+    default: return "无法预览当前表单。"
     }
 }
 
