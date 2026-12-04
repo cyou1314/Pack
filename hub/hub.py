@@ -3414,7 +3414,7 @@ def build_server(*, _legacy_rehearsal=False):
     def collaboration_run_create(room: str, source_message_id: int, mode: str,
                                  leader_name: str, worker_names: list[str] = [],
                                  reviewer_name: str = "", max_calls: int = 5,
-                                 deadline_seconds: int = 900) -> dict:
+                                 deadline_seconds: int = 900, workflow_ref: str = "") -> dict:
         """Owner-only: reserve a bounded collaboration DAG as blocked Hub task cards.
 
         This creates metadata-only placeholders. It does not call Providers,
@@ -3436,7 +3436,9 @@ def build_server(*, _legacy_rehearsal=False):
                 or not isinstance(reviewer_name, str)
                 or type(max_calls) is not int or not 1 <= max_calls <= 8
                 or type(deadline_seconds) is not int
-                or not 60 <= deadline_seconds <= 3600):
+                or not 60 <= deadline_seconds <= 3600
+                or not isinstance(workflow_ref, str)
+                or (workflow_ref and not re.fullmatch(r"[a-f0-9]{32}:[1-9][0-9]{0,5}", workflow_ref))):
             raise ValueError("invalid collaboration reservation arguments")
         if len(worker_names) > 3 or len(set([leader_name] + worker_names
                                            + ([reviewer_name] if reviewer_name else []))) != (
@@ -3484,7 +3486,7 @@ def build_server(*, _legacy_rehearsal=False):
                 # Preserve the first deadline on idempotent retries of the same
                 # source message; the ledger still rejects any changed plan.
                 existing = conn.execute(
-                    "SELECT deadline FROM collaboration_runs "
+                    "SELECT id,deadline FROM collaboration_runs "
                     "WHERE room_id=? AND source_message_id=?",
                     (room_id, source_message_id),
                 ).fetchone()
@@ -3500,6 +3502,18 @@ def build_server(*, _legacy_rehearsal=False):
                     reviewer_id=selected_ids[reviewer_name] if reviewer_name else None,
                     max_calls=max_calls, deadline=deadline,
                 )
+                if existing:
+                    saved_ref = conn.execute(
+                        "SELECT workflow_ref FROM collaboration_workflow_references WHERE run_id=?",
+                        (run_id,),
+                    ).fetchone()
+                    if (saved_ref["workflow_ref"] if saved_ref else "") != workflow_ref:
+                        raise ValueError("this task already uses a different workflow version")
+                elif workflow_ref:
+                    conn.execute(
+                        "INSERT INTO collaboration_workflow_references(run_id,workflow_ref) VALUES(?,?)",
+                        (run_id, workflow_ref),
+                    )
                 audit(conn, me["name"], "collaboration_run_reserve",
                       f"run {run_id} room {room_id} source {source_message_id} "
                       f"steps={len(task_ids)} mode={mode}")

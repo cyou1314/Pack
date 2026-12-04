@@ -64,6 +64,10 @@ CREATE TABLE IF NOT EXISTS collaboration_run_publications (
     message_id INTEGER NOT NULL UNIQUE REFERENCES messages(id) ON DELETE RESTRICT,
     body_sha256 TEXT NOT NULL CHECK(length(body_sha256)=64)
 );
+CREATE TABLE IF NOT EXISTS collaboration_workflow_references (
+    run_id TEXT PRIMARY KEY REFERENCES collaboration_runs(id) ON DELETE RESTRICT,
+    workflow_ref TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_collaboration_active_deadline
     ON collaboration_runs(deadline) WHERE status='active';
 CREATE INDEX IF NOT EXISTS idx_collaboration_pending_steps

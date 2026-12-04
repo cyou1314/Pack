@@ -27,12 +27,14 @@ package struct AgentCollaborationPreview: Equatable, Sendable {
         let status: String
         let mode: String
         let publicationMessageID: Int?
+        let workflowRef: String?
         let steps: [Step]
         enum CodingKeys: String, CodingKey {
             case id, roomID = "room_id", sourceMessageID = "source_message_id"
             case ownerID = "owner_id", maxCalls = "max_calls", callsUsed = "calls_used"
             case deadline, status, mode, steps
             case publicationMessageID = "publication_message_id"
+            case workflowRef = "workflow_ref"
         }
     }
 
@@ -47,6 +49,7 @@ package struct AgentCollaborationPreview: Equatable, Sendable {
     package let status: String
     package let mode: String
     package let publicationMessageID: Int?
+    package let workflowRef: String?
     package let steps: [Step]
 
     package init(hubURL: String, data: Data) throws {
@@ -81,6 +84,10 @@ package struct AgentCollaborationPreview: Equatable, Sendable {
         status = wire.status
         mode = wire.mode
         publicationMessageID = wire.publicationMessageID
+        guard wire.workflowRef.map(AgentWorkflowTemplate.validReference) ?? true else {
+            throw AgentCollaborationWorkspaceError.invalidPreview
+        }
+        workflowRef = wire.workflowRef
         steps = wire.steps.sorted { $0.key < $1.key }
         guard steps.allSatisfy({ Set($0.after).count == $0.after.count }) else {
             throw AgentCollaborationWorkspaceError.invalidPreview
@@ -98,7 +105,7 @@ package struct AgentCollaborationPreview: Equatable, Sendable {
               maxCalls: maxCalls, deadline: deadline, steps: steps.map {
                   .init(key: $0.key, taskID: $0.taskID, memberID: $0.memberID,
                         role: $0.role, after: Set($0.after))
-              })
+              }, workflowRef: workflowRef)
     }
 }
 
@@ -172,6 +179,7 @@ package actor AgentCollaborationWorkspace {
     private let client: AgentProviderClient
     private let store: AgentCollaborationBindingStore
     private let approvedRequests: AgentApprovedRequestStore
+    private let workflowCatalog: AgentWorkflowCatalog
     private let secretBackend: any AgentSecretBackend
     private var active = false
 
@@ -186,7 +194,19 @@ package actor AgentCollaborationWorkspace {
         self.client = client
         self.store = try AgentCollaborationBindingStore(directory: directory)
         self.approvedRequests = AgentApprovedRequestStore(directory: directory)
+        self.workflowCatalog = AgentWorkflowCatalog(directory: directory)
         self.secretBackend = secretBackend
+    }
+
+    package func workflowTemplates() throws -> [AgentWorkflowTemplate] {
+        try workflowCatalog.list()
+    }
+
+    package func saveWorkflow(name: String, mode: String, workerCount: Int,
+                              instructions: [String: String], budgetMicrosUSD: Int64,
+                              revising: String?) throws -> AgentWorkflowTemplate {
+        try workflowCatalog.save(name: name, mode: mode, workerCount: workerCount,
+                                 instructions: instructions, budgetMicrosUSD: budgetMicrosUSD, revising: revising)
     }
 
     /// Only restore against the exact owner-scoped live plan; no execution,

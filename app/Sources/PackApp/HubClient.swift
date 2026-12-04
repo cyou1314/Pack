@@ -298,12 +298,18 @@ actor HubClient {
 
     func reserveCollaboration(room: String, sourceMessageID: Int, mode: String,
                               leader: String, workers: [String], reviewer: String,
-                              maxCalls: Int) async throws -> AgentCollaborationPreview {
-        try collaborationPreview(await canonicalCallOnce(name: "collaboration_run_create", args: [
+                              maxCalls: Int, workflowRef: String? = nil) async throws -> AgentCollaborationPreview {
+        var args: [String: Any] = [
             "room": room, "source_message_id": sourceMessageID, "mode": mode,
             "leader_name": leader, "worker_names": workers, "reviewer_name": reviewer,
             "max_calls": maxCalls, "deadline_seconds": 900
-        ]))
+        ]
+        if let workflowRef { args["workflow_ref"] = workflowRef }
+        let preview = try collaborationPreview(await canonicalCallOnce(name: "collaboration_run_create", args: args))
+        guard preview.workflowRef == workflowRef else {
+            throw HubError.badResponse("collaboration workflow version does not match")
+        }
+        return preview
     }
 
     func readCollaboration(runID: UUID) async throws -> AgentCollaborationPreview {
