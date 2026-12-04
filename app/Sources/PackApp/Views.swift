@@ -499,7 +499,7 @@ private struct RoomView: View {
                         .contextMenu {
                             if message.kind == "chat", message.author == "owner", !message.deleted,
                                state.agentReplyTarget() != nil,
-                               ProcessInfo.processInfo.environment["PACK_EXPERIMENTAL_COLLABORATION_UI"] == "1" {
+                               AgentCollaborationViewModel.localOptIn {
                                 Button("用这条消息发起协作…") { startCollaboration(message.id) }
                             }
                         }

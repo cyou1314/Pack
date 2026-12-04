@@ -312,6 +312,23 @@ public struct AgentProviderClient: Sendable {
             requestID: response.requestID, reportedModelID: response.reportedModelID)
     }
 
+    static func budgetPolicy(profile: AgentProfile, ceiling: Int64?) throws -> AgentBudgetPolicy {
+        let policy = profile.budgetPolicy ?? AgentBudgetPolicy.conservativeDefault
+        return try AgentBudgetPolicy(maxRequestMicrosUSD: policy.maxRequestMicrosUSD,
+            maxRunMicrosUSD: min(policy.maxRunMicrosUSD, ceiling ?? policy.maxRunMicrosUSD),
+            safetyMarginBasisPoints: policy.safetyMarginBasisPoints)
+    }
+
+    static func estimateBaseRequest(_ request: AgentChatRequest, pricing: AgentModelPricing,
+                                    policy: AgentBudgetPolicy) throws -> AgentCostEstimate {
+        let inputUpperBound = try AgentCostCalculator.inputTokenUpperBound(messages: request.messages)
+        if pricing.providerID == "openai", inputUpperBound > OpenAIResponsesAdapter.standardInputLimit {
+            throw AgentCostBudgetError.pricingContextUnsupported
+        }
+        return try AgentCostCalculator.estimate(inputTokenUpperBound: inputUpperBound,
+            maxOutputTokens: Int64(request.maxOutputTokens), pricing: pricing, policy: policy)
+    }
+
     package func collaborationCostReservations(scopeID: UUID) async -> [AgentCostReservation] {
         await costLedger?.snapshot(scopeID: scopeID) ?? []
     }
@@ -467,12 +484,7 @@ public struct AgentProviderClient: Sendable {
             throw error
         }
 
-        let profilePolicy = profile.budgetPolicy ?? AgentBudgetPolicy.conservativeDefault
-        let policy = try AgentBudgetPolicy(
-            maxRequestMicrosUSD: profilePolicy.maxRequestMicrosUSD,
-            maxRunMicrosUSD: min(profilePolicy.maxRunMicrosUSD,
-                                 runBudgetLimitMicrosUSD ?? profilePolicy.maxRunMicrosUSD),
-            safetyMarginBasisPoints: profilePolicy.safetyMarginBasisPoints)
+        let policy = try Self.budgetPolicy(profile: profile, ceiling: runBudgetLimitMicrosUSD)
         let pricing: AgentModelPricing?
         let estimate: AgentCostEstimate?
         if costLedger != nil {
@@ -483,16 +495,7 @@ public struct AgentProviderClient: Sendable {
                     providerID: profile.providerID, modelID: modelID)
             }
             pricing = resolved
-            let inputUpperBound = try AgentCostCalculator.inputTokenUpperBound(
-                messages: request.messages)
-            if profile.providerID == "openai", inputUpperBound > OpenAIResponsesAdapter.standardInputLimit {
-                throw AgentCostBudgetError.pricingContextUnsupported
-            }
-            estimate = try AgentCostCalculator.estimate(
-                inputTokenUpperBound: inputUpperBound,
-                maxOutputTokens: Int64(request.maxOutputTokens),
-                pricing: resolved,
-                policy: policy)
+            estimate = try Self.estimateBaseRequest(request, pricing: resolved, policy: policy)
         } else {
             // Test/custom clients without a local ledger retain adapter-only behavior.
             pricing = nil

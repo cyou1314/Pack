@@ -16,6 +16,20 @@ final class AgentCollaborationViewModel: ObservableObject {
         var id: UUID { profile.id }
     }
 
+    struct AgentCheck: Identifiable {
+        let id: UUID
+        let name: String
+        let problem: String?
+    }
+
+    static let optInKey = "pack.localCollaborationEnabled"
+    static var developerOptIn: Bool {
+        ProcessInfo.processInfo.environment["PACK_EXPERIMENTAL_COLLABORATION_UI"] == "1"
+    }
+    static var localOptIn: Bool {
+        developerOptIn || UserDefaults.standard.bool(forKey: optInKey)
+    }
+
     let target: AgentRoomReplyTarget
     private let state: AppState
     private let agents = AgentManagementModel.shared
@@ -25,6 +39,9 @@ final class AgentCollaborationViewModel: ObservableObject {
     private var execution: Task<Void, Never>?
 
     @Published private(set) var candidates: [Candidate] = []
+    @Published private(set) var agentChecks: [AgentCheck] = []
+    @Published private(set) var workflows = AgentWorkflowTemplate.builtIns
+    @Published private(set) var workflowReadFailed = false
     @Published private(set) var preview: AgentCollaborationPreview?
     @Published private(set) var review: AgentCollaborationReview?
     @Published private(set) var localRuns: [AgentCollaborationLocalRun] = []
@@ -54,49 +71,85 @@ final class AgentCollaborationViewModel: ObservableObject {
     func load() async {
         guard !busy, !running else { return }
         busy = true
+        available = false
+        ownerID = nil
+        client = nil
         defer { busy = false }
         do {
-            workspace = try agents.collaborationServices()
+            let workspace = try agents.collaborationServices()
+            self.workspace = workspace
             await refreshLocal()
-            // Local opt-in is independent of the Hub experimental flag.
-            // Opening the sheet without it may read local records but cannot
-            // reserve, pair, claim, or make paid requests.
-            guard ProcessInfo.processInfo.environment["PACK_EXPERIMENTAL_COLLABORATION_UI"] == "1" else {
-                available = false
-                note = "本机协作实验入口默认关闭。当前仅可查看本机记录。"
-                return
-            }
-            let connection = try state.collaborationClient(for: target)
-            client = connection
+            await refreshWorkflows()
             await agents.refresh()
             guard targetCurrent else { throw CancellationError() }
             let hub = try AgentHubMemberBindingStore.canonicalHubURL(target.hubURL)
-            candidates = agents.hubBindings.compactMap { binding in
-                guard binding.hubURL == hub,
-                      let profile = agents.profiles.first(where: { $0.id == binding.profileID }),
-                      profile.mode == .officialAPI,
-                      profile.enabledCapabilities.contains(.chat),
-                      agents.credentialAvailability[profile.id] == .available,
-                      let model = profile.modelID,
-                      AgentModelPricingCatalog.lookup(providerID: profile.providerID, modelID: model) != nil
-                else { return nil }
-                return Candidate(profile: profile, binding: binding)
-            }.sorted { $0.binding.memberID < $1.binding.memberID }
+            var ready: [Candidate] = []
+            agentChecks = agents.profiles.filter { $0.mode == .officialAPI }.map { profile in
+                let binding = agents.hubBindings.first { $0.hubURL == hub && $0.profileID == profile.id }
+                let problem: String?
+                if !profile.enabledCapabilities.contains(.chat) {
+                    problem = "未启用文本能力"
+                } else if agents.credentialAvailability[profile.id] != .available {
+                    problem = "API Key 不可用"
+                } else if let model = profile.modelID,
+                          AgentModelPricingCatalog.lookup(providerID: profile.providerID, modelID: model) != nil {
+                    if let binding {
+                        ready.append(.init(profile: profile, binding: binding))
+                        problem = nil
+                    } else {
+                        problem = "尚未绑定当前 Hub"
+                    }
+                } else {
+                    problem = "模型缺少可用计价"
+                }
+                return .init(id: profile.id, name: profile.displayName, problem: problem)
+            }
+            candidates = ready.sorted { $0.binding.memberID < $1.binding.memberID }
+            guard Self.localOptIn else {
+                note = "启用本机协作后可检查 Hub。"
+                return
+            }
+            let connection = try state.collaborationClient(for: target)
             ownerID = try await connection.collaborationCapability()
-            available = targetCurrent
-            note = available ? "实验性执行接口可用；所有模型调用仍需确认。" : "群聊或连接已变化。"
+            guard targetCurrent, Self.localOptIn else { throw CancellationError() }
+            client = connection
+            available = true
+            note = ""
         } catch {
-            available = false
-            note = "未开启实验性执行接口，或本机凭证不可用。仍可查看已保存的本机结果。"
+            note = "协作暂不可用。请核对当前 Hub、群主凭证和本机工作区。"
         }
     }
 
+    private func refreshWorkflows() async {
+        guard let workspace else { return }
+        do {
+            workflows = try await workspace.workflowTemplates()
+            workflowReadFailed = false
+        } catch {
+            workflowReadFailed = true
+        }
+    }
+
+    func saveWorkflow(name: String, mode: String, workerCount: Int,
+                      instructions: [String: String], budgetMicrosUSD: Int64,
+                      revising: String?) async throws -> AgentWorkflowTemplate {
+        guard let workspace else { throw AgentWorkflowTemplateError.unsafeStorage }
+        let saved = try await workspace.saveWorkflow(name: name, mode: mode, workerCount: workerCount,
+            instructions: instructions, budgetMicrosUSD: budgetMicrosUSD, revising: revising)
+        await refreshWorkflows()
+        return saved
+    }
+
     func reserve(sourceID: Int, mode: String, leader: UUID?, workers: Set<UUID>,
-                 reviewer: UUID?) async {
-        guard available, targetCurrent, !busy, !running, let client, let ownerID,
+                 reviewer: UUID?, workflow: AgentWorkflowTemplate?) async {
+        guard available, Self.localOptIn, targetCurrent, !busy, !running, let client, let ownerID,
               let source = sources.first(where: { $0.id == sourceID }),
               let leader, let lead = candidates.first(where: { $0.id == leader }) else { return }
         let peers = candidates.filter { workers.contains($0.id) }
+        if let workflow, workflow.mode != mode || workflow.workerCount != peers.count {
+            note = "此工作流需要 \(workflow.workerCount) 个参与 Agent。"
+            return
+        }
         let check = candidates.first { $0.id == reviewer }
         let peerIDs = Set(peers.map(\.id))
         guard peerIDs == workers, !workers.contains(leader),
@@ -116,7 +169,7 @@ final class AgentCollaborationViewModel: ObservableObject {
             let result = try await client.reserveCollaboration(room: target.room,
                 sourceMessageID: source.id, mode: mode, leader: lead.binding.memberName,
                 workers: peers.map { $0.binding.memberName },
-                reviewer: check?.binding.memberName ?? "", maxCalls: calls)
+                reviewer: check?.binding.memberName ?? "", maxCalls: calls, workflowRef: workflow?.id)
             let selected = Set([lead.binding.memberID] + peers.map { $0.binding.memberID }
                 + (check.map { [$0.binding.memberID] } ?? []))
             guard targetCurrent, result.roomID == target.roomID,
@@ -166,6 +219,8 @@ final class AgentCollaborationViewModel: ObservableObject {
                 note = "任务已结束。可查看本机执行记录。"
             } else if restoredRequests != nil {
                 note = "已恢复原授权请求、预算和依赖授权，请审阅后继续。"
+            } else if result.workflowRef != nil, workflow(for: result) == nil {
+                note = "本机缺少这次任务所用的工作流版本。"
             } else if sources.contains(where: { $0.id == result.sourceMessageID }) {
                 note = "请审阅将发给服务商的请求与预算。"
             } else {
@@ -185,8 +240,12 @@ final class AgentCollaborationViewModel: ObservableObject {
         guard targetCurrent else { throw CancellationError() }
         preview = value
         let text = sources.first(where: { $0.id == value.sourceMessageID })?.body ?? ""
+        let template = workflow(for: value)
         prompts = Dictionary(uniqueKeysWithValues: value.steps.map { step in
-            (step.key, Self.defaultPrompt(role: step.role, source: text))
+            let prompt = value.workflowRef == nil
+                ? Self.defaultPrompt(role: step.role, source: text)
+                : (template?.prompt(role: step.role, source: text) ?? "")
+            return (step.key, prompt)
         })
         if let restored {
             restoredRequests = restored
@@ -197,7 +256,7 @@ final class AgentCollaborationViewModel: ObservableObject {
             }
         }
         grants = [:]
-        budgetUSD = "0.50"
+        budgetUSD = template.map { String(format: "%.6f", Double($0.budgetMicrosUSD) / 1_000_000) } ?? "0.50"
         if let saved = localRuns.first(where: { $0.id == value.runID }) {
             budgetUSD = String(format: "%.6f", Double(saved.maxRunMicrosUSD) / 1_000_000)
             grants = Dictionary(uniqueKeysWithValues: saved.steps.map { ($0.id, $0.allowedDependencyOutputs) })
@@ -216,17 +275,22 @@ final class AgentCollaborationViewModel: ObservableObject {
         return source.isEmpty ? "" : instruction + "\n\n任务：\n" + source
     }
 
+    func workflow(for preview: AgentCollaborationPreview) -> AgentWorkflowTemplate? {
+        workflows.first { $0.id == preview.workflowRef && $0.mode == preview.mode }
+    }
+
     var hasRequestSource: Bool {
         guard let preview else { return false }
-        return restoredRequests != nil || sources.contains { $0.id == preview.sourceMessageID }
+        if restoredRequests != nil { return true }
+        guard preview.workflowRef == nil || workflow(for: preview) != nil else { return false }
+        return sources.contains { $0.id == preview.sourceMessageID }
     }
 
     func prepareReview() async {
         guard available, targetCurrent, !busy, !running, let preview, let workspace,
               publicationReview == nil, preview.status == "active",
               hasRequestSource,
-              let dollars = Double(budgetUSD), dollars.isFinite,
-              dollars > 0, dollars <= 10_000 else {
+              let micros = workflowBudgetMicros(budgetUSD) else {
             note = "请确认原始群聊消息、任务状态和有效预算。"; return
         }
         busy = true
@@ -236,11 +300,21 @@ final class AgentCollaborationViewModel: ObservableObject {
                 AgentChatRequest(messages: [.init(role: .user, text: $0)])
             }
             let result = try await workspace.review(preview, requests: requests, grants: grants,
-                maxRunMicrosUSD: Int64((dollars * 1_000_000).rounded()))
+                maxRunMicrosUSD: micros)
             guard targetCurrent else { note = "群聊或连接已变化。"; return }
             review = result
             note = "确认后才会配对本机设备并调用模型。"
-        } catch { note = "授权预览失败：请检查 Agent、模型价格、凭证、请求文本及依赖授权。" }
+        } catch AgentCostBudgetError.requestBudgetExceeded(let estimate, let limit) {
+            note = String(format: "某步骤预计需预留 $%.6f，超过单次上限 $%.6f。",
+                          Double(estimate) / 1_000_000, Double(limit) / 1_000_000)
+        } catch AgentCostBudgetError.runBudgetExceeded(_, let estimate, let limit) {
+            note = String(format: "某步骤预计需预留 $%.6f，超过运行上限 $%.6f。",
+                          Double(estimate) / 1_000_000, Double(limit) / 1_000_000)
+        } catch AgentCostBudgetError.pricingContextUnsupported {
+            note = "有请求超过当前模型计价支持的上下文范围。请缩短输入后再审阅。"
+        } catch {
+            note = "授权预览失败。请检查 Agent、凭证、请求正文及依赖授权。"
+        }
     }
 
     func discardReview() { if !running { review = nil } }
@@ -259,7 +333,7 @@ final class AgentCollaborationViewModel: ObservableObject {
     }
 
     func execute() {
-        guard available, targetCurrent, !busy, !running, !cancelling,
+        guard available, Self.localOptIn, targetCurrent, !busy, !running, !cancelling,
               publicationReview == nil, preview?.status == "active", let review, let workspace, let client,
               hasRequestSource else { return }
         running = true
@@ -403,6 +477,14 @@ struct AgentCollaborationSheet: View {
     @State private var workers: Set<UUID> = []
     @State private var reviewer: UUID?
     @State private var runIDText = ""
+    @AppStorage(AgentCollaborationViewModel.optInKey) private var localOptIn = false
+    @State private var workflowRef: String?
+    @State private var workflowEditor: WorkflowEditorRequest?
+
+    private struct WorkflowEditorRequest: Identifiable {
+        let id = UUID()
+        let template: AgentWorkflowTemplate?
+    }
 
     let entry: AgentCollaborationEntry
 
@@ -426,7 +508,13 @@ struct AgentCollaborationSheet: View {
             if !model.targetCurrent { Text("群聊或连接已变化，请关闭后重新进入。").foregroundStyle(.red) }
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    if model.preview == nil, model.publicationReview == nil { setup }
+                    if model.preview == nil, model.publicationReview == nil {
+                        readiness
+                        workflows
+                        setup
+                    } else if !model.available {
+                        readiness
+                    }
                     if let publication = model.publicationReview {
                         publicationSection(publication)
                     } else if let review = model.review {
@@ -445,6 +533,21 @@ struct AgentCollaborationSheet: View {
         .task {
             await model.load()
             if case .task(let taskID) = entry, !Task.isCancelled { await model.read(taskID: taskID) }
+        }
+        .onChange(of: localOptIn) { _, _ in
+            Task {
+                await model.load()
+                if model.preview == nil, case .task(let taskID) = entry { await model.read(taskID: taskID) }
+            }
+        }
+        .onChange(of: workflowRef) { _, _ in
+            if let chosenWorkflow { mode = chosenWorkflow.mode; workers = []; reviewer = nil }
+        }
+        .sheet(item: $workflowEditor) { request in
+            AgentWorkflowEditor(model: model, template: request.template) { saved in
+                workflowRef = saved.id
+                workflowEditor = nil
+            }
         }
         .onChange(of: state.collaborationScope) { _, _ in model.stopLocalIfScopeChanged() }
         .onChange(of: state.connected) { _, _ in model.stopLocalIfScopeChanged() }
@@ -473,6 +576,57 @@ struct AgentCollaborationSheet: View {
         return UUID(uuidString: formatted)
     }
 
+    private var chosenWorkflow: AgentWorkflowTemplate? {
+        model.workflows.first { $0.id == workflowRef }
+    }
+
+    private var readiness: some View {
+        GroupBox("运行前检查") {
+            VStack(alignment: .leading, spacing: 8) {
+                if !AgentCollaborationViewModel.developerOptIn {
+                    Toggle("启用本机协作", isOn: $localOptIn)
+                        .disabled(model.busy || model.running || model.review != nil || model.publicationReview != nil)
+                }
+                Text(model.available ? "Hub 已就绪" : "Hub 协作尚未就绪")
+                Text("可用 API Agent · \(model.candidates.count)").font(.caption)
+                ForEach(model.agentChecks) { check in
+                    Text("\(check.name) · \(check.problem ?? "已就绪")").font(.caption)
+                }
+                Button("打开 Agent 设置") {
+                    state.selection = "settings"
+                    dismiss()
+                }
+                .disabled(model.busy || model.running)
+            }
+        }
+    }
+
+    private var workflows: some View {
+        GroupBox("工作流模板") {
+            VStack(alignment: .leading, spacing: 8) {
+                Picker("模板", selection: $workflowRef) {
+                    Text("手动配置").tag(String?.none)
+                    ForEach(model.workflows) { template in
+                        Text("\(template.name) · v\(template.version)").tag(Optional(template.id))
+                    }
+                }
+                if let template = chosenWorkflow {
+                    Text("需要 \(template.workerCount) 个独立参与 Agent。群主消息作为本次输入。")
+                        .font(.caption)
+                }
+                if model.workflowReadFailed {
+                    Text("本机模板库暂不可读取。").font(.caption)
+                }
+                HStack {
+                    Button("新建模板…") { workflowEditor = .init(template: nil) }
+                    if let template = chosenWorkflow {
+                        Button("编辑并保存新版本…") { workflowEditor = .init(template: template) }
+                    }
+                }.disabled(model.busy || model.workflowReadFailed)
+            }
+        }
+    }
+
     private var setup: some View {
         GroupBox("任务预留与恢复") {
             VStack(alignment: .leading, spacing: 8) {
@@ -486,10 +640,14 @@ struct AgentCollaborationSheet: View {
                     Text("单 Agent").tag("focus")
                     Text("独立对比").tag("compare")
                     Text("分工与审查").tag("team")
-                }.onChange(of: mode) { _, _ in workers = []; reviewer = nil }
+                }.disabled(chosenWorkflow != nil)
+                    .onChange(of: mode) { _, _ in workers = []; reviewer = nil }
                 Picker("负责人", selection: $leader) {
                     Text("选择 Agent").tag(UUID?.none)
                     ForEach(model.candidates) { item in Text(item.profile.displayName).tag(Optional(item.id)) }
+                }.onChange(of: leader) { _, value in
+                    if let value { workers.remove(value) }
+                    if reviewer == value { reviewer = nil }
                 }
                 if mode != "focus" {
                     Text("独立参与 Agent").font(.caption)
@@ -509,8 +667,11 @@ struct AgentCollaborationSheet: View {
                 }
                 Button("预留任务卡（不调用模型）") {
                     Task { await model.reserve(sourceID: sourceID, mode: mode, leader: leader,
-                                               workers: workers, reviewer: reviewer) }
-                }.disabled(sourceID == 0 || leader == nil || model.preview != nil)
+                                               workers: workers, reviewer: reviewer, workflow: chosenWorkflow) }
+                }.disabled(sourceID == 0 || leader == nil || model.preview != nil ||
+                           (chosenWorkflow.map { $0.workerCount != workers.count } ?? false) ||
+                           (mode == "team" && (workers.isEmpty || reviewer == nil)) ||
+                           (mode == "compare" && workers.isEmpty))
                 HStack {
                     TextField("已预留任务的 UUID", text: $runIDText)
                     Button("读取任务") {
@@ -529,6 +690,9 @@ struct AgentCollaborationSheet: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text("任务：\(plan.runID.uuidString)").font(.caption).textSelection(.enabled)
                 Text("Hub 状态：\(plan.status) · 已认领 \(plan.callsUsed)/\(plan.maxCalls)")
+                if let template = model.workflow(for: plan) {
+                    Text("\(template.name) · v\(template.version)").font(.caption)
+                }
                 TextField("本次共享预算（美元，估算上限）", text: $model.budgetUSD)
                     .disabled(model.review != nil || model.running || model.busy || model.restoredRequests != nil)
                 ForEach(plan.steps) { step in
@@ -566,6 +730,9 @@ struct AgentCollaborationSheet: View {
     private func deliverySection(_ preview: AgentCollaborationPreview) -> some View {
         GroupBox("最终交付") {
             VStack(alignment: .leading, spacing: 8) {
+                if let template = model.workflow(for: preview) {
+                    Text("\(template.name) · v\(template.version)").font(.caption)
+                }
                 if let messageID = preview.publicationMessageID {
                     Text("已发布到群聊 · 消息 #\(messageID)")
                 } else if let finalKey = preview.finalDeliveryStep?.key,
@@ -600,11 +767,14 @@ struct AgentCollaborationSheet: View {
                         Text(verbatim: item.element.text).textSelection(.enabled)
                     }
                     Text("输出上限：\(step.request.maxOutputTokens) tokens · 超时：\(step.request.timeoutSeconds, specifier: "%.0f") 秒").font(.caption)
+                    if let hold = step.baseHoldMicrosUSD {
+                        Text(String(format: "基础请求预计预留 $%.6f", Double(hold) / 1_000_000)).font(.caption)
+                    }
                     Text("允许的依赖结果：" + (step.allowedDependencyOutputs.isEmpty
                          ? "无" : step.allowedDependencyOutputs.sorted().joined(separator: "、")))
                         .font(.caption)
                 }
-                Text("仅发送上述请求与单独授权的依赖结果。群聊、记忆、附件不会自动附带；所有模型结果默认留在本机。")
+                Text("加入已授权依赖结果后会重新核算预算，模型结果默认保存在本机。")
                     .font(.caption)
                 HStack {
                     if model.running {

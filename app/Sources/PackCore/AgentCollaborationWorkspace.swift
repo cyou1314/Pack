@@ -137,6 +137,7 @@ package struct AgentCollaborationReviewStep: Identifiable, Equatable, Sendable {
     package let modelID: String
     package let request: AgentChatRequest
     package let allowedDependencyOutputs: Set<String>
+    package let baseHoldMicrosUSD: Int64?
     package var id: String { key }
 }
 
@@ -239,6 +240,9 @@ package actor AgentCollaborationWorkspace {
         }
         let bindings = await memberBindings.list()
         let profiles = await registry.list()
+        let saved = try await store.binding(hubURL: preview.hubURL, runID: preview.runID)
+        // Existing approvals must still be recoverable if budget/rates changed.
+        // Execution itself always revalidates remaining budget before dispatch.
         var reviewed: [AgentCollaborationReviewStep] = []
         for step in preview.steps {
             let matches = bindings.filter { $0.hubURL == preview.hubURL && $0.memberID == step.memberID }
@@ -246,7 +250,7 @@ package actor AgentCollaborationWorkspace {
                   let profile = profiles.first(where: { $0.id == link.profileID }),
                   profile.mode == .officialAPI, profile.enabledCapabilities.contains(.chat),
                   let model = profile.modelID,
-                  AgentModelPricingCatalog.lookup(providerID: profile.providerID, modelID: model) != nil,
+                  let pricing = AgentModelPricingCatalog.lookup(providerID: profile.providerID, modelID: model),
                   try await registry.apiCredentialAvailability(id: profile.id, vault: vault) == .available,
                   let request = requests[step.key] else {
                 throw AgentCollaborationWorkspaceError.profileUnavailable
@@ -257,11 +261,24 @@ package actor AgentCollaborationWorkspace {
             }
             _ = try AgentCollaborationRequestApproval(profileID: profile.id,
                 providerID: profile.providerID, modelID: model, request: request)
+            let baseHold: Int64?
+            if saved == nil {
+                let policy = try AgentProviderClient.budgetPolicy(profile: profile, ceiling: maxRunMicrosUSD)
+                let estimate = try AgentProviderClient.estimateBaseRequest(request, pricing: pricing, policy: policy)
+                guard estimate.reservedMicrosUSD <= policy.maxRunMicrosUSD else {
+                    throw AgentCostBudgetError.runBudgetExceeded(reservedMicrosUSD: 0,
+                        requestedMicrosUSD: estimate.reservedMicrosUSD, limitMicrosUSD: policy.maxRunMicrosUSD)
+                }
+                baseHold = estimate.reservedMicrosUSD
+            } else {
+                baseHold = nil
+            }
             reviewed.append(.init(key: step.key, memberID: step.memberID, profileID: profile.id,
                                   displayName: profile.displayName, providerID: profile.providerID,
-                                  modelID: model, request: request, allowedDependencyOutputs: allowed))
+                                  modelID: model, request: request, allowedDependencyOutputs: allowed,
+                                  baseHoldMicrosUSD: baseHold))
         }
-        if let saved = try await store.binding(hubURL: preview.hubURL, runID: preview.runID) {
+        if let saved {
             guard saved.plan == preview.plan, saved.maxRunMicrosUSD == maxRunMicrosUSD,
                   saved.steps.count == reviewed.count else {
                 throw AgentCollaborationWorkspaceError.bindingChanged
