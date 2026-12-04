@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "templates": [
+    {
+      "familyID": "40638824-d690-4745-bf1e-3fa8606a7581",
+      "version": 1,
+      "name": "资料对比与报告",
+      "mode": "compare",
+      "workerCount": 1,
+      "budgetMicrosUSD": 500000,
+      "instructions": {
+        "independent-analysis": "独立核对资料，列出一致点、分歧、缺失证据和来源。",
+        "synthesis": "复核获准的分析结果，整理带来源的对照报告，并列出仍待确认的问题。"
+      }
+    },
+    {
+      "familyID": "f22e051e-5f5e-4aae-ae4c-53d8389ce215",
+      "version": 1,
+      "name": "需求评审与决策",
+      "mode": "team",
+      "workerCount": 1,
+      "budgetMicrosUSD": 500000,
+      "instructions": {
+        "worker": "拆解需求，列出目标、依赖、风险、验收条件和待确认项。",
+        "review": "独立审查获准的拆解结果，检查遗漏和假设，指出需要修订的条目。",
+        "synthesis": "基于获准的拆解与复核意见，交付决策记录、修订项和可检验的验收条件。"
+      }
+    }
+  ]
+}
