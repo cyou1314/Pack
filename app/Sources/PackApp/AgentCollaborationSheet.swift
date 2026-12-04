@@ -4,6 +4,7 @@ import PackCore
 enum AgentCollaborationEntry {
     case room
     case source(Int)
+    case extensionSource(Int, AgentWorkflowVersion)
     case task(Int)
 }
 
@@ -59,9 +60,10 @@ final class AgentCollaborationViewModel: ObservableObject {
     @Published var grants: [String: Set<String>] = [:]
     @Published var budgetUSD = "0.50"
 
-    init(state: AppState, target: AgentRoomReplyTarget) {
+    init(state: AppState, target: AgentRoomReplyTarget, preferredWorkflow: AgentWorkflowVersion? = nil) {
         self.state = state
         self.target = target
+        historicalWorkflow = preferredWorkflow
     }
 
     var targetCurrent: Bool { state.agentReplyTarget() == target }
@@ -127,7 +129,7 @@ final class AgentCollaborationViewModel: ObservableObject {
         loadingWorkflows = true
         defer { loadingWorkflows = false }
         do {
-            workflows = try await workflowCatalog.latest()
+            workflows = try await workflowCatalog.latest().filter { $0.template.extensionConfig == nil }
             workflowReadFailed = false
         } catch is CancellationError {
             return
@@ -535,8 +537,17 @@ struct AgentCollaborationSheet: View {
     init(state: AppState, target: AgentRoomReplyTarget, entry: AgentCollaborationEntry) {
         self.state = state
         self.entry = entry
-        _model = StateObject(wrappedValue: AgentCollaborationViewModel(state: state, target: target))
-        if case .source(let id) = entry { _sourceID = State(initialValue: id) }
+        switch entry {
+        case .extensionSource(let id, let version):
+            _model = StateObject(wrappedValue:
+                AgentCollaborationViewModel(state: state, target: target, preferredWorkflow: version))
+            _sourceID = State(initialValue: id)
+            _workflowRef = State(initialValue: version.id)
+            _mode = State(initialValue: version.template.mode)
+        default:
+            _model = StateObject(wrappedValue: AgentCollaborationViewModel(state: state, target: target))
+            if case .source(let id) = entry { _sourceID = State(initialValue: id) }
+        }
     }
 
     var body: some View {
@@ -624,6 +635,11 @@ struct AgentCollaborationSheet: View {
         return UUID(uuidString: formatted)
     }
 
+    private var isExtensionSource: Bool {
+        if case .extensionSource = entry { return revisionSource == nil }
+        return false
+    }
+
     private var chosenWorkflow: AgentWorkflowVersion? {
         model.workflowChoices.first { $0.id == workflowRef }
     }
@@ -657,7 +673,7 @@ struct AgentCollaborationSheet: View {
                     ForEach(model.workflowChoices) { entry in
                         Text("\(entry.template.name) · v\(entry.template.version)").tag(Optional(entry.id))
                     }
-                }.disabled(revisionSource != nil)
+                }.disabled(revisionSource != nil || isExtensionSource)
                 if let template = chosenWorkflow?.template {
                     Text("需要 \(template.workerCount) 个独立参与 Agent。群主消息作为本次输入。")
                         .font(.caption)
@@ -691,7 +707,7 @@ struct AgentCollaborationSheet: View {
                     ForEach(model.sources.filter { $0.id > (revisionSource?.sourceMessageID ?? 0) }) { message in
                         Text("#\(message.id) " + String(message.body.prefix(64))).tag(message.id)
                     }
-                }
+                }.disabled(isExtensionSource)
                 Picker("协作模式", selection: $mode) {
                     Text("单 Agent").tag("focus")
                     Text("独立对比").tag("compare")
