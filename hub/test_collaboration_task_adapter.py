@@ -14,6 +14,7 @@ from collaboration_task_adapter import (
     bind_local_execution,
     claim_bound_step,
     finish_bound_step,
+    recover_unstarted_claim,
     start_bound_step,
     cancel_run_with_tasks,
     create_run_with_tasks,
@@ -365,10 +366,18 @@ class CollaborationTaskAdapterTests(unittest.TestCase):
             fence = self.claim(run, "work-0", executor, ids)
             self.assertIsNotNone(fence)
             self.assertIsNone(self.claim(run, "work-0", executor, ids))
+            recovery = dict(actor_id=1, actor_role="owner", executor_id=executor,
+                            execution_id=ids["work-0"], now=3)
+            self.assertEqual(recover_unstarted_claim(self.conn, run, "work-0", **recovery), fence)
+            self.assertIsNone(recover_unstarted_claim(
+                self.conn, run, "work-0", **dict(recovery, executor_id=uuid.uuid4().hex)))
+            self.assertIsNone(recover_unstarted_claim(
+                self.conn, run, "work-0", **dict(recovery, execution_id=uuid.uuid4().hex)))
             self.assertFalse(self.finish(run, "work-0", executor, ids, uuid.uuid4().hex))
             self.assertFalse(self.finish(run, "work-0", executor, ids, fence))
             self.assertFalse(self.start(run, "work-0", executor, ids, uuid.uuid4().hex))
             self.assertTrue(self.start(run, "work-0", executor, ids, fence, now=3))
+            self.assertIsNone(recover_unstarted_claim(self.conn, run, "work-0", **recovery))
             self.assertTrue(self.start(run, "work-0", executor, ids, fence, now=4))
             self.assertEqual(self.conn.execute(
                 "SELECT started_at FROM collaboration_execution_starts WHERE execution_id=?",

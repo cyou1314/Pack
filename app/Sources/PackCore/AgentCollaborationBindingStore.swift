@@ -69,6 +69,8 @@ struct AgentLocalCollaborationStepBinding: Codable, Equatable, Sendable {
     // Optional for backwards-compatible decoding of the original snapshot.
     // A persisted attempt is never cleared on a lost publication receipt.
     var publicationAttempted: Bool? = nil
+    // One-shot attempts from older clients cannot move to the new route.
+    var receiptBackedPublication: Bool? = nil
 }
 
 struct AgentLocalCollaborationBinding: Codable, Equatable, Sendable {
@@ -216,10 +218,10 @@ actor AgentCollaborationBindingStore {
         try persist(next)
     }
 
-    /// Persist before any room publication. A lost response or process crash
-    /// does not permit a second publication of the same execution.
+    /// Persist the route before sending. Retry is permitted only for the same
+    /// route with an atomic Hub receipt.
     func reservePublication(plan: AgentHubCollaborationPlan, stepKey: String,
-                            executionID: UUID) throws {
+                            executionID: UUID, receiptBacked: Bool = false) throws {
         guard !storageFailed else { throw AgentCollaborationBindingError.unsafeStorage }
         var next = snapshot
         guard let r = next.runs.firstIndex(where: { $0.plan == plan }),
@@ -232,10 +234,14 @@ actor AgentCollaborationBindingStore {
               next.runs[r].steps[s].fence != nil else {
             throw AgentCollaborationBindingError.missingBinding
         }
-        guard next.runs[r].steps[s].publicationAttempted != true else {
-            throw AgentCollaborationBindingError.conflict
+        if next.runs[r].steps[s].publicationAttempted == true {
+            guard receiptBacked, next.runs[r].steps[s].receiptBackedPublication == true else {
+                throw AgentCollaborationBindingError.conflict
+            }
+            return
         }
         next.runs[r].steps[s].publicationAttempted = true
+        if receiptBacked { next.runs[r].steps[s].receiptBackedPublication = true }
         try persist(next)
     }
 
@@ -314,6 +320,7 @@ actor AgentCollaborationBindingStore {
                       executions.insert(step.executionID).inserted,
                       step.requestApproval.map({ $0.isValid && $0.profileID == step.profileID }) ?? true,
                       step.fence.map({ validHex($0, count: 32) }) ?? true,
+                      step.receiptBackedPublication != true || step.publicationAttempted == true,
                       step.publicationAttempted != true ||
                         (["answer", "synthesis"].contains(source.role) &&
                          step.requestApproval != nil && step.fence != nil) else {

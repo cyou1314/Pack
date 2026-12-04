@@ -118,12 +118,20 @@ struct AgentCollaborationCoordinator: Sendable {
         } else {
             let claimed = try await command(.claim(runID: runID, stepKey: step.key,
                                                    executionID: executionID), binding)
-            guard claimed.accepted, let value = claimed.fence,
+            let receipt: AgentExecutorCommandReply
+            if claimed.accepted {
+                receipt = claimed
+            } else {
+                // Explicit resume may find a claim committed before its reply
+                // was saved. The Hub returns the original fence only if no
+                // provider dispatch has been authorized.
+                receipt = try await command(.recoverClaim(runID: runID, stepKey: step.key,
+                                                          executionID: executionID), binding)
+            }
+            guard receipt.accepted, let value = receipt.fence,
                   AgentExecutorCommand.validFence(value) else {
                 throw AgentCollaborationCoordinatorError.claimRejected
             }
-            // A crash or lost reply before this write leaves a held claim;
-            // the Hub will not issue another fence. Fail closed, no model call.
             try await store.recordClaim(hubURL: binding.plan.hubURL, runID: runID,
                                         stepKey: step.key, executionID: executionID, fence: value)
             fence = value

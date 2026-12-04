@@ -518,6 +518,31 @@ def claim_bound_step(conn, run_id, step_key, *, actor_id, actor_role,
     return fence
 
 
+def recover_unstarted_claim(conn, run_id, step_key, *, actor_id, actor_role,
+                            executor_id, execution_id, now):
+    """Recover the same fence using a fresh signature, only before dispatch."""
+    _require_write(conn)
+    _require_execution_owner(conn, run_id, actor_id, actor_role)
+    if not collaboration_store._active(conn, run_id, now):
+        sync_terminal_tasks(conn, run_id, now=now)
+        return None
+    live = conn.execute(
+        """SELECT s.fence,b.fence_digest,s.member_id,r.room_id
+           FROM collaboration_execution_bindings b
+           JOIN collaboration_steps s ON s.run_id=b.run_id AND s.step_key=b.step_key
+           JOIN collaboration_runs r ON r.id=b.run_id
+           JOIN collaboration_execution_starts p ON p.execution_id=b.execution_id
+           WHERE b.run_id=? AND b.step_key=? AND b.executor_id=? AND b.execution_id=?
+             AND s.status='running' AND s.fence IS NOT NULL AND b.fence_digest IS NOT NULL
+             AND b.completion_succeeded IS NULL AND p.started_at IS NULL""",
+        (run_id, step_key, executor_id, execution_id),
+    ).fetchone()
+    if live is None or not collaboration_store._member_is_eligible(conn, live[2], live[3]):
+        return None
+    expected = hashlib.sha256(live[0].encode("ascii")).hexdigest()
+    return live[0] if hmac.compare_digest(live[1], expected) else None
+
+
 def start_bound_step(conn, run_id, step_key, *, actor_id, actor_role,
                      executor_id, execution_id, fence, now):
     """Confirm the live fence and durably record the first dispatch approval."""
@@ -686,6 +711,7 @@ def _command_payload(payload):
     required = {
         "bind": common | {"execution_ids"},
         "claim": common | {"step_key", "execution_id"},
+        "recover_claim": common | {"step_key", "execution_id"},
         "revalidate": common | {"step_key", "execution_id", "fence"},
         "finish": common | {"step_key", "execution_id", "fence", "succeeded"},
     }
@@ -706,7 +732,7 @@ def _command_payload(payload):
         ) is None:
             raise ValueError("invalid step key")
         _opaque_id(obj["execution_id"], "execution ID")
-        if action != "claim":
+        if action in ("revalidate", "finish"):
             _opaque_id(obj["fence"], "fence")
         if action == "finish" and type(obj["succeeded"]) is not bool:
             raise ValueError("invalid completion")
@@ -717,9 +743,9 @@ def execute_signed_command(conn, *, actor_id, actor_role, executor_id, issued_at
                            nonce, payload, signature, now):
     """Verify a fresh device signature and perform one metadata-only transition.
 
-    All checks and nonce consumption share the same write transaction. A lost
-    claim response cannot be replayed to retrieve its fence; a fresh signed
-    finish can acknowledge a previously committed identical receipt.
+    All checks and nonce consumption share the same write transaction.
+    Fresh signatures can recover an unstarted claim or acknowledge a previously
+    committed identical finish. Replay of an original signature is rejected.
     """
     _require_write(conn)
     _active_owner(conn, actor_id, actor_role)
@@ -769,6 +795,9 @@ def execute_signed_command(conn, *, actor_id, actor_role, executor_id, issued_at
                     if collaboration_store._member_is_eligible(conn, s["member_id"], run["room_id"])}
         fence = claim_bound_step(conn, run_id, step_key, execution_id=execution_id,
                                  eligible_member_ids=eligible, **identity)
+        return {"accepted": fence is not None, "fence": fence}
+    if obj["action"] == "recover_claim":
+        fence = recover_unstarted_claim(conn, run_id, step_key, execution_id=execution_id, **identity)
         return {"accepted": fence is not None, "fence": fence}
     if obj["action"] == "finish":
         accepted = finish_bound_step(

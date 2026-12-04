@@ -271,7 +271,7 @@ actor HubClient {
     private static let canonicalCollaborationTools: Set<String> = [
         "collaboration_executor_status", "collaboration_run_create", "collaboration_run_get",
         "collaboration_run_cancel", "collaboration_executor_pair", "collaboration_executor_revoke",
-        "collaboration_executor_command"
+        "collaboration_executor_command", "collaboration_run_publish"
     ]
 
     func isolatedCollaborationCommand(_ command: AgentSignedExecutorCommand) async throws
@@ -310,6 +310,29 @@ actor HubClient {
         let wire = runID.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         return try collaborationPreview(await canonicalCallOnce(name: "collaboration_run_get",
                                                         args: ["run_id": wire]))
+    }
+
+    func readCollaboration(taskID: Int, roomID: Int) async throws -> AgentCollaborationPreview {
+        let preview = try collaborationPreview(await canonicalCallOnce(name: "collaboration_run_get",
+            args: ["task_id": taskID, "room_id": roomID]))
+        guard preview.roomID == roomID, preview.steps.contains(where: { $0.taskID == taskID }) else {
+            throw HubError.badResponse("collaboration task does not match the current room")
+        }
+        return preview
+    }
+
+    func publishCollaboration(runID: UUID, executionID: UUID, roomID: Int,
+                              room: String, body: String) async throws -> Int {
+        let run = runID.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let execution = executionID.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let receipt = try await canonicalCallOnce(name: "collaboration_run_publish", args: [
+            "run_id": run, "execution_id": execution, "room_id": roomID, "room": room, "body": body
+        ])
+        guard receipt["run_id"] as? String == run, optIntVal(receipt["room_id"]) == roomID,
+              let messageID = optIntVal(receipt["message_id"]), messageID > 0 else {
+            throw HubError.badResponse("collaboration publication receipt does not match")
+        }
+        return messageID
     }
 
     func cancelCollaboration(runID: UUID) async throws -> AgentCollaborationPreview {
