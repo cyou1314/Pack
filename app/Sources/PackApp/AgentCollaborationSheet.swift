@@ -304,14 +304,26 @@ final class AgentCollaborationViewModel: ObservableObject {
         busy = true
         defer { busy = false }
         do {
-            let requests = restoredRequests ?? prompts.mapValues {
-                AgentChatRequest(messages: [.init(role: .user, text: $0)])
+            var requests: [String: AgentChatRequest]
+            if let restoredRequests {
+                requests = restoredRequests
+            } else {
+                requests = prompts.mapValues { AgentChatRequest(messages: [.init(role: .user, text: $0)]) }
+                if sources.first(where: { $0.id == preview.sourceMessageID })?.body.contains("【技能：") == true {
+                    guard let client else { throw AgentCollaborationSkillError.unavailable }
+                    let skills = try await client.readCollaborationSkills(preview)
+                    requests = try skills.applying(to: requests)
+                }
             }
             let result = try await workspace.review(preview, requests: requests, grants: grants,
                 maxRunMicrosUSD: micros)
             guard targetCurrent else { note = "群聊或连接已变化。"; return }
             review = result
             note = "确认后才会配对本机设备并调用模型。"
+        } catch AgentCollaborationSkillError.unassigned(let names) {
+            note = "以下技能未指派给本次任务的任何 Agent：\(names.joined(separator: "、"))。请先在 Hub 确认指派。"
+        } catch is AgentCollaborationSkillError {
+            note = "无法确认 Hub 技能。请检查技能引用、成员指派和当前 Hub 版本。"
         } catch AgentCostBudgetError.requestBudgetExceeded(let estimate, let limit) {
             note = String(format: "某步骤预计需预留 $%.6f，超过单次上限 $%.6f。",
                           Double(estimate) / 1_000_000, Double(limit) / 1_000_000)
@@ -364,6 +376,8 @@ final class AgentCollaborationViewModel: ObservableObject {
                 self.note = "已完成；模型输出保存在本机，不会自动发送到群聊。"
             } catch is CancellationError {
                 self.note = "本机执行已请求停止；已发出的服务商请求可能仍计费。"
+            } catch AgentCollaborationCoordinatorError.authorizationRevoked {
+                self.note = "Hub 授权或技能版本已变化。请核对指派和原任务，再决定是否发起新任务。"
             } catch {
                 self.note = "执行中断。请打开原任务并审阅请求后继续；结果不明的模型调用需要先核对。"
             }
@@ -824,7 +838,8 @@ struct AgentCollaborationSheet: View {
                 ForEach(review.steps) { step in
                     Text("\(step.key) · \(step.displayName) · \(step.providerID)/\(step.modelID)").bold()
                     ForEach(Array(step.request.messages.enumerated()), id: \.offset) { item in
-                        Text(item.element.role.rawValue).font(.caption).foregroundStyle(.secondary)
+                        Text(item.element.role == .system ? "系统指令 · 会发给此服务商" : item.element.role.rawValue)
+                            .font(.caption).foregroundStyle(.secondary)
                         Text(verbatim: item.element.text).textSelection(.enabled)
                     }
                     Text("输出上限：\(step.request.maxOutputTokens) tokens · 超时：\(step.request.timeoutSeconds, specifier: "%.0f") 秒").font(.caption)

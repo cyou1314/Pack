@@ -21,6 +21,7 @@ public struct AgentChatRequest: Codable, Equatable, Sendable {
     public let messages: [AgentChatMessage]
     public let maxOutputTokens: Int
     public let timeoutSeconds: TimeInterval
+    package var collaborationSkillDigest: String? = nil
 
     public init(messages: [AgentChatMessage],
                 maxOutputTokens: Int = 1024,
@@ -39,7 +40,8 @@ public struct AgentChatRequest: Codable, Equatable, Sendable {
                   $0.text.utf8.count <= 1_000_000
               }),
               (16...65_536).contains(maxOutputTokens),
-              (5...180).contains(timeoutSeconds) else {
+              (5...180).contains(timeoutSeconds),
+              collaborationSkillDigest.map(AgentExecutorCommand.validSkillDigest) ?? true else {
             throw AgentProviderError.invalidRequest
         }
     }
@@ -271,6 +273,7 @@ public struct AgentProviderClient: Sendable {
         let messages: [FingerprintMessage]
         let maxOutputTokens: Int
         let timeoutSeconds: TimeInterval
+        let collaborationSkillDigest: String?
     }
 
     static func requestFingerprint(_ request: AgentChatRequest,
@@ -285,7 +288,8 @@ public struct AgentProviderClient: Sendable {
                 FingerprintMessage(role: $0.role.rawValue, text: $0.text)
             },
             maxOutputTokens: request.maxOutputTokens,
-            timeoutSeconds: request.timeoutSeconds)
+            timeoutSeconds: request.timeoutSeconds,
+            collaborationSkillDigest: request.collaborationSkillDigest)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let digest = SHA256.hash(data: try encoder.encode(envelope))

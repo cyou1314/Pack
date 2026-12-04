@@ -3668,6 +3668,51 @@ def build_server(*, _legacy_rehearsal=False):
                 conn.close()
 
         @mcp.tool
+        def collaboration_run_skills(run_id: str, room_id: int) -> dict:
+            """Preview the explicitly referenced Hub skill versions assigned to each step."""
+            if not re.fullmatch(r"[a-f0-9]{32}", run_id) or room_id <= 0:
+                raise ValueError("invalid collaboration skill lookup")
+            me = authenticate()
+            from collaboration_store import _member_is_eligible
+            from collaboration_task_adapter import (
+                collaboration_skill_names, collaboration_member_skills, collaboration_skill_digest,
+            )
+            conn = db()
+            try:
+                conn.execute("BEGIN")
+                _executor_owner(conn, me)
+                source = conn.execute(
+                    """SELECT m.id,m.body FROM collaboration_runs r
+                       JOIN rooms rm ON rm.id=r.room_id
+                       JOIN messages m ON m.id=r.source_message_id AND m.room_id=r.room_id
+                       WHERE r.id=? AND r.room_id=? AND r.owner_id=? AND r.status='active'
+                         AND r.deadline>? AND rm.archived_at IS NULL AND m.author_id=r.owner_id
+                         AND m.kind='chat' AND m.deleted_at IS NULL AND m.edited_at IS r.source_message_edited_at""",
+                    (run_id, room_id, me["id"], time.time()),
+                ).fetchone()
+                if source is None:
+                    raise ValueError("collaboration skill source unavailable")
+                names = collaboration_skill_names(source["body"])
+                steps = {}
+                if names:
+                    for row in conn.execute(
+                        "SELECT step_key,member_id FROM collaboration_steps WHERE run_id=?", (run_id,)
+                    ).fetchall():
+                        if not _member_is_eligible(conn, row["member_id"], room_id):
+                            raise ValueError("collaboration skill member unavailable")
+                        selected = collaboration_member_skills(conn, row["member_id"], names)
+                        steps[row["step_key"]] = {
+                            "member_id": row["member_id"], "skills": selected,
+                            "digest": collaboration_skill_digest(selected),
+                        }
+                    if len(json.dumps(steps, ensure_ascii=False).encode("utf-8")) > 262144:
+                        raise ValueError("collaboration skill preview exceeds the context limit")
+                return {"run_id": run_id, "room_id": room_id, "source_message_id": source["id"],
+                        "requested": names, "steps": steps}
+            finally:
+                conn.close()
+
+        @mcp.tool
         def collaboration_run_return(run_id: str, room_id: int, room: str) -> dict:
             """Record the owner's decision to return an unpublished result for revision."""
             if not re.fullmatch(r"[a-f0-9]{32}", run_id) or room_id <= 0 or not room:
