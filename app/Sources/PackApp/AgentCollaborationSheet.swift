@@ -568,9 +568,10 @@ struct AgentCollaborationSheet: View {
             VStack(alignment: .leading, spacing: 8) {
                 if let messageID = preview.publicationMessageID {
                     Text("已发布到群聊 · 消息 #\(messageID)")
-                } else if let final = model.localRuns.first(where: { $0.id == preview.runID })?.steps.first(where: {
-                    $0.state == .completed && ["answer", "synthesis"].contains($0.id)
-                }) {
+                } else if let finalKey = preview.finalDeliveryStep?.key,
+                          let final = model.localRuns.first(where: { $0.id == preview.runID })?.steps.first(where: {
+                              $0.id == finalKey && $0.state == .completed
+                          }) {
                     if final.publicationAttempted && !final.receiptBackedPublication {
                         Text("这次发布使用旧版协议，请在原群聊核对。")
                     } else {

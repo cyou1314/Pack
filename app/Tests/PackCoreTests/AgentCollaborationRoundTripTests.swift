@@ -29,13 +29,32 @@ private actor CollaborationFixtureSecrets: AgentSecretBackend {
 
 private actor CollaborationFixtureProvider: AgentHTTPTransport {
     static let result = "COLLABORATION_ROUND_TRIP_RESULT"
+    static let openAIAnalysis = "PRIVATE_OPENAI_ANALYSIS"
+    static let geminiAnalysis = "AUTHORIZED_GEMINI_ANALYSIS"
+    static let synthesis = "COMPARE_FINAL_DELIVERY"
     private(set) var calls = 0
+    private(set) var bodies: [String] = []
 
     func send(_ request: AgentHTTPRequest) async throws -> AgentHTTPResponse {
         calls += 1
+        let body = String(decoding: request.body, as: UTF8.self)
+        bodies.append(body)
+        if request.url.host == "generativelanguage.googleapis.com" {
+            let response = """
+            {"id":"gemini-fixture","status":"completed","model":"gemini-4-carbon","service_tier":"standard",
+             "steps":[{"type":"model_output","content":[{"type":"text","text":"\(Self.geminiAnalysis)"}]}],
+             "usage":{"total_input_tokens":12,"total_output_tokens":7,"total_tokens":19}}
+            """
+            return .init(statusCode: 200, headers: [:], body: Data(response.utf8))
+        }
+        XCTAssertEqual(request.url.host, "api.openai.com")
+        let result: String
+        if body.contains("SYNTHESIZE_FIXTURE") { result = Self.synthesis }
+        else if body.contains("OPENAI_ANALYZE_FIXTURE") { result = Self.openAIAnalysis }
+        else { result = Self.result }
         let response = """
         {"id":"fixture-response","status":"completed","model":"gpt-6.2-sol",
-         "output":[{"type":"message","content":[{"type":"output_text","text":"\(Self.result)"}]}],
+         "output":[{"type":"message","content":[{"type":"output_text","text":"\(result)"}]}],
          "service_tier":"default","usage":{"input_tokens":12,"output_tokens":7}}
         """
         return .init(statusCode: 200, headers: [:], body: Data(response.utf8))
@@ -262,6 +281,66 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         XCTAssertEqual(matching.first?["body"] as? String, confirmed.body)
         XCTAssertEqual(matching.first?["author"] as? String, "owner")
         XCTAssertEqual(matching.first?["kind"] as? String, "chat")
+        try await verifyCompareFlow(owner: owner, dispatcher: dispatcher, pair: pair, endpoint: endpoint,
+                                    directory: workspaceDirectory, secrets: secrets, provider: provider)
+    }
+
+    private func verifyCompareFlow(owner: HubClient, dispatcher: HubClient,
+                                   pair: AgentCollaborationWorkspace.Pair, endpoint: String, directory: URL,
+                                   secrets: CollaborationFixtureSecrets, provider: CollaborationFixtureProvider)
+        async throws {
+        let member = try await dispatcher.call(name: "member_register", args: ["name": "fixture-gemini"])
+        let memberID = try XCTUnwrap(member["member_id"] as? Int)
+        let id = UUID()
+        let profile = AgentProfile(id: id, providerID: "gemini-api", displayName: "Gemini fixture",
+            mode: .officialAPI, modelID: "gemini-4-carbon",
+            credentialReference: .forProfile(id: id, mode: .officialAPI),
+            contextBoundary: .packWorkspace, memoryBoundary: .packManaged, enabledCapabilities: [.chat])
+        let registry = try AgentRegistryStore(directory: directory)
+        try await registry.provisionAPIProfile(profile, apiKey: "fixture-only-gemini-key",
+                                               vault: AgentCredentialVault(backend: secrets))
+        let links = try AgentHubMemberBindingStore(directory: directory)
+        try await links.insert(.init(profileID: id, hubURL: endpoint, memberID: memberID,
+                                     memberName: "fixture-gemini"), profile: profile)
+
+        let source = try await owner.call(name: "room_post", args: ["room": "pack-main", "body": "Compare fixture source"])
+        let sourceID = try XCTUnwrap(source["message_id"] as? Int)
+        let plan = try await owner.reserveCollaboration(room: "pack-main", sourceMessageID: sourceID,
+            mode: "compare", leader: "fixture-agent", workers: ["fixture-gemini"], reviewer: "", maxCalls: 3)
+        let final = try XCTUnwrap(plan.finalDeliveryStep)
+        XCTAssertEqual(final.key, "final")
+        XCTAssertEqual(final.role, "synthesis")
+        let request: (String) -> AgentChatRequest = { .init(messages: [.init(role: .user, text: $0)]) }
+        let ws = try openWorkspace(directory, secrets: secrets, provider: provider)
+        let review = try await ws.review(plan, requests: [
+            "analysis-0": request("OPENAI_ANALYZE_FIXTURE"),
+            "analysis-1": request("GEMINI_ANALYZE_FIXTURE"),
+            "final": request("SYNTHESIZE_FIXTURE"),
+        ], grants: ["final": ["analysis-1"]], maxRunMicrosUSD: 500_000)
+        let results = try await ws.executeApproved(review, pair: pair) { signed in
+            try await owner.collaborationExecutorCommand(signed)
+        }
+        XCTAssertEqual(Set(results.values.map(\.text)), [
+            CollaborationFixtureProvider.openAIAnalysis, CollaborationFixtureProvider.geminiAnalysis,
+            CollaborationFixtureProvider.synthesis
+        ])
+        let bodies = await provider.bodies
+        XCTAssertEqual(bodies.count, 4)
+        let synthesis = try XCTUnwrap(bodies.last)
+        XCTAssertTrue(synthesis.contains("SYNTHESIZE_FIXTURE"))
+        XCTAssertTrue(synthesis.contains(CollaborationFixtureProvider.geminiAnalysis))
+        XCTAssertFalse(synthesis.contains(CollaborationFixtureProvider.openAIAnalysis))
+
+        let completed = try await owner.readCollaboration(taskID: final.taskID, roomID: plan.roomID)
+        XCTAssertEqual(completed.status, "succeeded")
+        XCTAssertEqual(completed.callsUsed, 3)
+        let delivery = try await ws.preparePublication(completed, stepKey: final.key, receiptBacked: true)
+        XCTAssertTrue(delivery.publication.body.contains(CollaborationFixtureProvider.synthesis))
+        let confirmed = try await ws.authorizePublication(delivery, preview: completed)
+        let messageID = try await owner.publishCollaboration(runID: completed.runID,
+            executionID: delivery.executionID, roomID: completed.roomID, room: "pack-main", body: confirmed.body)
+        let reopened = try await owner.readCollaboration(taskID: final.taskID, roomID: plan.roomID)
+        XCTAssertEqual(reopened.publicationMessageID, messageID)
     }
 
     private func fixtureEndpoint(_ directory: URL, process: Process) async throws -> String {

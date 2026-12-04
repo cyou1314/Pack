@@ -88,6 +88,10 @@ package struct AgentCollaborationPreview: Equatable, Sendable {
         try AgentCollaborationBindingStore.validatePlan(plan)
     }
 
+    package var finalDeliveryStep: Step? {
+        steps.first { $0.role == "answer" || $0.role == "synthesis" }
+    }
+
     var plan: AgentHubCollaborationPlan {
         .init(hubURL: hubURL, runID: runID, roomID: roomID,
               sourceMessageID: sourceMessageID, ownerID: ownerID,
@@ -296,8 +300,7 @@ package actor AgentCollaborationWorkspace {
         async throws -> AgentCollaborationPublicationReview {
         guard !active, preview.status == "succeeded",
               preview.steps.allSatisfy({ $0.status == "succeeded" }),
-              let remote = preview.steps.first(where: { $0.key == stepKey }),
-              ["answer", "synthesis"].contains(remote.role),
+              preview.finalDeliveryStep?.key == stepKey,
               let binding = try await store.binding(hubURL: preview.hubURL, runID: preview.runID),
               binding.plan == preview.plan,
               let step = binding.steps.first(where: { $0.key == stepKey }),
