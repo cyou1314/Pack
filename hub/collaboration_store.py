@@ -58,6 +58,12 @@ CREATE TABLE IF NOT EXISTS collaboration_dependencies (
     FOREIGN KEY(run_id, prerequisite)
         REFERENCES collaboration_steps(run_id, step_key) ON DELETE CASCADE
 );
+-- Store the receipt and content digest; the approved text lives in messages.
+CREATE TABLE IF NOT EXISTS collaboration_run_publications (
+    run_id TEXT PRIMARY KEY REFERENCES collaboration_runs(id) ON DELETE RESTRICT,
+    message_id INTEGER NOT NULL UNIQUE REFERENCES messages(id) ON DELETE RESTRICT,
+    body_sha256 TEXT NOT NULL CHECK(length(body_sha256)=64)
+);
 CREATE INDEX IF NOT EXISTS idx_collaboration_active_deadline
     ON collaboration_runs(deadline) WHERE status='active';
 CREATE INDEX IF NOT EXISTS idx_collaboration_pending_steps

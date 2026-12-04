@@ -158,8 +158,10 @@ final class AgentCollaborationViewModel: ObservableObject {
                 note = "任务不属于当前已确认的群聊。"; return
             }
             try await install(result)
-            if result.status == "succeeded" {
-                note = "任务已完成。可在下方审阅本机保存的结果。"
+            if let messageID = result.publicationMessageID {
+                note = "最终结果已发布 · 消息 #\(messageID)"
+            } else if result.status == "succeeded" {
+                note = "任务已完成。可审阅本机保存的结果。"
             } else if result.status != "active" {
                 note = "任务已结束。可查看本机执行记录。"
             } else if restoredRequests != nil {
@@ -317,8 +319,14 @@ final class AgentCollaborationViewModel: ObservableObject {
             let remote = try await client.readCollaboration(runID: runID)
             guard targetCurrent, remote.roomID == target.roomID, remote.ownerID == ownerID,
                   remote.runID == runID else { throw CancellationError() }
-            let review = try await workspace.preparePublication(remote, stepKey: stepKey)
+            if let messageID = remote.publicationMessageID {
+                preview = remote
+                note = "最终结果已发布 · 消息 #\(messageID)"
+                return
+            }
+            let review = try await workspace.preparePublication(remote, stepKey: stepKey, receiptBacked: true)
             guard targetCurrent, !Task.isCancelled else { throw CancellationError() }
+            preview = remote
             publicationReview = review
             note = "请审阅以下完整最终结果，确认后才会发布。"
         } catch {
@@ -333,27 +341,36 @@ final class AgentCollaborationViewModel: ObservableObject {
               let review = publicationReview, let client, let workspace, let ownerID else { return }
         busy = true
         defer { busy = false; publicationReview = nil }
+        let publication: AgentReplyPublication
         do {
             let remote = try await client.readCollaboration(runID: review.runID)
             guard targetCurrent, remote.roomID == target.roomID, remote.ownerID == ownerID,
                   remote.runID == review.runID else { throw CancellationError() }
-            let publication = try await workspace.authorizePublication(review, preview: remote)
-            // The persisted attempt remains consumed even when scope changes
-            // after this point. Never automatically resend a possible write.
-            guard targetCurrent, !Task.isCancelled else {
-                note = "连接已变化，已保留发布尝试标记。请核对原群聊。"
-                await refreshLocal()
+            preview = remote
+            if let messageID = remote.publicationMessageID {
+                note = "最终结果已发布 · 消息 #\(messageID)"
                 return
             }
-            let outcome = await state.publishAgentReply(publication, to: target)
-            switch outcome {
-            case .published(let id): note = "最终结果已发布 · 消息 #\(id)"
-            case .notSent: note = "未发布，已保留尝试标记。请核对原群聊，不会自动重发。"
-            case .uncertain: note = "发布回执不确定；请核对原群聊，不会自动重发。"
-            }
+            publication = try await workspace.authorizePublication(review, preview: remote)
         } catch {
-            note = "发布授权或持久化失败，未发送；请核对本机记录和群聊。"
+            note = "未能确认发布授权。请在原任务重新打开结果审阅。"
+            return
         }
+        guard targetCurrent, !Task.isCancelled else {
+            note = "群聊或连接已变化。请回到原任务继续。"
+            await refreshLocal()
+            return
+        }
+        do {
+            let id = try await client.publishCollaboration(runID: review.runID,
+                executionID: review.executionID, roomID: target.roomID, room: target.room,
+                body: publication.body)
+            note = "最终结果已发布 · 消息 #\(id)"
+            if targetCurrent { await state.refresh() }
+        } catch {
+            note = "未收到发布回执。请在当前任务核对发布状态。"
+        }
+        await refreshRemoteStatus()
         await refreshLocal()
     }
 
@@ -415,7 +432,8 @@ struct AgentCollaborationSheet: View {
                     } else if let review = model.review {
                         reviewSection(review)
                     } else if let preview = model.preview {
-                        planSection(preview)
+                        if preview.status == "succeeded" { deliverySection(preview) }
+                        else { planSection(preview) }
                     }
                     localResults
                 }
@@ -545,6 +563,30 @@ struct AgentCollaborationSheet: View {
         }
     }
 
+    private func deliverySection(_ preview: AgentCollaborationPreview) -> some View {
+        GroupBox("最终交付") {
+            VStack(alignment: .leading, spacing: 8) {
+                if let messageID = preview.publicationMessageID {
+                    Text("已发布到群聊 · 消息 #\(messageID)")
+                } else if let final = model.localRuns.first(where: { $0.id == preview.runID })?.steps.first(where: {
+                    $0.state == .completed && ["answer", "synthesis"].contains($0.id)
+                }) {
+                    if final.publicationAttempted && !final.receiptBackedPublication {
+                        Text("这次发布使用旧版协议，请在原群聊核对。")
+                    } else {
+                        Button(final.publicationAttempted ? "核对发布状态…" : "审阅结果并发布…") {
+                            Task { await model.preparePublication(runID: preview.runID, stepKey: final.id) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(model.busy || !model.targetCurrent)
+                    }
+                } else {
+                    Text("请在保存本次执行记录的设备上审阅结果。")
+                }
+            }
+        }
+    }
+
     private func reviewSection(_ review: AgentCollaborationReview) -> some View {
         GroupBox("最终授权确认") {
             VStack(alignment: .leading, spacing: 8) {
@@ -564,7 +606,12 @@ struct AgentCollaborationSheet: View {
                 Text("仅发送上述请求与单独授权的依赖结果。群聊、记忆、附件不会自动附带；所有模型结果默认留在本机。")
                     .font(.caption)
                 HStack {
-                    Button("返回修改") { model.discardReview() }.disabled(model.running)
+                    if model.running {
+                        Button("取消此任务", role: .destructive) { Task { await model.cancel() } }
+                            .disabled(model.cancelling || !model.targetCurrent)
+                    } else {
+                        Button("返回修改") { model.discardReview() }
+                    }
                     Spacer()
                     Button(model.running ? "执行中…" : "确认执行") { model.execute() }
                         .buttonStyle(.borderedProminent)
@@ -602,20 +649,14 @@ struct AgentCollaborationSheet: View {
                             Text("\(step.id)：\(step.state?.rawValue ?? "尚未开始")")
                             if let response = step.response {
                                 Text(verbatim: response.text).textSelection(.enabled)
-                                if step.publicationAttempted {
-                                    Text("已保留发布尝试，请核对原群聊。").font(.caption)
-                                } else if ["answer", "synthesis"].contains(step.id), step.state == .completed {
-                                    Button("审阅最终结果并发布…") {
-                                        Task { await model.preparePublication(runID: run.id, stepKey: step.id) }
-                                    }
-                                    .disabled(!model.available || !model.targetCurrent || model.busy ||
-                                              model.running || model.cancelling || model.review != nil ||
-                                              model.publicationReview != nil)
+                                if step.publicationAttempted && !step.receiptBackedPublication {
+                                    Text("旧版发布回执待核对。").font(.caption)
                                 }
                             }
                         }
                         Button("读取原任务") { Task { await model.read(runID: run.id) } }
-                            .disabled(!model.available || model.running || model.busy || model.review != nil || !model.targetCurrent)
+                            .disabled(!model.available || model.running || model.busy || model.review != nil ||
+                                      model.publicationReview != nil || !model.targetCurrent)
                     } label: {
                         Text(run.id.uuidString).font(.caption).textSelection(.enabled)
                     }

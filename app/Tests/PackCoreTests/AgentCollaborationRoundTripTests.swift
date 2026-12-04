@@ -45,7 +45,6 @@ private actor CollaborationFixtureProvider: AgentHTTPTransport {
 final class AgentCollaborationRoundTripTests: XCTestCase {
     private enum Interrupt: Error {
         case beforeHubCompletion
-        case afterPublicationCommit
     }
 
     private struct CommandAction: Decodable {
@@ -197,34 +196,47 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let complete = try await owner.readCollaboration(runID: preview.runID)
         XCTAssertEqual(complete.status, "succeeded")
         XCTAssertEqual(complete.callsUsed, 1)
-        let board = try await owner.call(name: "task_list", args: ["room": "pack-main"])
+        let board = try await dispatcher.call(name: "task_list", args: ["room": "pack-main"])
         let boardRows = try XCTUnwrap(board["tasks"] as? [[String: Any]])
         let completedCard = try XCTUnwrap(boardRows.first { $0["id"] as? Int == taskID })
         XCTAssertEqual(completedCard["collaboration_step_status"] as? String, "succeeded")
 
-        let publication = try await recovered.preparePublication(complete, stepKey: "answer")
+        let publication = try await recovered.preparePublication(complete, stepKey: "answer", receiptBacked: true)
         XCTAssertTrue(publication.publication.body.contains(CollaborationFixtureProvider.result))
         XCTAssertFalse(publication.publication.body.contains("LOCAL_REQUEST_FIXTURE"))
-        let confirmed = try await recovered.authorizePublication(publication, preview: complete)
-        do {
-            let receipt = try await owner.publishAgentReply(roomID: complete.roomID, room: "pack-main",
-                                                            body: confirmed.body)
-            _ = try XCTUnwrap(receipt["message_id"] as? Int)
-            throw Interrupt.afterPublicationCommit  // The App loses the receipt after the Hub commits.
-        } catch Interrupt.afterPublicationCommit { }
-
+        // Crash after writing the local intent, before sending anything to the Hub.
+        _ = try await recovered.authorizePublication(publication, preview: complete)
         let reopened = try openWorkspace(workspaceDirectory, secrets: secrets, provider: provider)
-        let fresh = try await owner.readCollaboration(runID: preview.runID)
+        let fresh = try await owner.readCollaboration(taskID: taskID, roomID: preview.roomID)
+        XCTAssertNil(fresh.publicationMessageID)
+        let retry = try await reopened.preparePublication(fresh, stepKey: "answer", receiptBacked: true)
+        let confirmed = try await reopened.authorizePublication(retry, preview: fresh)
         do {
-            _ = try await reopened.authorizePublication(publication, preview: fresh)
-            XCTFail("A reopened workspace must not authorize a second send after a lost receipt")
-        } catch AgentCollaborationWorkspaceError.publicationUnavailable { }
+            _ = try await owner.publishCollaboration(runID: fresh.runID, executionID: UUID(),
+                roomID: fresh.roomID, room: "pack-main", body: confirmed.body)
+            XCTFail("An unrelated execution must not publish this task's result")
+        } catch is HubError { }
+        // Commit the publication and discard the response. Opening the task again
+        // must show the receipt even when the App never recorded the response.
+        _ = try await owner.publishCollaboration(runID: fresh.runID, executionID: retry.executionID,
+            roomID: fresh.roomID, room: "pack-main", body: confirmed.body)
+        let afterLostReceipt = try await owner.readCollaboration(taskID: taskID, roomID: preview.roomID)
+        let publishedID = try XCTUnwrap(afterLostReceipt.publicationMessageID)
+        let duplicate = try await owner.publishCollaboration(runID: fresh.runID, executionID: retry.executionID,
+            roomID: fresh.roomID, room: "pack-main", body: confirmed.body)
+        XCTAssertEqual(duplicate, publishedID)
+        do {
+            _ = try await owner.publishCollaboration(runID: fresh.runID, executionID: retry.executionID,
+                roomID: fresh.roomID, room: "pack-main", body: confirmed.body + " changed")
+            XCTFail("A retry must not replace the original result")
+        } catch is HubError { }
         let history = try await owner.call(name: "room_read_new", args: ["room": "pack-main"])
         let messages = try XCTUnwrap(history["messages"] as? [[String: Any]])
         let matching = messages.filter {
             ($0["body"] as? String)?.contains(CollaborationFixtureProvider.result) == true
         }
         XCTAssertEqual(matching.count, 1)
+        XCTAssertEqual(matching.first?["id"] as? Int, publishedID)
         XCTAssertEqual(matching.first?["body"] as? String, confirmed.body)
         XCTAssertEqual(matching.first?["author"] as? String, "owner")
         XCTAssertEqual(matching.first?["kind"] as? String, "chat")

@@ -3547,6 +3547,15 @@ def build_server(*, _legacy_rehearsal=False):
             ).fetchone():
                 raise ValueError("forbidden: active room member required")
             snapshot = task_links_snapshot(conn, run_id)
+            if snapshot is None:
+                raise ValueError("collaboration run not found")
+            if not _legacy_rehearsal:
+                publication = conn.execute(
+                    "SELECT message_id FROM collaboration_run_publications WHERE run_id=?",
+                    (run_id,),
+                ).fetchone()
+                if publication is not None:
+                    snapshot["publication_message_id"] = publication["message_id"]
             return {"run": snapshot, "execution_enabled": False}
         finally:
             conn.close()
@@ -3615,6 +3624,60 @@ def build_server(*, _legacy_rehearsal=False):
             try:
                 _executor_owner(conn, me)
                 return {"available": True, "owner_id": me["id"]}
+            finally:
+                conn.close()
+
+        @mcp.tool
+        def collaboration_run_publish(run_id: str, execution_id: str, room_id: int,
+                                      room: str, body: str) -> dict:
+            """Publish the owner's reviewed final text once and return the durable receipt."""
+            if (not re.fullmatch(r"[a-f0-9]{32}", run_id)
+                    or not re.fullmatch(r"[a-f0-9]{32}", execution_id)
+                    or room_id <= 0 or not room or not body.strip() or len(body) > 20000):
+                raise ValueError("invalid collaboration publication")
+            me = authenticate()
+            from collaboration_store import write_transaction
+            digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+            conn = db()
+            try:
+                with write_transaction(conn):
+                    _executor_owner(conn, me)
+                    eligible = conn.execute(
+                        """SELECT 1 FROM collaboration_runs r
+                           JOIN rooms rm ON rm.id=r.room_id
+                           JOIN collaboration_steps s ON s.run_id=r.id
+                           JOIN collaboration_execution_bindings b
+                             ON b.run_id=s.run_id AND b.step_key=s.step_key
+                           WHERE r.id=? AND r.owner_id=? AND r.status='succeeded'
+                             AND rm.id=? AND rm.name=? AND rm.archived_at IS NULL
+                             AND s.role IN ('answer','synthesis') AND s.status='succeeded'
+                             AND b.execution_id=? AND b.completion_succeeded=1""",
+                        (run_id, me["id"], room_id, room, execution_id),
+                    ).fetchone()
+                    if eligible is None:
+                        raise ValueError("collaboration publication target changed")
+                    receipt = conn.execute(
+                        "SELECT message_id,body_sha256 FROM collaboration_run_publications WHERE run_id=?",
+                        (run_id,),
+                    ).fetchone()
+                    if receipt is not None:
+                        if not hmac.compare_digest(receipt["body_sha256"], digest):
+                            raise ValueError("collaboration result was already published")
+                        mid = receipt["message_id"]
+                    else:
+                        now = time.time()
+                        cur = conn.execute(
+                            "INSERT INTO messages(room_id,author_id,kind,body,created_at) "
+                            "VALUES(?,?,'chat',?,?)", (room_id, me["id"], body, now),
+                        )
+                        mid = cur.lastrowid
+                        conn.execute(
+                            "INSERT INTO collaboration_run_publications(run_id,message_id,body_sha256) "
+                            "VALUES(?,?,?)", (run_id, mid, digest),
+                        )
+                        audit(conn, me["name"], "collaboration_result_publish",
+                              f"run_id={run_id} room_id={room_id} message_id={mid}")
+                return {"run_id": run_id, "room_id": room_id, "message_id": mid}
             finally:
                 conn.close()
 
@@ -5911,15 +5974,14 @@ def build_server(*, _legacy_rehearsal=False):
             seen[g] = seen.get(g, 0) + 1
         protected = _collaboration_protected_tasks(conn, (x["id"] for x in rows), me)
         collaboration_steps = {}
-        if rows and not _legacy_rehearsal and me["name"] == "owner" and not _is_external(me):
+        if rows and not _legacy_rehearsal and not _is_external(me):
             ids = [x["id"] for x in rows]
             placeholders = ",".join("?" for _ in ids)
             collaboration_steps = dict(conn.execute(
                 "SELECT l.task_id,s.status FROM collaboration_task_links l "
                 "JOIN collaboration_steps s ON s.run_id=l.run_id AND s.step_key=l.step_key "
-                "JOIN collaboration_runs r ON r.id=l.run_id "
-                f"WHERE r.owner_id=? AND l.task_id IN ({placeholders})",
-                [me["id"], *ids],
+                f"WHERE l.task_id IN ({placeholders})",
+                ids,
             ).fetchall())
         conn.close()
         out = []

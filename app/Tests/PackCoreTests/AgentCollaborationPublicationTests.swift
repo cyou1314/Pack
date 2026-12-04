@@ -96,6 +96,10 @@ final class AgentCollaborationPublicationTests: XCTestCase {
             _ = try await reopened.preparePublication(remote, stepKey: "synthesis")
             XCTFail("persisted attempt was forgotten")
         } catch { XCTAssertEqual(error as? AgentCollaborationWorkspaceError, .publicationUnavailable) }
+        do {
+            _ = try await reopened.preparePublication(remote, stepKey: "synthesis", receiptBacked: true)
+            XCTFail("An older one-shot publication must not be repeated through the new route")
+        } catch { XCTAssertEqual(error as? AgentCollaborationWorkspaceError, .publicationUnavailable) }
         let local = try await reopened.localRuns(hubURL: hub)
         XCTAssertEqual(local.first?.steps.first { $0.id == "synthesis" }?.publicationAttempted, true)
         let persisted = try String(contentsOf: dir.appendingPathComponent("agent-collaboration-bindings.json"),

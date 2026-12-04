@@ -26,11 +26,13 @@ package struct AgentCollaborationPreview: Equatable, Sendable {
         let deadline: Double
         let status: String
         let mode: String
+        let publicationMessageID: Int?
         let steps: [Step]
         enum CodingKeys: String, CodingKey {
             case id, roomID = "room_id", sourceMessageID = "source_message_id"
             case ownerID = "owner_id", maxCalls = "max_calls", callsUsed = "calls_used"
             case deadline, status, mode, steps
+            case publicationMessageID = "publication_message_id"
         }
     }
 
@@ -44,6 +46,7 @@ package struct AgentCollaborationPreview: Equatable, Sendable {
     package let deadline: Date
     package let status: String
     package let mode: String
+    package let publicationMessageID: Int?
     package let steps: [Step]
 
     package init(hubURL: String, data: Data) throws {
@@ -77,6 +80,7 @@ package struct AgentCollaborationPreview: Equatable, Sendable {
         deadline = Date(timeIntervalSince1970: wire.deadline)
         status = wire.status
         mode = wire.mode
+        publicationMessageID = wire.publicationMessageID
         steps = wire.steps.sorted { $0.key < $1.key }
         guard steps.allSatisfy({ Set($0.after).count == $0.after.count }) else {
             throw AgentCollaborationWorkspaceError.invalidPreview
@@ -110,6 +114,7 @@ package struct AgentCollaborationPublicationReview: Sendable {
     package let stepKey: String
     package let executionID: UUID
     package let publication: AgentReplyPublication
+    package var receiptBacked: Bool = false
 }
 
 package struct AgentCollaborationReviewStep: Identifiable, Equatable, Sendable {
@@ -147,6 +152,7 @@ package struct AgentCollaborationLocalStep: Identifiable, Sendable {
     package let state: AgentExecutionState?
     package let response: AgentExecutionStoredResponse?
     package let publicationAttempted: Bool
+    package let receiptBackedPublication: Bool
 }
 
 package actor AgentCollaborationWorkspace {
@@ -286,7 +292,8 @@ package actor AgentCollaborationWorkspace {
     /// Review only the final, verified result of a successfully completed
     /// owner-scoped run. Never turn a local partial result into a final reply.
     package func preparePublication(_ preview: AgentCollaborationPreview,
-                                    stepKey: String) async throws -> AgentCollaborationPublicationReview {
+                                    stepKey: String, receiptBacked: Bool = false)
+        async throws -> AgentCollaborationPublicationReview {
         guard !active, preview.status == "succeeded",
               preview.steps.allSatisfy({ $0.status == "succeeded" }),
               let remote = preview.steps.first(where: { $0.key == stepKey }),
@@ -294,7 +301,8 @@ package actor AgentCollaborationWorkspace {
               let binding = try await store.binding(hubURL: preview.hubURL, runID: preview.runID),
               binding.plan == preview.plan,
               let step = binding.steps.first(where: { $0.key == stepKey }),
-              step.publicationAttempted != true, step.fence != nil,
+              step.publicationAttempted != true || (receiptBacked && step.receiptBackedPublication == true),
+              step.fence != nil,
               let approval = step.requestApproval,
               let record = await journal.record(step.executionID),
               record.state == .completed, record.profileID == step.profileID,
@@ -305,7 +313,7 @@ package actor AgentCollaborationWorkspace {
         }
         let publication = try AgentReplyPublication(collaborationStepKey: stepKey, response: response)
         return .init(runID: preview.runID, stepKey: stepKey, executionID: step.executionID,
-                     publication: publication)
+                     publication: publication, receiptBacked: receiptBacked)
     }
 
     /// Call after explicit owner confirmation with a fresh remote snapshot.
@@ -313,14 +321,16 @@ package actor AgentCollaborationWorkspace {
     /// method performs no network operation and never sends result text.
     package func authorizePublication(_ review: AgentCollaborationPublicationReview,
                                       preview: AgentCollaborationPreview) async throws -> AgentReplyPublication {
-        let fresh = try await preparePublication(preview, stepKey: review.stepKey)
+        let fresh = try await preparePublication(preview, stepKey: review.stepKey,
+                                                 receiptBacked: review.receiptBacked)
         guard fresh.runID == review.runID, fresh.executionID == review.executionID,
               fresh.publication.body == review.publication.body else {
             throw AgentCollaborationWorkspaceError.publicationUnavailable
         }
         try Task.checkCancellation()
         try await store.reservePublication(plan: preview.plan, stepKey: review.stepKey,
-                                           executionID: review.executionID)
+                                           executionID: review.executionID,
+                                           receiptBacked: review.receiptBacked)
         return review.publication
     }
 
@@ -340,7 +350,8 @@ package actor AgentCollaborationWorkspace {
                     executionID: step.executionID, allowedDependencyOutputs: step.allowedDependencyOutputs,
                     state: matches ? record?.state : nil,
                     response: matches ? record?.response : nil,
-                    publicationAttempted: step.publicationAttempted == true))
+                    publicationAttempted: step.publicationAttempted == true,
+                                   receiptBackedPublication: step.receiptBackedPublication == true))
             }
             runs.append(.init(id: binding.plan.runID, roomID: binding.plan.roomID,
                 sourceMessageID: binding.plan.sourceMessageID, deadline: binding.plan.deadline,
