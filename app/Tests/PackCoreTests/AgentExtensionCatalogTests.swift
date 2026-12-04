@@ -155,6 +155,21 @@ final class AgentExtensionCatalogTests: XCTestCase {
         let archived = try await repo.version(reference: old.id)
         XCTAssertEqual(archived, old)
         XCTAssertTrue(try archived.template.extensionSource(input: "Older input").contains("Older input"))
+
+        // An existing schema 1 definition can have a tab in a manually edited legacy label.
+        var manuallyEdited = archived.template
+        manuallyEdited.extensionConfig = .init(inputLabel: "Original\tLabel", skillNames: [])
+        let legacyBytes = try JSONSerialization.data(withJSONObject: [
+            "schemaVersion": 1,
+            "templates": [try JSONSerialization.jsonObject(with: JSONEncoder().encode(manuallyEdited))]
+        ])
+        let legacySHA = AgentWorkflowCatalog.gitBlobSHA(legacyBytes)
+        let legacyCatalog = AgentWorkflowCatalog(fetch: { _ in
+            try AgentWorkflowGitHubFixture.envelope(bytes: legacyBytes, sha: legacySHA)
+        })
+        let imported = try await legacyCatalog.latest()
+        XCTAssertEqual(imported.first?.template, manuallyEdited)
+
         let persisted = try await repo.version(reference: created.id)
         XCTAssertEqual(persisted.template.extensionConfig?.inputFields?.map(\.label),
                        ["资料内容", "审查重点", "输出语言"])

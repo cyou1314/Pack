@@ -478,12 +478,14 @@ private struct AgentExtensionFormFields: View {
                 let value = Binding(get: { values[field.id] ?? field.defaultValue },
                                     set: { values[field.id] = $0 })
                 switch field.kind {
-                case .shortText:
-                    TextField(label, text: value)
-                case .paragraph:
+                case .shortText, .paragraph:
                     VStack(alignment: .leading, spacing: 4) {
                         Text(label).font(.caption)
-                        TextField(field.label, text: value, axis: .vertical).lineLimit(3...7)
+                        if field.kind == .paragraph {
+                            TextField(field.label, text: value, axis: .vertical).lineLimit(3...7)
+                        } else {
+                            TextField(field.label, text: value)
+                        }
                     }
                 case .choice:
                     Picker(label, selection: value) {

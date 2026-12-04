@@ -75,7 +75,8 @@ package struct AgentExtensionConfiguration: Codable, Equatable, Sendable {
     }
 
     var isValid: Bool {
-        Self.validLabel(inputLabel)
+        !inputLabel.isEmpty && inputLabel.utf8.count <= 120
+            && !inputLabel.contains(where: \.isNewline) && !inputLabel.contains("【技能：")
             && skillNames.count <= 4 && Set(skillNames).count == skillNames.count
             && skillNames.allSatisfy {
                 !$0.isEmpty && $0.unicodeScalars.count <= 80
