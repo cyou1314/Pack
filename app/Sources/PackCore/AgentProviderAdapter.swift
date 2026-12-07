@@ -337,6 +337,20 @@ public struct AgentProviderClient: Sendable {
         await costLedger?.snapshot(scopeID: scopeID) ?? []
     }
 
+    package func pendingExtensionLabCharges() async -> [AgentCostReservation] {
+        await costLedger?.pendingExtensionLabCharges() ?? []
+    }
+
+    package func acknowledgeExtensionLabCharges(_ ids: Set<UUID>) async throws {
+        guard let costLedger, !ids.isEmpty else { throw AgentCostLedgerError.extensionReviewRequired }
+        for id in ids {
+            guard await journal.canReviewExtensionLabExecution(id) else {
+                throw AgentCostLedgerError.extensionReviewRequired
+            }
+        }
+        try await costLedger.acknowledgeExtensionLabCharges(ids)
+    }
+
     private func recordPostDispatchFailure(_ error: Error,
                                             executionID: UUID) async {
         if error is CancellationError {
@@ -386,6 +400,7 @@ public struct AgentProviderClient: Sendable {
                       executionID: UUID, budgetScopeID: UUID,
                       runBudgetLimitMicrosUSD: Int64,
                       approvedTarget: AgentCollaborationRequestApproval,
+                      isExtensionLab: Bool = false,
                       beforeDispatch: @escaping @Sendable () async throws -> Void) async throws -> AgentChatResponse {
         guard approvedTarget.isValid, approvedTarget.profileID == profileID else {
             throw AgentCollaborationBindingError.conflict
@@ -393,7 +408,8 @@ public struct AgentProviderClient: Sendable {
         return try await sendOwned(request, profileID: profileID, executionID: executionID,
                                    budgetScopeID: budgetScopeID,
                                    runBudgetLimitMicrosUSD: runBudgetLimitMicrosUSD,
-                                   approvedTarget: approvedTarget, beforeDispatch: beforeDispatch, onTextDelta: nil)
+                                   approvedTarget: approvedTarget, beforeDispatch: beforeDispatch,
+                                   onTextDelta: nil, isExtensionLab: isExtensionLab)
     }
 
     private func sendOwned(_ request: AgentChatRequest, profileID: UUID,
@@ -401,7 +417,8 @@ public struct AgentProviderClient: Sendable {
                            runBudgetLimitMicrosUSD: Int64?,
                            approvedTarget: AgentCollaborationRequestApproval?,
                            beforeDispatch: (@Sendable () async throws -> Void)?,
-                           onTextDelta: AgentProviderStream.TextDelta?) async throws -> AgentChatResponse {
+                           onTextDelta: AgentProviderStream.TextDelta?,
+                           isExtensionLab: Bool = false) async throws -> AgentChatResponse {
         guard (budgetScopeID == nil || costLedger != nil),
               (runBudgetLimitMicrosUSD == nil || budgetScopeID != nil),
               runBudgetLimitMicrosUSD.map({ $0 > 0 }) ?? true else {
@@ -417,7 +434,8 @@ public struct AgentProviderClient: Sendable {
                                                 budgetScopeID: budgetScopeID,
                                                 runBudgetLimitMicrosUSD: runBudgetLimitMicrosUSD,
                                                 approvedTarget: approvedTarget,
-                                                beforeDispatch: beforeDispatch, onTextDelta: onTextDelta)
+                                                beforeDispatch: beforeDispatch, onTextDelta: onTextDelta,
+                                                isExtensionLab: isExtensionLab)
             await journal.releaseInvocation(executionID)
             return response
         } catch {
@@ -432,7 +450,8 @@ public struct AgentProviderClient: Sendable {
                              runBudgetLimitMicrosUSD: Int64?,
                              approvedTarget: AgentCollaborationRequestApproval?,
                              beforeDispatch: (@Sendable () async throws -> Void)?,
-                           onTextDelta: AgentProviderStream.TextDelta?) async throws -> AgentChatResponse {
+                           onTextDelta: AgentProviderStream.TextDelta?,
+                           isExtensionLab: Bool) async throws -> AgentChatResponse {
         try request.validate()
         let profiles = await registry.list()
         guard let profile = profiles.first(where: { $0.id == profileID }) else {
@@ -522,7 +541,7 @@ public struct AgentProviderClient: Sendable {
         if let costLedger, let estimate {
             try await costLedger.reserve(
                 executionID: executionID, scopeID: scopeID, profileID: profileID,
-                estimate: estimate, policy: policy)
+                estimate: estimate, policy: policy, isExtensionLab: isExtensionLab)
         }
 
         do {

@@ -26,6 +26,8 @@ struct AgentExtensionAuthoringView: View {
     @State private var profileID: UUID?
     @State private var generated: AgentExtensionDraft?
     @State private var receipt: AgentExtensionLabReceipt?
+    @State private var scopeID = UUID()
+    private let budgetMicrosUSD: Int64 = 500_000
     @State private var busy = false
     @State private var note = ""
 
@@ -55,6 +57,9 @@ struct AgentExtensionAuthoringView: View {
                 }
             }
             if !note.isEmpty { Text(note).font(.caption).textSelection(.enabled) }
+            Text("此窗口累计起草预算上限 \(money(budgetMicrosUSD))。")
+                .font(.caption).foregroundStyle(.secondary)
+            ExtensionLabChargeNotice(agents: agents).disabled(busy)
             HStack {
                 Button("关闭") { dismiss() }.disabled(busy)
                 Spacer()
@@ -63,7 +68,8 @@ struct AgentExtensionAuthoringView: View {
                 } else {
                     Button(busy ? "正在生成…" : "确认调用模型并生成") { Task { await generate() } }
                         .buttonStyle(.borderedProminent)
-                        .disabled(busy || selected == nil || (try? AgentExtensionAuthoring.request(brief: brief)) == nil)
+                        .disabled(busy || !agents.extensionLabCharges.isEmpty
+                                  || selected == nil || (try? AgentExtensionAuthoring.request(brief: brief)) == nil)
                 }
             }
         }
@@ -71,20 +77,21 @@ struct AgentExtensionAuthoringView: View {
         .interactiveDismissDisabled(busy)
         .onChange(of: brief) { _, _ in generated = nil; receipt = nil; note = "" }
         .onChange(of: profileID) { _, _ in generated = nil; receipt = nil; note = "" }
-        .task { await agents.refresh() }
+        .task { await agents.refresh(); await agents.refreshExtensionLabCharges() }
     }
 
     private var selected: AgentProfile? { agents.extensionLabProfiles.first { $0.id == profileID } }
 
     private func generate() async {
         guard !busy, let profile = selected,
+              agents.extensionLabCharges.isEmpty,
               let request = try? AgentExtensionAuthoring.request(brief: brief) else { return }
         busy = true
         defer { busy = false }
         note = ""
         do {
             let result = try await agents.runExtensionLab(request, profile: profile,
-                scopeID: UUID(), budgetMicrosUSD: 500_000)
+                scopeID: scopeID, budgetMicrosUSD: budgetMicrosUSD)
             guard !Task.isCancelled else { return }
             generated = try AgentExtensionAuthoring.draft(from: result.response.text)
             receipt = result
@@ -106,6 +113,7 @@ struct AgentExtensionComparisonView: View {
     @State private var firstID: UUID?
     @State private var secondID: UUID?
     @State private var results: [ResultRow] = []
+    @State private var scopeID = UUID()
     @State private var busy = false
 
     private struct ResultRow: Identifiable {
@@ -132,16 +140,17 @@ struct AgentExtensionComparisonView: View {
                 ExtensionModelPicker(title: "Agent B", profiles: agents.extensionLabProfiles, selection: $secondID)
                     .disabled(busy)
                 if let requests {
-                    Text("本次最多调用 \(requests.count * 2) 次。共享预算 \(money(template.budgetMicrosUSD))。")
+                    Text("每次评估最多调用 \(requests.count * 2) 次。此窗口累计共享预算 \(money(template.budgetMicrosUSD))。")
                         .font(.caption).foregroundStyle(.secondary)
                     DisclosureGroup("查看每个样例的实际请求") { requestPreview(requests) }
                 }
+                ExtensionLabChargeNotice(agents: agents).disabled(busy)
                 HStack {
                     Button("关闭") { dismiss() }.disabled(busy)
                     Spacer()
                     Button(busy ? "评估中…" : "确认调用并对比") { Task { await compare() } }
                         .buttonStyle(.borderedProminent)
-                        .disabled(busy || pair == nil || requests == nil)
+                        .disabled(busy || !agents.extensionLabCharges.isEmpty || pair == nil || requests == nil)
                 }
                 ForEach(results) { row in
                     GroupBox("样例 \(row.sample) · \(row.profile.displayName)") {
@@ -166,7 +175,7 @@ struct AgentExtensionComparisonView: View {
             }.padding(18)
         }.frame(minWidth: 600, minHeight: 460)
             .interactiveDismissDisabled(busy)
-            .task { await agents.refresh() }
+            .task { await agents.refresh(); await agents.refreshExtensionLabCharges() }
     }
 
     private var pair: [AgentProfile]? {
@@ -183,23 +192,71 @@ struct AgentExtensionComparisonView: View {
     }
 
     private func compare() async {
-        guard !busy, let pair, let requests else { return }
+        guard !busy, agents.extensionLabCharges.isEmpty, let pair, let requests else { return }
         busy = true
         defer { busy = false }
         results = []
-        let scope = UUID()
         for (index, request) in requests.enumerated() {
             for profile in pair {
                 guard !Task.isCancelled else { return }
                 do {
                     let receipt = try await agents.runExtensionLab(request, profile: profile,
-                        scopeID: scope, budgetMicrosUSD: template.budgetMicrosUSD)
+                        scopeID: scopeID, budgetMicrosUSD: template.budgetMicrosUSD)
                     results.append(.init(sample: index + 1, profile: profile, receipt: receipt, error: nil))
+                    if receipt.needsBillingReview { return }
                 } catch {
                     results.append(.init(sample: index + 1, profile: profile, receipt: nil,
                                          error: AgentManagementModel.describe(error)))
+                    if !agents.extensionLabCharges.isEmpty || Task.isCancelled { return }
                 }
             }
+        }
+    }
+}
+
+@MainActor
+private struct ExtensionLabChargeNotice: View {
+    @ObservedObject var agents: AgentManagementModel
+    @State private var confirming = false
+    @State private var reviewedIDs: Set<UUID> = []
+    @State private var message = ""
+    @State private var saving = false
+
+    var body: some View {
+        if !agents.extensionLabCharges.isEmpty {
+            GroupBox("扩展试跑已暂停") {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("请先到服务商核对待确认的调用和费用。")
+                    ForEach(agents.extensionLabCharges, id: \.executionID) { charge in
+                        Text("\(charge.updatedAt.formatted()) · 预留 \(money(charge.reservedMicrosUSD)) · \(charge.executionID.uuidString)")
+                            .font(.caption).textSelection(.enabled)
+                    }
+                    if !message.isEmpty { Text(message).font(.caption) }
+                    Button("我已核对账单…") {
+                        reviewedIDs = Set(agents.extensionLabCharges.map(\.executionID))
+                        confirming = true
+                    }.disabled(saving)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .confirmationDialog("解除新的试跑暂停？", isPresented: $confirming) {
+                Button("确认已核对") { Task { await acknowledge() } }
+                Button("返回", role: .cancel) {}
+            } message: {
+                Text("本次确认会保留原费用记录与预留。下一次模型调用仍需单独确认。")
+            }
+        }
+    }
+
+    private func acknowledge() async {
+        guard !saving else { return }
+        saving = true
+        defer { saving = false }
+        do {
+            try await agents.acknowledgeExtensionLabCharges(reviewedIDs)
+            message = ""
+        } catch {
+            await agents.refreshExtensionLabCharges()
+            message = "待核对记录有变化，请刷新后再确认。"
         }
     }
 }

@@ -67,6 +67,7 @@ package struct AgentExtensionConfiguration: Codable, Equatable, Sendable {
 
     static let maximumFields = 8
     static let maximumSections = 6
+    static let maximumSubmissionBytes = 12_000
     var minimumCatalogSchema: Int {
         if preparationSteps != nil { return 4 }
         if githubReview != nil { return 3 }
@@ -283,7 +284,9 @@ extension AgentWorkflowTemplate {
         }
         let sourceSections = entries + toolSources.map(Self.disarmSkillMarkers)
         let data = sourceSections.joined(separator: "\n\n")
-        guard data.utf8.count <= 12_000 else { throw AgentExtensionFormError.inputTooLarge }
+        guard data.utf8.count <= AgentExtensionConfiguration.maximumSubmissionBytes else {
+            throw AgentExtensionFormError.inputTooLarge
+        }
         return extensionHeader(config) + (data.isEmpty ? "" : "\n\n" + data)
     }
 

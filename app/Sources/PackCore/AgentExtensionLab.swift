@@ -4,6 +4,7 @@ package enum AgentExtensionLabError: Error, Equatable {
     case invalidBrief
     case invalidDraft
     case invalidSample
+    case outcomeUnknown
     case unavailable
 }
 
@@ -81,6 +82,7 @@ package struct AgentExtensionLabReceipt: Sendable {
     package let response: AgentChatResponse
     package let elapsedSeconds: Double
     package let estimatedMicrosUSD: Int64?
+    package let needsBillingReview: Bool
 }
 
 extension AgentProviderClient {
@@ -95,14 +97,23 @@ extension AgentProviderClient {
             profileID: profile.id, providerID: profile.providerID, modelID: model, request: request)
         let id = UUID()
         let start = ContinuousClock.now
-        let response = try await sendApproved(request, profileID: profile.id, executionID: id,
-            budgetScopeID: scopeID, runBudgetLimitMicrosUSD: budgetMicrosUSD,
-            approvedTarget: approval, beforeDispatch: {})
+        let response: AgentChatResponse
+        do {
+            response = try await sendApproved(request, profileID: profile.id, executionID: id,
+                budgetScopeID: scopeID, runBudgetLimitMicrosUSD: budgetMicrosUSD,
+                approvedTarget: approval, isExtensionLab: true, beforeDispatch: {})
+        } catch {
+            if await pendingExtensionLabCharges().contains(where: { $0.executionID == id }) {
+                throw AgentExtensionLabError.outcomeUnknown
+            }
+            throw error
+        }
         let components = start.duration(to: .now).components
-        let cost = await collaborationCostReservations(scopeID: scopeID)
-            .first { $0.executionID == id && $0.state == .settled }?.actualMicrosUSD
+        let reservation = await collaborationCostReservations(scopeID: scopeID)
+            .first { $0.executionID == id }
         return .init(response: response,
                      elapsedSeconds: Double(components.seconds) + Double(components.attoseconds) / 1e18,
-                     estimatedMicrosUSD: cost)
+                     estimatedMicrosUSD: reservation?.actualMicrosUSD,
+                     needsBillingReview: reservation?.state != .settled)
     }
 }

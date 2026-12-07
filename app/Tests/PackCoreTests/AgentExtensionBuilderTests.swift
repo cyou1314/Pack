@@ -132,6 +132,86 @@ final class AgentExtensionBuilderTests: XCTestCase {
         XCTAssertNil(AgentMCPResourceClient.matchingEvent(sse, id: 1))
     }
 
+    func testEditingKeepsUpstreamBindingsVisibleAndAvoidsInvalidMoves() throws {
+        let source = AgentExtensionPreparationStep(kind: .github, label: "仓库")
+        var resource = AgentExtensionPreparationStep(kind: .mcp, label: "文档")
+        resource.resource = .init(endpoint: MCPReadingFixture.endpoint, resourceURI: MCPReadingFixture.uri)
+        var merge = AgentExtensionPreparationStep(kind: .assemble, label: "汇总")
+        merge.upstreamIDs = [source.id, resource.id]
+        var steps = [source, resource, merge]
+        XCTAssertFalse(steps.movePreparationUp(merge.id))
+        XCTAssertEqual(steps.map(\.id), [source.id, resource.id, merge.id])
+        XCTAssertTrue(steps.movePreparationUp(resource.id))
+
+        steps.removeAll { $0.kind == .github }
+        steps.removeUnavailableUpstreamReferences()
+        XCTAssertEqual(steps[1].upstreamIDs, [resource.id])
+        steps.removeAll { $0.id == resource.id }
+        steps.removeUnavailableUpstreamReferences()
+        XCTAssertNil(steps.first?.upstreamIDs)
+    }
+
+    func testAssemblySharesTheSubmissionLimitAndReportsOversize() async throws {
+        let id = UUID()
+        let step = AgentExtensionPreparationPlan.Step(id: id, label: "汇总", action: .assemble([]))
+        var run = AgentExtensionPreparationRun(plan: .init(steps: [step]))
+        let total = String(repeating: "a", count: 8_400)
+        try run.finish(id: id, output: total)
+        XCTAssertTrue(run.isComplete)
+        run.restart(at: id)
+        XCTAssertThrowsError(try run.finish(id: id, output: String(repeating: "a", count: 12_001))) {
+            XCTAssertEqual($0 as? AgentExtensionPreparationError, .evidenceTooLarge(limit: 12_000))
+        }
+        XCTAssertEqual(run.nextStep?.id, id)
+    }
+
+    func testMCPEventFramingAndDeadline() async throws {
+        let payload = "data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}"
+        for end in ["\n", "\r\n", "\r"] {
+            var parser = AgentMCPResourceClient.EventFrames()
+            let frames = Array((payload + end + end).utf8).compactMap { parser.append($0) }
+            XCTAssertEqual(frames.count, 1)
+            let frame = try XCTUnwrap(frames.first)
+            XCTAssertNotNil(AgentMCPResourceClient.matchingEvent(frame, id: 2))
+        }
+        var unfinished = AgentMCPResourceClient.EventFrames()
+        XCTAssertTrue(Array((payload + "\n").utf8).compactMap { unfinished.append($0) }.isEmpty)
+        XCTAssertTrue(unfinished.hasPendingFrame)
+
+        let scope = AgentMCPResourceScope(endpoint: MCPReadingFixture.endpoint, resourceURI: MCPReadingFixture.uri)
+        let client = AgentMCPResourceClient(transport: { _, _ in
+            // Simulate a server which stays open without delivering a response.
+            try await Task.sleep(for: .seconds(30))
+            throw AgentMCPResourceError.invalidResponse
+        }, deadline: .milliseconds(30))
+        do {
+            _ = try await client.read(scope)
+            XCTFail("The full MCP operation must have a deadline")
+        } catch AgentMCPResourceError.timedOut {}
+    }
+
+    func testMCPRejectsNonpublicDNSBeforeSendingCredentials() async throws {
+        XCTAssertFalse(AgentMCPResourceScope(endpoint: "https://docs.home.arpa/mcp",
+                                            resourceURI: MCPReadingFixture.uri).isValid)
+        XCTAssertFalse(AgentMCPResourceScope(endpoint: "https://docs.corp/mcp",
+                                            resourceURI: MCPReadingFixture.uri).isValid)
+        XCTAssertFalse(AgentMCPPublicAddress.isPublic([127, 0, 0, 1]))
+        XCTAssertFalse(AgentMCPPublicAddress.isPublic([10, 1, 2, 3]))
+        XCTAssertFalse(AgentMCPPublicAddress.isPublic([192, 168, 1, 2]))
+        XCTAssertFalse(AgentMCPPublicAddress.isPublic(Array(repeating: 0, count: 10)
+                                                    + [0xff, 0xff, 192, 168, 1, 2]))
+        XCTAssertTrue(AgentMCPPublicAddress.isPublic([1, 1, 1, 1]))
+        let scope = AgentMCPResourceScope(endpoint: MCPReadingFixture.endpoint, resourceURI: MCPReadingFixture.uri)
+        let client = AgentMCPResourceClient(transport: { _, _ in
+            XCTFail("Unapproved DNS addresses must never reach the transport")
+            throw AgentMCPResourceError.invalidResponse
+        }, validateAddress: { _ in throw AgentMCPResourceError.addressNotPublic })
+        do {
+            _ = try await client.read(scope, token: "fixture_token")
+            XCTFail("Expected the DNS preflight to fail")
+        } catch AgentMCPResourceError.addressNotPublic {}
+    }
+
     func testAuthoringProducesEditableUnprivilegedDraftAndIdenticalSampleRequests() throws {
         let request = try AgentExtensionAuthoring.request(brief: "核对资料，列出未确认事项")
         XCTAssertEqual(request.messages.map(\.role), [.system, .user])

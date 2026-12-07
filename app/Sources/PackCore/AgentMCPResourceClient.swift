@@ -8,6 +8,9 @@ package enum AgentMCPResourceError: Error, Equatable {
     case unsupportedProtocol
     case invalidResponse
     case responseTooLarge
+    case timedOut
+    case incompleteEvent
+    case addressNotPublic
 }
 
 /// Supports explicit text resource reads on a user-selected HTTPS MCP server.
@@ -19,12 +22,24 @@ struct AgentMCPResourceClient: Sendable {
     }
 
     typealias Transport = @Sendable (URLRequest, Int?) async throws -> Reply
+    typealias Resolve = @Sendable (URL) async throws -> Void
     private let transport: Transport
+    private let validateAddress: Resolve
+    private let deadline: Duration
     private static let versions = ["2025-11-25", "2025-06-18", "2025-03-26"]
     private static let limit = 96 * 1024
 
-    init() { transport = { try await Self.send($0, messageID: $1) } }
-    init(transport: @escaping Transport) { self.transport = transport }
+    init() {
+        self.init(transport: { try await Self.send($0, messageID: $1) },
+                  validateAddress: { try await AgentMCPPublicAddress.validate($0) })
+    }
+
+    init(transport: @escaping Transport, validateAddress: @escaping Resolve = { _ in },
+         deadline: Duration = .seconds(30)) {
+        self.transport = transport
+        self.validateAddress = validateAddress
+        self.deadline = deadline
+    }
 
     private struct RPC<Value: Decodable>: Decodable {
         let jsonrpc: String
@@ -55,6 +70,21 @@ struct AgentMCPResourceClient: Sendable {
         guard access.utf8.count <= 2048, access.utf8.allSatisfy({ (33...126).contains($0) }) else {
             throw AgentMCPResourceError.invalidToken
         }
+        return try await withThrowingTaskGroup(of: String.self) { group in
+            group.addTask {
+                try await read(scope, endpoint: endpoint, access: access)
+            }
+            group.addTask {
+                try await Task.sleep(for: deadline)
+                throw AgentMCPResourceError.timedOut
+            }
+            defer { group.cancelAll() }
+            guard let value = try await group.next() else { throw AgentMCPResourceError.unavailable }
+            return value
+        }
+    }
+
+    private func read(_ scope: AgentMCPResourceScope, endpoint: URL, access: String) async throws -> String {
         let first = try await request(endpoint, method: "initialize", id: 1, parameters: [
             "protocolVersion": Self.versions[0], "capabilities": [:],
             "clientInfo": ["name": "Pack", "version": "1"]
@@ -90,6 +120,7 @@ struct AgentMCPResourceClient: Sendable {
 
     private func request(_ endpoint: URL, method: String, id: Int?, parameters: [String: Any]?,
                          token: String, version: String? = nil, session: String? = nil) async throws -> Reply {
+        try await validateAddress(endpoint)
         try Task.checkCancellation()
         var message: [String: Any] = ["jsonrpc": "2.0", "method": method]
         if let id { message["id"] = id }
@@ -127,6 +158,7 @@ struct AgentMCPResourceClient: Sendable {
         configuration.urlCredentialStorage = nil
         configuration.urlCache = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.timeoutIntervalForResource = 30
         return URLSession(configuration: configuration, delegate: AgentRejectRedirectsDelegate(), delegateQueue: nil)
     }()
 
@@ -144,22 +176,43 @@ struct AgentMCPResourceClient: Sendable {
         }
         let streamEvents = mime == "text/event-stream"
         var data = Data()
+        var events = EventFrames()
         var count = 0
         for try await byte in bytes {
+            try Task.checkCancellation()
             count += 1
             guard count <= limit else { throw AgentMCPResourceError.responseTooLarge }
-            // Treat CRLF as LF for event-boundary detection.
-            if streamEvents && byte == 13 { continue }
-            data.append(byte)
-            if streamEvents && data.suffix(2).elementsEqual([10, 10]) {
-                if let matched = matchingEvent(data, id: messageID) {
+            if streamEvents {
+                if let frame = events.append(byte), let matched = matchingEvent(frame, id: messageID) {
                     return .init(status: http.statusCode, sessionID: sid, body: matched)
                 }
-                data.removeAll(keepingCapacity: true)
+            } else {
+                data.append(byte)
             }
         }
-        guard !streamEvents else { throw AgentMCPResourceError.invalidResponse }
+        if streamEvents { throw events.hasPendingFrame ? AgentMCPResourceError.incompleteEvent : .invalidResponse }
         return .init(status: http.statusCode, sessionID: sid, body: data)
+    }
+
+    /// SSE recognizes CR, LF and CRLF. EOF alone never dispatches a frame.
+    struct EventFrames {
+        private var frame = Data()
+        private var lastWasCR = false
+
+        var hasPendingFrame: Bool { !frame.isEmpty }
+
+        mutating func append(_ byte: UInt8) -> Data? {
+            if lastWasCR && byte == 10 {
+                lastWasCR = false
+                return nil
+            }
+            lastWasCR = byte == 13
+            frame.append(lastWasCR ? 10 : byte)
+            guard frame.suffix(2).elementsEqual([10, 10]) else { return nil }
+            let completed = frame
+            frame.removeAll(keepingCapacity: true)
+            return completed
+        }
     }
 
     static func matchingEvent(_ data: Data, id: Int) -> Data? {

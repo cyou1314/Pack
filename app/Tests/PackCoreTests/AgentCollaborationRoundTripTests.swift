@@ -46,6 +46,7 @@ private actor CollaborationFixtureProvider: AgentHTTPTransport {
         calls += 1
         let body = String(decoding: request.body, as: UTF8.self)
         bodies.append(body)
+        if body.contains("EXTENSION_LAB_TIMEOUT_FIXTURE") { throw AgentProviderError.requestTimedOut }
         if request.url.host == "generativelanguage.googleapis.com" {
             let output = body.contains("TEAM_REVIEW_FIXTURE") ? Self.teamReview : Self.geminiAnalysis
             let response = """
@@ -331,6 +332,37 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         XCTAssertNotNil(receipt.estimatedMicrosUSD)
         let callsAfterDraft = await provider.calls
         XCTAssertEqual(callsAfterDraft, callsBeforeDraft + 1)
+
+        let timeout = AgentChatRequest(messages: [.init(role: .user, text: "EXTENSION_LAB_TIMEOUT_FIXTURE")])
+        let heldScope = UUID()
+        do {
+            _ = try await authorClient.runExtensionLab(timeout, profile: profile,
+                                                       scopeID: heldScope, budgetMicrosUSD: 500_000)
+            XCTFail("A lost model receipt must put the lab on hold")
+        } catch AgentExtensionLabError.outcomeUnknown {}
+        let interrupted = await authorClient.pendingExtensionLabCharges()
+        let held = try XCTUnwrap(interrupted.first)
+        XCTAssertEqual(interrupted.count, 1)
+        XCTAssertEqual(held.scopeID, heldScope)
+        XCTAssertEqual(held.state, .unknown)
+
+        let reopened = AgentProviderClient(registry: registry, vault: vault,
+            journal: try AgentExecutionJournal(directory: workspaceDirectory),
+            costLedger: try AgentCostLedger(directory: workspaceDirectory), transport: provider)
+        do {
+            _ = try await reopened.runExtensionLab(brief, profile: profile,
+                                                   scopeID: UUID(), budgetMicrosUSD: 500_000)
+            XCTFail("A new budget scope cannot bypass an unknown charge")
+        } catch AgentCostLedgerError.extensionReviewRequired {}
+        let afterBlocked = await provider.calls
+        XCTAssertEqual(afterBlocked, callsAfterDraft + 1)
+
+        try await reopened.acknowledgeExtensionLabCharges([held.executionID])
+        let pending = await reopened.pendingExtensionLabCharges()
+        XCTAssertTrue(pending.isEmpty)
+        let preserved = await reopened.collaborationCostReservations(scopeID: heldScope)
+        XCTAssertEqual(preserved.first?.state, .unknown)
+        XCTAssertEqual(preserved.first?.reservedMicrosUSD, held.reservedMicrosUSD)
     }
 
     private func verifyCompareFlow(owner: HubClient, dispatcher: HubClient,

@@ -16,6 +16,7 @@ final class AgentManagementModel: ObservableObject {
     @Published private(set) var pendingRecoveryState: AgentProvisioningRecoveryState?
     @Published private(set) var pendingRecoveryOperationID: UUID?
     @Published private(set) var pendingRecoveryIntent: AgentProvisioningIntent?
+    @Published private(set) var extensionLabCharges: [AgentCostReservation] = []
     @Published var statusMessage = ""
     @Published var errorMessage = ""
 
@@ -619,8 +620,26 @@ final class AgentManagementModel: ObservableObject {
     func runExtensionLab(_ request: AgentChatRequest, profile: AgentProfile,
                          scopeID: UUID, budgetMicrosUSD: Int64) async throws -> AgentExtensionLabReceipt {
         let (_, client) = try services()
-        return try await client.runExtensionLab(request, profile: profile,
-            scopeID: scopeID, budgetMicrosUSD: budgetMicrosUSD)
+        do {
+            let receipt = try await client.runExtensionLab(request, profile: profile,
+                scopeID: scopeID, budgetMicrosUSD: budgetMicrosUSD)
+            extensionLabCharges = await client.pendingExtensionLabCharges()
+            return receipt
+        } catch {
+            extensionLabCharges = await client.pendingExtensionLabCharges()
+            throw error
+        }
+    }
+
+    func refreshExtensionLabCharges() async {
+        guard let (_, client) = try? services() else { return }
+        extensionLabCharges = await client.pendingExtensionLabCharges()
+    }
+
+    func acknowledgeExtensionLabCharges(_ ids: Set<UUID>) async throws {
+        let (_, client) = try services()
+        try await client.acknowledgeExtensionLabCharges(ids)
+        extensionLabCharges = await client.pendingExtensionLabCharges()
     }
 
     static func describe(_ error: Error) -> String {
@@ -669,6 +688,10 @@ final class AgentManagementModel: ObservableObject {
             case .recoveryJournalCleanupRequired: return "凭证操作已完成，但恢复日志清理失败；请重新检查状态"
             case .credentialCleanupRequired: return "配置提交失败且凭证清理未完成；请勿重复添加，先处理恢复状态"
             }
+        }
+        if (error as? AgentExtensionLabError) == .outcomeUnknown
+            || (error as? AgentCostLedgerError) == .extensionReviewRequired {
+            return "存在待核对的模型请求。确认账单前，本机暂停新的扩展试跑。"
         }
         if let ledgerError = error as? AgentCostLedgerError, case .runBudgetExceeded = ledgerError {
             return "超出本次共享预算，未发送请求。"

@@ -17,7 +17,8 @@ package struct AgentMCPResourceScope: Codable, Equatable, Sendable {
               GitHubPRReference.matches(host, #"^[a-z0-9-]+(?:\.[a-z0-9-]+)+$"#),
               let suffix = host.split(separator: ".").last,
               String(suffix).rangeOfCharacter(from: .letters) != nil,
-              !["localhost", "local", "internal", "test", "invalid"].contains(String(suffix)),
+              !["localhost", "local", "internal", "test", "invalid", "lan", "corp", "localdomain"].contains(String(suffix)),
+              host != "home.arpa", !host.hasSuffix(".home.arpa"),
               !parts.path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }),
               GitHubPRReference.matches(parts.path, #"^/[A-Za-z0-9/._~-]*$"#) else { return nil }
         return parts.url
@@ -58,6 +59,33 @@ package struct AgentExtensionPreparationStep: Codable, Equatable, Identifiable, 
     }
 }
 
+extension Array where Element == AgentExtensionPreparationStep {
+    /// Removing an upstream step must leave every stored binding visible in the editor.
+    package mutating func removeUnavailableUpstreamReferences() {
+        var available: Set<UUID> = []
+        for index in indices {
+            if let ids = self[index].upstreamIDs {
+                let remaining = ids.filter { available.contains($0) }
+                self[index].upstreamIDs = remaining.isEmpty ? nil : remaining
+            }
+            if self[index].kind != .confirm { available.insert(self[index].id) }
+        }
+    }
+
+    /// Keep the requested bindings intact when a reorder would put an input
+    /// after one of its consumers.
+    package mutating func movePreparationUp(_ id: UUID) -> Bool {
+        guard let index = firstIndex(where: { $0.id == id }), index > 0 else { return false }
+        var reordered = self
+        reordered.swapAt(index, index - 1)
+        var checked = reordered
+        checked.removeUnavailableUpstreamReferences()
+        guard checked == reordered else { return false }
+        self = reordered
+        return true
+    }
+}
+
 package struct AgentExtensionPreparationPlan: Equatable, Sendable {
     package struct Step: Equatable, Identifiable, Sendable {
         package enum Action: Equatable, Sendable {
@@ -78,6 +106,7 @@ package enum AgentExtensionPreparationError: Error, Equatable {
     case incomplete
     case changed
     case invalidEvidence
+    case evidenceTooLarge(limit: Int)
 }
 
 /// A run holds the exact plan and completed outputs; later steps can be
@@ -95,10 +124,15 @@ package struct AgentExtensionPreparationRun: Equatable, Sendable {
     package var isComplete: Bool { nextStep == nil }
 
     package mutating func finish(id: UUID, output: String) throws {
-        guard nextStep?.id == id else { throw AgentExtensionPreparationError.changed }
-        guard !output.isEmpty, output.utf8.count <= 8_000 else {
-            throw AgentExtensionPreparationError.invalidEvidence
+        guard let step = nextStep, step.id == id else { throw AgentExtensionPreparationError.changed }
+        guard !output.isEmpty else { throw AgentExtensionPreparationError.invalidEvidence }
+        let limit: Int
+        if case .assemble = step.action {
+            limit = AgentExtensionConfiguration.maximumSubmissionBytes
+        } else {
+            limit = 8_000
         }
+        guard output.utf8.count <= limit else { throw AgentExtensionPreparationError.evidenceTooLarge(limit: limit) }
         outputs.append(output)
     }
 

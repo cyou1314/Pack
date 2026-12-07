@@ -1,6 +1,11 @@
 import SwiftUI
 import PackCore
 
+private struct ExtensionSubmissionIntent {
+    let id = UUID()
+    let body: String
+}
+
 @MainActor
 struct AgentExtensionCenterView: View {
     @ObservedObject var state: AppState
@@ -17,6 +22,7 @@ struct AgentExtensionCenterView: View {
     @State private var authoredDraft: AgentExtensionDraft?
     @State private var launch: Launch?
     @State private var readyToOpen: (Launch, Int)?
+    @State private var unconfirmed: [UnconfirmedSubmission] = []
     @State private var busy = false
     @State private var status = ""
 
@@ -29,6 +35,12 @@ struct AgentExtensionCenterView: View {
         let id = UUID()
         let version: AgentWorkflowVersion
         let target: AgentRoomReplyTarget
+    }
+
+    private struct UnconfirmedSubmission {
+        let target: AgentRoomReplyTarget
+        let reference: String
+        let intent: ExtensionSubmissionIntent
     }
 
     private var latest: [AgentWorkflowVersion] {
@@ -86,7 +98,9 @@ struct AgentExtensionCenterView: View {
             }
         }
         .sheet(item: $launch, onDismiss: openConfirmed) { item in
-            AgentExtensionRunView(state: state, version: item.version, target: item.target) { source in
+            let intent = submissionIntent(for: item)
+            AgentExtensionRunView(state: state, version: item.version, target: item.target, pending: intent) { source in
+                intent.wrappedValue = nil
                 readyToOpen = (item, source)
                 launch = nil
             }
@@ -231,9 +245,12 @@ struct AgentExtensionCenterView: View {
             }
             if let sourceID {
                 let client = try state.collaborationClient(for: target)
-                _ = try await client.readExtensionSubmission(roomID: target.roomID, messageID: sourceID,
-                                                             reference: reference)
+                let body = try await client.readExtensionSubmission(roomID: target.roomID, messageID: sourceID,
+                                                                    reference: reference)
                 guard state.agentReplyTarget() == target, !Task.isCancelled else { return }
+                unconfirmed.removeAll { saved in
+                    saved.target == target && saved.reference == reference && saved.intent.body == body
+                }
                 onStart(target, sourceID, version)
             } else {
                 launch = .init(version: version, target: target)
@@ -243,11 +260,34 @@ struct AgentExtensionCenterView: View {
         }
     }
 
+    private func submissionIntent(for item: Launch) -> Binding<ExtensionSubmissionIntent?> {
+        Binding(
+            get: { unconfirmed.first { $0.target == item.target && $0.reference == item.version.id }?.intent },
+            set: { intent in
+                unconfirmed.removeAll { $0.target == item.target && $0.reference == item.version.id }
+                if let intent {
+                    unconfirmed.append(.init(target: item.target, reference: item.version.id, intent: intent))
+                }
+            })
+    }
+
     private func openConfirmed() {
-        guard let (item, source) = readyToOpen else { return }
-        readyToOpen = nil
-        guard state.agentReplyTarget() == item.target else { return }
-        onStart(item.target, source, item.version)
+        if let (item, source) = readyToOpen {
+            readyToOpen = nil
+            guard state.agentReplyTarget() == item.target else { return }
+            onStart(item.target, source, item.version)
+        } else if let target, unconfirmed.contains(where: { $0.target == target }) {
+            Task { await reconcileSubmissions(in: target) }
+        }
+    }
+
+    private func reconcileSubmissions(in room: AgentRoomReplyTarget) async {
+        guard !busy, state.agentReplyTarget() == room,
+              let client = try? state.collaborationClient(for: room) else { return }
+        busy = true
+        defer { busy = false }
+        status = "上次提交回执待核对。请查看「已提交表单」或打开同一功能继续原提交。"
+        await refreshSubmissions(client, in: room)
     }
 }
 
@@ -455,6 +495,7 @@ private struct AgentExtensionEditorView: View {
                         }
                     } else if !enabled {
                         draft.preparationSteps.removeAll { $0.kind == .github }
+                        draft.preparationSteps.removeUnavailableUpstreamReferences()
                     }
                     previewEvidence = nil
                     previewPreparation = nil
@@ -531,13 +572,13 @@ private struct AgentExtensionRunView: View {
     @ObservedObject var state: AppState
     let version: AgentWorkflowVersion
     let target: AgentRoomReplyTarget
+    @Binding var pending: ExtensionSubmissionIntent?
     let onConfirmed: (Int) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var input = ""
     @State private var values: [UUID: String] = [:]
     @State private var evidence: AgentGitHubReviewEvidence?
     @State private var preparation: AgentExtensionPreparationRun?
-    @State private var pending: (id: UUID, body: String)?
     @State private var busy = false
     @State private var status = ""
 
@@ -568,7 +609,11 @@ private struct AgentExtensionRunView: View {
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
-            if !status.isEmpty { Text(status).font(.caption) }
+            if !status.isEmpty {
+                Text(status).font(.caption)
+            } else if pending != nil {
+                Text("上次回执待核对。「核对并继续」会沿用原提交。").font(.caption)
+            }
             HStack {
                 Button("关闭") { dismiss() }.disabled(busy)
                 Spacer()
@@ -588,7 +633,7 @@ private struct AgentExtensionRunView: View {
         guard !busy, state.agentReplyTarget() == target else { return }
         busy = true
         defer { busy = false }
-        let intent = pending ?? (id: UUID(), body: body)
+        let intent = pending ?? .init(body: body)
         pending = intent
         do {
             let client = try state.collaborationClient(for: target)
@@ -611,6 +656,7 @@ private struct AgentExtensionGitHubPreview: View {
     @State private var loading = false
     @State private var status = ""
     @State private var fetchID: UUID?
+    @State private var fetchTask: Task<Void, Never>?
     @State private var showEvidence = false
 
     var body: some View {
@@ -619,7 +665,7 @@ private struct AgentExtensionGitHubPreview: View {
             if let request {
                 Text(verbatim: request.pullRequestURL).font(.caption).textSelection(.enabled)
                 Button(loading ? "正在读取…" : "从 GitHub 读取并预览") {
-                    Task { await read(request) }
+                    read(request)
                 }.disabled(loading)
                 if let evidence, evidence.request == request {
                     DisclosureGroup("已读取的公开资料", isExpanded: $showEvidence) {
@@ -632,21 +678,37 @@ private struct AgentExtensionGitHubPreview: View {
             }
             if !status.isEmpty { Text(status).font(.caption).foregroundStyle(.secondary) }
         }.onChange(of: request) { _, _ in
+            cancelRead()
             evidence = nil
-            fetchID = nil
             showEvidence = false
             status = ""
-            loading = false
-        }
+        }.onDisappear { cancelRead() }
     }
 
-    private func read(_ request: AgentGitHubReviewRequest) async {
+    private func cancelRead() {
+        fetchID = nil
+        fetchTask?.cancel()
+        fetchTask = nil
+        loading = false
+    }
+
+    private func read(_ request: AgentGitHubReviewRequest) {
+        guard !loading else { return }
         let id = UUID()
         fetchID = id
         evidence = nil
         status = ""
         loading = true
-        defer { if fetchID == id { loading = false } }
+        fetchTask = Task { await performRead(request, id: id) }
+    }
+
+    private func performRead(_ request: AgentGitHubReviewRequest, id: UUID) async {
+        defer {
+            if fetchID == id {
+                loading = false
+                fetchTask = nil
+            }
+        }
         do {
             let result = try await AgentGitHubReviewClient().read(request)
             guard fetchID == id, !Task.isCancelled else { return }
@@ -654,7 +716,7 @@ private struct AgentExtensionGitHubPreview: View {
             showEvidence = true
             status = "已读取提交 \(result.headSHA.prefix(10))。展开可审阅将使用的资料。"
         } catch {
-            guard fetchID == id else { return }
+            guard fetchID == id, !Task.isCancelled else { return }
             switch error as? AgentGitHubReviewError {
             case .rateLimited: status = "GitHub 暂时限制公开读取，请稍后重试。"
             case .pullRequestChanged: status = "读取期间 PR 有更新。请重新读取新提交。"

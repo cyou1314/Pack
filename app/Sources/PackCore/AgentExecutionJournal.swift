@@ -319,6 +319,11 @@ public actor AgentExecutionJournal {
         try transition(executionID, from: .prepared, to: .cancelledBeforeDispatch, now: now)
     }
 
+    func canReviewExtensionLabExecution(_ id: UUID) -> Bool {
+        guard !activeInvocations.contains(id), let record = records[id] else { return false }
+        return record.state != .dispatching
+    }
+
     public func record(_ executionID: UUID) -> AgentExecutionRecord? {
         guard var record = records[executionID] else { return nil }
         if record.state == .completed {
