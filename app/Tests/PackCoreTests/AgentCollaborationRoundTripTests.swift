@@ -613,11 +613,26 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let active = try await owner.setRoomExtension(roomID: roomID, familyKey: original.familyKey,
                                                       reference: first.id, expected: nil)
         XCTAssertEqual(active.activeReference, first.id)
-        let operation = UUID()
+        let (_, submissionScope) = try await owner.scopedRoomExtensions(roomID: roomID)
+        let intent = try await AgentExtensionSubmissionStore(directory: directory)
+            .stage(scope: submissionScope, reference: first.id, body: body)
+        let operation = intent.id
+        let wrongOwner = AgentExtensionSubmissionScope(instanceID: submissionScope.instanceID,
+            ownerID: submissionScope.ownerID + 1, roomID: roomID)
+        do {
+            _ = try await owner.postExtensionInput(roomID: roomID, reference: first.id,
+                                                   operationID: operation, body: body, scope: wrongOwner)
+            XCTFail("A different owner scope must not create a message")
+        } catch is HubError { }
         let source = try await owner.postExtensionInput(roomID: roomID, reference: first.id,
-                                                        operationID: operation, body: body)
+                                                        operationID: operation, body: body, scope: submissionScope)
+        // Simulate the first receipt being lost and relaunching from the saved intent.
+        let reopened = try await AgentExtensionSubmissionStore(directory: directory)
+        let oldIntent = try await reopened.intent(scope: submissionScope, reference: first.id)
+        let restored = try XCTUnwrap(oldIntent)
+        XCTAssertEqual(restored, intent)
         let replayed = try await owner.postExtensionInput(roomID: roomID, reference: first.id,
-                                                          operationID: operation, body: body)
+            operationID: restored.id, body: restored.body, scope: submissionScope)
         XCTAssertEqual(source, replayed)
         do {
             _ = try await owner.postExtensionInput(roomID: roomID, reference: first.id,
@@ -633,6 +648,12 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let recovered = try await owner.readExtensionSubmission(roomID: roomID, messageID: pending.id,
                                                                 reference: pending.reference)
         XCTAssertEqual(recovered, body)
+        let receiptID = try await owner.extensionSubmissionOperation(messageID: source, reference: first.id,
+                                                                      scope: submissionScope)
+        XCTAssertEqual(receiptID, intent.operationID)
+        try await reopened.complete(scope: submissionScope, reference: first.id, operationID: receiptID)
+        let cleared = try await reopened.intent(scope: submissionScope, reference: first.id)
+        XCTAssertNil(cleared)
         do {
             _ = try await dispatcher.call(name: "collaboration_extension_submissions",
                                           args: ["room_id": roomID, "message_id": source])

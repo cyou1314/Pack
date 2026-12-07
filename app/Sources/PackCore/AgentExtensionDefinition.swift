@@ -218,8 +218,10 @@ extension AgentWorkflowTemplate {
             throw AgentWorkflowCatalogError.invalidDraft
         }
         guard !value.isEmpty else { throw AgentExtensionFormError.required(config.inputLabel) }
-        guard value.utf8.count <= 12_000 else { throw AgentExtensionFormError.inputTooLarge }
-        return extensionHeader(config) + "\n\n\(config.inputLabel)：\n\(Self.disarmSkillMarkers(value))"
+        guard value.utf8.count <= AgentExtensionConfiguration.maximumSubmissionBytes else {
+            throw AgentExtensionFormError.inputTooLarge
+        }
+        return extensionSourcePrefix(config) + Self.disarmSkillMarkers(value)
     }
 
     package func extensionGitHubRequest(values: [UUID: String]) throws -> AgentGitHubReviewRequest? {
@@ -318,7 +320,12 @@ extension AgentWorkflowTemplate {
         }.joined(separator: "\n\n")
     }
 
-    func extensionHeader(_ config: AgentExtensionConfiguration) -> String {
+    func extensionSourcePrefix(_ config: AgentExtensionConfiguration) -> String {
+        let header = extensionHeader(config) + "\n\n"
+        return config.inputFields == nil ? header + "\(config.inputLabel)：\n" : header
+    }
+
+    private func extensionHeader(_ config: AgentExtensionConfiguration) -> String {
         let markers = config.skillNames.map { "【技能：\($0)】" }.joined()
         return "【扩展】\(name)\(markers)"
     }

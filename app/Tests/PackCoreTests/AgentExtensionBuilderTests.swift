@@ -237,6 +237,24 @@ final class AgentExtensionBuilderTests: XCTestCase {
         }
     }
 
+    func testComparisonAcceptsLegacySingleFieldSampleAtTheUTF8Limit() throws {
+        var draft = AgentExtensionDraft.documentReviewExample()
+        draft.inputFields = []
+        draft.inputLabel = "自定义资料标签"
+        let template = try draft.definition()
+        XCTAssertNil(template.extensionConfig?.inputFields)
+        let limit = AgentExtensionConfiguration.maximumSubmissionBytes
+        let input = String(repeating: "字", count: limit / "字".utf8.count)
+        XCTAssertEqual(input.utf8.count, limit)
+        let source = try template.extensionSource(input: input)
+        let requests = try AgentExtensionComparison.requests(template: template, samples: [source])
+        XCTAssertEqual(requests.first?.messages.first?.text, template.prompt(role: "answer", source: source))
+        XCTAssertThrowsError(try AgentExtensionComparison.requests(template: template, samples: [source + "x"])) {
+            XCTAssertEqual($0 as? AgentExtensionLabError, .invalidSample)
+        }
+        XCTAssertThrowsError(try template.extensionSource(input: input + "x"))
+    }
+
     func testAuthoringProducesEditableUnprivilegedDraftAndIdenticalSampleRequests() throws {
         let request = try AgentExtensionAuthoring.request(brief: "核对资料，列出未确认事项")
         XCTAssertEqual(request.messages.map(\.role), [.system, .user])

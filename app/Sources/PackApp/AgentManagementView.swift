@@ -31,8 +31,18 @@ final class AgentManagementModel: ObservableObject {
     private var collaborationWorkspace: AgentCollaborationWorkspace?
     private var agentDirectory: URL?
     private var hubBindingStore: AgentHubMemberBindingStore?
+    private var pendingExtensionSubmissions: AgentExtensionSubmissionStore?
     private let vault = AgentCredentialVault()
     private let hubTokenVault = AgentHubMemberTokenVault()
+
+    func extensionSubmissionStore() throws -> AgentExtensionSubmissionStore {
+        if let pendingExtensionSubmissions { return pendingExtensionSubmissions }
+        if agentDirectory == nil { _ = try services() }
+        guard let agentDirectory else { throw AgentExtensionSubmissionStoreError.unsafeStorage }
+        let store = try AgentExtensionSubmissionStore(directory: agentDirectory)
+        pendingExtensionSubmissions = store
+        return store
+    }
 
     private func validateDirectory(_ url: URL, requirePrivate: Bool) throws {
         let values = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])

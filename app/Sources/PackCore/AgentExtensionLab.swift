@@ -82,7 +82,7 @@ package enum AgentExtensionComparison {
 
     private static func submissionBytes(in sample: String, for template: AgentWorkflowTemplate) -> Int {
         guard let config = template.extensionConfig else { return sample.utf8.count }
-        let prefix = template.extensionHeader(config) + "\n\n"
+        let prefix = template.extensionSourcePrefix(config)
         guard sample.hasPrefix(prefix) else { return sample.utf8.count }
         return sample.utf8.count - prefix.utf8.count
     }

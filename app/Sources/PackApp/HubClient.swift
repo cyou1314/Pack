@@ -330,6 +330,27 @@ actor HubClient {
         return try JSONDecoder().decode(List.self, from: JSONSerialization.data(withJSONObject: result)).extensions
     }
 
+    func scopedRoomExtensions(roomID: Int) async throws -> ([AgentRoomExtension], AgentExtensionSubmissionScope) {
+        struct List: Decodable { let extensions: [AgentRoomExtension] }
+        let result = try await canonicalCallOnce(name: "collaboration_extension_list",
+                                                 args: ["room_id": roomID, "include_submission_scope": true])
+        let scope = try extensionSubmissionScope(result, roomID: roomID)
+        let list = try JSONDecoder().decode(List.self, from: JSONSerialization.data(withJSONObject: result))
+        return (list.extensions, scope)
+    }
+
+    private func extensionSubmissionScope(_ result: [String: Any], roomID: Int) throws -> AgentExtensionSubmissionScope {
+        guard optIntVal(result["room_id"]) == roomID,
+              let raw = result["submission_scope"] as? [String: Any],
+              let instanceID = raw["instance_id"] as? String,
+              let ownerID = optIntVal(raw["owner_id"]), optIntVal(raw["room_id"]) == roomID else {
+            throw HubError.badResponse("extension submission scope unavailable")
+        }
+        let scope = AgentExtensionSubmissionScope(instanceID: instanceID, ownerID: ownerID, roomID: roomID)
+        guard scope.isValid else { throw HubError.badResponse("invalid extension submission scope") }
+        return scope
+    }
+
     struct ExtensionSubmission: Decodable, Identifiable, Sendable {
         let id: Int
         let reference: String
@@ -365,6 +386,20 @@ actor HubClient {
         return body
     }
 
+    func extensionSubmissionOperation(messageID: Int, reference: String,
+                                      scope: AgentExtensionSubmissionScope) async throws -> String {
+        let result = try await canonicalCallOnce(name: "collaboration_extension_submissions",
+            args: ["room_id": scope.roomID, "message_id": messageID, "include_operation_id": true])
+        let returned = try extensionSubmissionScope(result, roomID: scope.roomID)
+        guard scope == returned, let submission = result["submission"] as? [String: Any],
+              optIntVal(submission["message_id"]) == messageID, submission["workflow_ref"] as? String == reference,
+              let operation = submission["operation_id"] as? String,
+              operation.range(of: "^[a-f0-9]{32}$", options: .regularExpression) != nil else {
+            throw HubError.badResponse("extension submission receipt differs")
+        }
+        return operation
+    }
+
     func setRoomExtension(roomID: Int, familyKey: String, reference: String?, expected: String?)
         async throws -> AgentRoomExtension {
         let result = try await canonicalCallOnce(name: "collaboration_extension_set", args: [
@@ -377,11 +412,18 @@ actor HubClient {
         return entry
     }
 
-    func postExtensionInput(roomID: Int, reference: String, operationID: UUID, body: String) async throws -> Int {
+    func postExtensionInput(roomID: Int, reference: String, operationID: UUID, body: String,
+                            scope: AgentExtensionSubmissionScope? = nil) async throws -> Int {
         let id = operationID.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        let result = try await canonicalCallOnce(name: "collaboration_extension_input", args: [
-            "room_id": roomID, "workflow_ref": reference, "operation_id": id, "body": body
-        ])
+        var args: [String: Any] = ["room_id": roomID, "workflow_ref": reference, "operation_id": id, "body": body]
+        if let scope {
+            guard scope.isValid, scope.roomID == roomID else {
+                throw HubError.badResponse("invalid extension submission target")
+            }
+            args["expected_instance_id"] = scope.instanceID
+            args["expected_owner_id"] = scope.ownerID
+        }
+        let result = try await canonicalCallOnce(name: "collaboration_extension_input", args: args)
         guard optIntVal(result["room_id"]) == roomID, result["workflow_ref"] as? String == reference,
               let messageID = optIntVal(result["message_id"]), messageID > 0 else {
             throw HubError.badResponse("extension input receipt differs")

@@ -1,11 +1,6 @@
 import SwiftUI
 import PackCore
 
-private struct ExtensionSubmissionIntent {
-    let id = UUID()
-    let body: String
-}
-
 @MainActor
 struct AgentExtensionCenterView: View {
     @ObservedObject var state: AppState
@@ -22,7 +17,7 @@ struct AgentExtensionCenterView: View {
     @State private var authoredDraft: AgentExtensionDraft?
     @State private var launch: Launch?
     @State private var readyToOpen: (Launch, Int)?
-    @State private var unconfirmed: [UnconfirmedSubmission] = []
+    @State private var submissionScope: AgentExtensionSubmissionScope?
     @State private var busy = false
     @State private var status = ""
 
@@ -35,12 +30,8 @@ struct AgentExtensionCenterView: View {
         let id = UUID()
         let version: AgentWorkflowVersion
         let target: AgentRoomReplyTarget
-    }
-
-    private struct UnconfirmedSubmission {
-        let target: AgentRoomReplyTarget
-        let reference: String
-        let intent: ExtensionSubmissionIntent
+        let scope: AgentExtensionSubmissionScope
+        let pending: AgentExtensionSubmissionIntent?
     }
 
     private var latest: [AgentWorkflowVersion] {
@@ -98,9 +89,8 @@ struct AgentExtensionCenterView: View {
             }
         }
         .sheet(item: $launch, onDismiss: openConfirmed) { item in
-            let intent = submissionIntent(for: item)
-            AgentExtensionRunView(state: state, version: item.version, target: item.target, pending: intent) { source in
-                intent.wrappedValue = nil
+            AgentExtensionRunView(state: state, version: item.version, target: item.target,
+                                  scope: item.scope, pending: item.pending) { source in
                 readyToOpen = (item, source)
                 launch = nil
             }
@@ -182,6 +172,7 @@ struct AgentExtensionCenterView: View {
             status = "暂时无法读取 GitHub 扩展目录。"
         }
         target = nil
+        submissionScope = nil
         roomVersions = []
         submissions = []
         guard let room = state.agentReplyTarget() else {
@@ -190,16 +181,17 @@ struct AgentExtensionCenterView: View {
         }
         do {
             let client = try state.collaborationClient(for: room)
-            let roomReleases = try await client.roomExtensions(roomID: room.roomID)
+            let (roomReleases, scope) = try await client.scopedRoomExtensions(roomID: room.roomID)
             guard state.agentReplyTarget() == room, !Task.isCancelled else { return }
             target = room
+            submissionScope = scope
             roomVersions = roomReleases
             await refreshSubmissions(client, in: room)
             let names = (try? await state.extensionSkillNames()) ?? []
             guard state.agentReplyTarget() == room, !Task.isCancelled else { return }
             skills = names
         } catch {
-            if status.isEmpty { status = "当前 Hub 暂时无法读取房间扩展。" }
+            if status.isEmpty { status = "无法核实当前 Hub 的扩展提交身份。请确认 Hub 与 App 版本匹配。" }
         }
     }
 
@@ -235,7 +227,8 @@ struct AgentExtensionCenterView: View {
     }
 
     private func open(reference: String, sourceID: Int? = nil) async {
-        guard !busy, let target, state.agentReplyTarget() == target else { return }
+        guard !busy, let target, let scope = submissionScope,
+              scope.roomID == target.roomID, state.agentReplyTarget() == target else { return }
         busy = true
         defer { busy = false }
         do {
@@ -243,32 +236,21 @@ struct AgentExtensionCenterView: View {
             guard version.template.extensionConfig != nil, state.agentReplyTarget() == target else {
                 throw AgentWorkflowCatalogError.invalidDraft
             }
+            let store = try AgentManagementModel.shared.extensionSubmissionStore()
             if let sourceID {
                 let client = try state.collaborationClient(for: target)
-                let body = try await client.readExtensionSubmission(roomID: target.roomID, messageID: sourceID,
-                                                                    reference: reference)
+                let operation = try await client.extensionSubmissionOperation(
+                    messageID: sourceID, reference: reference, scope: scope)
                 guard state.agentReplyTarget() == target, !Task.isCancelled else { return }
-                unconfirmed.removeAll { saved in
-                    saved.target == target && saved.reference == reference && saved.intent.body == body
-                }
+                try store.complete(scope: scope, reference: reference, operationID: operation)
                 onStart(target, sourceID, version)
             } else {
-                launch = .init(version: version, target: target)
+                let pending = try store.intent(scope: scope, reference: reference)
+                launch = .init(version: version, target: target, scope: scope, pending: pending)
             }
         } catch {
-            status = "暂时无法打开此启用版本。"
+            status = "无法打开此版本或核实本机待提交记录。未发送新表单。"
         }
-    }
-
-    private func submissionIntent(for item: Launch) -> Binding<ExtensionSubmissionIntent?> {
-        Binding(
-            get: { unconfirmed.first { $0.target == item.target && $0.reference == item.version.id }?.intent },
-            set: { intent in
-                unconfirmed.removeAll { $0.target == item.target && $0.reference == item.version.id }
-                if let intent {
-                    unconfirmed.append(.init(target: item.target, reference: item.version.id, intent: intent))
-                }
-            })
     }
 
     private func openConfirmed() {
@@ -276,7 +258,7 @@ struct AgentExtensionCenterView: View {
             readyToOpen = nil
             guard state.agentReplyTarget() == item.target else { return }
             onStart(item.target, source, item.version)
-        } else if let target, unconfirmed.contains(where: { $0.target == target }) {
+        } else if let target {
             Task { await reconcileSubmissions(in: target) }
         }
     }
@@ -286,7 +268,6 @@ struct AgentExtensionCenterView: View {
               let client = try? state.collaborationClient(for: room) else { return }
         busy = true
         defer { busy = false }
-        status = "上次提交回执待核对。请查看「已提交表单」或打开同一功能继续原提交。"
         await refreshSubmissions(client, in: room)
     }
 }
@@ -572,7 +553,8 @@ private struct AgentExtensionRunView: View {
     @ObservedObject var state: AppState
     let version: AgentWorkflowVersion
     let target: AgentRoomReplyTarget
-    @Binding var pending: ExtensionSubmissionIntent?
+    let scope: AgentExtensionSubmissionScope
+    @State private var pending: AgentExtensionSubmissionIntent?
     let onConfirmed: (Int) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var input = ""
@@ -581,6 +563,17 @@ private struct AgentExtensionRunView: View {
     @State private var preparation: AgentExtensionPreparationRun?
     @State private var busy = false
     @State private var status = ""
+
+    init(state: AppState, version: AgentWorkflowVersion, target: AgentRoomReplyTarget,
+         scope: AgentExtensionSubmissionScope, pending: AgentExtensionSubmissionIntent?,
+         onConfirmed: @escaping (Int) -> Void) {
+        self.state = state
+        self.version = version
+        self.target = target
+        self.scope = scope
+        self._pending = State(initialValue: pending)
+        self.onConfirmed = onConfirmed
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -633,12 +626,22 @@ private struct AgentExtensionRunView: View {
         guard !busy, state.agentReplyTarget() == target else { return }
         busy = true
         defer { busy = false }
-        let intent = pending ?? .init(body: body)
+        let store: AgentExtensionSubmissionStore
+        let intent: AgentExtensionSubmissionIntent
+        let client: HubClient
+        do {
+            client = try state.collaborationClient(for: target)
+            store = try AgentManagementModel.shared.extensionSubmissionStore()
+            intent = try store.stage(scope: scope, reference: version.id, body: body)
+        } catch {
+            status = "无法保存或恢复提交编号。本次没有发送新表单。"
+            return
+        }
         pending = intent
         do {
-            let client = try state.collaborationClient(for: target)
             let source = try await client.postExtensionInput(roomID: target.roomID, reference: version.id,
-                                                             operationID: intent.id, body: intent.body)
+                                                             operationID: intent.id, body: intent.body, scope: scope)
+            try store.complete(scope: scope, reference: version.id, operationID: intent.operationID)
             await state.refresh()
             guard state.agentReplyTarget() == target else { return }
             onConfirmed(source)
