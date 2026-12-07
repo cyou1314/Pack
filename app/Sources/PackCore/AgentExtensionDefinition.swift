@@ -318,7 +318,7 @@ extension AgentWorkflowTemplate {
         }.joined(separator: "\n\n")
     }
 
-    private func extensionHeader(_ config: AgentExtensionConfiguration) -> String {
+    func extensionHeader(_ config: AgentExtensionConfiguration) -> String {
         let markers = config.skillNames.map { "【技能：\($0)】" }.joined()
         return "【扩展】\(name)\(markers)"
     }

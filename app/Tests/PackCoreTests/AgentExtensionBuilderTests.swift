@@ -212,6 +212,31 @@ final class AgentExtensionBuilderTests: XCTestCase {
         } catch AgentMCPResourceError.addressNotPublic {}
     }
 
+    func testComparisonAcceptsAnEditorSampleAtTheFormByteLimit() throws {
+        var draft = AgentExtensionDraft.documentReviewExample()
+        let field = AgentExtensionInputField(label: "资料", kind: .paragraph)
+        draft.inputFields = [field]
+        let template = try draft.definition()
+        let limit = AgentExtensionConfiguration.maximumSubmissionBytes
+        let fieldPrefix = "【\(field.label)】\n"
+        let full = String(repeating: "x", count: limit - fieldPrefix.utf8.count)
+        let source = try template.extensionSource(values: [field.id: full])
+        XCTAssertGreaterThan(source.utf8.count, limit)
+
+        let requests = try AgentExtensionComparison.requests(template: template, samples: [source])
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(requests.first?.messages.first?.text, template.prompt(role: "answer", source: source))
+        XCTAssertThrowsError(try AgentExtensionComparison.requests(template: template, samples: [source + "界"])) {
+            XCTAssertEqual($0 as? AgentExtensionLabError, .invalidSample)
+        }
+
+        let manual = String(repeating: "字", count: limit / "字".utf8.count)
+        XCTAssertNoThrow(try AgentExtensionComparison.requests(template: template, samples: [manual]))
+        XCTAssertThrowsError(try AgentExtensionComparison.requests(template: template, samples: [manual + "x"])) {
+            XCTAssertEqual($0 as? AgentExtensionLabError, .invalidSample)
+        }
+    }
+
     func testAuthoringProducesEditableUnprivilegedDraftAndIdenticalSampleRequests() throws {
         let request = try AgentExtensionAuthoring.request(brief: "核对资料，列出未确认事项")
         XCTAssertEqual(request.messages.map(\.role), [.system, .user])

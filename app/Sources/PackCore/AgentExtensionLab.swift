@@ -68,13 +68,23 @@ package enum AgentExtensionComparison {
         }
         return try samples.map { sample in
             let data = sample.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !data.isEmpty, data.utf8.count <= 12_000,
+            // A sample prefilled from the editor includes the same bounded
+            // template header as a normal submission. Count its data, not that header.
+            let count = submissionBytes(in: data, for: template)
+            guard !data.isEmpty, count <= AgentExtensionConfiguration.maximumSubmissionBytes,
                   let prompt = template.prompt(role: role, source: data) else {
                 throw AgentExtensionLabError.invalidSample
             }
             return .init(messages: [.init(role: .user, text: prompt)],
                          maxOutputTokens: 1600, timeoutSeconds: 60)
         }
+    }
+
+    private static func submissionBytes(in sample: String, for template: AgentWorkflowTemplate) -> Int {
+        guard let config = template.extensionConfig else { return sample.utf8.count }
+        let prefix = template.extensionHeader(config) + "\n\n"
+        guard sample.hasPrefix(prefix) else { return sample.utf8.count }
+        return sample.utf8.count - prefix.utf8.count
     }
 }
 
