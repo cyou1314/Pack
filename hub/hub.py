@@ -3693,7 +3693,7 @@ def build_server(*, _legacy_rehearsal=False):
             return re.fullmatch(r"[a-f0-9]{32}:[1-9][0-9]{0,5}@[a-f0-9]{40}", ref) and ref.startswith(family_id + ":")
 
         def _extension_submission_scope(conn, me, room_id):
-            identity = conn.execute("SELECT instance_id FROM collaboration_instance WHERE singleton=1").fetchone()
+            identity = conn.execute("SELECT instance_id FROM collaboration_extension_identity WHERE singleton=1").fetchone()
             if not identity:
                 raise ValueError("extension submission scope unavailable")
             return {"instance_id": identity[0], "owner_id": me["id"], "room_id": room_id}
