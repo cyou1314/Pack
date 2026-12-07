@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Install the packaged local stack; PACK_INSTALL_TEST_ROOT isolates acceptance."""
-import asyncio, fcntl, json, os, pathlib, plistlib, shutil, socket, subprocess, sys, time, uuid
+import asyncio, fcntl, json, os, pathlib, platform, plistlib, shutil, socket, struct, subprocess, sys, time, uuid
+from importlib.metadata import version
 from urllib.parse import urlsplit
 
 BUNDLE = pathlib.Path(__file__).resolve().parent
@@ -341,8 +342,131 @@ def validate_hub_payload():
             raise SystemExit(f'Missing or unsafe Hub program file: {name}')
 
 
-def install():
+def checked_file(path):
+    if path.is_symlink() or not path.is_file():
+        raise SystemExit(f'Missing or unsafe packaged file: {path.name}')
+    return path
+
+
+def run_package_check(command, failure):
+    result = subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
+    if result.returncode:
+        detail = (result.stderr.strip() or result.stdout.strip())[:1000]
+        raise SystemExit(f'{failure}: {detail}' if detail else failure)
+    return result.stdout.strip()
+
+
+def mach_cpu(header):
+    byte_order = {b'\xcf\xfa\xed\xfe': '<', b'\xfe\xed\xfa\xcf': '>'}.get(header[:4])
+    if len(header) != 12 or byte_order is None:
+        return None
+    return struct.unpack_from(byte_order + 'II', header, 4)
+
+
+def executable_architectures(executable):
+    """Read native Mach-O headers without requiring Xcode on the target Mac."""
+    # These are the generic x86_64 and arm64 CPU type/subtype pairs.
+    native = {(0x01000007, 3): 'x86_64', (0x0100000c, 0): 'arm64'}
+    with executable.open('rb') as stream:
+        length = os.fstat(stream.fileno()).st_size
+        header = stream.read(12)
+        cpu = mach_cpu(header)
+        if cpu is not None and length >= 32:
+            name = native.get((cpu[0], cpu[1] & 0x00ffffff))
+            return {name} if name else set()
+        format_code = {b'\xca\xfe\xba\xbe': '>5I', b'\xca\xfe\xba\xbf': '>IIQQII'}.get(header[:4])
+        if len(header) != 12 or format_code is None:
+            raise ValueError('missing Mach-O executable header')
+        count = int.from_bytes(header[4:8], 'big')
+        if not 1 <= count <= 64:
+            raise ValueError('invalid Mach-O architecture count')
+        record = struct.Struct(format_code)
+        table_size = record.size * count
+        stream.seek(8)
+        table = stream.read(table_size)
+        if len(table) != table_size:
+            raise ValueError('incomplete Mach-O architecture table')
+
+        architectures = set()
+        for cpu_type, subtype, offset, size, *_ in record.iter_unpack(table):
+            if offset < 8 + table_size or size < 32 or offset + size > length:
+                raise ValueError('invalid Mach-O architecture slice')
+            name = native.get((cpu_type, subtype & 0x00ffffff))
+            if name:
+                stream.seek(offset)
+                if mach_cpu(stream.read(12)) != (cpu_type, subtype):
+                    raise ValueError('Mach-O architecture slice does not match its header')
+                architectures.add(name)
+        return architectures
+
+
+def validate_native_bundle(bundle, binary, architecture):
+    if bundle.is_symlink() or not bundle.is_dir():
+        raise SystemExit(f'Missing or unsafe application bundle: {bundle.name}')
+    executable = checked_file(bundle/'Contents'/'MacOS'/binary)
+    if not os.access(executable, os.X_OK):
+        raise SystemExit(f'Packaged executable is missing its executable bit: {binary}')
+    try:
+        architectures = executable_architectures(executable)
+    except ValueError as exc:
+        raise SystemExit(f'Cannot read architecture of {bundle.name}: {exc}')
+    if architecture not in architectures:
+        raise SystemExit(f'{bundle.name} lacks required architecture: {architecture}')
+    run_package_check(['/usr/bin/codesign', '--verify', '--deep', '--strict', str(bundle)],
+                      f'Signature verification failed for {bundle.name}')
+
+
+def validate_engine_payload(root, architecture):
+    lock = checked_file(BUNDLE/'engine.lock.json')
+    lock_check = checked_file(BUNDLE/'engine-lock.py')
+    fuse_check = checked_file(BUNDLE/'verify-electron.py')
+    revision = run_package_check(
+        [sys.executable, '-I', '-B', str(lock_check), 'verify', '--require-handoff',
+         '--engine', str(root), '--lock', str(lock)],
+        'Engine payload verification failed')
+    electron = root/'Electron.app'
+    validate_native_bundle(electron, 'Electron', architecture)
+    run_package_check([sys.executable, '-I', '-B', str(fuse_check), str(electron)],
+                      'Electron cookie encryption check failed')
+    return revision
+
+
+def validate_embedded_python():
+    if sys.version_info[:2] != (3, 12):
+        raise SystemExit('Pack installer requires the embedded Python 3.12.')
+    import sqlite3
+    import ssl
+    if version('fastmcp') != '4.1.8' or not sqlite3.sqlite_version or not ssl.OPENSSL_VERSION:
+        raise SystemExit('Packaged Python dependencies are incomplete or incompatible.')
+
+
+def validate_packaged_payload():
     validate_hub_payload()
+    architecture = platform.machine()
+    if sys.platform != 'darwin' or architecture not in ('arm64', 'x86_64'):
+        raise SystemExit('Pack installer requires macOS with a supported architecture.')
+    validate_embedded_python()
+    app = BUNDLE/'Pack.app'
+    validate_native_bundle(app, 'PackApp', architecture)
+    with checked_file(app/'Contents'/'Info.plist').open('rb') as stream:
+        info = plistlib.load(stream)
+    if not isinstance(info, dict) or any(info.get(key) != expected for key, expected in {
+        'CFBundleIdentifier': 'com.cyou.pack',
+        'CFBundleExecutable': 'PackApp',
+        'PackInstallerMarker': INSTALLER_MARKER,
+    }.items()):
+        raise SystemExit('Pack App installer identity is missing or invalid.')
+    return validate_engine_payload(BUNDLE/'engine', architecture)
+
+
+def check():
+    revision = validate_packaged_payload()
+    print(f'Pack installer payload verified for {platform.machine()}.')
+    print(f'Engine source revision (declared in lock): {revision}')
+
+
+def install():
+    validate_packaged_payload()
     ensure_base_directory()
     lock_fd = acquire_install_lock()
     try:
@@ -405,6 +529,7 @@ def install():
             shutil.copytree(BUNDLE/'engine'/'app', engine/'app', symlinks=True)
             subprocess.run(['/usr/bin/ditto', str(BUNDLE/'engine'/'Electron.app'),
                             str(engine/'Electron.app')], check=True)
+            validate_engine_payload(engine, platform.machine())
             (hub/'attachments').mkdir(mode=0o700, exist_ok=reinstall_mode)
             (engine/'data'/'local').mkdir(parents=True, mode=0o700, exist_ok=reinstall_mode)
             socket_dir.mkdir(mode=0o700)
@@ -567,6 +692,10 @@ def uninstall():
         release_install_lock(lock_fd)
 
 if __name__ == '__main__':
-    if len(sys.argv)!=2 or sys.argv[1] not in ('install','uninstall'): raise SystemExit('Use install or uninstall')
-    try: install() if sys.argv[1]=='install' else uninstall()
-    except Exception as exc: raise SystemExit(f'Operation failed: {type(exc).__name__}: {exc}')
+    actions = {'check': check, 'install': install, 'uninstall': uninstall}
+    if len(sys.argv) != 2 or sys.argv[1] not in actions:
+        raise SystemExit('Use check, install or uninstall')
+    try:
+        actions[sys.argv[1]]()
+    except Exception as exc:
+        raise SystemExit(f'Operation failed: {type(exc).__name__}: {exc}')

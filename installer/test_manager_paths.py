@@ -331,6 +331,8 @@ for module in ("collaboration_guard.py", "collaboration_task_adapter.py", "colla
         assert not manager.base.exists()
     missing.unlink()
     missing.write_text(original)
+manager.validate_packaged_payload = manager.validate_hub_payload
+manager.validate_engine_payload = lambda *args: None
 manager.available = lambda port: True
 loaded = set()
 def fake_ctl(*args, check=True):

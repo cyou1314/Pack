@@ -87,7 +87,9 @@ class EngineLockTests(unittest.TestCase):
         self.assertIn("missing approved Engine lock", result.stderr)
         self.assertFalse(output.exists())
 
-    def engine_preflight_environment(self, *, include_handoff=True, encrypt_cookies=True):
+    def engine_preflight_environment(self, *, include_handoff=True, encrypt_cookies=True,
+                                     entry="headless.cjs"):
+        (self.engine / "app/package.json").write_text(f'{{"version":"1.2.3","main":"{entry}"}}')
         if include_handoff:
             headless = self.engine / "app/headless.cjs"
             headless.write_text("PACK_L2_SOCKET_DIR handoff.sock com.cyou.pack.l2-handoff\n")
@@ -153,6 +155,12 @@ class EngineLockTests(unittest.TestCase):
         result = self.run_engine_preflight(env)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("cookie encryption fuse is not enabled", result.stderr)
+
+    def test_engine_preflight_rejects_wrong_entry_even_when_locked(self):
+        env = self.engine_preflight_environment(entry="desktop.cjs")
+        result = self.run_engine_preflight(env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Engine package entry must be headless.cjs", result.stderr)
 
     def test_engine_preflight_rejects_invalid_signature(self):
         env = self.engine_preflight_environment()

@@ -12,12 +12,9 @@ fail() { echo "Pack DMG preflight failed: $*" >&2; exit 1; }
 HUB_PROGRAM_FILES=(hub.py room_watch.py backup-db.sh verify-backup.sh collaboration_policy.py collaboration_store.py collaboration_legacy_v1.py collaboration_task_adapter.py collaboration_dispatch.py collaboration_guard.py collaboration_context.py collaboration_migrate.py collaboration_connection_binding.py collaboration_identity_inventory.py collaboration_compact_handoff.py collaboration_handoff_migration.py agent_execution_control.py registry_binding_migration.py registry_claim_capacity.py agent_registry_shadow.py registry_offline_chain.py registry_v1_port.py registry_v2_v3_port.py registry_task_refs.py registry_ddl_compare.py registry_event_v4_v5_port.py registry_consumer_v6_port.py registry_session_v7_port.py)
 
 check_engine() {
-  local payload="$1" lock="$2" contract
-  "$PYROOT/bin/python3" "$ROOT/installer/engine-lock.py" verify --engine "$payload" --lock "$lock" ||
-    fail "Engine payload lock verification failed: $payload"
-  for contract in 'PACK_L2_SOCKET_DIR' 'handoff.sock' 'com.cyou.pack.l2-handoff'; do
-    grep -Fq "$contract" "$payload/app/headless.cjs" || fail "Engine bundle is missing L2 handoff contract string: $contract"
-  done
+  local payload="$1" lock="$2"
+  "$PYROOT/bin/python3" "$ROOT/installer/engine-lock.py" verify --require-handoff --engine "$payload" --lock "$lock" ||
+    fail "Engine payload lock or handoff contract verification failed: $payload"
   "$PYROOT/bin/python3" "$ROOT/runtime/l2-handoff/verify-electron.py" "$payload/Electron.app" >&2 ||
     fail "Electron cookie encryption fuse is not enabled; prepare a separate encrypted bundle first"
   codesign --verify --deep --strict "$payload/Electron.app" >&2 || fail "Electron bundle signature verification failed"
@@ -78,18 +75,18 @@ rsync -a --exclude='pip' --exclude='pip-*' --exclude='__pycache__' "$VENV/lib/py
 for f in "${HUB_PROGRAM_FILES[@]}"; do cp "$ROOT/hub/$f" "$STAGE/hub/$f"; done
 for f in headless.cjs gateway-page.js package.json; do cp "$ENGINE/app/$f" "$STAGE/engine/app/$f"; done
 ditto "$ENGINE/Electron.app" "$STAGE/engine/Electron.app"
-check_engine "$STAGE/engine" "$STAGE/engine.lock.json" >/dev/null
 /usr/libexec/PlistBuddy -c 'Add :PackInstallerMarker string com.cyou.pack.installer.v1' "$STAGE/Pack.app/Contents/Info.plist"
 codesign --force --sign - "$STAGE/Pack.app" >/dev/null
 codesign --verify --deep --strict "$STAGE/Pack.app"
-for f in manager.py install.command uninstall.command README.txt python-requirements.lock; do cp "$ROOT/installer/$f" "$STAGE/$f"; done
+for f in manager.py install.command uninstall.command README.txt python-requirements.lock engine-lock.py; do cp "$ROOT/installer/$f" "$STAGE/$f"; done
+cp "$ROOT/runtime/l2-handoff/verify-electron.py" "$STAGE/verify-electron.py"
 ln -s /Applications "$STAGE/Applications"
 # The hub and engine payload must contain no user databases, tokens or sessions.
 if find "$STAGE/hub" "$STAGE/engine" \( -name 'pack.db*' -o -name 'Cookies' -o -name 'vault.json' -o -name '.dispatcher_token' -o -name '*.sqlite*' -o -name 'Partitions' \) -print | grep -q .; then echo 'Unexpected user data in payload.' >&2; exit 1; fi
-env -i HOME="$STAGE" PATH=/nonexistent PYTHONNOUSERSITE=1 "$STAGE/python/bin/python3" -c 'import fastmcp,sqlite3,ssl; assert fastmcp.__version__ == "4.1.8"'
+env -i HOME="$STAGE" PATH=/usr/bin:/bin /bin/bash "$STAGE/install.command" --check
 # Verify imports from the staged Hub without initializing a database, starting
 # services or writing bytecode into the bundle.
-env -i HOME="$STAGE" PATH=/nonexistent PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$STAGE/hub" "$STAGE/python/bin/python3" -B -c 'import hub, collaboration_policy, collaboration_store, collaboration_task_adapter, collaboration_dispatch, collaboration_guard, collaboration_context'
+env -i HOME="$STAGE" PATH=/nonexistent PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$STAGE/hub" "$STAGE/python/bin/python3" -B -c 'import fastmcp, hub, collaboration_policy, collaboration_store, collaboration_task_adapter, collaboration_dispatch, collaboration_guard, collaboration_context; assert fastmcp.__version__ == "4.1.8"'
 mkdir -p "$(dirname "$OUT")"
 hdiutil create -srcfolder "$STAGE" -volname 'Pack 本地版' -format UDZO "$OUT"
 printf 'Built %s\nStaging directory: %s\n' "$OUT" "$STAGE"
