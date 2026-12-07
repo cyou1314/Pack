@@ -314,9 +314,16 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         try await verifyGitHubReviewFlow(owner: owner, pair: pair, roomID: preview.roomID,
                                          directory: workspaceDirectory, secrets: secrets, provider: provider)
 
+        try await verifyExtensionLabBillingReview(registry: registry, vault: vault, profile: profile,
+                                                  directory: workspaceDirectory, provider: provider)
+    }
+
+    private func verifyExtensionLabBillingReview(registry: AgentRegistryStore, vault: AgentCredentialVault,
+                                                   profile: AgentProfile, directory: URL,
+                                                   provider: CollaborationFixtureProvider) async throws {
         let authorClient = AgentProviderClient(registry: registry, vault: vault,
-            journal: try AgentExecutionJournal(directory: workspaceDirectory),
-            costLedger: try AgentCostLedger(directory: workspaceDirectory), transport: provider)
+            journal: try AgentExecutionJournal(directory: directory),
+            costLedger: try AgentCostLedger(directory: directory), transport: provider)
         let brief = try AgentExtensionAuthoring.request(brief: "创建一个检查输入资料的扩展")
         let callsBeforeDraft = await provider.calls
         do {
@@ -347,8 +354,8 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         XCTAssertEqual(held.state, .unknown)
 
         let reopenedLab = AgentProviderClient(registry: registry, vault: vault,
-            journal: try AgentExecutionJournal(directory: workspaceDirectory),
-            costLedger: try AgentCostLedger(directory: workspaceDirectory), transport: provider)
+            journal: try AgentExecutionJournal(directory: directory),
+            costLedger: try AgentCostLedger(directory: directory), transport: provider)
         do {
             _ = try await reopenedLab.runExtensionLab(brief, profile: profile,
                                                    scopeID: UUID(), budgetMicrosUSD: 500_000)
@@ -358,8 +365,8 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         XCTAssertEqual(afterBlocked, callsAfterDraft + 1)
 
         try await reopenedLab.acknowledgeExtensionLabCharges([held.executionID])
-        let pending = await reopenedLab.pendingExtensionLabCharges()
-        XCTAssertTrue(pending.isEmpty)
+        let remainingCharges = await reopenedLab.pendingExtensionLabCharges()
+        XCTAssertTrue(remainingCharges.isEmpty)
         let preserved = await reopenedLab.collaborationCostReservations(scopeID: heldScope)
         XCTAssertEqual(preserved.first?.state, .unknown)
         XCTAssertEqual(preserved.first?.reservedMicrosUSD, held.reservedMicrosUSD)
