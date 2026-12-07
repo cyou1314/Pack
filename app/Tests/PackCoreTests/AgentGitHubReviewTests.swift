@@ -59,7 +59,7 @@ final class AgentGitHubReviewTests: XCTestCase {
         let template = try AgentExtensionDraft.githubReviewExample().definition()
         let field = try XCTUnwrap(template.extensionConfig?.githubReview?.linkFieldID)
         let link = AgentGitHubReviewFixture.link
-        let values = [field: link + "/files?diff=split#top"]
+        let values = [field: link + "/files?diff=split&q=PREVIEW_ONLY_VALUE#top"]
         let request = try XCTUnwrap(template.extensionGitHubRequest(values: values))
         XCTAssertEqual(request.pullRequestURL, "https://github.com/cyou1314/pack/pull/86")
         let denied = [
@@ -84,6 +84,7 @@ final class AgentGitHubReviewTests: XCTestCase {
         let source = try template.extensionSource(values: values, githubEvidence: evidence)
         XCTAssertEqual(evidence.headSHA, AgentGitHubReviewFixture.head)
         XCTAssertTrue(source.contains("installer/manager.py"))
+        XCTAssertFalse(source.contains("PREVIEW_ONLY_VALUE"))
         XCTAssertTrue(source.contains("Installer tests · completed · success"))
         XCTAssertTrue(source.contains(AgentGitHubReviewFixture.diffMarker))
         XCTAssertFalse(source.contains("【技能：UNAPPROVED】"))

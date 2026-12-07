@@ -217,6 +217,8 @@ extension AgentWorkflowTemplate {
               Set(values.keys).isSubset(of: Set(fields.map(\.id))) else {
             throw AgentWorkflowCatalogError.invalidDraft
         }
+        let githubRequest = try extensionGitHubRequest(values: values)
+        guard githubRequest == githubEvidence?.request else { throw AgentGitHubReviewError.evidenceRequired }
         let entries = try fields.compactMap { field -> String? in
             let value = (values[field.id] ?? field.defaultValue).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !value.isEmpty else {
@@ -224,10 +226,9 @@ extension AgentWorkflowTemplate {
                 return nil
             }
             guard field.accepts(value) else { throw AgentExtensionFormError.invalidField(field.label) }
-            return "【\(field.label)】\n" + Self.disarmSkillMarkers(value)
+            let submitted = field.id == config.githubReview?.linkFieldID ? (githubRequest?.pullRequestURL ?? value) : value
+            return "【\(field.label)】\n" + Self.disarmSkillMarkers(submitted)
         }
-        let githubRequest = try extensionGitHubRequest(values: values)
-        guard githubRequest == githubEvidence?.request else { throw AgentGitHubReviewError.evidenceRequired }
         let sourceSections = entries + (githubEvidence.map { [Self.disarmSkillMarkers($0.sourceText)] } ?? [])
         let data = sourceSections.joined(separator: "\n\n")
         guard data.utf8.count <= 12_000 else { throw AgentExtensionFormError.inputTooLarge }
