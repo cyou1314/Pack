@@ -3708,6 +3708,45 @@ def build_server(*, _legacy_rehearsal=False):
                 conn.close()
 
         @mcp.tool
+        def collaboration_extension_submissions(room_id: int, message_id: int = 0) -> dict:
+            """List recent resumable forms, or recover one exact owner submission by message ID."""
+            if message_id < 0:
+                raise ValueError("invalid submission ID")
+            me = authenticate()
+            conn = db()
+            try:
+                _extension_room(conn, me, room_id)
+                query = """SELECT i.message_id,i.workflow_ref,i.body_sha256,m.body
+                           FROM collaboration_extension_inputs i
+                           JOIN messages m ON m.id=i.message_id AND m.room_id=i.room_id
+                           LEFT JOIN collaboration_room_extensions e
+                             ON e.room_id=i.room_id AND e.family_id=substr(i.workflow_ref,1,32)
+                           WHERE i.room_id=? AND i.owner_id=? AND m.author_id=i.owner_id
+                             AND m.kind='chat' AND m.deleted_at IS NULL AND m.edited_at IS NULL"""
+                if message_id:
+                    row = conn.execute(query + " AND i.message_id=?", (room_id, me["id"], message_id)).fetchone()
+                    if not row or not hmac.compare_digest(
+                        row["body_sha256"], hashlib.sha256(row["body"].encode("utf-8")).hexdigest()
+                    ):
+                        raise ValueError("extension submission unavailable")
+                    return {"room_id": room_id, "submission": {
+                        "message_id": row["message_id"], "workflow_ref": row["workflow_ref"], "body": row["body"],
+                    }}
+                rows = conn.execute(query + """
+                    AND e.active_ref=i.workflow_ref AND NOT EXISTS (
+                        SELECT 1 FROM collaboration_runs r
+                        WHERE r.room_id=i.room_id AND r.source_message_id=i.message_id
+                    )
+                    ORDER BY i.message_id DESC LIMIT 25""", (room_id, me["id"])).fetchall()
+                return {"room_id": room_id, "submissions": [
+                    {"message_id": row["message_id"], "workflow_ref": row["workflow_ref"]}
+                    for row in rows
+                    if hmac.compare_digest(row["body_sha256"], hashlib.sha256(row["body"].encode("utf-8")).hexdigest())
+                ]}
+            finally:
+                conn.close()
+
+        @mcp.tool
         def collaboration_extension_set(room_id: int, family_id: str, workflow_ref: str,
                                         expected_ref: str = "") -> dict:
             """Owner activates a Git-pinned release, with a conditional update."""

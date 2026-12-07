@@ -40,6 +40,7 @@ final class AgentCollaborationViewModel: ObservableObject {
     private var execution: Task<Void, Never>?
     private let workflowCatalog = AgentWorkflowCatalog()
     private var historicalWorkflow: AgentWorkflowVersion?
+    private var recoveredSource: (id: Int, workflowRef: String, body: String)?
 
     @Published private(set) var candidates: [Candidate] = []
     @Published private(set) var agentChecks: [AgentCheck] = []
@@ -72,6 +73,20 @@ final class AgentCollaborationViewModel: ObservableObject {
     var sources: [RoomMessage] {
         guard targetCurrent else { return [] }
         return state.messages.filter { $0.author == "owner" && $0.kind == "chat" && !$0.deleted }
+    }
+
+    private func sourceBody(_ id: Int, workflowRef: String?) -> String? {
+        guard targetCurrent else { return nil }
+        if let recoveredSource, recoveredSource.id == id, recoveredSource.workflowRef == workflowRef {
+            return recoveredSource.body
+        }
+        return sources.first { $0.id == id }?.body
+    }
+
+    private func recoverExtensionSource(_ id: Int, reference: String, client: HubClient) async throws {
+        let body = try await client.readExtensionSubmission(roomID: target.roomID, messageID: id, reference: reference)
+        guard targetCurrent, !Task.isCancelled else { throw CancellationError() }
+        recoveredSource = (id, reference, body)
     }
 
     func load() async {
@@ -149,7 +164,7 @@ final class AgentCollaborationViewModel: ObservableObject {
     func reserve(sourceID: Int, mode: String, leader: UUID?, workers: Set<UUID>,
                  reviewer: UUID?, workflow: AgentWorkflowVersion?, revisionOf: UUID?) async {
         guard available, Self.localOptIn, targetCurrent, !busy, !running, let client, let ownerID,
-              let source = sources.first(where: { $0.id == sourceID }),
+              sourceID > 0,
               let leader, let lead = candidates.first(where: { $0.id == leader }) else { return }
         let peers = candidates.filter { workers.contains($0.id) }
         if let template = workflow?.template, template.mode != mode || template.workerCount != peers.count {
@@ -172,14 +187,22 @@ final class AgentCollaborationViewModel: ObservableObject {
         busy = true
         defer { busy = false }
         do {
+            if sourceBody(sourceID, workflowRef: workflow?.id) == nil,
+               let workflow, workflow.template.extensionConfig != nil, revisionOf == nil {
+                try? await recoverExtensionSource(sourceID, reference: workflow.id, client: client)
+            }
+            guard targetCurrent, !Task.isCancelled, sourceBody(sourceID, workflowRef: workflow?.id) != nil else {
+                note = "无法读取原提交。请刷新房间并核对表单的版本与消息。"
+                return
+            }
             let result = try await client.reserveCollaboration(room: target.room,
-                sourceMessageID: source.id, mode: mode, leader: lead.binding.memberName,
+                sourceMessageID: sourceID, mode: mode, leader: lead.binding.memberName,
                 workers: peers.map { $0.binding.memberName },
                 reviewer: check?.binding.memberName ?? "", maxCalls: calls, workflowRef: workflow?.id, revisionOf: revisionOf)
             let selected = Set([lead.binding.memberID] + peers.map { $0.binding.memberID }
                 + (check.map { [$0.binding.memberID] } ?? []))
             guard targetCurrent, result.roomID == target.roomID,
-                  result.sourceMessageID == source.id, result.ownerID == ownerID,
+                  result.sourceMessageID == sourceID, result.ownerID == ownerID,
                   result.mode == mode, result.maxCalls == calls,
                   result.steps.count == calls, Set(result.steps.map(\.memberID)) == selected,
                   result.status == "active" else {
@@ -229,7 +252,7 @@ final class AgentCollaborationViewModel: ObservableObject {
                 note = "已恢复原授权请求、预算和依赖授权，请审阅后继续。"
             } else if result.workflowRef != nil, workflow(for: result) == nil {
                 note = "暂时无法读取这次任务在 GitHub 上锁定的模板版本。"
-            } else if sources.contains(where: { $0.id == result.sourceMessageID }) {
+            } else if sourceBody(result.sourceMessageID, workflowRef: result.workflowRef) != nil {
                 note = "请审阅将发给服务商的请求与预算。"
             } else {
                 note = "原消息未在当前会话中加载，且本机没有已授权请求。请先打开原消息。"
@@ -249,10 +272,15 @@ final class AgentCollaborationViewModel: ObservableObject {
         if let reference = value.workflowRef, !workflowChoices.contains(where: { $0.id == reference }) {
             historicalWorkflow = try? await workflowCatalog.version(reference: reference)
         }
+        let template = workflow(for: value)
+        if restored == nil, value.status == "active", value.revisionOf == nil,
+           template?.extensionConfig != nil, let reference = value.workflowRef, let client,
+           sourceBody(value.sourceMessageID, workflowRef: reference) == nil {
+            try? await recoverExtensionSource(value.sourceMessageID, reference: reference, client: client)
+        }
         guard targetCurrent, !Task.isCancelled else { throw CancellationError() }
         preview = value
-        let text = sources.first(where: { $0.id == value.sourceMessageID })?.body ?? ""
-        let template = workflow(for: value)
+        let text = sourceBody(value.sourceMessageID, workflowRef: value.workflowRef) ?? ""
         prompts = Dictionary(uniqueKeysWithValues: value.steps.map { step in
             let prompt = value.workflowRef == nil
                 ? Self.defaultPrompt(role: step.role, source: text)
@@ -299,7 +327,7 @@ final class AgentCollaborationViewModel: ObservableObject {
         guard let preview else { return false }
         if restoredRequests != nil { return true }
         guard preview.workflowRef == nil || workflow(for: preview) != nil else { return false }
-        return sources.contains { $0.id == preview.sourceMessageID }
+        return sourceBody(preview.sourceMessageID, workflowRef: preview.workflowRef) != nil
     }
 
     func prepareReview() async {
@@ -317,7 +345,7 @@ final class AgentCollaborationViewModel: ObservableObject {
                 requests = restoredRequests
             } else {
                 requests = prompts.mapValues { AgentChatRequest(messages: [.init(role: .user, text: $0)]) }
-                if sources.first(where: { $0.id == preview.sourceMessageID })?.body.contains("【技能：") == true {
+                if sourceBody(preview.sourceMessageID, workflowRef: preview.workflowRef)?.contains("【技能：") == true {
                     guard let client else { throw AgentCollaborationSkillError.unavailable }
                     let skills = try await client.readCollaborationSkills(preview)
                     requests = try skills.applying(to: requests)
@@ -715,12 +743,16 @@ struct AgentCollaborationSheet: View {
                         Task { await model.read(runID: previous.runID) }
                     }
                 }
-                Picker("群主消息", selection: $sourceID) {
-                    Text(revisionSource == nil ? "选择原始消息" : "选择新的修订消息").tag(0)
-                    ForEach(model.sources.filter { $0.id > (revisionSource?.sourceMessageID ?? 0) }) { message in
-                        Text("#\(message.id) " + String(message.body.prefix(64))).tag(message.id)
+                if isExtensionSource {
+                    LabeledContent("已提交表单", value: "消息 #\(sourceID)")
+                } else {
+                    Picker("群主消息", selection: $sourceID) {
+                        Text(revisionSource == nil ? "选择原始消息" : "选择新的修订消息").tag(0)
+                        ForEach(model.sources.filter { $0.id > (revisionSource?.sourceMessageID ?? 0) }) { message in
+                            Text("#\(message.id) " + String(message.body.prefix(64))).tag(message.id)
+                        }
                     }
-                }.disabled(isExtensionSource)
+                }
                 Picker("协作模式", selection: $mode) {
                     Text("单 Agent").tag("focus")
                     Text("独立对比").tag("compare")
