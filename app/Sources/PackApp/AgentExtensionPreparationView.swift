@@ -126,7 +126,10 @@ struct AgentExtensionPreparationView: View {
             case .confirm:
                 Text("展开已完成的步骤审阅资料。").font(.caption)
             }
-            Button(buttonTitle(step)) { advance(step) }.disabled(active != nil)
+            HStack {
+                Button(buttonTitle(step)) { advance(step) }.disabled(active != nil)
+                if active != nil { Button("停止读取") { cancelRead() } }
+            }
             if failedStep == step.id, !message.isEmpty {
                 Text(message).font(.caption).foregroundStyle(.secondary)
             }

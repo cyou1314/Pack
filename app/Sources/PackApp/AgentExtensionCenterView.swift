@@ -664,9 +664,12 @@ private struct AgentExtensionGitHubPreview: View {
             LabeledContent("GitHub 仓库范围", value: step.repository)
             if let request {
                 Text(verbatim: request.pullRequestURL).font(.caption).textSelection(.enabled)
-                Button(loading ? "正在读取…" : "从 GitHub 读取并预览") {
-                    read(request)
-                }.disabled(loading)
+                HStack {
+                    Button(loading ? "正在读取…" : "从 GitHub 读取并预览") {
+                        read(request)
+                    }.disabled(loading)
+                    if loading { Button("停止读取") { cancelRead() } }
+                }
                 if let evidence, evidence.request == request {
                     DisclosureGroup("已读取的公开资料", isExpanded: $showEvidence) {
                         ScrollView {

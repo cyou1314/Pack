@@ -169,7 +169,7 @@ final class AgentExtensionBuilderTests: XCTestCase {
         let payload = "data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}"
         for end in ["\n", "\r\n", "\r"] {
             var parser = AgentMCPResourceClient.EventFrames()
-            let frames = Array((payload + end + end).utf8).compactMap { parser.append($0) }
+            let frames = Array(("\u{feff}" + payload + end + end).utf8).compactMap { parser.append($0) }
             XCTAssertEqual(frames.count, 1)
             let frame = try XCTUnwrap(frames.first)
             XCTAssertNotNil(AgentMCPResourceClient.matchingEvent(frame, id: 2))

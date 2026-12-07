@@ -216,7 +216,9 @@ struct AgentMCPResourceClient: Sendable {
     }
 
     static func matchingEvent(_ data: Data, id: Int) -> Data? {
-        let lines = String(decoding: data, as: UTF8.self).split(separator: "\n")
+        var text = String(decoding: data, as: UTF8.self)
+        if text.first == "\u{feff}" { text.removeFirst() }
+        let lines = text.split(separator: "\n")
         let payload = lines.compactMap { line -> Substring? in
             guard line.hasPrefix("data:") else { return nil }
             let value = line.dropFirst(5)

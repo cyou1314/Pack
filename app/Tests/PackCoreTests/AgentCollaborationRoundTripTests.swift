@@ -346,21 +346,21 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         XCTAssertEqual(held.scopeID, heldScope)
         XCTAssertEqual(held.state, .unknown)
 
-        let reopened = AgentProviderClient(registry: registry, vault: vault,
+        let reopenedLab = AgentProviderClient(registry: registry, vault: vault,
             journal: try AgentExecutionJournal(directory: workspaceDirectory),
             costLedger: try AgentCostLedger(directory: workspaceDirectory), transport: provider)
         do {
-            _ = try await reopened.runExtensionLab(brief, profile: profile,
+            _ = try await reopenedLab.runExtensionLab(brief, profile: profile,
                                                    scopeID: UUID(), budgetMicrosUSD: 500_000)
             XCTFail("A new budget scope cannot bypass an unknown charge")
         } catch AgentCostLedgerError.extensionReviewRequired {}
         let afterBlocked = await provider.calls
         XCTAssertEqual(afterBlocked, callsAfterDraft + 1)
 
-        try await reopened.acknowledgeExtensionLabCharges([held.executionID])
-        let pending = await reopened.pendingExtensionLabCharges()
+        try await reopenedLab.acknowledgeExtensionLabCharges([held.executionID])
+        let pending = await reopenedLab.pendingExtensionLabCharges()
         XCTAssertTrue(pending.isEmpty)
-        let preserved = await reopened.collaborationCostReservations(scopeID: heldScope)
+        let preserved = await reopenedLab.collaborationCostReservations(scopeID: heldScope)
         XCTAssertEqual(preserved.first?.state, .unknown)
         XCTAssertEqual(preserved.first?.reservedMicrosUSD, held.reservedMicrosUSD)
     }
