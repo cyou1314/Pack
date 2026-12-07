@@ -8,6 +8,7 @@ from pathlib import Path
 import platform
 import plistlib
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -129,17 +130,50 @@ class InstallerPreflightTests(unittest.TestCase):
         self.assertEqual(invalid.returncode, 2)
         self.assertEqual(invalid.stdout, "")
 
-    @unittest.skipUnless(sys.platform == "darwin", "requires macOS lipo and codesign")
+    def test_mach_o_headers_recognize_native_and_universal_slices(self):
+        binary = self.root / "MachO"
+        arm = struct.pack("<8I", 0xfeedfacf, 0x0100000c, 0, 2, 0, 0, 0, 0)
+        intel = struct.pack("<8I", 0xfeedfacf, 0x01000007, 3, 2, 0, 0, 0, 0)
+        binary.write_bytes(arm)
+        self.assertEqual(manager.executable_architectures(binary), {"arm64"})
+        binary.write_bytes(intel)
+        self.assertEqual(manager.executable_architectures(binary), {"x86_64"})
+        binary.write_bytes(struct.pack("<8I", 0xfeedfacf, 0x0100000c, 2, 2, 0, 0, 0, 0))
+        self.assertEqual(manager.executable_architectures(binary), set())
+
+        for magic, format_code, extra in [(0xcafebabe, ">5I", ()), (0xcafebabf, ">IIQQII", (0,))]:
+            with self.subTest(magic=magic):
+                offset = 8 + 2 * struct.calcsize(format_code)
+                table = (struct.pack(format_code, 0x0100000c, 0, offset, len(arm), 0, *extra)
+                         + struct.pack(format_code, 0x01000007, 3, offset + len(arm), len(intel), 0, *extra))
+                container = struct.pack(">2I", magic, 2) + table
+                binary.write_bytes(container + arm + intel)
+                self.assertEqual(manager.executable_architectures(binary), {"arm64", "x86_64"})
+                binary.write_bytes(container + intel + arm)
+                with self.assertRaisesRegex(ValueError, "does not match"):
+                    manager.executable_architectures(binary)
+                binary.write_bytes(container + arm)
+                with self.assertRaisesRegex(ValueError, "invalid Mach-O architecture slice"):
+                    manager.executable_architectures(binary)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS compiler and codesign for the fixture")
     def test_real_native_architecture_and_signature_checks(self):
         architecture = platform.machine()
         executable = self.app / "Contents/MacOS/PackApp"
-        subprocess.run(["/usr/bin/clang", "-arch", architecture, "-x", "c", "-o", str(executable), "-"],
-                       input="int main(void) { return 0; }", text=True, check=True)
+        source = self.root / "fixture.c"
+        source.write_text("int main(void) { return 0; }", encoding="utf-8")
+        subprocess.run(["/usr/bin/clang", "-arch", architecture, "-o", str(executable), str(source)], check=True)
         subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", str(self.app)], check=True)
         manager.validate_native_bundle(self.app, "PackApp", architecture)
         wrong = "x86_64" if architecture == "arm64" else "arm64"
         with self.assertRaisesRegex(SystemExit, "lacks required architecture"):
             manager.validate_native_bundle(self.app, "PackApp", wrong)
+        executable.unlink()
+        subprocess.run(["/usr/bin/clang", "-arch", "arm64", "-arch", "x86_64",
+                        "-o", str(executable), str(source)], check=True)
+        subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", str(self.app)], check=True)
+        self.assertEqual(manager.executable_architectures(executable), {"arm64", "x86_64"})
+        manager.validate_native_bundle(self.app, "PackApp", wrong)
         write_app_info(self.app, version="2.0")
         with self.assertRaisesRegex(SystemExit, "Signature verification failed"):
             manager.validate_native_bundle(self.app, "PackApp", architecture)

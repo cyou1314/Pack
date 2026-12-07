@@ -53,7 +53,7 @@ bash installer/build-dmg.sh --check-engine
 
 ## 检查挂载后的安装镜像
 
-挂载 DMG 后，从其根目录运行 `bash ./install.command --check`。检查读取包内的 Hub 文件、Python 版本与依赖、App 的安装标识和本机架构，校验 App 与 Electron 的签名、Engine 产物锁、无头入口、L2 标记及 Electron Cookie 加密 Fuse。成功后输出架构和锁中记录的 Engine 源码 commit。该入口不创建安装目录和 LaunchAgent，也不连接服务。
+挂载 DMG 后，从其根目录运行 `bash ./install.command --check`。检查读取包内的 Hub 文件、Python 版本与依赖、App 的安装标识和本机架构，校验 App 与 Electron 的签名、Engine 产物锁、无头入口、L2 标记及 Electron Cookie 加密 Fuse。成功后输出架构和锁中记录的 Engine 源码 commit。架构检查由包内 Python 完成，签名使用 macOS 自带的 `codesign`。该入口不创建安装目录和 LaunchAgent，也不连接服务。
 
 正常安装在写入本机状态前执行同一检查。Engine 复制到目标目录后、服务启动前，再核对锁、架构、签名和 Fuse。DMG 构建在生成镜像前先对 staging 执行检查。
 
