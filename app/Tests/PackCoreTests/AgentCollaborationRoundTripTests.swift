@@ -629,10 +629,10 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         // Simulate the first receipt being lost and relaunching from the saved intent.
         let reopened = try await AgentExtensionSubmissionStore(directory: directory)
         let oldIntent = try await reopened.intent(scope: submissionScope, reference: first.id)
-        let restored = try XCTUnwrap(oldIntent)
-        XCTAssertEqual(restored, intent)
+        let restoredIntent = try XCTUnwrap(oldIntent)
+        XCTAssertEqual(restoredIntent, intent)
         let replayed = try await owner.postExtensionInput(roomID: roomID, reference: first.id,
-            operationID: restored.id, body: restored.body, scope: submissionScope)
+            operationID: restoredIntent.id, body: restoredIntent.body, scope: submissionScope)
         XCTAssertEqual(source, replayed)
         do {
             _ = try await owner.postExtensionInput(roomID: roomID, reference: first.id,
