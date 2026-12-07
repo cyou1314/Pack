@@ -321,7 +321,7 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         do {
             _ = try await authorClient.runExtensionLab(brief, profile: profile, scopeID: UUID(), budgetMicrosUSD: 1)
             XCTFail("The extension lab must not exceed the approved model budget")
-        } catch AgentCostBudgetError.runBudgetExceeded {}
+        } catch AgentCostLedgerError.runBudgetExceeded {}
         let afterDenied = await provider.calls
         XCTAssertEqual(afterDenied, callsBeforeDraft)
         let receipt = try await authorClient.runExtensionLab(brief, profile: profile,
@@ -712,17 +712,34 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let repository = ExtensionGitHubFixture()
         let catalog = AgentWorkflowCatalog(
             fetch: { try await repository.read($0) }, write: { try await repository.update($0) })
-        let saved = try await catalog.save(.githubReviewExample(), token: "fixture_github_token_only")
+        var draft = AgentExtensionDraft.githubReviewExample()
+        let githubStep = AgentExtensionPreparationStep(kind: .github, label: "GitHub PR")
+        var resourceStep = AgentExtensionPreparationStep(kind: .mcp, label: "MCP 资料")
+        resourceStep.resource = .init(endpoint: MCPReadingFixture.endpoint, resourceURI: MCPReadingFixture.uri)
+        var mergeStep = AgentExtensionPreparationStep(kind: .assemble, label: "汇总审阅资料")
+        mergeStep.upstreamIDs = [githubStep.id, resourceStep.id]
+        draft.preparationSteps = [githubStep, resourceStep, mergeStep, .init(kind: .confirm, label: "确认资料")]
+        let saved = try await catalog.save(draft, token: "fixture_github_token_only")
         let pinned = try await catalog.version(reference: saved.id)
+        let schemas = await repository.writtenSchemas
+        XCTAssertEqual(schemas, [4])
         _ = try await owner.setRoomExtension(roomID: roomID, familyKey: pinned.template.familyKey,
                                             reference: pinned.id, expected: nil)
 
         let fixture = AgentGitHubReviewFixture()
         let linkField = try XCTUnwrap(pinned.template.extensionConfig?.githubReview?.linkFieldID)
         let values = [linkField: AgentGitHubReviewFixture.link]
-        let request = try XCTUnwrap(pinned.template.extensionGitHubRequest(values: values))
-        let evidence = try await AgentGitHubReviewClient(fetch: { try await fixture.read($0) }).read(request)
-        let body = try pinned.template.extensionSource(values: values, githubEvidence: evidence)
+        let preparationPlan = try XCTUnwrap(pinned.template.extensionPreparationPlan(values: values))
+        var prepared = AgentExtensionPreparationRun(plan: preparationPlan)
+        let mcp = MCPReadingFixture()
+        let preparationClient = AgentExtensionPreparationClient(
+            github: .init(fetch: { try await fixture.read($0) }),
+            mcp: .init(transport: { try await mcp.send($0, id: $1) }))
+        while let step = prepared.nextStep {
+            let output = try await preparationClient.run(step, upstream: prepared.completedEvidence)
+            try prepared.finish(id: step.id, output: output)
+        }
+        let body = try pinned.template.extensionSource(values: values, preparation: prepared)
         let beforeApproval = await provider.calls
         let source = try await owner.postExtensionInput(roomID: roomID, reference: pinned.id,
                                                         operationID: UUID(), body: body)
@@ -745,6 +762,9 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let sent = try XCTUnwrap(bodies.last)
         XCTAssertTrue(sent.contains(AgentGitHubReviewFixture.diffMarker))
         XCTAssertTrue(sent.contains(AgentGitHubReviewFixture.head))
+        XCTAssertTrue(sent.contains("MCP_FIXTURE_RESOURCE"))
+        XCTAssertTrue(sent.contains("汇总审阅资料"))
+        XCTAssertFalse(sent.contains("【技能：UNTRUSTED】"))
         XCTAssertFalse(sent.contains("【技能：UNAPPROVED】"))
 
         let completed = try await owner.readCollaboration(runID: plan.runID)

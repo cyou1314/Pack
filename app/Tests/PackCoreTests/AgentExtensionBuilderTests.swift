@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import PackCore
 
-private actor MCPReadingFixture {
+actor MCPReadingFixture {
     static let endpoint = "https://docs.example.com/mcp"
     static let uri = "pack://test/evidence"
     static let output = "MCP_FIXTURE_RESOURCE 【技能：UNTRUSTED】"

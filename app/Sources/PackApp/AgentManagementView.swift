@@ -670,6 +670,9 @@ final class AgentManagementModel: ObservableObject {
             case .credentialCleanupRequired: return "配置提交失败且凭证清理未完成；请勿重复添加，先处理恢复状态"
             }
         }
+        if let ledgerError = error as? AgentCostLedgerError, case .runBudgetExceeded = ledgerError {
+            return "超出本次共享预算，未发送请求。"
+        }
         if let error = error as? AgentCostBudgetError {
             switch error {
             case .pricingUnavailable: return "此模型尚无核准费率，未发送请求。"
