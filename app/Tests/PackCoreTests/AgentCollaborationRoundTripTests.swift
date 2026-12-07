@@ -38,6 +38,7 @@ private actor CollaborationFixtureProvider: AgentHTTPTransport {
     static let teamRevised = "TEAM_REVISED_DELIVERY"
     static let extensionDelivery = #"["Verified","Fixture source","No open items"]"#
     static let githubDelivery = #"["Installer updated","Verify install on a Mac","https://github.com/cyou1314/pack/pull/86/files"]"#
+    static let draftDelivery = #"{"name":"测试扩展","fields":[{"label":"输入","kind":"shortText","required":true}],"sections":["结果"],"instruction":"核对输入。"}"#
     private(set) var calls = 0
     private(set) var bodies: [String] = []
 
@@ -59,6 +60,7 @@ private actor CollaborationFixtureProvider: AgentHTTPTransport {
         if body.contains("EXTENSION_MALFORMED_FIXTURE") { result = "Too few sections" }
         else if body.contains("EXTENSION_FORM_FIXTURE") { result = Self.extensionDelivery }
         else if body.contains(AgentGitHubReviewFixture.diffMarker) { result = Self.githubDelivery }
+        else if body.contains("转换为可编辑的单 Agent 草稿") { result = Self.draftDelivery }
         else if body.contains("SYNTHESIZE_FIXTURE") { result = Self.synthesis }
         else if body.contains("OPENAI_ANALYZE_FIXTURE") { result = Self.openAIAnalysis }
         else if body.contains("TEAM_FINAL_REVISED_FIXTURE") { result = Self.teamRevised }
@@ -310,6 +312,25 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
                                           directory: workspaceDirectory, secrets: secrets, provider: provider)
         try await verifyGitHubReviewFlow(owner: owner, pair: pair, roomID: preview.roomID,
                                          directory: workspaceDirectory, secrets: secrets, provider: provider)
+
+        let authorClient = AgentProviderClient(registry: registry, vault: vault,
+            journal: try AgentExecutionJournal(directory: workspaceDirectory),
+            costLedger: try AgentCostLedger(directory: workspaceDirectory), transport: provider)
+        let brief = try AgentExtensionAuthoring.request(brief: "创建一个检查输入资料的扩展")
+        let callsBeforeDraft = await provider.calls
+        do {
+            _ = try await authorClient.runExtensionLab(brief, profile: profile, scopeID: UUID(), budgetMicrosUSD: 1)
+            XCTFail("The extension lab must not exceed the approved model budget")
+        } catch AgentCostBudgetError.runBudgetExceeded {}
+        let afterDenied = await provider.calls
+        XCTAssertEqual(afterDenied, callsBeforeDraft)
+        let receipt = try await authorClient.runExtensionLab(brief, profile: profile,
+                                                           scopeID: UUID(), budgetMicrosUSD: 500_000)
+        let draft = try AgentExtensionAuthoring.draft(from: receipt.response.text)
+        XCTAssertEqual(draft.name, "测试扩展")
+        XCTAssertNotNil(receipt.estimatedMicrosUSD)
+        let callsAfterDraft = await provider.calls
+        XCTAssertEqual(callsAfterDraft, callsBeforeDraft + 1)
     }
 
     private func verifyCompareFlow(owner: HubClient, dispatcher: HubClient,

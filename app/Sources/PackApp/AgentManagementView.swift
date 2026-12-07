@@ -604,6 +604,25 @@ final class AgentManagementModel: ObservableObject {
             profileID: profileID, executionID: UUID())
     }
 
+    var extensionLabProfiles: [AgentProfile] {
+        profiles.filter { profile in
+            profile.mode == .officialAPI
+                && ["openai", "gemini-api"].contains(profile.providerID)
+                && profile.enabledCapabilities.contains(.chat)
+                && credentialAvailability[profile.id] == .available
+                && profile.modelID.map { model in
+                    AgentModelPricingCatalog.lookup(providerID: profile.providerID, modelID: model) != nil
+                } == true
+        }
+    }
+
+    func runExtensionLab(_ request: AgentChatRequest, profile: AgentProfile,
+                         scopeID: UUID, budgetMicrosUSD: Int64) async throws -> AgentExtensionLabReceipt {
+        let (_, client) = try services()
+        return try await client.runExtensionLab(request, profile: profile,
+            scopeID: scopeID, budgetMicrosUSD: budgetMicrosUSD)
+    }
+
     static func describe(_ error: Error) -> String {
         if let error = error as? AgentHubBindingError {
             return error.localizedDescription
