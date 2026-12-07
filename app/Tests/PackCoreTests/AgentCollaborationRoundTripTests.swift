@@ -37,6 +37,7 @@ private actor CollaborationFixtureProvider: AgentHTTPTransport {
     static let teamDraft = "TEAM_DRAFT_DELIVERY"
     static let teamRevised = "TEAM_REVISED_DELIVERY"
     static let extensionDelivery = #"["Verified","Fixture source","No open items"]"#
+    static let githubDelivery = #"["Installer updated","Verify install on a Mac","https://github.com/cyou1314/pack/pull/86/files"]"#
     private(set) var calls = 0
     private(set) var bodies: [String] = []
 
@@ -57,6 +58,7 @@ private actor CollaborationFixtureProvider: AgentHTTPTransport {
         let result: String
         if body.contains("EXTENSION_MALFORMED_FIXTURE") { result = "Too few sections" }
         else if body.contains("EXTENSION_FORM_FIXTURE") { result = Self.extensionDelivery }
+        else if body.contains(AgentGitHubReviewFixture.diffMarker) { result = Self.githubDelivery }
         else if body.contains("SYNTHESIZE_FIXTURE") { result = Self.synthesis }
         else if body.contains("OPENAI_ANALYZE_FIXTURE") { result = Self.openAIAnalysis }
         else if body.contains("TEAM_FINAL_REVISED_FIXTURE") { result = Self.teamRevised }
@@ -306,6 +308,8 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
                                      directory: workspaceDirectory, secrets: secrets, provider: provider)
         try await verifyExtensionRoomFlow(owner: owner, dispatcher: dispatcher, pair: pair, roomID: preview.roomID,
                                           directory: workspaceDirectory, secrets: secrets, provider: provider)
+        try await verifyGitHubReviewFlow(owner: owner, pair: pair, roomID: preview.roomID,
+                                         directory: workspaceDirectory, secrets: secrets, provider: provider)
     }
 
     private func verifyCompareFlow(owner: HubClient, dispatcher: HubClient,
@@ -679,6 +683,60 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         XCTAssertTrue(restoredInput.contains("【输出语言】\n中文"))
         _ = try await owner.postExtensionInput(roomID: roomID, reference: restoredTemplate.id,
                                                operationID: UUID(), body: restoredInput)
+    }
+
+    private func verifyGitHubReviewFlow(owner: HubClient, pair: @escaping AgentCollaborationWorkspace.Pair,
+                                        roomID: Int, directory: URL, secrets: CollaborationFixtureSecrets,
+                                        provider: CollaborationFixtureProvider) async throws {
+        let repository = ExtensionGitHubFixture()
+        let catalog = AgentWorkflowCatalog(
+            fetch: { try await repository.read($0) }, write: { try await repository.update($0) })
+        let saved = try await catalog.save(.githubReviewExample(), token: "fixture_github_token_only")
+        let pinned = try await catalog.version(reference: saved.id)
+        _ = try await owner.setRoomExtension(roomID: roomID, familyKey: pinned.template.familyKey,
+                                            reference: pinned.id, expected: nil)
+
+        let fixture = AgentGitHubReviewFixture()
+        let linkField = try XCTUnwrap(pinned.template.extensionConfig?.githubReview?.linkFieldID)
+        let values = [linkField: AgentGitHubReviewFixture.link]
+        let request = try XCTUnwrap(pinned.template.extensionGitHubRequest(values: values))
+        let evidence = try await AgentGitHubReviewClient(fetch: { try await fixture.read($0) }).read(request)
+        let body = try pinned.template.extensionSource(values: values, githubEvidence: evidence)
+        let beforeApproval = await provider.calls
+        let source = try await owner.postExtensionInput(roomID: roomID, reference: pinned.id,
+                                                        operationID: UUID(), body: body)
+        let original = try await owner.readExtensionSubmission(roomID: roomID, messageID: source, reference: pinned.id)
+        XCTAssertEqual(original, body)
+        let plan = try await owner.reserveCollaboration(room: "pack-main", sourceMessageID: source,
+            mode: "focus", leader: "fixture-agent", workers: [], reviewer: "", maxCalls: 1, workflowRef: pinned.id)
+        let ws = try openWorkspace(directory, secrets: secrets, provider: provider)
+        let requests = try workflowRequests(pinned.template, plan: plan, inputs: ["answer": original])
+        let review = try await ws.review(plan, requests: requests, grants: [:],
+                                         maxRunMicrosUSD: pinned.template.budgetMicrosUSD)
+        let onReview = await provider.calls
+        XCTAssertEqual(onReview, beforeApproval)
+        _ = try await ws.executeApproved(review, pair: pair) { signed in
+            try await owner.collaborationExecutorCommand(signed)
+        }
+        let afterApproval = await provider.calls
+        XCTAssertEqual(afterApproval, beforeApproval + 1)
+        let bodies = await provider.bodies
+        let sent = try XCTUnwrap(bodies.last)
+        XCTAssertTrue(sent.contains(AgentGitHubReviewFixture.diffMarker))
+        XCTAssertTrue(sent.contains(AgentGitHubReviewFixture.head))
+        XCTAssertFalse(sent.contains("【技能：UNAPPROVED】"))
+
+        let completed = try await owner.readCollaboration(runID: plan.runID)
+        let delivery = try await ws.preparePublication(completed, stepKey: "answer",
+                                                       receiptBacked: true, workflow: pinned)
+        XCTAssertTrue(delivery.publication.body.contains("【变更摘要】\nInstaller updated"))
+        XCTAssertTrue(delivery.publication.body.contains("【待验证项】\nVerify install on a Mac"))
+        XCTAssertTrue(delivery.publication.body.contains("【证据链接】\nhttps://github.com/cyou1314/pack/pull/86/files"))
+        let authorized = try await ws.authorizePublication(delivery, preview: completed, workflow: pinned)
+        let posted = try await owner.publishCollaboration(runID: completed.runID, executionID: delivery.executionID,
+            roomID: roomID, room: "pack-main", body: authorized.body)
+        let published = try await owner.readCollaboration(runID: completed.runID)
+        XCTAssertEqual(published.publicationMessageID, posted)
     }
 
     private func workflowRequests(_ template: AgentWorkflowTemplate, plan: AgentCollaborationPreview,

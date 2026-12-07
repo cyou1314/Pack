@@ -41,7 +41,10 @@ struct AgentExtensionCenterView: View {
                 Text("当前房间：\(state.currentRoom)").foregroundStyle(.secondary)
                 Spacer()
                 Button("从 GitHub 刷新") { Task { await refresh() } }
-                Button("用资料审阅示例创建…") { editor = .init(draft: .documentReviewExample()) }
+                Menu("从示例创建") {
+                    Button("资料审阅") { editor = .init(draft: .documentReviewExample()) }
+                    Button("GitHub 变更审阅") { editor = .init(draft: .githubReviewExample()) }
+                }
                 Button("新建扩展…") {
                     var draft = AgentExtensionDraft()
                     draft.inputFields = [.init(label: "任务资料", kind: .paragraph)]
@@ -245,6 +248,7 @@ private struct AgentExtensionEditorView: View {
     @State private var skillNames: String
     @State private var previewInput = ""
     @State private var previewValues: [UUID: String] = [:]
+    @State private var previewEvidence: AgentGitHubReviewEvidence?
     @State private var token = ""
     @State private var busy = false
     @State private var status = ""
@@ -274,6 +278,7 @@ private struct AgentExtensionEditorView: View {
             Form {
                 TextField("功能名称", text: $draft.name)
                 inputEditor
+                toolEditor
                 outputEditor
                 HStack {
                     TextField("Hub 技能（用顿号分隔）", text: $skillNames)
@@ -311,7 +316,13 @@ private struct AgentExtensionEditorView: View {
                     if let configured, let template = try? configured.definition() {
                         AgentExtensionFormFields(config: template.extensionConfig,
                                                  legacyInput: $previewInput, values: $previewValues)
-                        let result = extensionFormSource(template, input: previewInput, values: previewValues)
+                        if let step = template.extensionConfig?.githubReview {
+                            AgentExtensionGitHubPreview(step: step,
+                                request: try? template.extensionGitHubRequest(values: previewValues),
+                                evidence: $previewEvidence)
+                        }
+                        let result = extensionFormSource(template, input: previewInput, values: previewValues,
+                                                         evidence: previewEvidence)
                         switch result {
                         case .success(let source):
                             extensionRequestPreview(template, source: source)
@@ -321,9 +332,13 @@ private struct AgentExtensionEditorView: View {
                         if let columns = template.extensionConfig?.outputSections {
                             LabeledContent("交付栏目", value: columns.map(\.title).joined(separator: " · "))
                         }
-                        Button("重置试填") { previewInput = ""; previewValues = [:] }
+                        Button("重置试填") {
+                            previewInput = ""
+                            previewValues = [:]
+                            previewEvidence = nil
+                        }
                     } else {
-                        Text("请填写名称和角色指令，检查字段、选项、默认值及栏目名称。")
+                        Text("请填写名称和角色指令，并检查表单、工具与结果栏目配置。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -359,6 +374,7 @@ private struct AgentExtensionEditorView: View {
                         Button("删除", role: .destructive) {
                             draft.inputFields.removeAll { $0.id == id }
                             previewValues.removeValue(forKey: id)
+                            if draft.githubReview?.linkFieldID == id { draft.githubReview?.linkFieldID = nil }
                         }
                     }
                     Picker("类型", selection: Binding(get: { field.kind }, set: { kind in
@@ -366,12 +382,20 @@ private struct AgentExtensionEditorView: View {
                         field.options = []
                         field.defaultValue = ""
                         previewValues.removeValue(forKey: id)
+                        if kind != .shortText, draft.githubReview?.linkFieldID == id {
+                            draft.githubReview?.linkFieldID = nil
+                        }
                     })) {
                         ForEach(AgentExtensionInputField.Kind.allCases) { kind in
                             Text(kind.displayName).tag(kind)
                         }
                     }
                     Toggle("必填", isOn: $field.required)
+                        .onChange(of: field.required) { _, required in
+                            if !required, draft.githubReview?.linkFieldID == id {
+                                draft.githubReview?.linkFieldID = nil
+                            }
+                        }
                     if field.kind == .choice {
                         TextField("选项，每行一项", text: Binding(
                             get: { field.options.joined(separator: "\n") },
@@ -383,6 +407,33 @@ private struct AgentExtensionEditorView: View {
             }
             Button("添加字段") { draft.inputFields.append(.init(label: "")) }
                 .disabled(draft.inputFields.count >= AgentExtensionDraft.fieldLimit)
+        }
+    }
+
+    private var toolEditor: some View {
+        Section("公开资料工具") {
+            Toggle("读取 GitHub PR", isOn: Binding(
+                get: { draft.githubReview != nil },
+                set: { enabled in
+                    draft.githubReview = enabled ? .init(repository: "") : nil
+                    previewEvidence = nil
+                }))
+            if draft.githubReview != nil {
+                TextField("允许的仓库（所有者/仓库）", text: Binding(
+                    get: { draft.githubReview?.repository ?? "" },
+                    set: { draft.githubReview?.repository = $0 }))
+                Picker("PR 链接来自", selection: Binding(
+                    get: { draft.githubReview?.linkFieldID },
+                    set: { draft.githubReview?.linkFieldID = $0 })) {
+                    Text("选择一个必填短文本字段").tag(UUID?.none)
+                    ForEach(draft.inputFields.filter { $0.required && $0.kind == .shortText }) { field in
+                        Text(field.label.isEmpty ? "未命名字段" : field.label).tag(Optional(field.id))
+                    }
+                }
+                Toggle("包含有限的公开 Diff 片段", isOn: Binding(
+                    get: { draft.githubReview?.includeDiffExcerpts ?? false },
+                    set: { draft.githubReview?.includeDiffExcerpts = $0 }))
+            }
         }
     }
 
@@ -443,6 +494,7 @@ private struct AgentExtensionRunView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var input = ""
     @State private var values: [UUID: String] = [:]
+    @State private var evidence: AgentGitHubReviewEvidence?
     @State private var pending: (id: UUID, body: String)?
     @State private var busy = false
     @State private var status = ""
@@ -451,12 +503,17 @@ private struct AgentExtensionRunView: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("\(version.template.name) · v\(version.template.version)").font(.headline)
             Text("目标房间：\(target.room)").font(.caption)
-            let result = extensionFormSource(version.template, input: input, values: values)
+            let result = extensionFormSource(version.template, input: input, values: values, evidence: evidence)
             let body = pending?.body ?? (try? result.get())
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     AgentExtensionFormFields(config: version.template.extensionConfig, legacyInput: $input, values: $values)
                         .disabled(busy || pending != nil)
+                    if let step = version.template.extensionConfig?.githubReview {
+                        AgentExtensionGitHubPreview(step: step,
+                            request: try? version.template.extensionGitHubRequest(values: values), evidence: $evidence)
+                            .disabled(busy || pending != nil || state.agentReplyTarget() != target)
+                    }
                     if let body {
                         extensionRequestPreview(version.template, source: body)
                     } else if case .failure(let error) = result {
@@ -468,7 +525,9 @@ private struct AgentExtensionRunView: View {
             HStack {
                 Button("关闭") { dismiss() }.disabled(busy)
                 Spacer()
-                Button(pending == nil ? "发到群聊并打开协作" : "核对并继续") {
+                let sendLabel = version.template.extensionConfig?.githubReview == nil
+                    ? "发到群聊并打开协作" : "将表单和预览资料发到群聊"
+                Button(pending == nil ? sendLabel : "核对并继续") {
                     if let body { Task { await start(body: body) } }
                 }.buttonStyle(.borderedProminent)
                     .disabled(busy || body == nil || state.agentReplyTarget() != target)
@@ -492,6 +551,68 @@ private struct AgentExtensionRunView: View {
             onConfirmed(source)
         } catch {
             status = "发布回执待核对。请确认房间仍启用此版本，继续时将沿用同一次提交。"
+        }
+    }
+}
+
+@MainActor
+private struct AgentExtensionGitHubPreview: View {
+    let step: AgentGitHubReviewStep
+    let request: AgentGitHubReviewRequest?
+    @Binding var evidence: AgentGitHubReviewEvidence?
+    @State private var loading = false
+    @State private var status = ""
+    @State private var fetchID: UUID?
+    @State private var showEvidence = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            LabeledContent("GitHub 仓库范围", value: step.repository)
+            if let request {
+                Text(verbatim: request.pullRequestURL).font(.caption).textSelection(.enabled)
+                Button(loading ? "正在读取…" : "从 GitHub 读取并预览") {
+                    Task { await read(request) }
+                }.disabled(loading)
+                if let evidence, evidence.request == request {
+                    DisclosureGroup("已读取的公开资料", isExpanded: $showEvidence) {
+                        ScrollView {
+                            Text(verbatim: evidence.sourceText).font(.caption).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }.frame(maxHeight: 220)
+                    }
+                }
+            }
+            if !status.isEmpty { Text(status).font(.caption).foregroundStyle(.secondary) }
+        }.onChange(of: request) { _, _ in
+            evidence = nil
+            fetchID = nil
+            showEvidence = false
+            status = ""
+            loading = false
+        }
+    }
+
+    private func read(_ request: AgentGitHubReviewRequest) async {
+        let id = UUID()
+        fetchID = id
+        evidence = nil
+        status = ""
+        loading = true
+        defer { if fetchID == id { loading = false } }
+        do {
+            let result = try await AgentGitHubReviewClient().read(request)
+            guard fetchID == id, !Task.isCancelled else { return }
+            evidence = result
+            showEvidence = true
+            status = "已读取提交 \(result.headSHA.prefix(10))。展开可审阅将使用的资料。"
+        } catch {
+            guard fetchID == id else { return }
+            switch error as? AgentGitHubReviewError {
+            case .rateLimited: status = "GitHub 暂时限制公开读取，请稍后重试。"
+            case .pullRequestChanged: status = "读取期间 PR 有更新。请重新读取新提交。"
+            case .responseTooLarge: status = "GitHub 响应超过本次预览支持的大小。"
+            default: status = "公开 PR 资料暂不可用。请核对链接和 GitHub 连接。"
+            }
         }
     }
 }
@@ -541,17 +662,26 @@ private struct AgentExtensionFormFields: View {
 }
 
 private func extensionFormSource(_ template: AgentWorkflowTemplate, input: String,
-                                 values: [UUID: String]) -> Result<String, Error> {
+                                 values: [UUID: String],
+                                 evidence: AgentGitHubReviewEvidence?) -> Result<String, Error> {
     Result {
         if let fields = template.extensionConfig?.inputFields {
             let currentIDs = Set(fields.map(\.id))
-            return try template.extensionSource(values: values.filter { currentIDs.contains($0.key) })
+            let filtered = values.filter { currentIDs.contains($0.key) }
+            let request = try template.extensionGitHubRequest(values: filtered)
+            let matchingEvidence = evidence?.request == request ? evidence : nil
+            return try template.extensionSource(values: filtered, githubEvidence: matchingEvidence)
         }
         return try template.extensionSource(input: input)
     }
 }
 
 private func extensionFormMessage(_ error: Error) -> String {
+    switch error as? AgentGitHubReviewError {
+    case .invalidLink: return "请填写授权仓库内的公开 GitHub PR 链接。"
+    case .evidenceRequired: return "请先读取并审阅此 PR 的公开资料。"
+    default: break
+    }
     switch error as? AgentExtensionFormError {
     case .required(let label): return "请填写「\(label)」。"
     case .invalidField(let label): return "请检查「\(label)」的选项、长度或换行。"

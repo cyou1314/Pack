@@ -62,10 +62,14 @@ package struct AgentExtensionConfiguration: Codable, Equatable, Sendable {
     package let skillNames: [String]
     package var inputFields: [AgentExtensionInputField]? = nil
     package var outputSections: [AgentExtensionOutputSection]? = nil
+    package var githubReview: AgentGitHubReviewStep? = nil
 
     static let maximumFields = 8
     static let maximumSections = 6
-    var requiresStructuredCatalog: Bool { inputFields != nil || outputSections != nil }
+    var minimumCatalogSchema: Int {
+        if githubReview != nil { return 3 }
+        return inputFields != nil || outputSections != nil ? 2 : 1
+    }
 
     static func validLabel(_ value: String) -> Bool {
         !value.isEmpty && value.utf8.count <= 120
@@ -94,6 +98,7 @@ package struct AgentExtensionConfiguration: Codable, Equatable, Sendable {
                     && Set(sections.map(\.id)).count == sections.count
                     && Set(sections.map(\.title)).count == sections.count
             } ?? true)
+            && (githubReview.map { $0.isValid(fields: inputFields ?? []) } ?? true)
     }
 }
 
@@ -120,6 +125,7 @@ package struct AgentExtensionDraft: Sendable {
     package var skillNames: [String]
     package var inputFields: [AgentExtensionInputField]
     package var outputSections: [AgentExtensionOutputSection]
+    package var githubReview: AgentGitHubReviewStep?
 
     package static var fieldLimit: Int { AgentExtensionConfiguration.maximumFields }
     package static var sectionLimit: Int { AgentExtensionConfiguration.maximumSections }
@@ -137,6 +143,7 @@ package struct AgentExtensionDraft: Sendable {
         skillNames = source?.extensionConfig?.skillNames ?? []
         inputFields = source?.extensionConfig?.inputFields ?? []
         outputSections = source?.extensionConfig?.outputSections ?? []
+        githubReview = source?.extensionConfig?.githubReview
     }
 
     package static func documentReviewExample() -> Self {
@@ -149,6 +156,17 @@ package struct AgentExtensionDraft: Sendable {
         ]
         draft.outputSections = ["结论", "依据", "待确认事项"].map { .init(title: $0) }
         draft.instructions["answer"] = "按所选语言审阅输入资料。区分资料中的事实、推断和缺失信息，引用输入中的具体依据。"
+        return draft
+    }
+
+    package static func githubReviewExample() -> Self {
+        var draft = Self()
+        draft.name = "GitHub 变更审阅"
+        let link = AgentExtensionInputField(label: "GitHub PR 链接")
+        draft.inputFields = [link, .init(label: "审查重点", required: false)]
+        draft.githubReview = .init(repository: "cyou1314/pack", linkFieldID: link.id, includeDiffExcerpts: true)
+        draft.outputSections = ["变更摘要", "待验证项", "证据链接"].map { .init(title: $0) }
+        draft.instructions["answer"] = "按 GitHub 公开 PR 资料概括变更，区分通过、失败和未提供的检查。代码片段仅用于支持有限的判断，列出仍需核验的事项，并引用资料中包含的证据链接。"
         return draft
     }
 
@@ -165,7 +183,7 @@ package struct AgentExtensionDraft: Sendable {
                 var value = section
                 value.title = section.title.trimmingCharacters(in: .whitespacesAndNewlines)
                 return value
-            })
+            }, githubReview: githubReview?.normalized)
         let template = AgentWorkflowTemplate(familyID: familyID, version: version,
             name: name.trimmingCharacters(in: .whitespacesAndNewlines), mode: mode, workerCount: workerCount,
             instructions: stepInstructions, budgetMicrosUSD: budgetMicrosUSD, extensionConfig: config)
@@ -185,11 +203,22 @@ extension AgentWorkflowTemplate {
         return extensionHeader(config) + "\n\n\(config.inputLabel)：\n\(Self.disarmSkillMarkers(value))"
     }
 
-    package func extensionSource(values: [UUID: String]) throws -> String {
+    package func extensionGitHubRequest(values: [UUID: String]) throws -> AgentGitHubReviewRequest? {
+        guard let config = extensionConfig, let step = config.githubReview else { return nil }
+        guard let field = config.inputFields?.first(where: { $0.id == step.linkFieldID }) else {
+            throw AgentWorkflowCatalogError.invalidDraft
+        }
+        return try .init(link: values[field.id] ?? field.defaultValue, step: step)
+    }
+
+    package func extensionSource(values: [UUID: String],
+                                 githubEvidence: AgentGitHubReviewEvidence? = nil) throws -> String {
         guard let config = extensionConfig, let fields = config.inputFields, config.isValid,
               Set(values.keys).isSubset(of: Set(fields.map(\.id))) else {
             throw AgentWorkflowCatalogError.invalidDraft
         }
+        let githubRequest = try extensionGitHubRequest(values: values)
+        guard githubRequest == githubEvidence?.request else { throw AgentGitHubReviewError.evidenceRequired }
         let entries = try fields.compactMap { field -> String? in
             let value = (values[field.id] ?? field.defaultValue).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !value.isEmpty else {
@@ -197,9 +226,11 @@ extension AgentWorkflowTemplate {
                 return nil
             }
             guard field.accepts(value) else { throw AgentExtensionFormError.invalidField(field.label) }
-            return "【\(field.label)】\n" + Self.disarmSkillMarkers(value)
+            let submitted = field.id == config.githubReview?.linkFieldID ? (githubRequest?.pullRequestURL ?? value) : value
+            return "【\(field.label)】\n" + Self.disarmSkillMarkers(submitted)
         }
-        let data = entries.joined(separator: "\n\n")
+        let sourceSections = entries + (githubEvidence.map { [Self.disarmSkillMarkers($0.sourceText)] } ?? [])
+        let data = sourceSections.joined(separator: "\n\n")
         guard data.utf8.count <= 12_000 else { throw AgentExtensionFormError.inputTooLarge }
         return extensionHeader(config) + (data.isEmpty ? "" : "\n\n" + data)
     }
