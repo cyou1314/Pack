@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Install the packaged local stack; PACK_INSTALL_TEST_ROOT isolates acceptance."""
-import asyncio, fcntl, json, os, pathlib, plistlib, shutil, socket, subprocess, sys, time, uuid
+import asyncio, fcntl, json, os, pathlib, platform, plistlib, shutil, socket, subprocess, sys, time, uuid
+from importlib.metadata import version
 from urllib.parse import urlsplit
 
 BUNDLE = pathlib.Path(__file__).resolve().parent
@@ -341,8 +342,85 @@ def validate_hub_payload():
             raise SystemExit(f'Missing or unsafe Hub program file: {name}')
 
 
-def install():
+def checked_file(path):
+    if path.is_symlink() or not path.is_file():
+        raise SystemExit(f'Missing or unsafe packaged file: {path.name}')
+    return path
+
+
+def run_package_check(command, failure):
+    result = subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
+    if result.returncode:
+        detail = (result.stderr.strip() or result.stdout.strip())[:1000]
+        raise SystemExit(f'{failure}: {detail}' if detail else failure)
+    return result.stdout.strip()
+
+
+def validate_native_bundle(bundle, binary, architecture):
+    if bundle.is_symlink() or not bundle.is_dir():
+        raise SystemExit(f'Missing or unsafe application bundle: {bundle.name}')
+    executable = checked_file(bundle/'Contents'/'MacOS'/binary)
+    if not os.access(executable, os.X_OK):
+        raise SystemExit(f'Packaged executable is missing its executable bit: {binary}')
+    slices = run_package_check(['/usr/bin/lipo', '-archs', str(executable)],
+                               f'Cannot read architecture of {bundle.name}').split()
+    if architecture not in slices:
+        raise SystemExit(f'{bundle.name} lacks required architecture: {architecture}')
+    run_package_check(['/usr/bin/codesign', '--verify', '--deep', '--strict', str(bundle)],
+                      f'Signature verification failed for {bundle.name}')
+
+
+def validate_engine_payload(root, architecture):
+    lock = checked_file(BUNDLE/'engine.lock.json')
+    lock_check = checked_file(BUNDLE/'engine-lock.py')
+    fuse_check = checked_file(BUNDLE/'verify-electron.py')
+    revision = run_package_check(
+        [sys.executable, '-I', '-B', str(lock_check), 'verify', '--require-handoff',
+         '--engine', str(root), '--lock', str(lock)],
+        'Engine payload verification failed')
+    electron = root/'Electron.app'
+    validate_native_bundle(electron, 'Electron', architecture)
+    run_package_check([sys.executable, '-I', '-B', str(fuse_check), str(electron)],
+                      'Electron cookie encryption check failed')
+    return revision
+
+
+def validate_embedded_python():
+    if sys.version_info[:2] != (3, 12):
+        raise SystemExit('Pack installer requires the embedded Python 3.12.')
+    import sqlite3
+    import ssl
+    if version('fastmcp') != '4.1.8' or not sqlite3.sqlite_version or not ssl.OPENSSL_VERSION:
+        raise SystemExit('Packaged Python dependencies are incomplete or incompatible.')
+
+
+def validate_packaged_payload():
     validate_hub_payload()
+    architecture = platform.machine()
+    if sys.platform != 'darwin' or architecture not in ('arm64', 'x86_64'):
+        raise SystemExit('Pack installer requires macOS with a supported architecture.')
+    validate_embedded_python()
+    app = BUNDLE/'Pack.app'
+    validate_native_bundle(app, 'PackApp', architecture)
+    with checked_file(app/'Contents'/'Info.plist').open('rb') as stream:
+        info = plistlib.load(stream)
+    if not isinstance(info, dict) or any(info.get(key) != expected for key, expected in {
+        'CFBundleIdentifier': 'com.cyou.pack',
+        'CFBundleExecutable': 'PackApp',
+        'PackInstallerMarker': INSTALLER_MARKER,
+    }.items()):
+        raise SystemExit('Pack App installer identity is missing or invalid.')
+    return validate_engine_payload(BUNDLE/'engine', architecture)
+
+
+def check():
+    revision = validate_packaged_payload()
+    print(f'Pack installer payload verified for {platform.machine()}.')
+    print(f'Engine source revision (declared in lock): {revision}')
+
+
+def install():
+    validate_packaged_payload()
     ensure_base_directory()
     lock_fd = acquire_install_lock()
     try:
@@ -405,6 +483,7 @@ def install():
             shutil.copytree(BUNDLE/'engine'/'app', engine/'app', symlinks=True)
             subprocess.run(['/usr/bin/ditto', str(BUNDLE/'engine'/'Electron.app'),
                             str(engine/'Electron.app')], check=True)
+            validate_engine_payload(engine, platform.machine())
             (hub/'attachments').mkdir(mode=0o700, exist_ok=reinstall_mode)
             (engine/'data'/'local').mkdir(parents=True, mode=0o700, exist_ok=reinstall_mode)
             socket_dir.mkdir(mode=0o700)
@@ -567,6 +646,10 @@ def uninstall():
         release_install_lock(lock_fd)
 
 if __name__ == '__main__':
-    if len(sys.argv)!=2 or sys.argv[1] not in ('install','uninstall'): raise SystemExit('Use install or uninstall')
-    try: install() if sys.argv[1]=='install' else uninstall()
-    except Exception as exc: raise SystemExit(f'Operation failed: {type(exc).__name__}: {exc}')
+    actions = {'check': check, 'install': install, 'uninstall': uninstall}
+    if len(sys.argv) != 2 or sys.argv[1] not in actions:
+        raise SystemExit('Use check, install or uninstall')
+    try:
+        actions[sys.argv[1]]()
+    except Exception as exc:
+        raise SystemExit(f'Operation failed: {type(exc).__name__}: {exc}')

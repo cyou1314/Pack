@@ -10,6 +10,7 @@ import stat
 import sys
 
 APP_FILES = ("headless.cjs", "gateway-page.js", "package.json")
+HANDOFF_MARKERS = (b"PACK_L2_SOCKET_DIR", b"handoff.sock", b"com.cyou.pack.l2-handoff")
 
 
 def regular_file(path):
@@ -100,6 +101,17 @@ def verify(engine, lock):
     return actual
 
 
+def require_handoff(engine):
+    app = Path(engine) / "app"
+    package = json.loads(regular_file(app / "package.json").read_text(encoding="utf-8"))
+    if package.get("main") not in ("headless.cjs", "./headless.cjs"):
+        raise ValueError("Engine package entry must be headless.cjs")
+    headless = regular_file(app / "headless.cjs").read_bytes()
+    for marker in HANDOFF_MARKERS:
+        if marker not in headless:
+            raise ValueError(f"Engine bundle is missing L2 handoff contract string: {marker.decode()}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -109,12 +121,18 @@ def main():
         sub.add_argument("--lock", type=Path, required=True)
         if command == "create":
             sub.add_argument("--source-revision", required=True)
+        else:
+            sub.add_argument("--require-handoff", action="store_true",
+                             help="also validate the headless package entry and L2 contract")
     args = parser.parse_args()
     try:
         if args.command == "create":
             create(args.engine, args.lock, args.source_revision)
         else:
-            print(verify(args.engine, args.lock)["source_revision"])
+            locked = verify(args.engine, args.lock)
+            if args.require_handoff:
+                require_handoff(args.engine)
+            print(locked["source_revision"])
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"Engine lock: {exc}", file=sys.stderr)
         return 1
