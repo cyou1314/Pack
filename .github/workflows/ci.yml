@@ -136,12 +136,44 @@ jobs:
           node-version: "22"
       - name: Swift unit tests and private Node pipe integration
         run: PACK_TEST_NODE="$(command -v node)" swift test --package-path app
-      - name: Swift app bundle build
+      - name: Build and verify macOS candidate archive
         run: |
           STAGE="$(mktemp -d "${TMPDIR:-/tmp}/pack-app-ci.XXXXXX")"
           trap 'rm -rf "$STAGE"' EXIT
-          bash app/make-bundle.sh "$STAGE/Pack.app"
-          test -x "$STAGE/Pack.app/Contents/MacOS/PackApp"
+          OUT="$RUNNER_TEMP/pack-macos-candidate"
+          mkdir "$OUT" "$STAGE/relocated"
+          APP="$STAGE/Pack.app"
+          bash app/make-bundle.sh "$APP"
+          test -x "$APP/Contents/MacOS/PackApp"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          ARCH="$(lipo -archs "$APP/Contents/MacOS/PackApp")"
+          test "$ARCH" = "$(uname -m)"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "$OUT/Pack.app.zip"
+          ditto -x -k "$OUT/Pack.app.zip" "$STAGE/relocated"
+          codesign --verify --deep --strict --verbose=2 "$STAGE/relocated/Pack.app"
+          cmp "$APP/Contents/MacOS/PackApp" "$STAGE/relocated/Pack.app/Contents/MacOS/PackApp"
+
+          {
+            echo "Pack macOS developer candidate"
+            echo "Pack commit: $GITHUB_SHA"
+            echo "Actions run: $GITHUB_RUN_ID (attempt $GITHUB_RUN_ATTEMPT)"
+            echo "Architecture: $ARCH"
+            echo "Minimum macOS: $(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$APP/Contents/Info.plist")"
+            echo "Signature: ad-hoc development signature"
+            echo "Scope: SwiftUI App bundle only"
+          } > "$OUT/SOURCE.txt"
+          cp docs/PACK-MAC-CANDIDATE.md "$OUT/ACCEPTANCE.md"
+          (cd "$OUT" && shasum -a 256 Pack.app.zip SOURCE.txt ACCEPTANCE.md > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+
+      - name: Preserve verified macOS App candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: pack-macos-app-${{ runner.arch }}-${{ github.sha }}
+          path: ${{ runner.temp }}/pack-macos-candidate/
+          if-no-files-found: error
+          retention-days: 30
 
   browser:
     name: Browser / Chromium isolation

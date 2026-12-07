@@ -304,7 +304,7 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
             directory: workspaceDirectory, secrets: secrets, provider: provider)
         try await verifyTeamRevision(owner: owner, dispatcher: dispatcher, pair: pair, endpoint: endpoint,
                                      directory: workspaceDirectory, secrets: secrets, provider: provider)
-        try await verifyExtensionRoomFlow(owner: owner, pair: pair, roomID: preview.roomID,
+        try await verifyExtensionRoomFlow(owner: owner, dispatcher: dispatcher, pair: pair, roomID: preview.roomID,
                                           directory: workspaceDirectory, secrets: secrets, provider: provider)
     }
 
@@ -527,7 +527,8 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         } catch is HubError { }
     }
 
-    private func verifyExtensionRoomFlow(owner: HubClient, pair: @escaping AgentCollaborationWorkspace.Pair,
+    private func verifyExtensionRoomFlow(owner: HubClient, dispatcher: HubClient,
+                                         pair: @escaping AgentCollaborationWorkspace.Pair,
                                          roomID: Int, directory: URL, secrets: CollaborationFixtureSecrets,
                                          provider: CollaborationFixtureProvider) async throws {
         let host = ExtensionGitHubFixture()
@@ -560,17 +561,44 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
             XCTFail("A repeated form submission must match the original body")
         } catch is HubError { }
 
-        let plan = try await owner.reserveCollaboration(room: "pack-main", sourceMessageID: source,
-            mode: "focus", leader: "fixture-agent", workers: [], reviewer: "", maxCalls: 1, workflowRef: first.id)
+        // Recover the committed message from the Hub without using the launch's operation ID.
+        let listed = try await owner.roomExtensionSubmissions(roomID: roomID)
+        XCTAssertEqual(listed.map(\.id), [source])
+        let pending = try XCTUnwrap(listed.first)
+        XCTAssertEqual(pending.reference, first.id)
+        let recovered = try await owner.readExtensionSubmission(roomID: roomID, messageID: pending.id,
+                                                                reference: pending.reference)
+        XCTAssertEqual(recovered, body)
+        do {
+            _ = try await dispatcher.call(name: "collaboration_extension_submissions",
+                                          args: ["room_id": roomID, "message_id": source])
+            XCTFail("A dispatcher must not read the owner's recovered form")
+        } catch is HubError { }
+        let room = try await dispatcher.call(name: "room_create", args: ["name": "extension-fixture-other"])
+        let otherID = try XCTUnwrap(room["room_id"] as? Int)
+        let otherPending = try await owner.roomExtensionSubmissions(roomID: otherID)
+        XCTAssertTrue(otherPending.isEmpty)
+        do {
+            _ = try await owner.readExtensionSubmission(roomID: otherID, messageID: source, reference: first.id)
+            XCTFail("An extension submission must not be recovered from another room")
+        } catch is HubError { }
+
+        let plan = try await owner.reserveCollaboration(room: "pack-main", sourceMessageID: pending.id,
+            mode: "focus", leader: "fixture-agent", workers: [], reviewer: "", maxCalls: 1, workflowRef: pending.reference)
         XCTAssertEqual(plan.workflowRef, first.id)
+        let afterReservation = try await owner.roomExtensionSubmissions(roomID: roomID)
+        XCTAssertTrue(afterReservation.isEmpty)
         let ws = try openWorkspace(directory, secrets: secrets, provider: provider)
-        let prompt = try XCTUnwrap(original.prompt(role: "answer", source: body))
+        let prompt = try XCTUnwrap(original.prompt(role: "answer", source: recovered))
         XCTAssertTrue(prompt.contains("【资料内容】\nEXTENSION_FORM_FIXTURE"))
         XCTAssertTrue(prompt.contains("【输出语言】\n中文"))
         let request = AgentChatRequest(messages: [.init(role: .user, text: prompt)])
         let review = try await ws.review(plan, requests: ["answer": request], grants: [:],
                                          maxRunMicrosUSD: original.budgetMicrosUSD)
 
+        let waitingInput = try original.extensionSource(values: [fields[0].id: "Paused before reservation"])
+        let waitingID = try await owner.postExtensionInput(roomID: roomID, reference: first.id,
+                                                           operationID: UUID(), body: waitingInput)
         var revision = AgentExtensionDraft(from: original)
         revision.inputFields[2].defaultValue = "English"
         revision.outputSections[1].title = "Sources"
@@ -578,6 +606,8 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let switched = try await owner.setRoomExtension(roomID: roomID, familyKey: original.familyKey,
                                                         reference: second.id, expected: first.id)
         XCTAssertEqual(switched.previousReference, first.id)
+        let whileInactive = try await owner.roomExtensionSubmissions(roomID: roomID)
+        XCTAssertTrue(whileInactive.isEmpty)
         do {
             _ = try await owner.reserveCollaboration(room: "pack-main", sourceMessageID: source,
                 mode: "focus", leader: "fixture-agent", workers: [], reviewer: "", maxCalls: 1, workflowRef: second.id)
@@ -634,6 +664,15 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let restored = try await owner.setRoomExtension(roomID: roomID, familyKey: original.familyKey,
                                                         reference: switched.previousReference, expected: second.id)
         XCTAssertEqual(restored.activeReference, first.id)
+        let resumed = try await owner.roomExtensionSubmissions(roomID: roomID)
+        XCTAssertEqual(resumed.map(\.id), [waitingID])
+        _ = try await owner.call(name: "message_delete", args: ["message_id": waitingID])
+        let afterDelete = try await owner.roomExtensionSubmissions(roomID: roomID)
+        XCTAssertTrue(afterDelete.isEmpty)
+        do {
+            _ = try await owner.readExtensionSubmission(roomID: roomID, messageID: waitingID, reference: first.id)
+            XCTFail("A deleted form must not be recoverable")
+        } catch is HubError { }
         let restoredTemplate = try await catalog.version(reference: XCTUnwrap(restored.activeReference))
         XCTAssertEqual(restoredTemplate.template, original)
         let restoredInput = try restoredTemplate.template.extensionSource(values: [fields[0].id: "Rollback fixture"])

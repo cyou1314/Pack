@@ -273,7 +273,7 @@ actor HubClient {
         "collaboration_run_cancel", "collaboration_executor_pair", "collaboration_executor_revoke",
         "collaboration_executor_command", "collaboration_run_publish", "collaboration_run_return",
         "collaboration_run_skills", "collaboration_extension_list",
-        "collaboration_extension_set", "collaboration_extension_input"
+        "collaboration_extension_set", "collaboration_extension_input", "collaboration_extension_submissions"
     ]
 
     func isolatedCollaborationCommand(_ command: AgentSignedExecutorCommand) async throws
@@ -328,6 +328,41 @@ actor HubClient {
         let result = try await canonicalCallOnce(name: "collaboration_extension_list", args: ["room_id": roomID])
         guard optIntVal(result["room_id"]) == roomID else { throw HubError.badResponse("extension room changed") }
         return try JSONDecoder().decode(List.self, from: JSONSerialization.data(withJSONObject: result)).extensions
+    }
+
+    struct ExtensionSubmission: Decodable, Identifiable, Sendable {
+        let id: Int
+        let reference: String
+
+        enum CodingKeys: String, CodingKey {
+            case id = "message_id"
+            case reference = "workflow_ref"
+        }
+    }
+
+    func roomExtensionSubmissions(roomID: Int) async throws -> [ExtensionSubmission] {
+        struct List: Decodable { let submissions: [ExtensionSubmission] }
+        let result = try await canonicalCallOnce(name: "collaboration_extension_submissions",
+                                                 args: ["room_id": roomID])
+        guard optIntVal(result["room_id"]) == roomID else { throw HubError.badResponse("extension room changed") }
+        let list = try JSONDecoder().decode(List.self, from: JSONSerialization.data(withJSONObject: result))
+        guard list.submissions.count <= 25, list.submissions.allSatisfy({ $0.id > 0 }),
+              Set(list.submissions.map(\.id)).count == list.submissions.count else {
+            throw HubError.badResponse("invalid extension submission list")
+        }
+        return list.submissions
+    }
+
+    func readExtensionSubmission(roomID: Int, messageID: Int, reference: String) async throws -> String {
+        let result = try await canonicalCallOnce(name: "collaboration_extension_submissions",
+            args: ["room_id": roomID, "message_id": messageID])
+        guard optIntVal(result["room_id"]) == roomID,
+              let submission = result["submission"] as? [String: Any],
+              optIntVal(submission["message_id"]) == messageID, submission["workflow_ref"] as? String == reference,
+              let body = submission["body"] as? String, !body.isEmpty, body.utf8.count <= 16_384 else {
+            throw HubError.badResponse("extension submission differs")
+        }
+        return body
     }
 
     func setRoomExtension(roomID: Int, familyKey: String, reference: String?, expected: String?)

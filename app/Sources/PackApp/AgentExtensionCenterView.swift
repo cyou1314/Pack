@@ -10,6 +10,7 @@ struct AgentExtensionCenterView: View {
     @State private var entries: [AgentWorkflowVersion] = []
     @State private var skills: [String] = []
     @State private var roomVersions: [AgentRoomExtension] = []
+    @State private var submissions: [HubClient.ExtensionSubmission] = []
     @State private var target: AgentRoomReplyTarget?
     @State private var editor: Edit?
     @State private var launch: Launch?
@@ -51,6 +52,7 @@ struct AgentExtensionCenterView: View {
             if !status.isEmpty { Text(status).font(.caption).textSelection(.enabled) }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
+                    if !submissions.isEmpty, state.agentReplyTarget() == target { pendingSubmissions }
                     ForEach(latest) { entry in extensionRow(entry) }
                     if latest.isEmpty, !busy { Text("暂无已加载的模板").foregroundStyle(.secondary) }
                 }
@@ -115,6 +117,24 @@ struct AgentExtensionCenterView: View {
         }.frame(maxWidth: .infinity)
     }
 
+    private var pendingSubmissions: some View {
+        GroupBox("已提交表单") {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(submissions) { submission in
+                    let templateID = submission.reference.split(separator: "@", maxSplits: 1).first.map { String($0) }
+                    let name = entries.first { $0.template.id == templateID }?.template.name ?? "扩展"
+                    HStack {
+                        Text("\(name) · v\(referenceVersion(submission.reference)) · 消息 #\(submission.id)")
+                        Spacer()
+                        Button("继续预留任务…") {
+                            Task { await open(reference: submission.reference, sourceID: submission.id) }
+                        }.disabled(busy)
+                    }
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }.frame(maxWidth: .infinity)
+    }
+
     private func referenceVersion(_ ref: String) -> String {
         let descriptor = ref.split(separator: "@", maxSplits: 1).first ?? ""
         return descriptor.split(separator: ":").last.map { String($0) } ?? "?"
@@ -132,6 +152,7 @@ struct AgentExtensionCenterView: View {
         }
         target = nil
         roomVersions = []
+        submissions = []
         guard let room = state.agentReplyTarget() else {
             if status.isEmpty { status = "连接当前房间后可启用扩展。" }
             return
@@ -142,10 +163,20 @@ struct AgentExtensionCenterView: View {
             guard state.agentReplyTarget() == room, !Task.isCancelled else { return }
             target = room
             roomVersions = roomReleases
-            skills = (try? await state.extensionSkillNames()) ?? []
+            await refreshSubmissions(client, in: room)
+            let names = (try? await state.extensionSkillNames()) ?? []
+            guard state.agentReplyTarget() == room, !Task.isCancelled else { return }
+            skills = names
         } catch {
             if status.isEmpty { status = "当前 Hub 暂时无法读取房间扩展。" }
         }
+    }
+
+    private func refreshSubmissions(_ client: HubClient, in room: AgentRoomReplyTarget) async {
+        let pending = try? await client.roomExtensionSubmissions(roomID: room.roomID)
+        guard state.agentReplyTarget() == room, !Task.isCancelled else { return }
+        submissions = pending ?? []
+        if pending == nil, status.isEmpty { status = "当前 Hub 暂时无法读取待继续的表单。" }
     }
 
     private func activate(reference: String?, family: String, replacing expected: String?) async {
@@ -166,12 +197,13 @@ struct AgentExtensionCenterView: View {
             roomVersions.removeAll { $0.familyKey == family }
             roomVersions.append(saved)
             status = reference == nil ? "已在当前房间停用。" : "当前房间已启用所选版本。"
+            await refreshSubmissions(client, in: target)
         } catch {
             status = "启用状态待核对。请刷新后确认当前版本。"
         }
     }
 
-    private func open(reference: String) async {
+    private func open(reference: String, sourceID: Int? = nil) async {
         guard !busy, let target, state.agentReplyTarget() == target else { return }
         busy = true
         defer { busy = false }
@@ -180,7 +212,15 @@ struct AgentExtensionCenterView: View {
             guard version.template.extensionConfig != nil, state.agentReplyTarget() == target else {
                 throw AgentWorkflowCatalogError.invalidDraft
             }
-            launch = .init(version: version, target: target)
+            if let sourceID {
+                let client = try state.collaborationClient(for: target)
+                _ = try await client.readExtensionSubmission(roomID: target.roomID, messageID: sourceID,
+                                                             reference: reference)
+                guard state.agentReplyTarget() == target, !Task.isCancelled else { return }
+                onStart(target, sourceID, version)
+            } else {
+                launch = .init(version: version, target: target)
+            }
         } catch {
             status = "暂时无法打开此启用版本。"
         }
