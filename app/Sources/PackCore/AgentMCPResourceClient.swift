@@ -1,4 +1,5 @@
 import Foundation
+import PackMCPHTTPS
 
 package enum AgentMCPResourceError: Error, Equatable {
     case invalidScope
@@ -30,8 +31,7 @@ struct AgentMCPResourceClient: Sendable {
     private static let limit = 96 * 1024
 
     init() {
-        self.init(transport: { try await Self.send($0, messageID: $1) },
-                  validateAddress: { try await AgentMCPPublicAddress.validate($0) })
+        self.init(transport: { try await Self.send($0, messageID: $1) })
     }
 
     init(transport: @escaping Transport, validateAddress: @escaping Resolve = { _ in },
@@ -151,47 +151,166 @@ struct AgentMCPResourceClient: Sendable {
         return result
     }
 
-    private static let session: URLSession = {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.httpCookieStorage = nil
-        configuration.httpShouldSetCookies = false
-        configuration.urlCredentialStorage = nil
-        configuration.urlCache = nil
-        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        configuration.timeoutIntervalForResource = 30
-        return URLSession(configuration: configuration, delegate: AgentRejectRedirectsDelegate(), delegateQueue: nil)
-    }()
+    // The fixture can supply a private CA and address only through an internal
+    // test seam. User settings cannot set transport options or trust overrides.
+    struct TLSFixture: Sendable {
+        let resolve: String
+        let caPath: String
+        let allowedAddress: [UInt8]
+    }
 
-    private static func send(_ request: URLRequest, messageID: Int?) async throws -> Reply {
-        let (bytes, response) = try await session.bytes(for: request)
-        defer { bytes.task.cancel() }
-        guard let http = response as? HTTPURLResponse else { throw AgentMCPResourceError.unavailable }
-        let sid = http.value(forHTTPHeaderField: "Mcp-Session-Id")
-        guard http.statusCode == 200, let messageID else {
-            return .init(status: http.statusCode, sessionID: sid, body: Data())
-        }
-        let mime = http.mimeType?.lowercased()
-        guard mime == "text/event-stream" || mime == "application/json" else {
-            throw AgentMCPResourceError.invalidResponse
-        }
-        let streamEvents = mime == "text/event-stream"
-        var data = Data()
-        var events = EventFrames()
-        var count = 0
-        for try await byte in bytes {
+    static func send(_ request: URLRequest, messageID: Int?, fixture: TLSFixture? = nil) async throws -> Reply {
+        guard let url = request.url, url.scheme == "https", request.httpMethod == "POST",
+              let body = request.httpBody, !body.isEmpty else { throw AgentMCPResourceError.invalidScope }
+        let state = HTTPSResponse(messageID: messageID, fixtureAddress: fixture?.allowedAddress)
+        return try await withTaskCancellationHandler {
             try Task.checkCancellation()
-            count += 1
-            guard count <= limit else { throw AgentMCPResourceError.responseTooLarge }
-            if streamEvents {
-                if let frame = events.append(byte), let matched = matchingEvent(frame, id: messageID) {
-                    return .init(status: http.statusCode, sessionID: sid, body: matched)
+            return try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    if state.isCancelled { continuation.resume(throwing: CancellationError()); return }
+                    let context = Unmanaged.passUnretained(state).toOpaque()
+                    let code = body.withUnsafeBytes { bytes in
+                        pack_mcp_https_post(
+                            url.absoluteString, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count,
+                            request.value(forHTTPHeaderField: "Authorization") ?? "",
+                            request.value(forHTTPHeaderField: "MCP-Protocol-Version") ?? "",
+                            request.value(forHTTPHeaderField: "Mcp-Session-Id") ?? "",
+                            fixture?.resolve ?? "", fixture?.caPath ?? "", context,
+                            { context, address, count in
+                                guard let context, let address else { return 0 }
+                                let state = Unmanaged<HTTPSResponse>.fromOpaque(context).takeUnretainedValue()
+                                let bytes = Array(UnsafeBufferPointer(start: address, count: count))
+                                return state.accepts(bytes) ? 1 : 0
+                            }, { context, buffer, count, headers in
+                                guard let context, let buffer else { return 0 }
+                                let state = Unmanaged<HTTPSResponse>.fromOpaque(context).takeUnretainedValue()
+                                let bytes = UnsafeBufferPointer(start: buffer, count: count)
+                                return state.consume(bytes, headers: headers != 0) ? 1 : 0
+                            }, { context in
+                                guard let context else { return 1 }
+                                let state = Unmanaged<HTTPSResponse>.fromOpaque(context).takeUnretainedValue()
+                                return state.isCancelled ? 1 : 0
+                            })
+                    }
+                    continuation.resume(with: Result { try state.result(Int(code)) })
+                }
+            }
+        } onCancel: {
+            state.cancel()
+        }
+    }
+
+    /// Transfer callbacks and result collection run serially on one worker.
+    /// Only cancellation may arrive concurrently.
+    private final class HTTPSResponse: @unchecked Sendable {
+        let messageID: Int?
+        let fixtureAddress: [UInt8]?
+        private let lock = NSLock()
+        private var cancelled = false
+        var isCancelled: Bool { lock.withLock { cancelled } }
+        func cancel() { lock.withLock { cancelled = true } }
+
+        private var headerBytes = 0
+        private var bodyBytes = 0
+        private var status: Int?
+        private var sessionID: String?
+        private var mime: String?
+        private var headersClosed = false
+        private var data = Data()
+        private var events = EventFrames()
+        private var done: Result<Reply, Error>?
+
+        init(messageID: Int?, fixtureAddress: [UInt8]?) {
+            self.messageID = messageID
+            self.fixtureAddress = fixtureAddress
+        }
+
+        func accepts(_ bytes: [UInt8]) -> Bool {
+            if let fixtureAddress { return bytes == fixtureAddress }
+            return AgentMCPPublicAddress.isPublic(bytes)
+        }
+
+        func consume(_ bytes: UnsafeBufferPointer<UInt8>, headers: Bool) -> Bool {
+            guard !isCancelled, done == nil else { return false }
+            if headers { return consumeHeader(bytes) }
+            guard headersClosed else { return fail(.invalidResponse) }
+            bodyBytes += bytes.count
+            guard bodyBytes <= AgentMCPResourceClient.limit else { return fail(.responseTooLarge) }
+            if mime == "text/event-stream", let messageID {
+                for byte in bytes {
+                    if let frame = events.append(byte), let matched = matchingEvent(frame, id: messageID) {
+                        done = .success(.init(status: 200, sessionID: sessionID, body: matched))
+                        return false
+                    }
                 }
             } else {
-                data.append(byte)
+                data.append(contentsOf: bytes)
+            }
+            return true
+        }
+
+        private func consumeHeader(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+            headerBytes += bytes.count
+            guard headerBytes <= 16 * 1024 else { return fail(.responseTooLarge) }
+            if headersClosed { return true } // Ignore trailers; they cannot change the origin or session.
+            let line = String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .newlines)
+            if line.hasPrefix("HTTP/") {
+                guard status == nil, let code = line.split(separator: " ").dropFirst().first.flatMap({ Int($0) }),
+                      (100...599).contains(code) else { return fail(.invalidResponse) }
+                status = code
+            } else if line.isEmpty {
+                guard let status else { return fail(.invalidResponse) }
+                if (100..<200).contains(status) {
+                    guard status != 101 else { return fail(.invalidResponse) }
+                    self.status = nil
+                    mime = nil
+                    sessionID = nil
+                    return true
+                }
+                headersClosed = true
+                // Do not consume irrelevant response bodies or follow redirects.
+                if status != 200 || messageID == nil {
+                    done = .success(.init(status: status, sessionID: sessionID, body: Data()))
+                    return false
+                }
+                guard mime == "application/json" || mime == "text/event-stream" else {
+                    return fail(.invalidResponse)
+                }
+            } else if let colon = line.firstIndex(of: ":") {
+                let name = line[..<colon].lowercased()
+                let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                if name == "mcp-session-id" {
+                    guard sessionID == nil else { return fail(.invalidResponse) }
+                    sessionID = value
+                } else if name == "content-type" {
+                    guard mime == nil else { return fail(.invalidResponse) }
+                    mime = value.split(separator: ";", omittingEmptySubsequences: false).first?
+                        .trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+                }
+            }
+            return true
+        }
+
+        private func fail(_ error: AgentMCPResourceError) -> Bool {
+            done = .failure(error)
+            return false
+        }
+
+        func result(_ code: Int) throws -> Reply {
+            if isCancelled { throw CancellationError() }
+            if let done { return try done.get() }
+            switch code {
+            case Int(PACK_MCP_HTTPS_ADDRESS_DENIED): throw AgentMCPResourceError.addressNotPublic
+            case Int(PACK_MCP_HTTPS_TIMEOUT): throw AgentMCPResourceError.timedOut
+            case Int(PACK_MCP_HTTPS_OK):
+                guard headersClosed, let status else { throw AgentMCPResourceError.invalidResponse }
+                if mime == "text/event-stream" {
+                    throw events.hasPendingFrame ? AgentMCPResourceError.incompleteEvent : .invalidResponse
+                }
+                return .init(status: status, sessionID: sessionID, body: data)
+            default: throw AgentMCPResourceError.unavailable
             }
         }
-        if streamEvents { throw events.hasPendingFrame ? AgentMCPResourceError.incompleteEvent : .invalidResponse }
-        return .init(status: http.statusCode, sessionID: sid, body: data)
     }
 
     /// SSE recognizes CR, LF and CRLF. EOF alone never dispatches a frame.
