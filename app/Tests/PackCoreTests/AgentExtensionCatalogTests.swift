@@ -215,8 +215,9 @@ final class AgentExtensionCatalogTests: XCTestCase {
             "templates": [try JSONSerialization.jsonObject(with: JSONEncoder().encode(manuallyEdited))]
         ])
         let legacySHA = AgentWorkflowCatalog.gitBlobSHA(legacyBytes)
-        let legacyCatalog = AgentWorkflowCatalog(fetch: { _ in
-            try AgentWorkflowGitHubFixture.envelope(bytes: legacyBytes, sha: legacySHA)
+        let legacyCatalog = AgentWorkflowCatalog(fetch: { url in
+            if url == AgentWorkflowCatalog.orchestrationURL { throw AgentWorkflowCatalogError.catalogNotFound }
+            return try AgentWorkflowGitHubFixture.envelope(bytes: legacyBytes, sha: legacySHA)
         })
         let imported = try await legacyCatalog.latest()
         XCTAssertEqual(imported.first?.template, manuallyEdited)
