@@ -88,6 +88,54 @@ package enum AgentExtensionComparison {
     }
 }
 
+/// One confirmed comparison. Successfully returned calls are terminal, even
+/// if their billing needs review. Unknown outcomes are never replayed by Continue.
+package struct AgentExtensionComparisonRun: Sendable {
+    package enum Outcome: Sendable {
+        case pending
+        case retryable(String)
+        case outcomeUnknown(String)
+        case completed(AgentExtensionLabReceipt)
+
+        fileprivate var canContinue: Bool {
+            switch self {
+            case .pending, .retryable: return true
+            case .outcomeUnknown, .completed: return false
+            }
+        }
+    }
+
+    package struct Item: Identifiable, Sendable {
+        package let id: Int
+        package let sample: Int
+        package let profile: AgentProfile
+        package let request: AgentChatRequest
+        package fileprivate(set) var outcome: Outcome = .pending
+    }
+
+    package private(set) var items: [Item] = []
+
+    package init(requests: [AgentChatRequest], profiles: [AgentProfile]) {
+        for (index, request) in requests.enumerated() {
+            for profile in profiles {
+                items.append(.init(id: items.count, sample: index + 1, profile: profile, request: request))
+            }
+        }
+    }
+
+    package var remaining: [Item] { items.filter { $0.outcome.canContinue } }
+
+    package func item(id: Int) -> Item? {
+        guard items.indices.contains(id) else { return nil }
+        return items[id]
+    }
+
+    package mutating func record(id: Int, outcome: Outcome) {
+        guard items.indices.contains(id), items[id].outcome.canContinue else { return }
+        items[id].outcome = outcome
+    }
+}
+
 package struct AgentExtensionLabReceipt: Sendable {
     package let response: AgentChatResponse
     package let elapsedSeconds: Double

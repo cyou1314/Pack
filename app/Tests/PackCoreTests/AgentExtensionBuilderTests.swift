@@ -212,6 +212,30 @@ final class AgentExtensionBuilderTests: XCTestCase {
         } catch AgentMCPResourceError.addressNotPublic {}
     }
 
+    func testComparisonKeepsRetryableRowsAndSkipsUncertainOutcomes() throws {
+        func profile(_ name: String) -> AgentProfile {
+            let id = UUID()
+            return AgentProfile(id: id, providerID: "openai", displayName: name,
+                mode: .officialAPI, modelID: "gpt-6.2-sol",
+                credentialReference: .forProfile(id: id, mode: .officialAPI),
+                contextBoundary: .packWorkspace, memoryBoundary: .packManaged, enabledCapabilities: [.chat])
+        }
+        let a = profile("Fixture A")
+        let b = profile("Fixture B")
+        let first = AgentChatRequest(messages: [.init(role: .user, text: "first")])
+        let second = AgentChatRequest(messages: [.init(role: .user, text: "second")])
+        var run = AgentExtensionComparisonRun(requests: [first, second], profiles: [a, b])
+        XCTAssertEqual(run.remaining.map { $0.profile.id }, [a.id, b.id, a.id, b.id])
+        XCTAssertEqual(run.remaining.map(\.request), [first, first, second, second])
+        run.record(id: 0, outcome: .retryable("not dispatched"))
+        run.record(id: 1, outcome: .outcomeUnknown("no receipt"))
+        run.record(id: 1, outcome: .retryable("must not overwrite an uncertain outcome"))
+        XCTAssertEqual(run.remaining.map(\.id), [0, 2, 3])
+        guard case .outcomeUnknown? = run.item(id: 1)?.outcome else {
+            return XCTFail("The uncertain row must stay visible and excluded from Continue")
+        }
+    }
+
     func testComparisonAcceptsAnEditorSampleAtTheFormByteLimit() throws {
         var draft = AgentExtensionDraft.documentReviewExample()
         let field = AgentExtensionInputField(label: "资料", kind: .paragraph)

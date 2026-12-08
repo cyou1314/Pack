@@ -112,17 +112,11 @@ struct AgentExtensionComparisonView: View {
     @State private var secondSample = ""
     @State private var firstID: UUID?
     @State private var secondID: UUID?
-    @State private var results: [ResultRow] = []
+    @State private var run: AgentExtensionComparisonRun?
     @State private var scopeID = UUID()
     @State private var busy = false
-
-    private struct ResultRow: Identifiable {
-        let id = UUID()
-        let sample: Int
-        let profile: AgentProfile
-        let receipt: AgentExtensionLabReceipt?
-        let error: String?
-    }
+    @State private var confirmingReset = false
+    @State private var confirmingClose = false
 
     init(template: AgentWorkflowTemplate, sample: String) {
         self.template = template
@@ -133,29 +127,53 @@ struct AgentExtensionComparisonView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 Text("用相同样例评估最终角色").font(.headline)
-                TextField("样例一", text: $firstSample, axis: .vertical).lineLimit(3...6).disabled(busy)
-                TextField("样例二（选填）", text: $secondSample, axis: .vertical).lineLimit(2...5).disabled(busy)
-                ExtensionModelPicker(title: "Agent A", profiles: agents.extensionLabProfiles, selection: $firstID)
-                    .disabled(busy)
-                ExtensionModelPicker(title: "Agent B", profiles: agents.extensionLabProfiles, selection: $secondID)
-                    .disabled(busy)
+                Group {
+                    TextField("样例一", text: $firstSample, axis: .vertical).lineLimit(3...6)
+                    TextField("样例二（选填）", text: $secondSample, axis: .vertical).lineLimit(2...5)
+                    ExtensionModelPicker(title: "Agent A", profiles: agents.extensionLabProfiles, selection: $firstID)
+                    ExtensionModelPicker(title: "Agent B", profiles: agents.extensionLabProfiles, selection: $secondID)
+                }.disabled(busy || run != nil)
                 if let requests {
-                    Text("每次评估最多调用 \(requests.count * 2) 次。此窗口累计共享预算 \(money(template.budgetMicrosUSD))。")
+                    Text("本次最多发送 \(run?.remaining.count ?? requests.count * 2) 个调用。此窗口累计共享预算 \(money(template.budgetMicrosUSD))。")
                         .font(.caption).foregroundStyle(.secondary)
                     DisclosureGroup("查看每个样例的实际请求") { requestPreview(requests) }
                 }
                 ExtensionLabChargeNotice(agents: agents).disabled(busy)
                 HStack {
-                    Button("关闭") { dismiss() }.disabled(busy)
+                    Button("关闭") {
+                        if run == nil { dismiss() } else { confirmingClose = true }
+                    }.disabled(busy)
+                        .confirmationDialog("关闭当前对比？", isPresented: $confirmingClose) {
+                            Button("关闭并清除结果", role: .destructive) { dismiss() }
+                            Button("取消", role: .cancel) {}
+                        } message: {
+                            Text("当前结果只保留在此窗口，账单和待核对记录不会清除。")
+                        }
+                    if run != nil {
+                        Button("重新设置对比…") { confirmingReset = true }.disabled(busy)
+                            .confirmationDialog("清除当前对比结果？", isPresented: $confirmingReset) {
+                                Button("清除结果并重新设置", role: .destructive) { run = nil }
+                                Button("取消", role: .cancel) {}
+                            } message: {
+                                Text("不会立即调用模型，也不会重置此窗口的累计预算。重新开始并确认调用后，之前成功的项也可能再次计费。")
+                            }
+                    }
                     Spacer()
-                    Button(busy ? "评估中…" : "确认调用并对比") { Task { await compare() } }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(busy || !agents.extensionLabCharges.isEmpty || pair == nil || requests == nil)
+                    Button(busy ? "评估中…" : (run == nil ? "确认调用并对比" : "继续未完成项")) {
+                        if run == nil, let requests, let pair {
+                            run = .init(requests: requests, profiles: pair)
+                        }
+                        Task { await compare() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(busy || !agents.extensionLabCharges.isEmpty ||
+                        (run?.remaining.isEmpty ?? (pair == nil || requests == nil)))
                 }
-                ForEach(results) { row in
+                ForEach(run?.items ?? []) { row in
                     GroupBox("样例 \(row.sample) · \(row.profile.displayName)") {
                         VStack(alignment: .leading, spacing: 6) {
-                            if let receipt = row.receipt {
+                            switch row.outcome {
+                            case .completed(let receipt):
                                 Text(labMetrics(receipt)).font(.caption)
                                 if let output = try? template.extensionDelivery(receipt.response.text) {
                                     if template.extensionConfig?.outputSections != nil {
@@ -166,15 +184,20 @@ struct AgentExtensionComparisonView: View {
                                     Text("结果需要修订").font(.caption)
                                     Text(verbatim: receipt.response.text).textSelection(.enabled)
                                 }
-                            } else if let error = row.error {
+                            case .pending:
+                                Text("尚未调用。").font(.caption)
+                            case .retryable(let error):
                                 Text(error).textSelection(.enabled)
+                            case .outcomeUnknown(let error):
+                                Text(error).textSelection(.enabled)
+                                Text("本项的请求结果不明，继续时不会重发本项。").font(.caption)
                             }
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
             }.padding(18)
         }.frame(minWidth: 600, minHeight: 460)
-            .interactiveDismissDisabled(busy)
+            .interactiveDismissDisabled(busy || run != nil)
             .task { await agents.refresh(); await agents.refreshExtensionLabCharges() }
     }
 
@@ -192,23 +215,24 @@ struct AgentExtensionComparisonView: View {
     }
 
     private func compare() async {
-        guard !busy, agents.extensionLabCharges.isEmpty, let pair, let requests else { return }
+        guard !busy, agents.extensionLabCharges.isEmpty, let pending = run?.remaining, !pending.isEmpty else { return }
         busy = true
         defer { busy = false }
-        results = []
-        for (index, request) in requests.enumerated() {
-            for profile in pair {
-                guard !Task.isCancelled else { return }
-                do {
-                    let receipt = try await agents.runExtensionLab(request, profile: profile,
-                        scopeID: scopeID, budgetMicrosUSD: template.budgetMicrosUSD)
-                    results.append(.init(sample: index + 1, profile: profile, receipt: receipt, error: nil))
-                    if receipt.needsBillingReview { return }
-                } catch {
-                    results.append(.init(sample: index + 1, profile: profile, receipt: nil,
-                                         error: AgentManagementModel.describe(error)))
-                    if !agents.extensionLabCharges.isEmpty || Task.isCancelled { return }
+        for item in pending {
+            guard !Task.isCancelled else { return }
+            do {
+                let receipt = try await agents.runExtensionLab(item.request, profile: item.profile,
+                    scopeID: scopeID, budgetMicrosUSD: template.budgetMicrosUSD)
+                run?.record(id: item.id, outcome: .completed(receipt))
+                if receipt.needsBillingReview { return }
+            } catch {
+                let message = AgentManagementModel.describe(error)
+                if (error as? AgentExtensionLabError) == .outcomeUnknown {
+                    run?.record(id: item.id, outcome: .outcomeUnknown(message))
+                    return
                 }
+                run?.record(id: item.id, outcome: .retryable(message))
+                if !agents.extensionLabCharges.isEmpty || Task.isCancelled { return }
             }
         }
     }

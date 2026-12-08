@@ -332,21 +332,27 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         } catch AgentCostLedgerError.runBudgetExceeded {}
         let afterDenied = await provider.calls
         XCTAssertEqual(afterDenied, callsBeforeDraft)
-        let receipt = try await authorClient.runExtensionLab(brief, profile: profile,
-                                                           scopeID: UUID(), budgetMicrosUSD: 500_000)
+        let timeout = AgentChatRequest(messages: [.init(role: .user, text: "EXTENSION_LAB_TIMEOUT_FIXTURE")])
+        let heldScope = UUID()
+        var comparison = AgentExtensionComparisonRun(requests: [brief, timeout, brief], profiles: [profile])
+        let first = try XCTUnwrap(comparison.remaining.first)
+        let receipt = try await authorClient.runExtensionLab(first.request, profile: first.profile,
+                                                           scopeID: heldScope, budgetMicrosUSD: 500_000)
+        comparison.record(id: first.id, outcome: .completed(receipt))
         let draft = try AgentExtensionAuthoring.draft(from: receipt.response.text)
         XCTAssertEqual(draft.name, "测试扩展")
         XCTAssertNotNil(receipt.estimatedMicrosUSD)
         let callsAfterDraft = await provider.calls
         XCTAssertEqual(callsAfterDraft, callsBeforeDraft + 1)
 
-        let timeout = AgentChatRequest(messages: [.init(role: .user, text: "EXTENSION_LAB_TIMEOUT_FIXTURE")])
-        let heldScope = UUID()
+        let uncertain = try XCTUnwrap(comparison.remaining.first)
         do {
-            _ = try await authorClient.runExtensionLab(timeout, profile: profile,
+            _ = try await authorClient.runExtensionLab(uncertain.request, profile: uncertain.profile,
                                                        scopeID: heldScope, budgetMicrosUSD: 500_000)
             XCTFail("A lost model receipt must put the lab on hold")
-        } catch AgentExtensionLabError.outcomeUnknown {}
+        } catch AgentExtensionLabError.outcomeUnknown {
+            comparison.record(id: uncertain.id, outcome: .outcomeUnknown("receipt missing"))
+        }
         let interrupted = await authorClient.pendingExtensionLabCharges()
         let held = try XCTUnwrap(interrupted.first)
         XCTAssertEqual(interrupted.count, 1)
@@ -368,8 +374,23 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let remainingCharges = await reopenedLab.pendingExtensionLabCharges()
         XCTAssertTrue(remainingCharges.isEmpty)
         let preserved = await reopenedLab.collaborationCostReservations(scopeID: heldScope)
-        XCTAssertEqual(preserved.first?.state, .unknown)
-        XCTAssertEqual(preserved.first?.reservedMicrosUSD, held.reservedMicrosUSD)
+        let originalHold = preserved.first { $0.executionID == held.executionID }
+        XCTAssertEqual(originalHold?.state, .unknown)
+        XCTAssertEqual(originalHold?.reservedMicrosUSD, held.reservedMicrosUSD)
+
+        XCTAssertEqual(comparison.remaining.map(\.id), [2])
+        for item in comparison.remaining {
+            let result = try await reopenedLab.runExtensionLab(item.request, profile: item.profile,
+                                                               scopeID: heldScope, budgetMicrosUSD: 500_000)
+            comparison.record(id: item.id, outcome: .completed(result))
+        }
+        let afterContinue = await provider.calls
+        XCTAssertEqual(afterContinue, afterBlocked + 1)
+        XCTAssertTrue(comparison.remaining.isEmpty)
+        guard case .completed(let original)? = comparison.item(id: first.id)?.outcome else {
+            return XCTFail("Continue must preserve the first result")
+        }
+        XCTAssertEqual(original.response.text, receipt.response.text)
     }
 
     private func verifyCompareFlow(owner: HubClient, dispatcher: HubClient,
