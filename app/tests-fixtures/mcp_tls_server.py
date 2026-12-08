@@ -6,7 +6,9 @@ import ssl
 import subprocess
 import sys
 
-work = pathlib.Path(sys.argv[1])
+work = pathlib.Path(sys.argv[1]).resolve()
+progress = work / "fixture-progress"
+progress.write_text("starting certificate setup")
 config = work / "extensions.cnf"
 config.write_text("""[ca]
 basicConstraints=critical,CA:TRUE
@@ -19,8 +21,12 @@ extendedKeyUsage=serverAuth
 """)
 
 def openssl(*args):
-    subprocess.run(["/usr/bin/openssl", *args], cwd=work, check=True,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    progress.write_text("openssl " + " ".join(args))
+    result = subprocess.run(["/usr/bin/openssl", *args], cwd=work, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=12)
+    if result.returncode:
+        progress.write_text(result.stderr.decode(errors="replace"))
+        result.check_returncode()
 
 openssl("req", "-new", "-nodes", "-newkey", "rsa:2048",
         "-subj", "/CN=Pack CI ephemeral CA", "-keyout", "ca.key", "-out", "ca.csr")
@@ -77,10 +83,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
         self.reply(200, body)
 
+progress.write_text("starting loopback listener")
 with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(work / "leaf.pem", work / "leaf.key")
     server.socket = context.wrap_socket(server.socket, server_side=True)
     (work / "port.tmp").write_text(str(server.server_port))
     (work / "port.tmp").replace(work / "port")
+    progress.write_text("TLS fixture ready")
     server.serve_forever()

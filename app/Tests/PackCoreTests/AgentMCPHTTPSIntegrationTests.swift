@@ -15,11 +15,19 @@ final class AgentMCPHTTPSIntegrationTests: XCTestCase {
         let server = Process()
         server.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         server.arguments = ["python3", script.path, work.path]
+        server.currentDirectoryURL = work
+        server.standardInput = FileHandle.nullDevice
+        let log = work.appendingPathComponent("fixture.log")
+        XCTAssertTrue(FileManager.default.createFile(atPath: log.path, contents: nil))
+        let output = try FileHandle(forWritingTo: log)
+        defer { try? output.close() }
+        server.standardOutput = output
+        server.standardError = output
         try server.run()
         defer { if server.isRunning { server.terminate(); server.waitUntilExit() } }
         let ready = work.appendingPathComponent("port")
         var port: Int?
-        for _ in 0..<200 {
+        for _ in 0..<400 {
             if let text = try? String(contentsOf: ready, encoding: .utf8), let number = Int(text) {
                 port = number
                 break
@@ -27,7 +35,9 @@ final class AgentMCPHTTPSIntegrationTests: XCTestCase {
             if !server.isRunning { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        let listeningPort = try XCTUnwrap(port, "TLS fixture did not start")
+        let progress = (try? String(contentsOf: work.appendingPathComponent("fixture-progress"), encoding: .utf8)) ?? "(no startup progress)"
+        let diagnostics = (try? String(contentsOf: log, encoding: .utf8)) ?? "(no fixture log)"
+        let listeningPort = try XCTUnwrap(port, "TLS fixture did not start: \(progress) \(diagnostics)")
         let anchor = work.appendingPathComponent("ca.pem").path
         let loopback: [UInt8] = [127, 0, 0, 1]
         let host = "mcp-fixture.test"
