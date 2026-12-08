@@ -11,6 +11,7 @@ struct AgentExtensionCenterView: View {
     @State private var skills: [String] = []
     @State private var roomVersions: [AgentRoomExtension] = []
     @State private var submissions: [HubClient.ExtensionSubmission] = []
+    @State private var localPending: [AgentExtensionSubmissionStore.Pending] = []
     @State private var target: AgentRoomReplyTarget?
     @State private var editor: Edit?
     @State private var authoring = false
@@ -61,6 +62,7 @@ struct AgentExtensionCenterView: View {
             if !status.isEmpty { Text(status).font(.caption).textSelection(.enabled) }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
+                    if !localPending.isEmpty, state.agentReplyTarget() == target { localPendingSubmissions }
                     if !submissions.isEmpty, state.agentReplyTarget() == target { pendingSubmissions }
                     ForEach(latest) { entry in extensionRow(entry) }
                     if latest.isEmpty, !busy { Text("暂无已加载的模板").foregroundStyle(.secondary) }
@@ -138,6 +140,43 @@ struct AgentExtensionCenterView: View {
         }.frame(maxWidth: .infinity)
     }
 
+    private var localPendingSubmissions: some View {
+        GroupBox("待核对的本机提交") {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(localPending) { item in
+                    HStack {
+                        Text("v\(referenceVersion(item.reference)) · \(item.intent.operationID.prefix(8))")
+                        Spacer()
+                        Button("仅核对回执") { Task { await checkPendingReceipt(item) } }.disabled(busy)
+                    }
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }.frame(maxWidth: .infinity)
+    }
+
+    private func checkPendingReceipt(_ item: AgentExtensionSubmissionStore.Pending) async {
+        guard !busy, let target, let scope = submissionScope, state.agentReplyTarget() == target else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let client = try state.collaborationClient(for: target)
+            let id = try await client.lookupExtensionSubmission(operationID: item.intent.operationID,
+                reference: item.reference, scope: scope)
+            guard state.agentReplyTarget() == target, !Task.isCancelled else { return }
+            if let id {
+                let isActive = roomVersions.contains { $0.activeReference == item.reference }
+                status = isActive ? "已核实原表单为消息 #\(id)。可从「已提交表单」继续，未重发。" :
+                    "已核实旧版表单为消息 #\(id)，未重发。若要开始新的协作任务，请先恢复原版本。"
+                await refreshSubmissions(client, in: target)
+            } else {
+                status = "Hub 未返回原提交的回执。本机保留原编号，未发送任何表单。"
+            }
+        } catch {
+            guard state.agentReplyTarget() == target, !Task.isCancelled else { return }
+            status = "无法核实原回执。本机记录仍保留，未发送任何表单。"
+        }
+    }
+
     private var pendingSubmissions: some View {
         GroupBox("已提交表单") {
             VStack(alignment: .leading, spacing: 8) {
@@ -173,6 +212,7 @@ struct AgentExtensionCenterView: View {
         }
         target = nil
         submissionScope = nil
+        localPending = []
         roomVersions = []
         submissions = []
         guard let room = state.agentReplyTarget() else {
@@ -199,6 +239,13 @@ struct AgentExtensionCenterView: View {
         let pending = try? await client.roomExtensionSubmissions(roomID: room.roomID)
         guard state.agentReplyTarget() == room, !Task.isCancelled else { return }
         submissions = pending ?? []
+        if let scope = submissionScope {
+            do { localPending = try AgentManagementModel.shared.extensionSubmissionStore().intents(scope: scope) }
+            catch {
+                localPending = []
+                if status.isEmpty { status = "无法读取本机待核对的表单记录。" }
+            }
+        }
         if pending == nil, status.isEmpty { status = "当前 Hub 暂时无法读取待继续的表单。" }
     }
 
@@ -243,6 +290,7 @@ struct AgentExtensionCenterView: View {
                     messageID: sourceID, reference: reference, scope: scope)
                 guard state.agentReplyTarget() == target, !Task.isCancelled else { return }
                 try store.complete(scope: scope, reference: reference, operationID: operation)
+                localPending = try store.intents(scope: scope)
                 onStart(target, sourceID, version)
             } else {
                 let pending = try store.intent(scope: scope, reference: reference)
@@ -257,6 +305,7 @@ struct AgentExtensionCenterView: View {
         if let (item, source) = readyToOpen {
             readyToOpen = nil
             guard state.agentReplyTarget() == item.target else { return }
+            localPending = (try? AgentManagementModel.shared.extensionSubmissionStore().intents(scope: item.scope)) ?? []
             onStart(item.target, source, item.version)
         } else if let target {
             Task { await reconcileSubmissions(in: target) }
@@ -540,6 +589,8 @@ private struct AgentExtensionEditorView: View {
             onSave(try await catalog.save(configured, token: credential))
         } catch AgentWorkflowCatalogError.invalidToken {
             status = "GitHub 拒绝写入，请核对令牌和仓库写权限。"
+        } catch AgentWorkflowCatalogError.orchestrationRequiresCopy {
+            status = "原扩展仍供旧版使用。请从目录选择「复制…」，再保存带编排步骤的新扩展。"
         } catch AgentWorkflowCatalogError.conflict {
             status = "GitHub 目录已变化。请刷新并从最新版本重新编辑。"
         } catch {

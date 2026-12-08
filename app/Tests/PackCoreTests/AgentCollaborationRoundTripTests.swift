@@ -640,6 +640,28 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
             XCTFail("A repeated form submission must match the original body")
         } catch is HubError { }
 
+        // An inactive version vanishes from the normal list, but the local
+        // intent can still find the exact receipt without posting another form.
+        _ = try await owner.setRoomExtension(roomID: roomID, familyKey: original.familyKey,
+                                            reference: nil, expected: first.id)
+        let inactive = try await owner.roomExtensionSubmissions(roomID: roomID)
+        XCTAssertTrue(inactive.isEmpty)
+        let pendingLocal = try await reopened.intents(scope: submissionScope)
+        XCTAssertEqual(pendingLocal.map(\.intent), [intent])
+        let byOperation = try await owner.lookupExtensionSubmission(operationID: intent.operationID,
+            reference: first.id, scope: submissionScope)
+        XCTAssertEqual(byOperation, source)
+        let absent = try await owner.lookupExtensionSubmission(operationID: "00000000000000000000000000000000",
+            reference: first.id, scope: submissionScope)
+        XCTAssertNil(absent)
+        do {
+            _ = try await owner.lookupExtensionSubmission(operationID: intent.operationID,
+                reference: first.id, scope: wrongOwner)
+            XCTFail("A receipt must stay scoped to its original owner")
+        } catch is HubError {}
+        _ = try await owner.setRoomExtension(roomID: roomID, familyKey: original.familyKey,
+                                            reference: first.id, expected: nil)
+
         // Recover the committed message from the Hub without using the launch's operation ID.
         let listed = try await owner.roomExtensionSubmissions(roomID: roomID)
         XCTAssertEqual(listed.map(\.id), [source])

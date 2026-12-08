@@ -400,6 +400,22 @@ actor HubClient {
         return operation
     }
 
+    func lookupExtensionSubmission(operationID: String, reference: String,
+                                   scope: AgentExtensionSubmissionScope) async throws -> Int? {
+        let result = try await canonicalCallOnce(name: "collaboration_extension_submissions",
+            args: ["room_id": scope.roomID, "lookup_operation_id": operationID])
+        let returned = try extensionSubmissionScope(result, roomID: scope.roomID)
+        guard returned == scope else { throw HubError.badResponse("extension submission scope changed") }
+        if result["submission"] is NSNull { return nil }
+        guard let submission = result["submission"] as? [String: Any],
+              let id = optIntVal(submission["message_id"]), id > 0,
+              submission["operation_id"] as? String == operationID,
+              submission["workflow_ref"] as? String == reference else {
+            throw HubError.badResponse("extension submission receipt differs")
+        }
+        return id
+    }
+
     func setRoomExtension(roomID: Int, familyKey: String, reference: String?, expected: String?)
         async throws -> AgentRoomExtension {
         let result = try await canonicalCallOnce(name: "collaboration_extension_set", args: [

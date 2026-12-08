@@ -38,6 +38,7 @@ struct AgentWorkflowGitHubFixture {
         originalCompareReference = "\(first.id)@\(oldSHA)"
         catalog = AgentWorkflowCatalog { url in
             if url == AgentWorkflowCatalog.contentsURL { return newResponse }
+            if url == AgentWorkflowCatalog.orchestrationURL { throw AgentWorkflowCatalogError.catalogNotFound }
             if url.lastPathComponent == oldSHA { return oldResponse }
             if url.lastPathComponent == newSHA { return newResponse }
             throw AgentWorkflowCatalogError.unavailable

@@ -3718,9 +3718,12 @@ def build_server(*, _legacy_rehearsal=False):
 
         @mcp.tool
         def collaboration_extension_submissions(room_id: int, message_id: int = 0,
-                                                include_operation_id: bool = False) -> dict:
+                                                include_operation_id: bool = False,
+                                                lookup_operation_id: str = "") -> dict:
             """List recent resumable forms, or recover one exact owner submission by message ID."""
-            if message_id < 0:
+            if message_id < 0 or (lookup_operation_id and (
+                message_id or not re.fullmatch(r"[a-f0-9]{32}", lookup_operation_id)
+            )):
                 raise ValueError("invalid submission ID")
             me = authenticate()
             conn = db()
@@ -3733,6 +3736,18 @@ def build_server(*, _legacy_rehearsal=False):
                              ON e.room_id=i.room_id AND e.family_id=substr(i.workflow_ref,1,32)
                            WHERE i.room_id=? AND i.owner_id=? AND m.author_id=i.owner_id
                              AND m.kind='chat' AND m.deleted_at IS NULL AND m.edited_at IS NULL"""
+                if lookup_operation_id:
+                    query_args = (room_id, me["id"], lookup_operation_id)
+                    row = conn.execute(query + " AND i.operation_id=?", query_args).fetchone()
+                    scope = _extension_submission_scope(conn, me, room_id)
+                    if row is None:
+                        return {"room_id": room_id, "submission_scope": scope, "submission": None}
+                    if not hmac.compare_digest(row["body_sha256"], hashlib.sha256(row["body"].encode("utf-8")).hexdigest()):
+                        raise ValueError("extension submission unavailable")
+                    return {"room_id": room_id, "submission_scope": scope, "submission": {
+                        "message_id": row["message_id"], "workflow_ref": row["workflow_ref"],
+                        "operation_id": row["operation_id"],
+                    }}
                 if message_id:
                     row = conn.execute(query + " AND i.message_id=?", (room_id, me["id"], message_id)).fetchone()
                     if not row or not hmac.compare_digest(

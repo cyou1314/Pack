@@ -78,6 +78,18 @@ package final class AgentExtensionSubmissionStore {
         return pending.first { $0.scope == scope && $0.reference == reference }?.intent
     }
 
+    package struct Pending: Identifiable, Equatable {
+        package let reference: String
+        package let intent: AgentExtensionSubmissionIntent
+        package var id: UUID { intent.id }
+    }
+
+    package func intents(scope: AgentExtensionSubmissionScope) throws -> [Pending] {
+        guard !storageFailed else { throw AgentExtensionSubmissionStoreError.unsafeStorage }
+        guard scope.isValid else { throw AgentExtensionSubmissionStoreError.invalidSubmission }
+        return pending.filter { $0.scope == scope }.map { Pending(reference: $0.reference, intent: $0.intent) }
+    }
+
     /// Save before any network dispatch. An ambiguous storage error must
     /// never be converted into a new operation or an unjournaled send.
     package func stage(scope: AgentExtensionSubmissionScope, reference: String,
