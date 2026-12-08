@@ -3,6 +3,7 @@ import http.server
 import json
 import pathlib
 import ssl
+import socketserver
 import subprocess
 import sys
 
@@ -83,10 +84,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
         self.reply(200, body)
 
+class LoopbackServer(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer.server_bind normally looks up the local hostname. The
+        # hermetic fixture needs no reverse DNS and should not wait for it.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "mcp-fixture.test"
+        self.server_port = self.server_address[1]
+
 progress.write_text("starting loopback listener")
-with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+with LoopbackServer(("127.0.0.1", 0), Handler) as server:
+    progress.write_text("loading fixture certificate")
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(work / "leaf.pem", work / "leaf.key")
+    progress.write_text("wrapping fixture socket")
     server.socket = context.wrap_socket(server.socket, server_side=True)
     (work / "port.tmp").write_text(str(server.server_port))
     (work / "port.tmp").replace(work / "port")
