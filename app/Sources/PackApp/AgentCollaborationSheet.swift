@@ -10,7 +10,8 @@ enum AgentCollaborationEntry {
 /// Functional UI only; the workspace owns approvals, credentials and execution.
 @MainActor
 final class AgentCollaborationViewModel: ObservableObject {
-    static let executionOptedIn = ProcessInfo.processInfo.environment["PACK_EXPERIMENTAL_COLLABORATION_UI"] == "1"
+    static let executionOptedIn = PackTrialLaunch.current.session != nil
+        || ProcessInfo.processInfo.environment["PACK_EXPERIMENTAL_COLLABORATION_UI"] == "1"
 
     struct Candidate: Identifiable {
         let profile: AgentProfile

@@ -103,7 +103,7 @@ private struct MemberAvatarView: View {
 
     private var designedImage: NSImage? {
         guard (name == "dispatcher" || name == "absent"),
-              !(UserDefaults.standard.stringArray(forKey: "pack.customAvatarNames") ?? []).contains(name),
+              !(PackPreferences.current.stringArray(forKey: "pack.customAvatarNames") ?? []).contains(name),
               let url = Bundle.main.url(forResource: name, withExtension: "webp", subdirectory: "avatars") else { return nil }
         return NSImage(contentsOf: url)
     }
@@ -1316,17 +1316,23 @@ private struct SettingsView: View {
                 AgentManagementView(state: state)
                 GroupBox("中枢地址") {
                     VStack(alignment: .leading, spacing: DesignTokens.settingsGap) {
-                        HStack { TextField("中枢地址", text: $state.settingsHubURL).textFieldStyle(.roundedBorder); Button("保存") { state.saveHubURL() } }
-                        Text("地址会自动跟随中枢发布地址，手动保存后本次运行以手动为准")
-                            .font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.subText)
-                        Text("地址源令牌").font(DesignTokens.fontUI)
-                        HStack {
-                            SecureField("地址源令牌（可留空）", text: $state.settingsAddrToken).textFieldStyle(.roundedBorder)
-                            Button("保存令牌") { state.saveAddrToken() }
+                        if PackTrialLaunch.current.isCandidate {
+                            Text(verbatim: PackTrialLaunch.hubURL).textSelection(.enabled)
+                            Text("试用版固定连接本机测试中枢，不需要地址源令牌。")
+                                .font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.subText)
+                        } else {
+                            HStack { TextField("中枢地址", text: $state.settingsHubURL).textFieldStyle(.roundedBorder); Button("保存") { state.saveHubURL() } }
+                            Text("地址会自动跟随中枢发布地址，手动保存后本次运行以手动为准")
+                                .font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.subText)
+                            Text("地址源令牌").font(DesignTokens.fontUI)
+                            HStack {
+                                SecureField("地址源令牌（可留空）", text: $state.settingsAddrToken).textFieldStyle(.roundedBorder)
+                                Button("保存令牌") { state.saveAddrToken() }
+                            }
+                            Text("用于从私有仓获取中枢地址，可留空；保存空值会清除已存令牌。")
+                                .font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.subText)
+                            Text(state.addrTokenStatus).font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.subText)
                         }
-                        Text("用于从私有仓获取中枢地址，可留空；保存空值会清除已存令牌。")
-                            .font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.subText)
-                        Text(state.addrTokenStatus).font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.subText)
                         Text(state.credentialStatus)
                             .font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.subText)
                         if !state.settingsMessage.isEmpty { Text(state.settingsMessage).font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.subText) }
@@ -1350,8 +1356,10 @@ private struct SettingsView: View {
                 }
                 GroupBox("数据与备份位置") {
                     VStack(alignment: .leading, spacing: DesignTokens.detailSpacing) {
-                        Text("App 配置：~/.pack/config.json").textSelection(.enabled)
-                        Text("草稿和界面偏好：本机应用偏好设置")
+                        Text("App 配置：\(PackConfig.configurationURL.path)").textSelection(.enabled)
+                        Text(PackTrialLaunch.current.isCandidate
+                             ? "草稿和界面偏好：仅用于当前试用目录"
+                             : "草稿和界面偏好：本机应用偏好设置")
                         Text("中枢备份位置由中枢管理，App 暂无法读取或修改。")
                             .foregroundStyle(DesignTokens.subText)
                     }.font(DesignTokens.fontSmall).frame(maxWidth: .infinity, alignment: .leading)
@@ -1366,9 +1374,14 @@ private struct OnboardingView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: DesignTokens.settingsGap) {
             Text("欢迎使用 Pack").font(DesignTokens.fontTitle)
-            Text("1. 连接中枢：请先配置中枢地址。")
-            Text("2. 确认身份：请安全配置本机凭证，App 会尝试迁入钥匙串。")
-            Text("3. 配置完成后重新打开 App，进入主房间。")
+            if PackTrialLaunch.current.isCandidate {
+                Text("试用版由启动器连接本机测试中枢，不需要手动设置地址或令牌。")
+                Text("如未进入样例房间，请退出试用 App，重新打开试用启动器查看提示。")
+            } else {
+                Text("1. 连接中枢：请先配置中枢地址。")
+                Text("2. 确认身份：请安全配置本机凭证，App 会尝试迁入钥匙串。")
+                Text("3. 配置完成后重新打开 App，进入主房间。")
+            }
             Button("知道了") { state.showOnboarding = false }
         }.padding(DesignTokens.settingsInset).frame(width: DesignTokens.memberLoginWidth)
     }
@@ -1396,7 +1409,7 @@ private struct MemberDirectory: View {
                             Text(state.memberRemovalReport).font(DesignTokens.fontSmall).textSelection(.enabled)
                             Button("关闭结果") {
                                 state.memberRemovalReport = ""
-                                UserDefaults.standard.removeObject(forKey: "pack.memberRemovalReport")
+                                PackPreferences.current.removeObject(forKey: "pack.memberRemovalReport")
                             }.buttonStyle(.plain)
                         }.frame(maxWidth: .infinity, alignment: .leading).padding(DesignTokens.memberInset)
                             .background(DesignTokens.bubbleAI).clipShape(RoundedRectangle(cornerRadius: DesignTokens.radiusCard))
@@ -1455,12 +1468,14 @@ private struct MemberDetail: View {
                     .font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.subText)
                 Text("脑源：\(member.provider == nil || member.provider == "muse" ? "Muse" : member.provider!) · \(state.loginStatus(member.loginState) ?? "暂无登录状态")")
                     .font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.subText)
-                if member.loginState == "logged_in" && (member.provider == nil || member.provider == "muse") {
+                if !PackTrialLaunch.current.isCandidate,
+                   member.loginState == "logged_in", member.provider == nil || member.provider == "muse" {
                     Button(state.memberHandoffInProgress == member.name ? "正在交接…" : "将会话交给本机引擎") { state.handoffMember(member) }
                         .disabled(state.memberHandoffInProgress != nil)
                     if let result = state.memberHandoffResults[member.name] { Text(result).font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.subText).textSelection(.enabled) }
                 }
-                if member.provider == "muse", state.memberHandoffResults[member.name] != nil {
+                if !PackTrialLaunch.current.isCandidate,
+                   member.provider == "muse", state.memberHandoffResults[member.name] != nil {
                     Button("检查引擎会话状态") { state.checkMemberEngine(member) }
                         .disabled(state.memberHandoffInProgress != nil)
                     if member.loginState != "logged_in", let result = state.memberHandoffResults[member.name] { Text(result).font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.subText).textSelection(.enabled) }

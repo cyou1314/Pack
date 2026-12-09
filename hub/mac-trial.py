@@ -3,12 +3,16 @@
 import argparse
 import asyncio
 import contextlib
+import ctypes
+import multiprocessing
 import json
 import os
 import re
 import socket
 import stat
 import sys
+import tempfile
+import uuid
 from pathlib import Path
 
 HOST = "127.0.0.1"
@@ -16,6 +20,7 @@ PORT = 8794
 URL = f"http://{HOST}:{PORT}/mcp"
 CONFIG = "config.json"
 MARKER = ".pack-trial-revision"
+INSTANCE_ID = ".pack-trial-id"
 
 
 def private_file(path):
@@ -32,28 +37,29 @@ def write_new(path, data):
         output.write(data)
 
 
-def prepare_workspace(path, revision):
-    try:
-        path.mkdir(mode=0o700)
-    except FileExistsError:
-        info = path.lstat()
-        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
-                or stat.S_IMODE(info.st_mode) & 0o077):
-            raise ValueError("choose a private test directory owned by this macOS user")
-        if private_file(path / MARKER).read_text(encoding="utf-8").strip() != revision:
-            raise ValueError("test workspace belongs to another candidate; choose a new path")
-        config = json.loads(private_file(path / CONFIG).read_text(encoding="utf-8"))
-        if not isinstance(config, dict) or config.get("hubUrl") != URL:
-            raise ValueError("test configuration must point to the fixed loopback Hub")
-        for name in ("pack.db", ".dispatcher_token"):
-            private_file(path / name)
-        attachments = path / "attachments"
-        if attachments.exists() or attachments.is_symlink():
-            info = attachments.lstat()
-            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
-                raise ValueError("unsafe attachment directory in the test workspace")
-        return False
-    return True
+def validate_workspace(path, revision):
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) & 0o077):
+        raise ValueError("choose a private test directory owned by this macOS user")
+    if not (path / MARKER).exists():
+        raise ValueError(f"workspace has no completed trial marker; its contents were left untouched: {path}. "
+                         "Move the directory aside intact or extract the kit to a new directory and retry.")
+    if private_file(path / MARKER).read_text(encoding="utf-8").strip() != revision:
+        raise ValueError("test workspace belongs to another candidate; choose a new path")
+    instance = private_file(path / INSTANCE_ID).read_text(encoding="utf-8").strip()
+    if re.fullmatch(r"[a-f0-9]{32}", instance) is None:
+        raise ValueError("invalid trial workspace identity")
+    config = json.loads(private_file(path / CONFIG).read_text(encoding="utf-8"))
+    if not isinstance(config, dict) or config.get("hubUrl") != URL:
+        raise ValueError("test configuration must point to the fixed loopback Hub")
+    for name in ("pack.db", ".dispatcher_token"):
+        private_file(path / name)
+    attachments = path / "attachments"
+    if attachments.exists() or attachments.is_symlink():
+        info = attachments.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            raise ValueError("unsafe attachment directory in the test workspace")
 
 
 async def provision(config_path, dispatcher_token, revision):
@@ -77,10 +83,11 @@ async def provision(config_path, dispatcher_token, revision):
             "room": "pack-main", "body": "首次协作试用：请用两条简短的要点说明今天的工作计划。"
         })
     write_new(config_path, json.dumps({"hubUrl": URL, "token": dispatcher_token, "ownerToken": owner}) + "\n")
+    write_new(config_path.with_name(INSTANCE_ID), uuid.uuid4().hex + "\n")
     write_new(config_path.with_name(MARKER), revision + "\n")
 
 
-async def serve(listener, path, revision, fresh):
+async def serve(listener, path, revision, bootstrap_only=False):
     import hub
     import uvicorn
 
@@ -98,9 +105,10 @@ async def serve(listener, path, revision, fresh):
                 if task.done():
                     raise RuntimeError("loopback Hub stopped during startup")
                 await asyncio.sleep(0.05)
-            if fresh:
+            if bootstrap_only:
                 token = private_file(path / ".dispatcher_token").read_text(encoding="utf-8").strip()
                 await provision(path / CONFIG, token, revision)
+                return  # finally drains the server before the staged directory is published
         print(f"Test Hub ready at {URL}", flush=True)
         print(f"PACK_CONFIG_PATH={path / CONFIG}", flush=True)
         await task
@@ -108,6 +116,58 @@ async def serve(listener, path, revision, fresh):
         server.should_exit = True
         with contextlib.suppress(asyncio.CancelledError):
             await task
+
+
+def publish_workspace(stage, path):
+    # os.rename() may silently replace an unrelated EMPTY directory. This
+    # macOS kit publishes with an atomic no-replace rename, failing closed.
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "darwin":
+        result = libc.renamex_np(os.fsencode(stage), os.fsencode(path), 4)  # RENAME_EXCL
+    elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        result = libc.renameat2(-100, os.fsencode(stage), -100, os.fsencode(path), 1)  # RENAME_NOREPLACE
+    else:
+        raise RuntimeError("atomic no-replace workspace publication is unavailable")
+    if result:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(path))
+
+
+def bootstrap_child(listener, stage, revision):
+    # Spawn a separate interpreter: Hub background workers and SQLite handles
+    # must all be gone before rename, not merely after the HTTP server stops.
+    with listener:
+        asyncio.run(serve(listener, stage, revision, bootstrap_only=True))
+
+
+def bootstrap(listener, stage, revision):
+    process = multiprocessing.get_context("spawn").Process(
+        target=bootstrap_child, args=(listener, stage, revision))
+    process.start()
+    try:
+        process.join(28)
+        if process.is_alive() or process.exitcode != 0:
+            raise RuntimeError("first-run setup did not finish; reopen the kit to retry. "
+                               f"Private staging directory retained: {stage}")
+    finally:
+        if process.is_alive():
+            process.kill()
+        process.join()
+        process.close()
+
+
+def resolve_workspace(listener, path, revision):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        # Never guess whether an existing directory is a failed run or user
+        # data. A killed attempt leaves only its private, unique sibling.
+        stage = Path(tempfile.mkdtemp(prefix=f".{path.name}.initializing-", dir=path.parent))
+        bootstrap(listener, stage, revision)
+        validate_workspace(stage, revision)
+        publish_workspace(stage, path)
+    else:
+        validate_workspace(path, revision)
 
 
 def main():
@@ -133,8 +193,8 @@ def main():
             except OSError as error:
                 raise ValueError("port 8794 is already in use; test Hub not started") from error
             listener.listen()
-            fresh = prepare_workspace(path, revision)
-            asyncio.run(serve(listener, path, revision, fresh))
+            resolve_workspace(listener, path, revision)
+            asyncio.run(serve(listener, path, revision))
     except KeyboardInterrupt:
         return 0
     except (OSError, ValueError, RuntimeError, TimeoutError) as error:

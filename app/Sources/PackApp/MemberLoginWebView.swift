@@ -16,7 +16,7 @@ struct MemberLoginWebView: NSViewRepresentable {
     }
 
     static func storeIdentifier(for name: String) -> UUID {
-        let defaults = UserDefaults.standard
+        let defaults = PackPreferences.current
         var ids = defaults.dictionary(forKey: identifiersKey) as? [String: String] ?? [:]
         if let value = ids[name], let id = UUID(uuidString: value) { return id }
         let id = UUID()
@@ -27,7 +27,7 @@ struct MemberLoginWebView: NSViewRepresentable {
 
     @MainActor
     static func removeStore(for name: String) async throws -> Bool {
-        let defaults = UserDefaults.standard
+        let defaults = PackPreferences.current
         var ids = defaults.dictionary(forKey: identifiersKey) as? [String: String] ?? [:]
         guard let value = ids[name], let id = UUID(uuidString: value) else { return false }
         try await WKWebsiteDataStore.remove(forIdentifier: id)

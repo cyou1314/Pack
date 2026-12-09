@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import Security
 import PackCore
 
@@ -73,7 +74,7 @@ final class AppState: ObservableObject {
     @Published var editingMessageText = ""
     @Published var currentRoom = "pack-main"
     @Published var rooms: [RoomItem] = []
-    @Published var roomDrafts: [String: String] = UserDefaults.standard.dictionary(forKey: "pack.roomDrafts") as? [String: String] ?? [:]
+    @Published var roomDrafts: [String: String] = PackPreferences.current.dictionary(forKey: "pack.roomDrafts") as? [String: String] ?? [:]
     @Published var showRoomDialog = false
     @Published var roomDialogName = ""
     @Published var roomRenameFrom: String?
@@ -102,14 +103,14 @@ final class AppState: ObservableObject {
     @Published var localQuestionAnswers: [Int: (author: String, body: String)] = [:]
     @Published var alwaysRuleInFlight: Set<Int> = []
     @Published var alwaysRuleErrors: [Int: String] = Dictionary(uniqueKeysWithValues:
-        (UserDefaults.standard.dictionary(forKey: "pack.alwaysRuleErrors") ?? [:]).compactMap { key, value in
+        (PackPreferences.current.dictionary(forKey: "pack.alwaysRuleErrors") ?? [:]).compactMap { key, value in
             guard let id = Int(key), let text = value as? String else { return nil }
             return (id, text)
         }) {
-        didSet { UserDefaults.standard.set(Dictionary(uniqueKeysWithValues: alwaysRuleErrors.map { (String($0.key), $0.value) }), forKey: "pack.alwaysRuleErrors") }
+        didSet { PackPreferences.current.set(Dictionary(uniqueKeysWithValues: alwaysRuleErrors.map { (String($0.key), $0.value) }), forKey: "pack.alwaysRuleErrors") }
     }
-    @Published var alwaysRuleSucceeded = Set(UserDefaults.standard.array(forKey: "pack.alwaysRuleSucceeded") as? [Int] ?? []) {
-        didSet { UserDefaults.standard.set(Array(alwaysRuleSucceeded), forKey: "pack.alwaysRuleSucceeded") }
+    @Published var alwaysRuleSucceeded = Set(PackPreferences.current.array(forKey: "pack.alwaysRuleSucceeded") as? [Int] ?? []) {
+        didSet { PackPreferences.current.set(Array(alwaysRuleSucceeded), forKey: "pack.alwaysRuleSucceeded") }
     }
     @Published var memberRunsFailed: Set<Int> = []
     @Published var selectedMemberName: String?
@@ -122,7 +123,7 @@ final class AppState: ObservableObject {
     @Published var avatarBackground = "cream"
     @Published var hoveredRoom: String?
     @Published var expandedMessages: Set<Int> = []
-    @Published var lastSeenByRoom: [String: Int] = UserDefaults.standard.dictionary(forKey: "pack.lastSeen") as? [String: Int] ?? [:]
+    @Published var lastSeenByRoom: [String: Int] = PackPreferences.current.dictionary(forKey: "pack.lastSeen") as? [String: Int] ?? [:]
     @Published var unreadBoundary: Int?
     @Published var showCatalog = false
     @Published var catalogKind = ""
@@ -143,15 +144,15 @@ final class AppState: ObservableObject {
     @Published var loginTargetProvider: String?
     @Published var memberLoginSaving = false
     @Published var memberHandoffInProgress: String?
-    @Published var memberHandoffResults: [String: String] = UserDefaults.standard.dictionary(forKey: "pack.memberHandoffResults") as? [String: String] ?? [:]
+    @Published var memberHandoffResults: [String: String] = PackPreferences.current.dictionary(forKey: "pack.memberHandoffResults") as? [String: String] ?? [:]
     @Published var memberRemovalInProgress = false
-    @Published var memberRemovalReport = UserDefaults.standard.string(forKey: "pack.memberRemovalReport") ?? ""
+    @Published var memberRemovalReport = PackPreferences.current.string(forKey: "pack.memberRemovalReport") ?? ""
     @Published var showRemoveMember = false
-    @Published var pendingMembers: [String] = UserDefaults.standard.stringArray(forKey: "pack.pendingMembers") ?? []
+    @Published var pendingMembers: [String] = PackPreferences.current.stringArray(forKey: "pack.pendingMembers") ?? []
     @Published var draftMessage: String = "" {
         didSet {
             roomDrafts[currentRoom] = draftMessage
-            UserDefaults.standard.set(roomDrafts, forKey: "pack.roomDrafts")
+            PackPreferences.current.set(roomDrafts, forKey: "pack.roomDrafts")
         }
     }
     @Published var replyByRoom: [String: ReplySnapshot] = [:]
@@ -188,11 +189,11 @@ final class AppState: ObservableObject {
     @Published var addrTokenStatus = "地址源令牌未配置"
     @Published var credentialStatus = "正在检查凭证…"
     @Published var showOnboarding = false
-    @Published var approvalDefault: Bool = UserDefaults.standard.bool(forKey: "pack.approvalDefault") {
-        didSet { UserDefaults.standard.set(approvalDefault, forKey: "pack.approvalDefault") }
+    @Published var approvalDefault: Bool = PackPreferences.current.bool(forKey: "pack.approvalDefault") {
+        didSet { PackPreferences.current.set(approvalDefault, forKey: "pack.approvalDefault") }
     }
-    @Published var appRefreshSeconds: Int = (UserDefaults.standard.integer(forKey: "pack.appRefreshSeconds") > 0 ? UserDefaults.standard.integer(forKey: "pack.appRefreshSeconds") : 15) {
-        didSet { UserDefaults.standard.set(appRefreshSeconds, forKey: "pack.appRefreshSeconds") }
+    @Published var appRefreshSeconds: Int = (PackPreferences.current.integer(forKey: "pack.appRefreshSeconds") > 0 ? PackPreferences.current.integer(forKey: "pack.appRefreshSeconds") : 15) {
+        didSet { PackPreferences.current.set(appRefreshSeconds, forKey: "pack.appRefreshSeconds") }
     }
 
     private var client: HubClient?
@@ -469,7 +470,7 @@ final class AppState: ObservableObject {
             try? await Task.sleep(nanoseconds: DesignTokens.unreadReadDelayNanoseconds)
             guard room == currentRoom, generation == roomGeneration, selection == "room", !roomLoading else { return }
             lastSeenByRoom[room] = max(lastSeenByRoom[room] ?? 0, last)
-            UserDefaults.standard.set(lastSeenByRoom, forKey: "pack.lastSeen")
+            PackPreferences.current.set(lastSeenByRoom, forKey: "pack.lastSeen")
             unreadCounts.removeValue(forKey: room)
             unreadBoundary = nil
         }
@@ -480,11 +481,20 @@ final class AppState: ObservableObject {
     var selectedTask: PackTask? { tasks.first { $0.id == selectedTaskId } }
 
     private func refreshAddrTokenStatus() {
+        guard !PackTrialLaunch.current.isCandidate else {
+            addrTokenStatus = "试用模式无需地址源令牌"
+            return
+        }
         let status = AddressSource.status()
         addrTokenStatus = status == errSecSuccess ? "地址源令牌已存入钥匙串" : (status == errSecItemNotFound ? "地址源令牌未配置" : "地址源令牌状态无法读取")
     }
 
     func saveAddrToken() {
+        if PackTrialLaunch.current.isCandidate {
+            settingsAddrToken = ""
+            addrTokenStatus = "试用模式无需地址源令牌"
+            return
+        }
         let status = AddressSource.save(settingsAddrToken)
         settingsAddrToken = ""
         if status == errSecSuccess || status == errSecItemNotFound { refreshAddrTokenStatus() }
@@ -504,6 +514,7 @@ final class AppState: ObservableObject {
             if manual { settingsMessage = message }
             return false
         }
+        guard !PackTrialLaunch.current.isCandidate else { return fail("试用 App 使用启动器指定的测试 Hub。") }
         guard let parts = URLComponents(string: text), ["http", "https"].contains(parts.scheme?.lowercased() ?? ""),
               let host = parts.host, !host.isEmpty, parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil else {
             return fail("地址格式无效，请使用不带凭证或查询参数的 HTTP(S) 地址。")
@@ -652,9 +663,9 @@ final class AppState: ObservableObject {
 
     func restoreDesignedAvatar() {
         guard !avatarSaving else { return }
-        var customNames = Set(UserDefaults.standard.stringArray(forKey: "pack.customAvatarNames") ?? [])
+        var customNames = Set(PackPreferences.current.stringArray(forKey: "pack.customAvatarNames") ?? [])
         customNames.remove(avatarTargetName)
-        UserDefaults.standard.set(Array(customNames), forKey: "pack.customAvatarNames")
+        PackPreferences.current.set(Array(customNames), forKey: "pack.customAvatarNames")
         avatarRevision += 1
         showAvatarPicker = false
     }
@@ -669,9 +680,9 @@ final class AppState: ObservableObject {
             defer { avatarSaving = false }
             do {
                 _ = try await client.call(name: "member_avatar_set", args: ["name": name, "avatar_combo": String(decoding: bytes, as: UTF8.self)])
-                var customNames = Set(UserDefaults.standard.stringArray(forKey: "pack.customAvatarNames") ?? [])
+                var customNames = Set(PackPreferences.current.stringArray(forKey: "pack.customAvatarNames") ?? [])
                 customNames.insert(name)
-                UserDefaults.standard.set(Array(customNames), forKey: "pack.customAvatarNames")
+                PackPreferences.current.set(Array(customNames), forKey: "pack.customAvatarNames")
                 avatarRevision += 1
                 showAvatarPicker = false
                 await refresh()
@@ -730,7 +741,7 @@ final class AppState: ObservableObject {
 
     private func saveHandoffResult(_ name: String, _ result: String) {
         memberHandoffResults[name] = "\(Date().formatted()) · \(result)"
-        UserDefaults.standard.set(memberHandoffResults, forKey: "pack.memberHandoffResults")
+        PackPreferences.current.set(memberHandoffResults, forKey: "pack.memberHandoffResults")
     }
 
     private func applyEngineState(_ state: String, member: String) async -> String {
@@ -744,7 +755,7 @@ final class AppState: ObservableObject {
     }
 
     func checkMemberEngine(_ member: MemberInfo) {
-        guard memberHandoffInProgress == nil else { return }
+        guard !PackTrialLaunch.current.isCandidate, memberHandoffInProgress == nil else { return }
         memberHandoffInProgress = member.name
         Task {
             defer { memberHandoffInProgress = nil }
@@ -754,7 +765,8 @@ final class AppState: ObservableObject {
     }
 
     func handoffMember(_ member: MemberInfo) {
-        guard memberHandoffInProgress == nil, member.loginState == "logged_in" else { return }
+        guard !PackTrialLaunch.current.isCandidate,
+              memberHandoffInProgress == nil, member.loginState == "logged_in" else { return }
         memberHandoffInProgress = member.name
         Task {
             defer { memberHandoffInProgress = nil }
@@ -776,10 +788,10 @@ final class AppState: ObservableObject {
                 let data = try JSONSerialization.data(withJSONObject: combo, options: [.sortedKeys])
                 let response = try await client.call(name: "member_register", args: ["name": name, "avatar_combo": String(decoding: data, as: UTF8.self), "provider": "muse"])
                 guard let token = response["token"] as? String, let bytes = token.data(using: .utf8) else { memberActionError = "登记结果缺少凭证，请联系调度员处理"; return }
-                let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "com.cyou.pack.member", kSecAttrAccount as String: name, kSecValueData as String: bytes, kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
+                let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: PackTrialLaunch.current.service("member", regular: "com.cyou.pack.member"), kSecAttrAccount as String: name, kSecValueData as String: bytes, kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
                 let result = SecItemAdd(query as CFDictionary, nil)
                 guard result == errSecSuccess else { memberActionError = "成员已登记，但凭证未能存入钥匙串；请联系调度员重置"; return }
-                if !pendingMembers.contains(name) { pendingMembers.append(name); UserDefaults.standard.set(pendingMembers, forKey: "pack.pendingMembers") }
+                if !pendingMembers.contains(name) { pendingMembers.append(name); PackPreferences.current.set(pendingMembers, forKey: "pack.pendingMembers") }
                 showAddMember = false; memberNameInput = ""; selectedMemberName = name; selection = "members"
                 await refresh()
             } catch { memberActionError = "登记未完成，请检查名称和头像组合后重试" }
@@ -795,21 +807,23 @@ final class AppState: ObservableObject {
             var lines: [String] = []
             do { lines.append(try await MemberLoginWebView.removeStore(for: name) ? "登录分区：已清除" : "登录分区：无记录") }
             catch { lines.append("登录分区：清除失败（\(error.localizedDescription)）") }
-            if isProviderMember {
+            if isProviderMember, !PackTrialLaunch.current.isCandidate {
                 do {
                     let status = try await MemberHandoff.operation("remove", member: name)
                     lines.append(status == "not_found" ? "引擎账号与分区：无此账号" : "引擎账号与分区：已清除")
                 } catch { lines.append("引擎账号与分区：清除失败（\(error.localizedDescription)）") }
+            } else if PackTrialLaunch.current.isCandidate {
+                lines.append("试用 App 未连接本机引擎")
             } else { lines.append("引擎账号与分区：非登录容器成员，未操作") }
             do {
                 _ = try await client.call(name: "member_remove", args: ["name": name])
                 lines.append("中枢成员：已移除")
-                SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "com.cyou.pack.member", kSecAttrAccount as String: name] as CFDictionary)
-                pendingMembers.removeAll { $0 == name }; UserDefaults.standard.set(pendingMembers, forKey: "pack.pendingMembers")
+                SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: PackTrialLaunch.current.service("member", regular: "com.cyou.pack.member"), kSecAttrAccount as String: name] as CFDictionary)
+                pendingMembers.removeAll { $0 == name }; PackPreferences.current.set(pendingMembers, forKey: "pack.pendingMembers")
                 selectedMemberName = nil; await refresh()
             } catch { lines.append("中枢成员：移除失败（\(error.localizedDescription)）") }
             memberRemovalReport = "\(name)\n" + lines.joined(separator: "\n")
-            UserDefaults.standard.set(memberRemovalReport, forKey: "pack.memberRemovalReport")
+            PackPreferences.current.set(memberRemovalReport, forKey: "pack.memberRemovalReport")
         }
     }
 
@@ -833,7 +847,7 @@ final class AppState: ObservableObject {
 
     func selectRoom(_ room: String) {
         guard room != currentRoom else { selection = "room"; return }
-        if let last = messages.last?.id { lastSeenByRoom[currentRoom] = last; UserDefaults.standard.set(lastSeenByRoom, forKey: "pack.lastSeen") }
+        if let last = messages.last?.id { lastSeenByRoom[currentRoom] = last; PackPreferences.current.set(lastSeenByRoom, forKey: "pack.lastSeen") }
         currentRoom = room
         roomGeneration += 1
         roomLoading = true
@@ -860,7 +874,7 @@ final class AppState: ObservableObject {
             do {
                 if let old {
                     _ = try await client.call(name: "room_rename", args: ["room": old, "new_name": name])
-                    if let draft = roomDrafts.removeValue(forKey: old) { roomDrafts[name] = draft; UserDefaults.standard.set(roomDrafts, forKey: "pack.roomDrafts") }
+                    if let draft = roomDrafts.removeValue(forKey: old) { roomDrafts[name] = draft; PackPreferences.current.set(roomDrafts, forKey: "pack.roomDrafts") }
                     if currentRoom == old { currentRoom = name }
                 } else { _ = try await client.call(name: "room_create", args: ["name": name]) }
                 showRoomDialog = false
@@ -1433,7 +1447,7 @@ final class AppState: ObservableObject {
         let existingText = message.room == currentRoom ? draftMessage : (roomDrafts[message.room] ?? "")
         let restored = [existingText, message.body].filter { !$0.isEmpty }.joined(separator: "\n")
         if message.room == currentRoom { draftMessage = restored }
-        else { roomDrafts[message.room] = restored; UserDefaults.standard.set(roomDrafts, forKey: "pack.roomDrafts") }
+        else { roomDrafts[message.room] = restored; PackPreferences.current.set(roomDrafts, forKey: "pack.roomDrafts") }
         if let reply = message.reply, existingReply == nil { replyByRoom[message.room] = reply }
         attachmentsByRoom[message.room] = existingAttachments + message.attachments
         failedMessagesByRoom[message.room]?.removeAll { $0.id == message.id }
@@ -1526,7 +1540,7 @@ final class AppState: ObservableObject {
                     newNeedsApproval = approvalDefault
                 } else if currentRoom != room && roomDrafts[room] == original {
                     roomDrafts[room] = ""
-                    UserDefaults.standard.set(roomDrafts, forKey: "pack.roomDrafts")
+                    PackPreferences.current.set(roomDrafts, forKey: "pack.roomDrafts")
                 }
                 lastActionNote = "已派活"
                 await refresh()
@@ -1677,12 +1691,21 @@ final class AppState: ObservableObject {
 @main
 struct PackApp: App {
     init() {
-        MemberHandoff.cleanupStaleTickets()
+        if !PackTrialLaunch.current.isCandidate { MemberHandoff.cleanupStaleTickets() }
     }
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            if PackTrialLaunch.current == .blocked {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("请从试用启动器打开 Pack").font(.headline)
+                    Text("启动器会校验版本，并准备与这个 App 对应的独立测试 Hub。")
+                    Button("退出 Pack 试用") { NSApplication.shared.terminate(nil) }
+                }
+                .padding(24)
+            } else {
+                ContentView()
+            }
         }.defaultSize(width: 1280, height: 820)
     }
 }
