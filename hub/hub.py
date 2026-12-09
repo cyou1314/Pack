@@ -3012,15 +3012,30 @@ def build_server():
             conn.close()
 
     @mcp.tool
-    def collaboration_run_get(run_id: str) -> dict:
-        """Read a collaboration run and its task IDs within the caller's room scope."""
+    def collaboration_run_get(run_id: str = "", task_id: int = 0, room_id: int = 0) -> dict:
+        """Read a run by ID, or open a linked task card in the owner's current room."""
         me = authenticate()
         require(me)
-        if not isinstance(run_id, str) or len(run_id) != 32:
-            raise ValueError("invalid collaboration run ID")
         conn = db()
         try:
             from collaboration_task_adapter import task_links_snapshot
+            if task_id or room_id:
+                if (run_id or task_id <= 0 or room_id <= 0 or me["name"] != "owner"
+                        or _is_external(me)):
+                    raise ValueError("invalid collaboration task lookup")
+                linked = conn.execute(
+                    """SELECT l.run_id FROM collaboration_task_links l
+                       JOIN collaboration_runs r ON r.id=l.run_id
+                       JOIN rooms rm ON rm.id=r.room_id
+                       WHERE l.task_id=? AND r.room_id=? AND r.owner_id=?
+                         AND rm.archived_at IS NULL""",
+                    (task_id, room_id, me["id"]),
+                ).fetchone()
+                if linked is None:
+                    raise ValueError("collaboration task unavailable in this room")
+                run_id = linked["run_id"]
+            if not isinstance(run_id, str) or len(run_id) != 32:
+                raise ValueError("invalid collaboration run ID")
             row = conn.execute(
                 "SELECT room_id FROM collaboration_runs WHERE id=?", (run_id,)
             ).fetchone()
@@ -3034,6 +3049,15 @@ def build_server():
             ).fetchone():
                 raise ValueError("forbidden: active room member required")
             snapshot = task_links_snapshot(conn, run_id)
+            if snapshot is None:
+                raise ValueError("collaboration run not found")
+            if snapshot["status"] == "succeeded":
+                publication = conn.execute(
+                    "SELECT message_id FROM collaboration_run_publications WHERE run_id=?",
+                    (run_id,),
+                ).fetchone()
+                if publication is not None:
+                    snapshot["publication_message_id"] = publication["message_id"]
             return {"run": snapshot, "execution_enabled": False}
         finally:
             conn.close()
@@ -3077,6 +3101,144 @@ def build_server():
                     "execution_enabled": False}
         finally:
             conn.close()
+
+    # Experimental metadata-only transport. Do not advertise the commands on
+    # ordinary installations until the owner explicitly opts in and the Mac
+    # coordinator has passed end-to-end acceptance.
+    if os.environ.get("PACK_COLLABORATION_EXECUTOR_TRANSPORT") == "1":
+        def _executor_owner(conn, me):
+            require(me)
+            row = conn.execute(
+                """SELECT 1 FROM members WHERE id=? AND name='owner'
+                   AND role='member' AND token_hash=? AND removed_at IS NULL
+                   AND COALESCE(kind,'')<>'external'
+                   AND COALESCE(access_mode,'full')<>'readonly'""",
+                (me["id"], me["token_hash"]),
+            ).fetchone()
+            if not row:
+                raise ValueError("forbidden: active owner write access required")
+
+        @mcp.tool
+        def collaboration_executor_status() -> dict:
+            """Owner-only capability probe; no keys or private execution metadata."""
+            me = authenticate()
+            conn = db()
+            try:
+                _executor_owner(conn, me)
+                return {"available": True, "owner_id": me["id"]}
+            finally:
+                conn.close()
+
+        @mcp.tool
+        def collaboration_run_publish(run_id: str, execution_id: str, room_id: int,
+                                      room: str, body: str) -> dict:
+            """Publish the owner's reviewed final text once and return the durable receipt."""
+            if (not re.fullmatch(r"[a-f0-9]{32}", run_id)
+                    or not re.fullmatch(r"[a-f0-9]{32}", execution_id)
+                    or room_id <= 0 or not room or not body.strip() or len(body) > 20000):
+                raise ValueError("invalid collaboration publication")
+            me = authenticate()
+            from collaboration_store import write_transaction
+            digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+            conn = db()
+            try:
+                with write_transaction(conn):
+                    _executor_owner(conn, me)
+                    eligible = conn.execute(
+                        """SELECT 1 FROM collaboration_runs r
+                           JOIN rooms rm ON rm.id=r.room_id
+                           JOIN collaboration_steps s ON s.run_id=r.id
+                           JOIN collaboration_execution_bindings b
+                             ON b.run_id=s.run_id AND b.step_key=s.step_key
+                           WHERE r.id=? AND r.owner_id=? AND r.status='succeeded'
+                             AND rm.id=? AND rm.name=? AND rm.archived_at IS NULL
+                             AND s.role IN ('answer','synthesis') AND s.status='succeeded'
+                             AND b.execution_id=? AND b.completion_succeeded=1""",
+                        (run_id, me["id"], room_id, room, execution_id),
+                    ).fetchone()
+                    if eligible is None:
+                        raise ValueError("collaboration publication target changed")
+                    receipt = conn.execute(
+                        "SELECT message_id,body_sha256 FROM collaboration_run_publications WHERE run_id=?",
+                        (run_id,),
+                    ).fetchone()
+                    if receipt is not None:
+                        if not hmac.compare_digest(receipt["body_sha256"], digest):
+                            raise ValueError("collaboration result was already published")
+                        mid = receipt["message_id"]
+                    else:
+                        now = time.time()
+                        cur = conn.execute(
+                            "INSERT INTO messages(room_id,author_id,kind,body,created_at) "
+                            "VALUES(?,?,'chat',?,?)", (room_id, me["id"], body, now),
+                        )
+                        mid = cur.lastrowid
+                        conn.execute(
+                            "INSERT INTO collaboration_run_publications(run_id,message_id,body_sha256) "
+                            "VALUES(?,?,?)", (run_id, mid, digest),
+                        )
+                        audit(conn, me["name"], "collaboration_result_publish",
+                              f"run_id={run_id} room_id={room_id} message_id={mid}")
+                return {"run_id": run_id, "room_id": room_id, "message_id": mid}
+            finally:
+                conn.close()
+
+        @mcp.tool
+        def collaboration_executor_pair(executor_id: str, public_key: str) -> dict:
+            """Explicit owner-only pairing of an Ed25519 public key. No private key accepted."""
+            me = authenticate()
+            from collaboration_store import write_transaction
+            from collaboration_task_adapter import pair_executor
+            conn = db()
+            try:
+                with write_transaction(conn):
+                    _executor_owner(conn, me)
+                    pair_executor(conn, actor_id=me["id"], actor_role="owner",
+                                  executor_id=executor_id, public_key=public_key, now=time.time())
+                    audit(conn, me["name"], "collaboration_executor_pair",
+                          f"executor={executor_id}")
+                return {"paired": True}
+            finally:
+                conn.close()
+
+        @mcp.tool
+        def collaboration_executor_revoke(executor_id: str) -> dict:
+            """Owner-only revocation. Future signed commands are denied."""
+            me = authenticate()
+            from collaboration_store import write_transaction
+            from collaboration_task_adapter import revoke_executor
+            conn = db()
+            try:
+                with write_transaction(conn):
+                    _executor_owner(conn, me)
+                    changed = revoke_executor(conn, actor_id=me["id"], actor_role="owner",
+                                              executor_id=executor_id, now=time.time())
+                    if changed:
+                        audit(conn, me["name"], "collaboration_executor_revoke",
+                              f"executor={executor_id}")
+                return {"revoked": changed}
+            finally:
+                conn.close()
+
+        @mcp.tool
+        def collaboration_executor_command(executor_id: str, issued_at: int, nonce: str,
+                                           payload: str, signature: str) -> dict:
+            """Owner + paired-device signed metadata command. No prompt, result or credentials."""
+            me = authenticate()
+            from collaboration_store import write_transaction
+            from collaboration_task_adapter import execute_signed_command
+            conn = db()
+            try:
+                with write_transaction(conn):
+                    _executor_owner(conn, me)
+                    result = execute_signed_command(
+                        conn, actor_id=me["id"], actor_role="owner",
+                        executor_id=executor_id, issued_at=issued_at, nonce=nonce,
+                        payload=payload, signature=signature, now=time.time(),
+                    )
+                return result
+            finally:
+                conn.close()
 
     @mcp.tool
     def room_create(name: str) -> dict:
