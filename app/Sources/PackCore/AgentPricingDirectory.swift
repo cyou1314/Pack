@@ -86,15 +86,8 @@ public actor AgentPricingDirectory {
     package static let publishedFile = URL(
         string: "https://github.com/cyou1314/Pack/blob/pack-model-catalog/catalog/model-rates.json")!
     private static let contentsURL = URL(
-        string: "https://api.github.com/repos/cyou1314/Pack/contents/catalog/model-rates.json?ref=pack-model-catalog")!
+        string: "https://raw.githubusercontent.com/cyou1314/Pack/refs/heads/pack-model-catalog/catalog/model-rates.json")!
     private static let storageLimit = 600 * 1024
-
-    private struct GitHubBlob: Decodable {
-        let sha: String
-        let size: Int
-        let encoding: String
-        let content: String
-    }
 
     private struct History: Codable {
         var newestRevision = 0
@@ -140,13 +133,9 @@ public actor AgentPricingDirectory {
     }
 
     package func checkForUpdate() async throws -> AgentPricingRelease {
-        let response = try await fetch()
-        guard response.count <= 300 * 1024,
-              let blob = try? JSONDecoder().decode(GitHubBlob.self, from: response),
-              blob.encoding == "base64",
-              let bytes = Data(base64Encoded: blob.content, options: .ignoreUnknownCharacters),
-              bytes.count == blob.size else { throw AgentPricingDirectoryError.invalidCatalog }
-        let release = try AgentPricingRelease(object: .init(sha: blob.sha, bytes: bytes))
+        let bytes = try await fetch()
+        let object = AgentPricingCatalogObject(sha: AgentWorkflowCatalog.gitBlobSHA(bytes), bytes: bytes)
+        let release = try AgentPricingRelease(object: object)
         try validateSequence(for: release)
         return release
     }
@@ -223,17 +212,16 @@ public actor AgentPricingDirectory {
         config.urlCache = nil
         let session = URLSession(configuration: config, delegate: AgentRejectRedirectsDelegate(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
-        var request = URLRequest(url: contentsURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        let request = URLRequest(url: contentsURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
         let (stream, response) = try await session.bytes(for: request)
         defer { stream.task.cancel() }
         guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-              response.expectedContentLength <= 300 * 1024 else {
+              response.expectedContentLength <= 192 * 1024 else {
             throw AgentPricingDirectoryError.catalogUnavailable
         }
         var data = Data()
         for try await byte in stream {
-            guard data.count < 300 * 1024 else { throw AgentPricingDirectoryError.invalidCatalog }
+            guard data.count < 192 * 1024 else { throw AgentPricingDirectoryError.invalidCatalog }
             data.append(byte)
         }
         return data

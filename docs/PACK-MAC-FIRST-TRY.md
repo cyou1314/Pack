@@ -27,7 +27,7 @@
 
 ## 更新模型计价
 
-在「设置 → Agent 管理 → 模型计价目录」检查 GitHub 更新。对照模型、输入和输出单价、有效日期和来源后，点「应用这个版本」。也可恢复上一个已使用的目录。目录更新读取 [Pack 发布的计价文件](https://github.com/cyou1314/Pack/blob/pack-model-catalog/catalog/model-rates.json)，无需重新构建 App。
+在「设置 → Agent 管理 → 模型计价目录」检查 GitHub 更新。对照模型、输入和输出单价、有效日期和来源后，点「应用这个版本」。也可恢复上一个已使用的目录。目录更新读取 [Pack 发布的计价文件](https://github.com/cyou1314/Pack/blob/pack-model-catalog/catalog/model-rates.json)，从 GitHub 的公开原始文件地址获取，无需登录或重新构建 App。
 
 维护费率时，在 `pack-model-catalog` 分支更新 `catalog/model-rates.json`，递增 `revision`，为每条费率保留明确的生效区间与服务商官方来源。同一服务商和模型的区间不得重叠。GitHub 文件校验和版本检查通过后，仍需在 Pack 中确认应用。
 

@@ -23,13 +23,6 @@ enum PricingCatalogFixture {
         let bytes = try encoder.encode(Document(revision: revision, rates: rates))
         return .init(sha: AgentWorkflowCatalog.gitBlobSHA(bytes), bytes: bytes)
     }
-
-    static func envelope(_ candidate: AgentPricingCatalogObject) throws -> Data {
-        try JSONSerialization.data(withJSONObject: [
-            "sha": candidate.sha, "size": candidate.bytes.count, "encoding": "base64",
-            "content": candidate.bytes.base64EncodedString()
-        ])
-    }
 }
 
 final class AgentPricingDirectoryTests: XCTestCase {
@@ -45,7 +38,7 @@ final class AgentPricingDirectoryTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let second = try PricingCatalogFixture.object(revision: 2,
             rates: [PricingCatalogFixture.rate(input: 4_000_000)])
-        let response = try PricingCatalogFixture.envelope(second)
+        let response = second.bytes
         let catalog = try AgentPricingDirectory(directory: directory, fetch: { response })
         let pending = try await catalog.checkForUpdate()
         let prior = await catalog.selection()
