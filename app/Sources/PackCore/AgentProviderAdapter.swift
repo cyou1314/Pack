@@ -22,6 +22,7 @@ public struct AgentChatRequest: Codable, Equatable, Sendable {
     public let maxOutputTokens: Int
     public let timeoutSeconds: TimeInterval
     package var collaborationSkillDigest: String? = nil
+    package var approvedPricing: AgentModelPricing? = nil
 
     public init(messages: [AgentChatMessage],
                 maxOutputTokens: Int = 1024,
@@ -247,18 +248,25 @@ public struct AgentProviderClient: Sendable {
     private let vault: AgentCredentialVault
     private let journal: AgentExecutionJournal
     private let costLedger: AgentCostLedger?
+    private let pricingDirectory: AgentPricingDirectory?
     private let transport: any AgentHTTPTransport
 
     public init(registry: AgentRegistryStore,
                 vault: AgentCredentialVault,
                 journal: AgentExecutionJournal,
                 costLedger: AgentCostLedger? = nil,
-                transport: any AgentHTTPTransport = AgentURLSessionTransport()) {
+                transport: any AgentHTTPTransport = AgentURLSessionTransport(),
+                pricingDirectory: AgentPricingDirectory? = nil) {
         self.registry = registry
         self.vault = vault
         self.journal = journal
         self.costLedger = costLedger
+        self.pricingDirectory = pricingDirectory
         self.transport = transport
+    }
+
+    func activePricingRates() async -> [AgentModelPricing] {
+        await pricingDirectory?.rates() ?? AgentModelPricingCatalog.standard
     }
 
     private struct FingerprintMessage: Encodable {
@@ -274,6 +282,7 @@ public struct AgentProviderClient: Sendable {
         let maxOutputTokens: Int
         let timeoutSeconds: TimeInterval
         let collaborationSkillDigest: String?
+        let approvedPricing: AgentModelPricing?
     }
 
     static func requestFingerprint(_ request: AgentChatRequest,
@@ -289,7 +298,8 @@ public struct AgentProviderClient: Sendable {
             },
             maxOutputTokens: request.maxOutputTokens,
             timeoutSeconds: request.timeoutSeconds,
-            collaborationSkillDigest: request.collaborationSkillDigest)
+            collaborationSkillDigest: request.collaborationSkillDigest,
+            approvedPricing: request.approvedPricing)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let digest = SHA256.hash(data: try encoder.encode(envelope))
@@ -529,10 +539,22 @@ public struct AgentProviderClient: Sendable {
         let estimate: AgentCostEstimate?
         if costLedger != nil {
             try policy.validate()
-            guard let resolved = AgentModelPricingCatalog.lookup(
-                providerID: profile.providerID, modelID: modelID) else {
-                throw AgentCostBudgetError.pricingUnavailable(
-                    providerID: profile.providerID, modelID: modelID)
+            let quote: AgentModelPricing?
+            if let pinned = request.approvedPricing {
+                guard approvedTarget != nil, pinned.providerID == profile.providerID, pinned.modelID == modelID else {
+                    throw AgentCollaborationBindingError.conflict
+                }
+                quote = pinned
+            } else if approvedTarget != nil, !isExtensionLab {
+                // Old durable collaboration approvals predate the directory.
+                // Keep their built-in pricing behavior and request fingerprints.
+                quote = AgentModelPricingCatalog.lookup(providerID: profile.providerID, modelID: modelID)
+            } else {
+                let rates = await activePricingRates()
+                quote = AgentModelPricingCatalog.lookup(providerID: profile.providerID, modelID: modelID, in: rates)
+            }
+            guard let resolved = quote else {
+                throw AgentCostBudgetError.pricingUnavailable(providerID: profile.providerID, modelID: modelID)
             }
             pricing = resolved
             estimate = try Self.estimateBaseRequest(request, pricing: resolved, policy: policy)

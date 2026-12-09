@@ -236,8 +236,9 @@ package actor AgentCollaborationWorkspace {
         let bindings = await memberBindings.list()
         let profiles = await registry.list()
         let saved = try await store.binding(hubURL: preview.hubURL, runID: preview.runID)
-        // Existing approvals must still be recoverable if budget/rates changed.
-        // Execution itself always revalidates remaining budget before dispatch.
+        let archived = try saved.flatMap { try approvedRequests.read(binding: $0) }
+        let rates = await client.activePricingRates()
+        let pricingDate = AgentModelPricingCatalog.currentDate()
         var reviewed: [AgentCollaborationReviewStep] = []
         for step in preview.steps {
             let matches = bindings.filter { $0.hubURL == preview.hubURL && $0.memberID == step.memberID }
@@ -245,19 +246,21 @@ package actor AgentCollaborationWorkspace {
                   let profile = profiles.first(where: { $0.id == link.profileID }),
                   profile.mode == .officialAPI, profile.enabledCapabilities.contains(.chat),
                   let model = profile.modelID,
-                  let pricing = AgentModelPricingCatalog.lookup(providerID: profile.providerID, modelID: model),
                   try await registry.apiCredentialAvailability(id: profile.id, vault: vault) == .available,
-                  let request = requests[step.key] else {
+                  var request = requests[step.key] else {
                 throw AgentCollaborationWorkspaceError.profileUnavailable
             }
             let allowed = grants[step.key] ?? []
             guard allowed.isSubset(of: Set(step.after)) else {
                 throw AgentCollaborationWorkspaceError.invalidPreview
             }
-            _ = try AgentCollaborationRequestApproval(profileID: profile.id,
-                providerID: profile.providerID, modelID: model, request: request)
             let baseHold: Int64?
             if saved == nil {
+                guard let pricing = AgentModelPricingCatalog.lookup(providerID: profile.providerID,
+                    modelID: model, in: rates, on: pricingDate) else {
+                    throw AgentCostBudgetError.pricingUnavailable(providerID: profile.providerID, modelID: model)
+                }
+                request.approvedPricing = pricing
                 let policy = try AgentProviderClient.budgetPolicy(profile: profile, ceiling: maxRunMicrosUSD)
                 let estimate = try AgentProviderClient.estimateBaseRequest(request, pricing: pricing, policy: policy)
                 guard estimate.reservedMicrosUSD <= policy.maxRunMicrosUSD else {
@@ -266,8 +269,13 @@ package actor AgentCollaborationWorkspace {
                 }
                 baseHold = estimate.reservedMicrosUSD
             } else {
+                if let original = archived?[step.key] {
+                    request.approvedPricing = original.approvedPricing
+                }
                 baseHold = nil
             }
+            _ = try AgentCollaborationRequestApproval(profileID: profile.id,
+                providerID: profile.providerID, modelID: model, request: request)
             reviewed.append(.init(key: step.key, memberID: step.memberID, profileID: profile.id,
                                   displayName: profile.displayName, providerID: profile.providerID,
                                   modelID: model, request: request, allowedDependencyOutputs: allowed,

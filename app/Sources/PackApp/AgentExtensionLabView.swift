@@ -42,6 +42,9 @@ struct AgentExtensionAuthoringView: View {
                 Text("在 Agent 设置中准备已配置凭证和计价的 OpenAI 或 Gemini API Agent。")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            if let selected, let pricing = agents.modelPrice(for: selected) {
+                Text("计价 \(pricing.pricingVersion)").font(.caption).foregroundStyle(.secondary)
+            }
             if let request = try? AgentExtensionAuthoring.request(brief: brief) {
                 DisclosureGroup("查看将发送给模型的请求") {
                     requestPreview([request])
@@ -85,7 +88,9 @@ struct AgentExtensionAuthoringView: View {
     private func generate() async {
         guard !busy, let profile = selected,
               agents.extensionLabCharges.isEmpty,
-              let request = try? AgentExtensionAuthoring.request(brief: brief) else { return }
+              var request = try? AgentExtensionAuthoring.request(brief: brief),
+              let pricing = agents.modelPrice(for: profile) else { return }
+        request.approvedPricing = pricing
         busy = true
         defer { busy = false }
         note = ""
@@ -138,6 +143,14 @@ struct AgentExtensionComparisonView: View {
                         .font(.caption).foregroundStyle(.secondary)
                     DisclosureGroup("查看每个样例的实际请求") { requestPreview(requests) }
                 }
+                if run == nil, let pair {
+                    ForEach(pair) { profile in
+                        if let pricing = agents.modelPrice(for: profile) {
+                            Text("\(profile.displayName) · \(pricing.pricingVersion)")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
                 ExtensionLabChargeNotice(agents: agents).disabled(busy)
                 HStack {
                     Button("关闭") {
@@ -161,7 +174,7 @@ struct AgentExtensionComparisonView: View {
                     Spacer()
                     Button(busy ? "评估中…" : (run == nil ? "确认调用并对比" : "继续未完成项")) {
                         if run == nil, let requests, let pair {
-                            run = .init(requests: requests, profiles: pair)
+                            run = .init(requests: requests, profiles: pair, rates: agents.activePricingRates)
                         }
                         Task { await compare() }
                     }
@@ -304,5 +317,6 @@ private func labMetrics(_ receipt: AgentExtensionLabReceipt) -> String {
     let model = response.reportedModelID ?? response.modelID
     let usage = response.usage
     let cost = receipt.estimatedMicrosUSD.map(money) ?? "待核实"
-    return "\(model) · \(String(format: "%.2f", receipt.elapsedSeconds)) 秒 · \(usage.inputTokens.map(String.init) ?? "—") / \(usage.outputTokens.map(String.init) ?? "—") tokens · 估算 \(cost)"
+    let price = receipt.pricingVersion.map { " · \($0)" } ?? ""
+    return "\(model) · \(String(format: "%.2f", receipt.elapsedSeconds)) 秒 · \(usage.inputTokens.map(String.init) ?? "—") / \(usage.outputTokens.map(String.init) ?? "—") tokens · 估算 \(cost)\(price)"
 }
