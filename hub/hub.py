@@ -2916,7 +2916,8 @@ def build_server():
     def collaboration_run_create(room: str, source_message_id: int, mode: str,
                                  leader_name: str, worker_names: list[str] = [],
                                  reviewer_name: str = "", max_calls: int = 5,
-                                 deadline_seconds: int = 900) -> dict:
+                                 deadline_seconds: int = 900, workflow_ref: str = "",
+                                 revision_of: str = "") -> dict:
         """Owner-only: reserve a bounded collaboration DAG as blocked Hub task cards.
 
         This creates metadata-only placeholders. It does not call Providers,
@@ -2938,7 +2939,11 @@ def build_server():
                 or not isinstance(reviewer_name, str)
                 or type(max_calls) is not int or not 1 <= max_calls <= 8
                 or type(deadline_seconds) is not int
-                or not 60 <= deadline_seconds <= 3600):
+                or not 60 <= deadline_seconds <= 3600
+                or not isinstance(workflow_ref, str)
+                or (workflow_ref and not re.fullmatch(r"[a-f0-9]{32}:[1-9][0-9]{0,5}(?:@[a-f0-9]{40}(?:~[1-9][0-9]{0,17})?)?", workflow_ref))
+                or not isinstance(revision_of, str)
+                or (revision_of and not re.fullmatch(r"[a-f0-9]{32}", revision_of))):
             raise ValueError("invalid collaboration reservation arguments")
         if len(worker_names) > 3 or len(set([leader_name] + worker_names
                                            + ([reviewer_name] if reviewer_name else []))) != (
@@ -2986,10 +2991,36 @@ def build_server():
                 # Preserve the first deadline on idempotent retries of the same
                 # source message; the ledger still rejects any changed plan.
                 existing = conn.execute(
-                    "SELECT deadline FROM collaboration_runs "
+                    "SELECT id,deadline FROM collaboration_runs "
                     "WHERE room_id=? AND source_message_id=?",
                     (room_id, source_message_id),
                 ).fetchone()
+                extension_input = conn.execute(
+                    """SELECT i.workflow_ref,i.body_sha256,m.body,e.active_ref
+                       FROM collaboration_extension_inputs i
+                       JOIN messages m ON m.id=i.message_id
+                       LEFT JOIN collaboration_room_extensions e
+                         ON e.room_id=i.room_id AND e.family_id=substr(i.workflow_ref,1,32)
+                       WHERE i.message_id=? AND i.room_id=? AND i.owner_id=?""",
+                    (source_message_id, room_id, me["id"]),
+                ).fetchone()
+                if extension_input is not None and (
+                    extension_input["workflow_ref"] != workflow_ref
+                    or (existing is None and extension_input["active_ref"] != workflow_ref)
+                    or hashlib.sha256(extension_input["body"].encode("utf-8")).hexdigest() != extension_input["body_sha256"]
+                ):
+                    raise ValueError("extension input or active version changed")
+                if revision_of:
+                    predecessor = conn.execute(
+                        """SELECT COALESCE(w.workflow_ref, '') AS workflow_ref
+                           FROM collaboration_delivery_returns d
+                           JOIN collaboration_runs r ON d.run_id=r.id
+                           LEFT JOIN collaboration_workflow_references w ON w.run_id=r.id
+                           WHERE r.id=? AND r.room_id=? AND r.owner_id=? AND r.source_message_id<?""",
+                        (revision_of, room_id, me["id"], source_message_id),
+                    ).fetchone()
+                    if predecessor is None or predecessor["workflow_ref"] != workflow_ref:
+                        raise ValueError("revision requires a returned task in this room with the same workflow")
                 deadline = (existing["deadline"] if existing
                             else now + deadline_seconds)
                 run_id, task_ids = create_run_with_tasks(
@@ -3002,6 +3033,30 @@ def build_server():
                     reviewer_id=selected_ids[reviewer_name] if reviewer_name else None,
                     max_calls=max_calls, deadline=deadline,
                 )
+                if existing:
+                    saved_ref = conn.execute(
+                        "SELECT workflow_ref FROM collaboration_workflow_references WHERE run_id=?",
+                        (run_id,),
+                    ).fetchone()
+                    if (saved_ref["workflow_ref"] if saved_ref else "") != workflow_ref:
+                        raise ValueError("this task already uses a different workflow version")
+                    saved_revision = conn.execute(
+                        "SELECT previous_run_id FROM collaboration_revisions WHERE run_id=?",
+                        (run_id,),
+                    ).fetchone()
+                    if (saved_revision["previous_run_id"] if saved_revision else "") != revision_of:
+                        raise ValueError("this task already uses a different revision history")
+                else:
+                    if workflow_ref:
+                        conn.execute(
+                            "INSERT INTO collaboration_workflow_references(run_id,workflow_ref) VALUES(?,?)",
+                            (run_id, workflow_ref),
+                        )
+                    if revision_of:
+                        conn.execute(
+                            "INSERT INTO collaboration_revisions(run_id,previous_run_id) VALUES(?,?)",
+                            (run_id, revision_of),
+                        )
                 audit(conn, me["name"], "collaboration_run_reserve",
                       f"run {run_id} room {room_id} source {source_message_id} "
                       f"steps={len(task_ids)} mode={mode}")
@@ -3129,6 +3184,265 @@ def build_server():
             finally:
                 conn.close()
 
+        def _extension_room(conn, me, room_id):
+            _executor_owner(conn, me)
+            if room_id <= 0 or not conn.execute(
+                "SELECT 1 FROM rooms WHERE id=? AND archived_at IS NULL", (room_id,),
+            ).fetchone():
+                raise ValueError("extension room unavailable")
+
+        def _extension_ref(ref, family_id):
+            return re.fullmatch(r"[a-f0-9]{32}:[1-9][0-9]{0,5}@[a-f0-9]{40}(?:~[1-9][0-9]{0,17})?", ref) and ref.startswith(family_id + ":")
+
+        def _extension_submission_scope(conn, me, room_id):
+            identity = conn.execute("SELECT instance_id FROM collaboration_extension_identity WHERE singleton=1").fetchone()
+            if not identity:
+                raise ValueError("extension submission scope unavailable")
+            return {"instance_id": identity[0], "owner_id": me["id"], "room_id": room_id}
+
+        @mcp.tool
+        def collaboration_extension_list(room_id: int, include_submission_scope: bool = False) -> dict:
+            """Read the enabled and previous extension release in a room."""
+            me = authenticate()
+            conn = db()
+            try:
+                _extension_room(conn, me, room_id)
+                rows = conn.execute(
+                    "SELECT family_id,active_ref,previous_ref FROM collaboration_room_extensions "
+                    "WHERE room_id=? ORDER BY family_id", (room_id,),
+                )
+                result = {"room_id": room_id, "extensions": [dict(row) for row in rows]}
+                if include_submission_scope:
+                    result["submission_scope"] = _extension_submission_scope(conn, me, room_id)
+                return result
+            finally:
+                conn.close()
+
+        @mcp.tool
+        def collaboration_extension_submissions(room_id: int, message_id: int = 0,
+                                                include_operation_id: bool = False,
+                                                lookup_operation_id: str = "") -> dict:
+            """List recent resumable forms, or recover one exact owner submission by message ID."""
+            if message_id < 0 or (lookup_operation_id and (
+                message_id or not re.fullmatch(r"[a-f0-9]{32}", lookup_operation_id)
+            )):
+                raise ValueError("invalid submission ID")
+            me = authenticate()
+            conn = db()
+            try:
+                _extension_room(conn, me, room_id)
+                query = """SELECT i.message_id,i.workflow_ref,i.body_sha256,i.operation_id,m.body
+                           FROM collaboration_extension_inputs i
+                           JOIN messages m ON m.id=i.message_id AND m.room_id=i.room_id
+                           LEFT JOIN collaboration_room_extensions e
+                             ON e.room_id=i.room_id AND e.family_id=substr(i.workflow_ref,1,32)
+                           WHERE i.room_id=? AND i.owner_id=? AND m.author_id=i.owner_id
+                             AND m.kind='chat' AND m.deleted_at IS NULL AND m.edited_at IS NULL"""
+                if lookup_operation_id:
+                    query_args = (room_id, me["id"], lookup_operation_id)
+                    row = conn.execute(query + " AND i.operation_id=?", query_args).fetchone()
+                    scope = _extension_submission_scope(conn, me, room_id)
+                    if row is None:
+                        return {"room_id": room_id, "submission_scope": scope, "submission": None}
+                    if not hmac.compare_digest(row["body_sha256"], hashlib.sha256(row["body"].encode("utf-8")).hexdigest()):
+                        raise ValueError("extension submission unavailable")
+                    return {"room_id": room_id, "submission_scope": scope, "submission": {
+                        "message_id": row["message_id"], "workflow_ref": row["workflow_ref"],
+                        "operation_id": row["operation_id"],
+                    }}
+                if message_id:
+                    row = conn.execute(query + " AND i.message_id=?", (room_id, me["id"], message_id)).fetchone()
+                    if not row or not hmac.compare_digest(
+                        row["body_sha256"], hashlib.sha256(row["body"].encode("utf-8")).hexdigest()
+                    ):
+                        raise ValueError("extension submission unavailable")
+                    result = {"room_id": room_id, "submission": {
+                        "message_id": row["message_id"], "workflow_ref": row["workflow_ref"], "body": row["body"],
+                    }}
+                    if include_operation_id:
+                        result["submission"]["operation_id"] = row["operation_id"]
+                        result["submission_scope"] = _extension_submission_scope(conn, me, room_id)
+                    return result
+                rows = conn.execute(query + """
+                    AND e.active_ref=i.workflow_ref AND NOT EXISTS (
+                        SELECT 1 FROM collaboration_runs r
+                        WHERE r.room_id=i.room_id AND r.source_message_id=i.message_id
+                    )
+                    ORDER BY i.message_id DESC LIMIT 25""", (room_id, me["id"])).fetchall()
+                return {"room_id": room_id, "submissions": [
+                    {"message_id": row["message_id"], "workflow_ref": row["workflow_ref"]}
+                    for row in rows
+                    if hmac.compare_digest(row["body_sha256"], hashlib.sha256(row["body"].encode("utf-8")).hexdigest())
+                ]}
+            finally:
+                conn.close()
+
+        @mcp.tool
+        def collaboration_extension_set(room_id: int, family_id: str, workflow_ref: str,
+                                        expected_ref: str = "") -> dict:
+            """Owner activates a Git-pinned release, with a conditional update."""
+            if (not re.fullmatch(r"[a-f0-9]{32}", family_id)
+                    or (workflow_ref and not _extension_ref(workflow_ref, family_id))
+                    or (expected_ref and not _extension_ref(expected_ref, family_id))):
+                raise ValueError("invalid extension reference")
+            me = authenticate()
+            from collaboration_store import write_transaction
+            conn = db()
+            try:
+                with write_transaction(conn):
+                    _extension_room(conn, me, room_id)
+                    item = conn.execute(
+                        "SELECT active_ref,previous_ref FROM collaboration_room_extensions "
+                        "WHERE room_id=? AND family_id=?", (room_id, family_id),
+                    ).fetchone()
+                    active = item["active_ref"] if item else None
+                    previous = item["previous_ref"] if item else None
+                    next_ref = workflow_ref or None
+                    if next_ref != active:
+                        if (active or "") != expected_ref:
+                            raise ValueError("active extension version changed")
+                        if item is None and conn.execute(
+                            "SELECT COUNT(*) FROM collaboration_room_extensions WHERE room_id=?", (room_id,),
+                        ).fetchone()[0] >= 256:
+                            raise ValueError("extension activation limit reached")
+                        previous = active or previous
+                        conn.execute(
+                            """INSERT INTO collaboration_room_extensions(room_id,family_id,active_ref,previous_ref)
+                               VALUES(?,?,?,?) ON CONFLICT(room_id,family_id)
+                               DO UPDATE SET active_ref=excluded.active_ref,previous_ref=excluded.previous_ref""",
+                            (room_id, family_id, next_ref, previous),
+                        )
+                        audit(conn, me["name"], "collaboration_extension_set", f"room_id={room_id} family_id={family_id}")
+                return {"room_id": room_id, "family_id": family_id, "active_ref": next_ref, "previous_ref": previous}
+            finally:
+                conn.close()
+
+        @mcp.tool
+        def collaboration_extension_input(room_id: int, workflow_ref: str, operation_id: str, body: str,
+                                          expected_instance_id: str = "", expected_owner_id: int = 0) -> dict:
+            """Post a confirmed form input once as the owner, without running the Provider."""
+            family_id = workflow_ref.split(":", 1)[0]
+            if (not _extension_ref(workflow_ref, family_id)
+                    or not re.fullmatch(r"[a-f0-9]{32}", operation_id) or not body.strip()
+                    or len(body.encode("utf-8")) > 16384):
+                raise ValueError("invalid extension input")
+            me = authenticate()
+            from collaboration_store import write_transaction
+            digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+            conn = db()
+            try:
+                with write_transaction(conn):
+                    _extension_room(conn, me, room_id)
+                    if expected_instance_id or expected_owner_id:
+                        scope = _extension_submission_scope(conn, me, room_id)
+                        if scope["instance_id"] != expected_instance_id or scope["owner_id"] != expected_owner_id:
+                            raise ValueError("extension submission scope changed")
+                    prior = conn.execute(
+                        "SELECT owner_id,workflow_ref,message_id,body_sha256 FROM collaboration_extension_inputs "
+                        "WHERE room_id=? AND operation_id=?", (room_id, operation_id),
+                    ).fetchone()
+                    if prior:
+                        if (prior["owner_id"] != me["id"] or prior["workflow_ref"] != workflow_ref
+                                or not hmac.compare_digest(prior["body_sha256"], digest)):
+                            raise ValueError("extension input retry differs")
+                        mid = prior["message_id"]
+                    else:
+                        active = conn.execute(
+                            "SELECT 1 FROM collaboration_room_extensions "
+                            "WHERE room_id=? AND family_id=? AND active_ref=?", (room_id, family_id, workflow_ref),
+                        ).fetchone()
+                        if not active:
+                            raise ValueError("extension version is not active")
+                        mid = conn.execute(
+                            "INSERT INTO messages(room_id,author_id,kind,body,created_at) VALUES(?,?,'chat',?,?)",
+                            (room_id, me["id"], body, time.time()),
+                        ).lastrowid
+                        conn.execute(
+                            """INSERT INTO collaboration_extension_inputs
+                               (room_id,operation_id,owner_id,workflow_ref,message_id,body_sha256) VALUES(?,?,?,?,?,?)""",
+                            (room_id, operation_id, me["id"], workflow_ref, mid, digest),
+                        )
+                        audit(conn, me["name"], "collaboration_extension_input",
+                              f"room_id={room_id} message_id={mid} family_id={family_id}")
+                return {"room_id": room_id, "workflow_ref": workflow_ref, "message_id": mid}
+            finally:
+                conn.close()
+
+        @mcp.tool
+        def collaboration_run_skills(run_id: str, room_id: int) -> dict:
+            """Preview the explicitly referenced Hub skill versions assigned to each step."""
+            if not re.fullmatch(r"[a-f0-9]{32}", run_id) or room_id <= 0:
+                raise ValueError("invalid collaboration skill lookup")
+            me = authenticate()
+            from collaboration_store import _member_is_eligible
+            from collaboration_task_adapter import (
+                collaboration_skill_names, collaboration_member_skills, collaboration_skill_digest,
+            )
+            conn = db()
+            try:
+                conn.execute("BEGIN")
+                _executor_owner(conn, me)
+                source = conn.execute(
+                    """SELECT m.id,m.body FROM collaboration_runs r
+                       JOIN rooms rm ON rm.id=r.room_id
+                       JOIN messages m ON m.id=r.source_message_id AND m.room_id=r.room_id
+                       WHERE r.id=? AND r.room_id=? AND r.owner_id=? AND r.status='active'
+                         AND r.deadline>? AND rm.archived_at IS NULL AND m.author_id=r.owner_id
+                         AND m.kind='chat' AND m.deleted_at IS NULL AND m.edited_at IS r.source_message_edited_at""",
+                    (run_id, room_id, me["id"], time.time()),
+                ).fetchone()
+                if source is None:
+                    raise ValueError("collaboration skill source unavailable")
+                names = collaboration_skill_names(source["body"])
+                steps = {}
+                if names:
+                    for row in conn.execute(
+                        "SELECT step_key,member_id FROM collaboration_steps WHERE run_id=?", (run_id,)
+                    ).fetchall():
+                        if not _member_is_eligible(conn, row["member_id"], room_id):
+                            raise ValueError("collaboration skill member unavailable")
+                        selected = collaboration_member_skills(conn, row["member_id"], names)
+                        steps[row["step_key"]] = {
+                            "member_id": row["member_id"], "skills": selected,
+                            "digest": collaboration_skill_digest(selected),
+                        }
+                    if len(json.dumps(steps, ensure_ascii=False).encode("utf-8")) > 262144:
+                        raise ValueError("collaboration skill preview exceeds the context limit")
+                return {"run_id": run_id, "room_id": room_id, "source_message_id": source["id"],
+                        "requested": names, "steps": steps}
+            finally:
+                conn.close()
+
+        @mcp.tool
+        def collaboration_run_return(run_id: str, room_id: int, room: str) -> dict:
+            """Record the owner's decision to return an unpublished result for revision."""
+            if not re.fullmatch(r"[a-f0-9]{32}", run_id) or room_id <= 0 or not room:
+                raise ValueError("invalid collaboration return")
+            me = authenticate()
+            from collaboration_store import write_transaction
+            conn = db()
+            try:
+                with write_transaction(conn):
+                    _executor_owner(conn, me)
+                    eligible = conn.execute(
+                        """SELECT 1 FROM collaboration_runs r JOIN rooms rm ON rm.id=r.room_id
+                           WHERE r.id=? AND r.owner_id=? AND r.status='succeeded'
+                             AND rm.id=? AND rm.name=? AND rm.archived_at IS NULL
+                             AND NOT EXISTS(SELECT 1 FROM collaboration_run_publications p WHERE p.run_id=r.id)""",
+                        (run_id, me["id"], room_id, room),
+                    ).fetchone()
+                    if eligible is None:
+                        raise ValueError("collaboration result cannot be returned in this room")
+                    changed = conn.execute(
+                        "INSERT OR IGNORE INTO collaboration_delivery_returns(run_id,returned_at) VALUES(?,?)",
+                        (run_id, time.time()),
+                    ).rowcount
+                    if changed:
+                        audit(conn, me["name"], "collaboration_result_return", f"run_id={run_id} room_id={room_id}")
+                return {"run_id": run_id, "room_id": room_id, "returned_for_revision": True}
+            finally:
+                conn.close()
+
         @mcp.tool
         def collaboration_run_publish(run_id: str, execution_id: str, room_id: int,
                                       room: str, body: str) -> dict:
@@ -3153,7 +3467,8 @@ def build_server():
                            WHERE r.id=? AND r.owner_id=? AND r.status='succeeded'
                              AND rm.id=? AND rm.name=? AND rm.archived_at IS NULL
                              AND s.role IN ('answer','synthesis') AND s.status='succeeded'
-                             AND b.execution_id=? AND b.completion_succeeded=1""",
+                             AND b.execution_id=? AND b.completion_succeeded=1
+                             AND NOT EXISTS(SELECT 1 FROM collaboration_delivery_returns d WHERE d.run_id=r.id)""",
                         (run_id, me["id"], room_id, room, execution_id),
                     ).fetchone()
                     if eligible is None:

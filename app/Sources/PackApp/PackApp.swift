@@ -74,6 +74,7 @@ final class AppState: ObservableObject {
     @Published var editingMessageText = ""
     @Published var currentRoom = "pack-main"
     @Published var rooms: [RoomItem] = []
+    @Published var privateExtensionCatalog: AgentWorkflowCatalog?
     @Published var roomDrafts: [String: String] = PackPreferences.current.dictionary(forKey: "pack.roomDrafts") as? [String: String] ?? [:]
     @Published var showRoomDialog = false
     @Published var roomDialogName = ""
@@ -825,6 +826,25 @@ final class AppState: ObservableObject {
             memberRemovalReport = "\(name)\n" + lines.joined(separator: "\n")
             PackPreferences.current.set(memberRemovalReport, forKey: "pack.memberRemovalReport")
         }
+    }
+
+    func workflowVersion(reference: String) async throws -> AgentWorkflowVersion {
+        if let id = AgentWorkflowVersion.privateRepositoryID(for: reference) {
+            guard let catalog = privateExtensionCatalog, catalog.privateRepositoryID == id else {
+                throw AgentWorkflowCatalogError.versionNotFound
+            }
+            return try await catalog.version(reference: reference)
+        }
+        return try await AgentWorkflowCatalog().version(reference: reference)
+    }
+
+    func extensionSkillNames() async throws -> [String] {
+        guard let client else { throw HubError.badResponse("skill catalog unavailable") }
+        let result = try await client.call(name: "skill_list")
+        guard let rows = result["skills"] as? [[String: Any]] else {
+            throw HubError.badResponse("invalid skill catalog")
+        }
+        return rows.compactMap { $0["name"] as? String }.sorted()
     }
 
     func loadCatalog(_ kind: String) {

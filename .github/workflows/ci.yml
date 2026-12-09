@@ -123,12 +123,19 @@ jobs:
           "$HUB_PYTHON" -m pip install --disable-pip-version-check -r hub/requirements-ci.txt
           "$HUB_PYTHON" -m pip freeze --local > "$KIT/Hub/requirements-trial.lock"
           test -s "$KIT/Hub/requirements-trial.lock"
+          WHEEL_DIR="$STAGE/wheelhouse"
+          mkdir "$WHEEL_DIR"
+          "$HUB_PYTHON" -m pip download --disable-pip-version-check --no-deps --only-binary=:all: \
+            --platform macosx_14_0_arm64 --implementation cp --python-version 3.12 \
+            --dest "$WHEEL_DIR" -r "$KIT/Hub/requirements-trial.lock"
+          "$HUB_PYTHON" -m zipfile -c "$KIT/Hub/wheelhouse.zip" "$WHEEL_DIR"/*.whl
 
           {
             printf 'Pack app commit: %s\nHub source commit: %s\n' "$GITHUB_SHA" "$GITHUB_SHA"
             printf 'Actions run: %s (attempt %s)\nArchitecture: %s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$ARCH"
             printf 'Minimum macOS: %s\n' "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$APP/Contents/Info.plist")"
             echo 'Signature: ad-hoc development signature'
+            echo 'Hub dependencies: bundled wheels for CPython 3.12 and Apple silicon'
           } > "$KIT/SOURCE.txt"
           cp docs/PACK-MAC-FIRST-TRY.md "$KIT/ACCEPTANCE.md"
           install -m 755 app/Start-Pack-Trial.command "$KIT/Start-Pack-Trial.command"
@@ -151,12 +158,20 @@ jobs:
           (cd "$OUT" && shasum -a 256 Pack-First-Run.zip > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
 
       - name: Upload first-use candidate
+        id: trial
         uses: actions/upload-artifact@v4
         with:
           name: pack-first-try-${{ runner.arch }}-${{ github.sha }}
           path: ${{ runner.temp }}/pack-macos-first-try/
           if-no-files-found: error
           retention-days: 30
+
+      - name: Link the verified build
+        env:
+          CANDIDATE_URL: ${{ steps.trial.outputs.artifact-url }}
+        run: |
+          printf '### Pack Apple 芯片试用包\n\n[下载本次验收的试用包](%s) · 提交 `%s`\n' \
+            "$CANDIDATE_URL" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
 
   browser:
     name: Browser / Chromium isolation

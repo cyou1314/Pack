@@ -247,7 +247,9 @@ actor HubClient {
     private static let canonicalCollaborationTools: Set<String> = [
         "collaboration_executor_status", "collaboration_run_create", "collaboration_run_get",
         "collaboration_run_cancel", "collaboration_executor_pair", "collaboration_executor_revoke",
-        "collaboration_executor_command", "collaboration_run_publish"
+        "collaboration_executor_command", "collaboration_run_publish", "collaboration_run_return",
+        "collaboration_run_skills", "collaboration_extension_list",
+        "collaboration_extension_set", "collaboration_extension_input", "collaboration_extension_submissions"
     ]
 
     func isolatedCollaborationCommand(_ command: AgentSignedExecutorCommand) async throws
@@ -274,18 +276,165 @@ actor HubClient {
 
     func reserveCollaboration(room: String, sourceMessageID: Int, mode: String,
                               leader: String, workers: [String], reviewer: String,
-                              maxCalls: Int) async throws -> AgentCollaborationPreview {
-        try collaborationPreview(await canonicalCallOnce(name: "collaboration_run_create", args: [
+                              maxCalls: Int, workflowRef: String? = nil,
+                              revisionOf: UUID? = nil) async throws -> AgentCollaborationPreview {
+        var args: [String: Any] = [
             "room": room, "source_message_id": sourceMessageID, "mode": mode,
             "leader_name": leader, "worker_names": workers, "reviewer_name": reviewer,
             "max_calls": maxCalls, "deadline_seconds": 900
-        ]))
+        ]
+        let previous = revisionOf.map { $0.uuidString.replacingOccurrences(of: "-", with: "").lowercased() }
+        if let workflowRef { args["workflow_ref"] = workflowRef }
+        if let previous { args["revision_of"] = previous }
+        let preview = try collaborationPreview(await canonicalCallOnce(name: "collaboration_run_create", args: args))
+        guard preview.workflowRef == workflowRef, preview.revisionOf == previous else {
+            throw HubError.badResponse("collaboration workflow version does not match")
+        }
+        return preview
     }
 
     func readCollaboration(runID: UUID) async throws -> AgentCollaborationPreview {
         let wire = runID.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         return try collaborationPreview(await canonicalCallOnce(name: "collaboration_run_get",
                                                         args: ["run_id": wire]))
+    }
+
+    func roomExtensions(roomID: Int) async throws -> [AgentRoomExtension] {
+        struct List: Decodable { let extensions: [AgentRoomExtension] }
+        let result = try await canonicalCallOnce(name: "collaboration_extension_list", args: ["room_id": roomID])
+        guard optIntVal(result["room_id"]) == roomID else { throw HubError.badResponse("extension room changed") }
+        return try JSONDecoder().decode(List.self, from: JSONSerialization.data(withJSONObject: result)).extensions
+    }
+
+    func scopedRoomExtensions(roomID: Int) async throws -> ([AgentRoomExtension], AgentExtensionSubmissionScope) {
+        struct List: Decodable { let extensions: [AgentRoomExtension] }
+        let result = try await canonicalCallOnce(name: "collaboration_extension_list",
+                                                 args: ["room_id": roomID, "include_submission_scope": true])
+        let scope = try extensionSubmissionScope(result, roomID: roomID)
+        let list = try JSONDecoder().decode(List.self, from: JSONSerialization.data(withJSONObject: result))
+        return (list.extensions, scope)
+    }
+
+    private func extensionSubmissionScope(_ result: [String: Any], roomID: Int) throws -> AgentExtensionSubmissionScope {
+        guard optIntVal(result["room_id"]) == roomID,
+              let raw = result["submission_scope"] as? [String: Any],
+              let instanceID = raw["instance_id"] as? String,
+              let ownerID = optIntVal(raw["owner_id"]), optIntVal(raw["room_id"]) == roomID else {
+            throw HubError.badResponse("extension submission scope unavailable")
+        }
+        let scope = AgentExtensionSubmissionScope(instanceID: instanceID, ownerID: ownerID, roomID: roomID)
+        guard scope.isValid else { throw HubError.badResponse("invalid extension submission scope") }
+        return scope
+    }
+
+    struct ExtensionSubmission: Decodable, Identifiable, Sendable {
+        let id: Int
+        let reference: String
+
+        enum CodingKeys: String, CodingKey {
+            case id = "message_id"
+            case reference = "workflow_ref"
+        }
+    }
+
+    func roomExtensionSubmissions(roomID: Int) async throws -> [ExtensionSubmission] {
+        struct List: Decodable { let submissions: [ExtensionSubmission] }
+        let result = try await canonicalCallOnce(name: "collaboration_extension_submissions",
+                                                 args: ["room_id": roomID])
+        guard optIntVal(result["room_id"]) == roomID else { throw HubError.badResponse("extension room changed") }
+        let list = try JSONDecoder().decode(List.self, from: JSONSerialization.data(withJSONObject: result))
+        guard list.submissions.count <= 25, list.submissions.allSatisfy({ $0.id > 0 }),
+              Set(list.submissions.map(\.id)).count == list.submissions.count else {
+            throw HubError.badResponse("invalid extension submission list")
+        }
+        return list.submissions
+    }
+
+    func readExtensionSubmission(roomID: Int, messageID: Int, reference: String) async throws -> String {
+        let result = try await canonicalCallOnce(name: "collaboration_extension_submissions",
+            args: ["room_id": roomID, "message_id": messageID])
+        guard optIntVal(result["room_id"]) == roomID,
+              let submission = result["submission"] as? [String: Any],
+              optIntVal(submission["message_id"]) == messageID, submission["workflow_ref"] as? String == reference,
+              let body = submission["body"] as? String, !body.isEmpty, body.utf8.count <= 16_384 else {
+            throw HubError.badResponse("extension submission differs")
+        }
+        return body
+    }
+
+    func extensionSubmissionOperation(messageID: Int, reference: String,
+                                      scope: AgentExtensionSubmissionScope) async throws -> String {
+        let result = try await canonicalCallOnce(name: "collaboration_extension_submissions",
+            args: ["room_id": scope.roomID, "message_id": messageID, "include_operation_id": true])
+        let returned = try extensionSubmissionScope(result, roomID: scope.roomID)
+        guard scope == returned, let submission = result["submission"] as? [String: Any],
+              optIntVal(submission["message_id"]) == messageID, submission["workflow_ref"] as? String == reference,
+              let operation = submission["operation_id"] as? String,
+              operation.range(of: "^[a-f0-9]{32}$", options: .regularExpression) != nil else {
+            throw HubError.badResponse("extension submission receipt differs")
+        }
+        return operation
+    }
+
+    func lookupExtensionSubmission(operationID: String, reference: String,
+                                   scope: AgentExtensionSubmissionScope) async throws -> Int? {
+        let result = try await canonicalCallOnce(name: "collaboration_extension_submissions",
+            args: ["room_id": scope.roomID, "lookup_operation_id": operationID])
+        let returned = try extensionSubmissionScope(result, roomID: scope.roomID)
+        guard returned == scope else { throw HubError.badResponse("extension submission scope changed") }
+        if result["submission"] is NSNull { return nil }
+        guard let submission = result["submission"] as? [String: Any],
+              let id = optIntVal(submission["message_id"]), id > 0,
+              submission["operation_id"] as? String == operationID,
+              submission["workflow_ref"] as? String == reference else {
+            throw HubError.badResponse("extension submission receipt differs")
+        }
+        return id
+    }
+
+    func setRoomExtension(roomID: Int, familyKey: String, reference: String?, expected: String?)
+        async throws -> AgentRoomExtension {
+        let result = try await canonicalCallOnce(name: "collaboration_extension_set", args: [
+            "room_id": roomID, "family_id": familyKey, "workflow_ref": reference ?? "", "expected_ref": expected ?? ""
+        ])
+        let entry = try JSONDecoder().decode(AgentRoomExtension.self, from: JSONSerialization.data(withJSONObject: result))
+        guard optIntVal(result["room_id"]) == roomID, entry.familyKey == familyKey, entry.activeReference == reference else {
+            throw HubError.badResponse("extension activation receipt differs")
+        }
+        return entry
+    }
+
+    func postExtensionInput(roomID: Int, reference: String, operationID: UUID, body: String,
+                            scope: AgentExtensionSubmissionScope? = nil) async throws -> Int {
+        let id = operationID.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        var args: [String: Any] = ["room_id": roomID, "workflow_ref": reference, "operation_id": id, "body": body]
+        if let scope {
+            guard scope.isValid, scope.roomID == roomID else {
+                throw HubError.badResponse("invalid extension submission target")
+            }
+            args["expected_instance_id"] = scope.instanceID
+            args["expected_owner_id"] = scope.ownerID
+        }
+        let result = try await canonicalCallOnce(name: "collaboration_extension_input", args: args)
+        guard optIntVal(result["room_id"]) == roomID, result["workflow_ref"] as? String == reference,
+              let messageID = optIntVal(result["message_id"]), messageID > 0 else {
+            throw HubError.badResponse("extension input receipt differs")
+        }
+        return messageID
+    }
+
+    func readCollaborationSkills(_ preview: AgentCollaborationPreview) async throws -> AgentCollaborationSkills {
+        let wireID = preview.runID.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let result: [String: Any]
+        do {
+            result = try await canonicalCallOnce(name: "collaboration_run_skills",
+                args: ["run_id": wireID, "room_id": preview.roomID])
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw AgentCollaborationSkillError.unavailable
+        }
+        return try AgentCollaborationSkills(data: JSONSerialization.data(withJSONObject: result), preview: preview)
     }
 
     func readCollaboration(taskID: Int, roomID: Int) async throws -> AgentCollaborationPreview {
@@ -295,6 +444,16 @@ actor HubClient {
             throw HubError.badResponse("collaboration task does not match the current room")
         }
         return preview
+    }
+
+    func returnCollaboration(runID: UUID, roomID: Int, room: String) async throws {
+        let id = runID.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let receipt = try await canonicalCallOnce(name: "collaboration_run_return",
+            args: ["run_id": id, "room_id": roomID, "room": room])
+        guard receipt["run_id"] as? String == id, optIntVal(receipt["room_id"]) == roomID,
+              receipt["returned_for_revision"] as? Bool == true else {
+            throw HubError.badResponse("collaboration return receipt does not match")
+        }
     }
 
     func publishCollaboration(runID: UUID, executionID: UUID, roomID: Int,

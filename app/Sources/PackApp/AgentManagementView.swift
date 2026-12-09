@@ -16,6 +16,7 @@ final class AgentManagementModel: ObservableObject {
     @Published private(set) var pendingRecoveryState: AgentProvisioningRecoveryState?
     @Published private(set) var pendingRecoveryOperationID: UUID?
     @Published private(set) var pendingRecoveryIntent: AgentProvisioningIntent?
+    @Published private(set) var extensionLabCharges: [AgentCostReservation] = []
     @Published var statusMessage = ""
     @Published var errorMessage = ""
 
@@ -23,13 +24,24 @@ final class AgentManagementModel: ObservableObject {
     private var workspaceLease: AgentWorkspaceLease?
     private var executionJournal: AgentExecutionJournal?
     private var manualProviderClient: AgentProviderClient?
+    private var budgetedProviderClient: AgentProviderClient?
     private var collaborationWorkspace: AgentCollaborationWorkspace?
     private var agentDirectory: URL?
     private var hubBindingStore: AgentHubMemberBindingStore?
+    private var pendingExtensionSubmissions: AgentExtensionSubmissionStore?
     private let vault = AgentCredentialVault(backend: AgentKeychainBackend(
         service: PackTrialLaunch.current.service("api", regular: "com.cyou.pack.agent-api.v1")))
     private let hubTokenVault = AgentHubMemberTokenVault(backend: AgentHubMemberKeychainBackend(
         service: PackTrialLaunch.current.service("hub-member", regular: "com.cyou.pack.agent-hub-member.v1")))
+
+    func extensionSubmissionStore() throws -> AgentExtensionSubmissionStore {
+        if let pendingExtensionSubmissions { return pendingExtensionSubmissions }
+        _ = try journalServices()
+        guard let agentDirectory else { throw AgentExtensionSubmissionStoreError.unsafeStorage }
+        let store = try AgentExtensionSubmissionStore(directory: agentDirectory)
+        pendingExtensionSubmissions = store
+        return store
+    }
 
     private func validateDirectory(_ url: URL, requirePrivate: Bool) throws {
         let values = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
@@ -100,18 +112,25 @@ final class AgentManagementModel: ObservableObject {
         return client
     }
 
-    func collaborationServices() throws -> AgentCollaborationWorkspace {
-        if let collaborationWorkspace { return collaborationWorkspace }
+    private func budgetedProviderServices() throws -> AgentProviderClient {
+        if let budgetedProviderClient { return budgetedProviderClient }
         let registry = try registryServices()
         let journal = try journalServices()
-        let bindings = try bindingServices()
         guard let agentDirectory else { throw AgentRegistryError.unsafeStorage }
         let ledger = try AgentCostLedger(directory: agentDirectory)
-        let client = AgentProviderClient(registry: registry, vault: vault,
-                                         journal: journal, costLedger: ledger)
+        let client = AgentProviderClient(registry: registry, vault: vault, journal: journal, costLedger: ledger)
+        budgetedProviderClient = client
+        return client
+    }
+
+    func collaborationServices() throws -> AgentCollaborationWorkspace {
+        if let collaborationWorkspace { return collaborationWorkspace }
+        let client = try budgetedProviderServices()
+        let bindings = try bindingServices()
+        guard let agentDirectory else { throw AgentRegistryError.unsafeStorage }
         let workspace = try AgentCollaborationWorkspace(directory: agentDirectory,
-            registry: registry, memberBindings: bindings, vault: vault,
-            journal: journal, client: client, secretBackend: AgentKeychainBackend(
+            registry: registryServices(), memberBindings: bindings, vault: vault,
+            journal: journalServices(), client: client, secretBackend: AgentKeychainBackend(
                 service: PackTrialLaunch.current.service("executor", regular: "com.cyou.pack.agent-api.v1")))
         collaborationWorkspace = workspace
         return workspace
@@ -615,6 +634,44 @@ final class AgentManagementModel: ObservableObject {
             profileID: profileID, executionID: UUID())
     }
 
+    var extensionLabProfiles: [AgentProfile] {
+        profiles.filter { profile in
+            profile.mode == .officialAPI
+                && ["openai", "gemini-api"].contains(profile.providerID)
+                && profile.enabledCapabilities.contains(.chat)
+                && credentialAvailability[profile.id] == .available
+                && profile.modelID.map { model in
+                    AgentModelPricingCatalog.lookup(providerID: profile.providerID, modelID: model) != nil
+                } == true
+        }
+    }
+
+    func runExtensionLab(_ request: AgentChatRequest, profile: AgentProfile,
+                         executionID: UUID = UUID(), scopeID: UUID,
+                         budgetMicrosUSD: Int64) async throws -> AgentExtensionLabReceipt {
+        let client = try budgetedProviderServices()
+        do {
+            let receipt = try await client.runExtensionLab(request, profile: profile,
+                executionID: executionID, scopeID: scopeID, budgetMicrosUSD: budgetMicrosUSD)
+            extensionLabCharges = await client.pendingExtensionLabCharges()
+            return receipt
+        } catch {
+            extensionLabCharges = await client.pendingExtensionLabCharges()
+            throw error
+        }
+    }
+
+    func refreshExtensionLabCharges() async {
+        guard let client = try? budgetedProviderServices() else { return }
+        extensionLabCharges = await client.pendingExtensionLabCharges()
+    }
+
+    func acknowledgeExtensionLabCharges(_ ids: Set<UUID>) async throws {
+        let client = try budgetedProviderServices()
+        try await client.acknowledgeExtensionLabCharges(ids)
+        extensionLabCharges = await client.pendingExtensionLabCharges()
+    }
+
     static func describe(_ error: Error) -> String {
         if let error = error as? AgentHubBindingError {
             return error.localizedDescription
@@ -661,6 +718,15 @@ final class AgentManagementModel: ObservableObject {
             case .recoveryJournalCleanupRequired: return "凭证操作已完成，但恢复日志清理失败；请重新检查状态"
             case .credentialCleanupRequired: return "配置提交失败且凭证清理未完成；请勿重复添加，先处理恢复状态"
             }
+        }
+        if (error as? AgentExtensionLabError) == .outcomeUnknown {
+            return "这次模型请求可能已发出，本机没有可用回执。请核对服务商记录。"
+        }
+        if (error as? AgentCostLedgerError) == .extensionReviewRequired {
+            return "存在待核对的模型请求。确认账单前，本机暂停新的扩展试跑。"
+        }
+        if let ledgerError = error as? AgentCostLedgerError, case .runBudgetExceeded = ledgerError {
+            return "超出本次共享预算，未发送请求。"
         }
         if let error = error as? AgentCostBudgetError {
             switch error {

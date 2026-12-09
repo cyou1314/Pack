@@ -1,0 +1,999 @@
+import SwiftUI
+import PackCore
+
+@MainActor
+struct AgentExtensionCenterView: View {
+    @ObservedObject var state: AppState
+    let onStart: (AgentRoomReplyTarget, Int, AgentWorkflowVersion) -> Void
+
+    private let catalog = AgentWorkflowCatalog()
+    @State private var entries: [AgentWorkflowVersion] = []
+    @State private var listedRepositoryID: Int64?
+    @State private var skills: [String] = []
+    @State private var roomVersions: [AgentRoomExtension] = []
+    @State private var submissions: [HubClient.ExtensionSubmission] = []
+    @State private var localPending: [AgentExtensionSubmissionStore.Pending] = []
+    @State private var target: AgentRoomReplyTarget?
+    @State private var editor: Edit?
+    @State private var authoring = false
+    @State private var showPrivateRepository = false
+    @State private var authoredDraft: AgentExtensionDraft?
+    @State private var launch: Launch?
+    @State private var readyToOpen: (Launch, Int)?
+    @State private var submissionScope: AgentExtensionSubmissionScope?
+    @State private var busy = false
+    @State private var status = ""
+
+    private struct Edit: Identifiable {
+        let id = UUID()
+        let draft: AgentExtensionDraft
+        var expectedRepositoryID: Int64? = nil
+    }
+
+    private struct Launch: Identifiable {
+        let id = UUID()
+        let version: AgentWorkflowVersion
+        let target: AgentRoomReplyTarget
+        let scope: AgentExtensionSubmissionScope
+        let pending: AgentExtensionSubmissionIntent?
+    }
+
+    private var latest: [AgentWorkflowVersion] {
+        Dictionary(grouping: entries, by: { entry in
+            "\(entry.repositoryID ?? 0):\(entry.template.familyKey)"
+        }).values.compactMap {
+            $0.max { $0.template.version < $1.template.version }
+        }.sorted { $0.template.name.localizedStandardCompare($1.template.name) == .orderedAscending }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("当前房间：\(state.currentRoom)").foregroundStyle(.secondary)
+                Spacer()
+                Button("从 GitHub 刷新") { Task { await refresh() } }
+                Button(state.privateExtensionCatalog?.privateRepositoryName ?? "连接私有扩展仓库…") {
+                    showPrivateRepository = true
+                }
+                Menu("从示例创建") {
+                    Button("资料审阅") { editor = .init(draft: .documentReviewExample()) }
+                    Button("GitHub 变更审阅") { editor = .init(draft: .githubReviewExample()) }
+                    Button("用对话起草…") { authoring = true }
+                }
+                Button("新建扩展…") {
+                    var draft = AgentExtensionDraft()
+                    draft.inputFields = [.init(label: "任务资料", kind: .paragraph)]
+                    editor = .init(draft: draft)
+                }.buttonStyle(.borderedProminent)
+            }.disabled(busy)
+            if busy { ProgressView().controlSize(.small) }
+            if !status.isEmpty { Text(status).font(.caption).textSelection(.enabled) }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    if !localPending.isEmpty, state.agentReplyTarget() == target { localPendingSubmissions }
+                    if !submissions.isEmpty, state.agentReplyTarget() == target { pendingSubmissions }
+                    ForEach(latest) { entry in extensionRow(entry) }
+                    if latest.isEmpty, !busy { Text("暂无已加载的模板").foregroundStyle(.secondary) }
+                }
+            }
+        }
+        .padding(16)
+        .task { await refresh() }
+        .sheet(isPresented: $showPrivateRepository, onDismiss: { Task { await refresh() } }) {
+            AgentPrivateExtensionRepositoryView(state: state)
+        }
+        .sheet(isPresented: $authoring, onDismiss: {
+            if let draft = authoredDraft {
+                authoredDraft = nil
+                editor = .init(draft: draft)
+            }
+        }) {
+            AgentExtensionAuthoringView { draft in
+                authoredDraft = draft
+                authoring = false
+            }
+        }
+        .sheet(item: $editor, onDismiss: {
+            if listedRepositoryID != state.privateExtensionCatalog?.privateRepositoryID {
+                Task { await refresh() }
+            }
+        }) { edit in
+            AgentExtensionEditorView(state: state, knownSkills: skills, draft: edit.draft,
+                                     expectedRepositoryID: edit.expectedRepositoryID) { saved in
+                editor = nil
+                entries.removeAll { $0.repositoryID == saved.repositoryID && $0.template.id == saved.template.id }
+                entries.append(saved)
+                status = "已保存 \(saved.template.name) v\(saved.template.version) 到私有 GitHub 仓库。"
+            }
+        }
+        .sheet(item: $launch, onDismiss: openConfirmed) { item in
+            AgentExtensionRunView(state: state, version: item.version, target: item.target,
+                                  scope: item.scope, pending: item.pending) { source in
+                readyToOpen = (item, source)
+                launch = nil
+            }
+        }
+    }
+
+    private func extensionRow(_ entry: AgentWorkflowVersion) -> some View {
+        let template = entry.template
+        let release = roomVersions.first { $0.familyKey == template.familyKey }
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(template.name).font(.headline)
+                let defaultLabel = template.extensionConfig == nil ? "可复制的工作流" : "房间尚未启用"
+                Text(release?.activeReference.map { "当前使用 v\(referenceVersion($0))" } ?? defaultLabel)
+                    .font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    Button("复制…") { editor = .init(draft: .init(from: template, copying: true)) }
+                    if template.extensionConfig != nil {
+                        if let repositoryID = entry.repositoryID,
+                           repositoryID == state.privateExtensionCatalog?.privateRepositoryID {
+                            Button("编辑新版本…") {
+                                editor = .init(draft: .init(from: template), expectedRepositoryID: repositoryID)
+                            }
+                        }
+                        Button("启用 v\(template.version)") {
+                            Task { await activate(reference: entry.id, family: template.familyKey, replacing: release?.activeReference) }
+                        }.disabled(target == nil || release?.activeReference == entry.id)
+                        if let active = release?.activeReference {
+                            Button("打开功能…") { Task { await open(reference: active) } }
+                                .buttonStyle(.borderedProminent)
+                        }
+                        if let release {
+                            Menu("版本管理") {
+                                if let active = release.activeReference {
+                                    Button("停用") {
+                                        Task { await activate(reference: nil, family: template.familyKey, replacing: active) }
+                                    }
+                                }
+                                if let previous = release.previousReference, previous != release.activeReference {
+                                    Button("恢复至 v\(referenceVersion(previous))") {
+                                        Task { await activate(reference: previous, family: template.familyKey,
+                                                              replacing: release.activeReference) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }.disabled(busy)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }.frame(maxWidth: .infinity)
+    }
+
+    private var localPendingSubmissions: some View {
+        GroupBox("待核对的本机提交") {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(localPending) { item in
+                    HStack {
+                        Text("v\(referenceVersion(item.reference)) · \(item.intent.operationID.prefix(8))")
+                        Spacer()
+                        Button("仅核对回执") { Task { await checkPendingReceipt(item) } }.disabled(busy)
+                    }
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }.frame(maxWidth: .infinity)
+    }
+
+    private func checkPendingReceipt(_ item: AgentExtensionSubmissionStore.Pending) async {
+        guard !busy, let target, let scope = submissionScope, state.agentReplyTarget() == target else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let client = try state.collaborationClient(for: target)
+            let id = try await client.lookupExtensionSubmission(operationID: item.intent.operationID,
+                reference: item.reference, scope: scope)
+            guard state.agentReplyTarget() == target, !Task.isCancelled else { return }
+            if let id {
+                let isActive = roomVersions.contains { $0.activeReference == item.reference }
+                status = isActive ? "已核实原表单为消息 #\(id)。可从「已提交表单」继续，未重发。" :
+                    "已核实旧版表单为消息 #\(id)，未重发。若要开始新的协作任务，请先恢复原版本。"
+                await refreshSubmissions(client, in: target)
+            } else {
+                status = "Hub 未返回原提交的回执。本机保留原编号，未发送任何表单。"
+            }
+        } catch {
+            guard state.agentReplyTarget() == target, !Task.isCancelled else { return }
+            status = "无法核实原回执。本机记录仍保留，未发送任何表单。"
+        }
+    }
+
+    private var pendingSubmissions: some View {
+        GroupBox("已提交表单") {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(submissions) { submission in
+                    let templateID = submission.reference.split(separator: "@", maxSplits: 1).first.map { String($0) }
+                    let name = entries.first { $0.template.id == templateID }?.template.name ?? "扩展"
+                    HStack {
+                        Text("\(name) · v\(referenceVersion(submission.reference)) · 消息 #\(submission.id)")
+                        Spacer()
+                        Button("继续预留任务…") {
+                            Task { await open(reference: submission.reference, sourceID: submission.id) }
+                        }.disabled(busy)
+                    }
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }.frame(maxWidth: .infinity)
+    }
+
+    private func referenceVersion(_ ref: String) -> String {
+        let descriptor = ref.split(separator: "@", maxSplits: 1).first ?? ""
+        return descriptor.split(separator: ":").last.map { String($0) } ?? "?"
+    }
+
+    private func refresh() async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        status = ""
+        do {
+            entries = try await catalog.latest()
+        } catch {
+            entries = []
+            status = "暂时无法读取公开扩展示例。"
+        }
+        let privateCatalog = state.privateExtensionCatalog
+        listedRepositoryID = privateCatalog?.privateRepositoryID
+        if let privateCatalog {
+            do {
+                entries += try await privateCatalog.latest()
+            } catch {
+                status = "暂时无法读取已连接的私有目录。请核对仓库和令牌。"
+            }
+        }
+        target = nil
+        submissionScope = nil
+        localPending = []
+        roomVersions = []
+        submissions = []
+        guard let room = state.agentReplyTarget() else {
+            if status.isEmpty { status = "连接当前房间后可启用扩展。" }
+            return
+        }
+        do {
+            let client = try state.collaborationClient(for: room)
+            let (roomReleases, scope) = try await client.scopedRoomExtensions(roomID: room.roomID)
+            guard state.agentReplyTarget() == room, !Task.isCancelled else { return }
+            target = room
+            submissionScope = scope
+            roomVersions = roomReleases
+            await refreshSubmissions(client, in: room)
+            let names = (try? await state.extensionSkillNames()) ?? []
+            guard state.agentReplyTarget() == room, !Task.isCancelled else { return }
+            skills = names
+        } catch {
+            if status.isEmpty { status = "无法核实当前 Hub 的扩展提交身份。请确认 Hub 与 App 版本匹配。" }
+        }
+    }
+
+    private func refreshSubmissions(_ client: HubClient, in room: AgentRoomReplyTarget) async {
+        let pending = try? await client.roomExtensionSubmissions(roomID: room.roomID)
+        guard state.agentReplyTarget() == room, !Task.isCancelled else { return }
+        submissions = pending ?? []
+        if let scope = submissionScope {
+            do { localPending = try AgentManagementModel.shared.extensionSubmissionStore().intents(scope: scope) }
+            catch {
+                localPending = []
+                if status.isEmpty { status = "无法读取本机待核对的表单记录。" }
+            }
+        }
+        if pending == nil, status.isEmpty { status = "当前 Hub 暂时无法读取待继续的表单。" }
+    }
+
+    private func activate(reference: String?, family: String, replacing expected: String?) async {
+        guard !busy, let target, state.agentReplyTarget() == target else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            if let reference {
+                let version = try await state.workflowVersion(reference: reference)
+                guard version.template.extensionConfig != nil, version.template.familyKey == family else {
+                    throw AgentWorkflowCatalogError.invalidDraft
+                }
+            }
+            let client = try state.collaborationClient(for: target)
+            let saved = try await client.setRoomExtension(roomID: target.roomID, familyKey: family,
+                                                         reference: reference, expected: expected)
+            guard state.agentReplyTarget() == target else { return }
+            roomVersions.removeAll { $0.familyKey == family }
+            roomVersions.append(saved)
+            status = reference == nil ? "已在当前房间停用。" : "当前房间已启用所选版本。"
+            await refreshSubmissions(client, in: target)
+        } catch {
+            status = "启用状态待核对。请刷新后确认当前版本。"
+        }
+    }
+
+    private func open(reference: String, sourceID: Int? = nil) async {
+        guard !busy, let target, let scope = submissionScope,
+              scope.roomID == target.roomID, state.agentReplyTarget() == target else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let version = try await state.workflowVersion(reference: reference)
+            guard version.template.extensionConfig != nil, state.agentReplyTarget() == target else {
+                throw AgentWorkflowCatalogError.invalidDraft
+            }
+            let store = try AgentManagementModel.shared.extensionSubmissionStore()
+            if let sourceID {
+                let client = try state.collaborationClient(for: target)
+                let operation = try await client.extensionSubmissionOperation(
+                    messageID: sourceID, reference: reference, scope: scope)
+                guard state.agentReplyTarget() == target, !Task.isCancelled else { return }
+                try store.complete(scope: scope, reference: reference, operationID: operation)
+                localPending = try store.intents(scope: scope)
+                onStart(target, sourceID, version)
+            } else {
+                let pending = try store.intent(scope: scope, reference: reference)
+                launch = .init(version: version, target: target, scope: scope, pending: pending)
+            }
+        } catch {
+            status = "无法打开此版本或核实本机待提交记录。未发送新表单。"
+        }
+    }
+
+    private func openConfirmed() {
+        if let (item, source) = readyToOpen {
+            readyToOpen = nil
+            guard state.agentReplyTarget() == item.target else { return }
+            localPending = (try? AgentManagementModel.shared.extensionSubmissionStore().intents(scope: item.scope)) ?? []
+            onStart(item.target, source, item.version)
+        } else if let target {
+            Task { await reconcileSubmissions(in: target) }
+        }
+    }
+
+    private func reconcileSubmissions(in room: AgentRoomReplyTarget) async {
+        guard !busy, state.agentReplyTarget() == room,
+              let client = try? state.collaborationClient(for: room) else { return }
+        busy = true
+        defer { busy = false }
+        await refreshSubmissions(client, in: room)
+    }
+}
+
+@MainActor
+private struct AgentPrivateExtensionRepositoryView: View {
+    @ObservedObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var repository = ""
+    @State private var token = ""
+    @State private var busy = false
+    @State private var status = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("GitHub 私有扩展仓库").font(.headline)
+            if let name = state.privateExtensionCatalog?.privateRepositoryName {
+                Text("当前连接 \(name)").foregroundStyle(.secondary)
+            }
+            TextField("仓库所有者/仓库名", text: $repository)
+            SecureField("GitHub 令牌", text: $token)
+            Text("令牌需具备该仓库的 Contents 读写权限，仅用于本次 App 会话。保存版本前会显示目标仓库。")
+                .font(.caption).foregroundStyle(.secondary)
+            if !status.isEmpty { Text(status).font(.caption).textSelection(.enabled) }
+            HStack {
+                Button("关闭") { dismiss() }
+                if state.privateExtensionCatalog != nil {
+                    Button("断开连接") {
+                        state.privateExtensionCatalog = nil
+                        dismiss()
+                    }
+                }
+                Spacer()
+                Button("核验并连接") { Task { await connect() } }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(repository.isEmpty || token.isEmpty)
+            }
+        }
+        .padding(16)
+        .frame(minWidth: 460)
+        .disabled(busy)
+        .interactiveDismissDisabled(busy)
+    }
+
+    private func connect() async {
+        guard !busy else { return }
+        busy = true
+        status = "正在核验仓库…"
+        let credential = token
+        token = ""
+        defer { busy = false }
+        do {
+            state.privateExtensionCatalog = try await AgentWorkflowCatalog.connectPrivate(repository: repository,
+                                                                                           token: credential)
+            dismiss()
+        } catch AgentWorkflowCatalogError.privateRepositoryRequired {
+            status = "请选择你有权限的 GitHub 私有仓库。"
+        } catch AgentWorkflowCatalogError.invalidRepository {
+            status = "请用「仓库所有者/仓库名」填写一个可用仓库。"
+        } catch {
+            status = "连接未确认。请检查仓库和令牌访问权限。"
+        }
+    }
+}
+
+@MainActor
+private struct AgentExtensionEditorView: View {
+    @ObservedObject var state: AppState
+    let knownSkills: [String]
+    let expectedRepositoryID: Int64?
+    let onSave: (AgentWorkflowVersion) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft: AgentExtensionDraft
+    @State private var budget: String
+    @State private var skillNames: String
+    @State private var previewInput = ""
+    @State private var previewValues: [UUID: String] = [:]
+    @State private var previewEvidence: AgentGitHubReviewEvidence?
+    @State private var previewPreparation: AgentExtensionPreparationRun?
+    @State private var lab: Lab?
+    @State private var showPrivateRepository = false
+    @State private var busy = false
+    @State private var status = ""
+
+    private struct Lab: Identifiable {
+        let id = UUID()
+        let template: AgentWorkflowTemplate
+        let sample: String
+    }
+
+    init(state: AppState, knownSkills: [String], draft: AgentExtensionDraft,
+         expectedRepositoryID: Int64?, onSave: @escaping (AgentWorkflowVersion) -> Void) {
+        self.state = state
+        self.knownSkills = knownSkills
+        self.expectedRepositoryID = expectedRepositoryID
+        self.onSave = onSave
+        _draft = State(initialValue: draft)
+        _budget = State(initialValue: String(format: "%.6f", Double(draft.budgetMicrosUSD) / 1_000_000))
+        _skillNames = State(initialValue: draft.skillNames.joined(separator: "、"))
+    }
+
+    private var catalog: AgentWorkflowCatalog? {
+        guard let catalog = state.privateExtensionCatalog,
+              expectedRepositoryID == nil || catalog.privateRepositoryID == expectedRepositoryID else { return nil }
+        return catalog
+    }
+
+    private var configured: AgentExtensionDraft? {
+        guard let dollars = Double(budget), dollars.isFinite, (0.000001...10_000).contains(dollars) else { return nil }
+        var value = draft
+        value.budgetMicrosUSD = Int64((dollars * 1_000_000).rounded())
+        value.skillNames = skillNames.split(whereSeparator: { "、，,\n".contains($0) })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        return value
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("编辑扩展").font(.headline)
+            Form {
+                TextField("功能名称", text: $draft.name)
+                inputEditor
+                toolEditor
+                AgentExtensionPreparationEditor(steps: $draft.preparationSteps, githubEnabled: draft.githubReview != nil)
+                outputEditor
+                HStack {
+                    TextField("Hub 技能（用顿号分隔）", text: $skillNames)
+                    if !knownSkills.isEmpty {
+                        Menu("添加技能") {
+                            ForEach(knownSkills, id: \.self) { skill in
+                                Button(skill) {
+                                    let selected = configured?.skillNames ?? []
+                                    guard !selected.contains(skill) else { return }
+                                    skillNames = (selected + [skill]).joined(separator: "、")
+                                }
+                            }
+                        }
+                    }
+                }
+                Picker("协作方式", selection: $draft.mode) {
+                    Text("单 Agent").tag("focus")
+                    Text("独立对比").tag("compare")
+                    Text("分工与复核").tag("team")
+                }.onChange(of: draft.mode) { _, mode in
+                    draft.workerCount = AgentWorkflowTemplate.workers(for: mode).lowerBound
+                }
+                if draft.mode != "focus" {
+                    Stepper("参与 Agent 数量 · \(draft.workerCount)", value: $draft.workerCount,
+                            in: AgentWorkflowTemplate.workers(for: draft.mode))
+                }
+                TextField("默认预算（美元）", text: $budget)
+                ForEach(AgentWorkflowTemplate.roles(for: draft.mode), id: \.self) { role in
+                    TextField(extensionRoleLabel(role), text: Binding(
+                        get: { draft.instructions[role, default: ""] },
+                        set: { draft.instructions[role] = $0 }), axis: .vertical)
+                        .lineLimit(2...5)
+                }
+                Section("试填与预览") {
+                    if let configured, let template = try? configured.definition() {
+                        AgentExtensionFormFields(config: template.extensionConfig,
+                                                 legacyInput: $previewInput, values: $previewValues)
+                        if let plan = try? template.extensionPreparationPlan(values: previewValues) {
+                            AgentExtensionPreparationView(plan: plan, run: $previewPreparation)
+                        } else if template.extensionConfig?.preparationSteps == nil, let step = template.extensionConfig?.githubReview {
+                            AgentExtensionGitHubPreview(step: step,
+                                request: try? template.extensionGitHubRequest(values: previewValues),
+                                evidence: $previewEvidence)
+                        }
+                        let result = extensionFormSource(template, input: previewInput, values: previewValues,
+                                                         evidence: previewEvidence,
+                                                         preparation: previewPreparation)
+                        switch result {
+                        case .success(let source):
+                            extensionRequestPreview(template, source: source)
+                        case .failure(let error):
+                            Text(extensionFormMessage(error)).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Button("用样例对比模型…") {
+                            lab = .init(template: template, sample: (try? result.get()) ?? "")
+                        }
+                        if let columns = template.extensionConfig?.outputSections {
+                            LabeledContent("交付栏目", value: columns.map(\.title).joined(separator: " · "))
+                        }
+                        Button("重置试填") {
+                            previewInput = ""
+                            previewValues = [:]
+                            previewEvidence = nil
+                            previewPreparation = nil
+                        }
+                    } else {
+                        Text("请填写名称和角色指令，并检查表单、工具与结果栏目配置。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Section("保存位置") {
+                    if let name = catalog?.privateRepositoryName {
+                        Text("保存到 \(name)。版本包含角色指令、表单字段和默认值。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else if expectedRepositoryID != nil {
+                        Text("重新连接此版本原来的私有仓库后继续编辑。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Button(catalog == nil ? "连接 GitHub 私有仓库…" : "更换或重新连接仓库…") {
+                        showPrivateRepository = true
+                    }
+                }
+            }
+            .disabled(busy)
+            if !status.isEmpty { Text(status).font(.caption).textSelection(.enabled) }
+            HStack {
+                Button("关闭") { dismiss() }.disabled(busy)
+                Spacer()
+                Button("保存到私有仓库") { Task { await save() } }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(busy || catalog == nil || configured.flatMap { try? $0.definition() } == nil)
+            }
+        }.padding(16).frame(minWidth: 560, minHeight: 490)
+            .interactiveDismissDisabled(busy)
+            .sheet(isPresented: $showPrivateRepository) {
+                AgentPrivateExtensionRepositoryView(state: state)
+            }
+            .sheet(item: $lab) { item in
+                AgentExtensionComparisonView(template: item.template, sample: item.sample)
+            }
+    }
+
+    private var inputEditor: some View {
+        Section("表单字段") {
+            if draft.inputFields.isEmpty {
+                TextField("单一输入框名称", text: $draft.inputLabel)
+            }
+            ForEach($draft.inputFields) { $field in
+                let id = field.id
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        TextField("字段名称", text: $field.label)
+                        Button("上移") { moveField(id) }
+                            .disabled(draft.inputFields.first?.id == id)
+                        Button("删除", role: .destructive) {
+                            draft.inputFields.removeAll { $0.id == id }
+                            previewValues.removeValue(forKey: id)
+                            if draft.githubReview?.linkFieldID == id { draft.githubReview?.linkFieldID = nil }
+                        }
+                    }
+                    Picker("类型", selection: Binding(get: { field.kind }, set: { kind in
+                        field.kind = kind
+                        field.options = []
+                        field.defaultValue = ""
+                        previewValues.removeValue(forKey: id)
+                        if kind != .shortText, draft.githubReview?.linkFieldID == id {
+                            draft.githubReview?.linkFieldID = nil
+                        }
+                    })) {
+                        ForEach(AgentExtensionInputField.Kind.allCases) { kind in
+                            Text(kind.displayName).tag(kind)
+                        }
+                    }
+                    Toggle("必填", isOn: $field.required)
+                        .onChange(of: field.required) { _, required in
+                            if !required, draft.githubReview?.linkFieldID == id {
+                                draft.githubReview?.linkFieldID = nil
+                            }
+                        }
+                    if field.kind == .choice {
+                        TextField("选项，每行一项", text: Binding(
+                            get: { field.options.joined(separator: "\n") },
+                            set: { field.options = $0.components(separatedBy: .newlines) }), axis: .vertical)
+                            .lineLimit(2...5)
+                    }
+                    TextField("默认值", text: $field.defaultValue)
+                }.buttonStyle(.borderless)
+            }
+            Button("添加字段") { draft.inputFields.append(.init(label: "")) }
+                .disabled(draft.inputFields.count >= AgentExtensionDraft.fieldLimit)
+        }
+    }
+
+    private var toolEditor: some View {
+        Section("公开资料工具") {
+            Toggle("读取 GitHub PR", isOn: Binding(
+                get: { draft.githubReview != nil },
+                set: { enabled in
+                    draft.githubReview = enabled ? .init(repository: "") : nil
+                    if enabled, !draft.preparationSteps.isEmpty {
+                        if draft.preparationSteps.count < 5 {
+                            draft.preparationSteps.insert(.init(kind: .github, label: "GitHub PR 资料"), at: 0)
+                        }
+                    } else if !enabled {
+                        draft.preparationSteps.removeAll { $0.kind == .github }
+                        draft.preparationSteps.removeUnavailableUpstreamReferences()
+                    }
+                    previewEvidence = nil
+                    previewPreparation = nil
+                })).disabled(draft.githubReview == nil && draft.preparationSteps.count >= 5)
+            if draft.githubReview != nil {
+                TextField("允许的仓库（所有者/仓库）", text: Binding(
+                    get: { draft.githubReview?.repository ?? "" },
+                    set: { draft.githubReview?.repository = $0 }))
+                Picker("PR 链接来自", selection: Binding(
+                    get: { draft.githubReview?.linkFieldID },
+                    set: { draft.githubReview?.linkFieldID = $0 })) {
+                    Text("选择一个必填短文本字段").tag(UUID?.none)
+                    ForEach(draft.inputFields.filter { $0.required && $0.kind == .shortText }) { field in
+                        Text(field.label.isEmpty ? "未命名字段" : field.label).tag(Optional(field.id))
+                    }
+                }
+                Toggle("包含有限的公开 Diff 片段", isOn: Binding(
+                    get: { draft.githubReview?.includeDiffExcerpts ?? false },
+                    set: { draft.githubReview?.includeDiffExcerpts = $0 }))
+            }
+        }
+    }
+
+    private var outputEditor: some View {
+        Section("结果格式") {
+            if draft.outputSections.isEmpty {
+                Text("自由文本").foregroundStyle(.secondary)
+            }
+            ForEach($draft.outputSections) { $section in
+                let id = section.id
+                HStack {
+                    TextField("栏目名称", text: $section.title)
+                    Button("上移") { moveSection(id) }
+                        .disabled(draft.outputSections.first?.id == id)
+                    Button("删除", role: .destructive) { draft.outputSections.removeAll { $0.id == id } }
+                }.buttonStyle(.borderless)
+            }
+            Button("添加栏目") { draft.outputSections.append(.init(title: "")) }
+                .disabled(draft.outputSections.count >= AgentExtensionDraft.sectionLimit)
+        }
+    }
+
+    private func moveField(_ id: UUID) {
+        guard let index = draft.inputFields.firstIndex(where: { $0.id == id }), index > 0 else { return }
+        draft.inputFields.swapAt(index, index - 1)
+    }
+
+    private func moveSection(_ id: UUID) {
+        guard let index = draft.outputSections.firstIndex(where: { $0.id == id }), index > 0 else { return }
+        draft.outputSections.swapAt(index, index - 1)
+    }
+
+    private func save() async {
+        guard !busy, let configured, let catalog else { return }
+        busy = true
+        status = "正在提交 GitHub 版本…"
+        defer { busy = false }
+        do {
+            onSave(try await catalog.savePrivate(configured))
+        } catch AgentWorkflowCatalogError.invalidToken {
+            status = "GitHub 拒绝写入。请检查当前令牌的 Contents 写权限。"
+        } catch AgentWorkflowCatalogError.privateRepositoryRequired, AgentWorkflowCatalogError.repositoryChanged {
+            status = "仓库身份、可见性或默认分支已变化。请在扩展中心核对后重新连接。"
+        } catch AgentWorkflowCatalogError.conflict {
+            status = "GitHub 目录已变化。请刷新并从最新版本重新编辑。"
+        } catch {
+            status = "暂未确认保存结果。保留当前草稿，可再次提交同一版本以核对。"
+        }
+    }
+}
+
+@MainActor
+private struct AgentExtensionRunView: View {
+    @ObservedObject var state: AppState
+    let version: AgentWorkflowVersion
+    let target: AgentRoomReplyTarget
+    let scope: AgentExtensionSubmissionScope
+    @State private var pending: AgentExtensionSubmissionIntent?
+    let onConfirmed: (Int) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var input = ""
+    @State private var values: [UUID: String] = [:]
+    @State private var evidence: AgentGitHubReviewEvidence?
+    @State private var preparation: AgentExtensionPreparationRun?
+    @State private var busy = false
+    @State private var status = ""
+
+    init(state: AppState, version: AgentWorkflowVersion, target: AgentRoomReplyTarget,
+         scope: AgentExtensionSubmissionScope, pending: AgentExtensionSubmissionIntent?,
+         onConfirmed: @escaping (Int) -> Void) {
+        self.state = state
+        self.version = version
+        self.target = target
+        self.scope = scope
+        self._pending = State(initialValue: pending)
+        self.onConfirmed = onConfirmed
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("\(version.template.name) · v\(version.template.version)").font(.headline)
+            Text("目标房间：\(target.room)").font(.caption)
+            let result = extensionFormSource(version.template, input: input, values: values,
+                                             evidence: evidence, preparation: preparation)
+            let body = pending?.body ?? (try? result.get())
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    AgentExtensionFormFields(config: version.template.extensionConfig, legacyInput: $input, values: $values)
+                        .disabled(busy || pending != nil)
+                    if let plan = try? version.template.extensionPreparationPlan(values: values) {
+                        AgentExtensionPreparationView(plan: plan, run: $preparation)
+                            .disabled(busy || pending != nil || state.agentReplyTarget() != target)
+                    } else if version.template.extensionConfig?.preparationSteps == nil,
+                              let step = version.template.extensionConfig?.githubReview {
+                        AgentExtensionGitHubPreview(step: step,
+                            request: try? version.template.extensionGitHubRequest(values: values), evidence: $evidence)
+                            .disabled(busy || pending != nil || state.agentReplyTarget() != target)
+                    }
+                    if let body {
+                        extensionRequestPreview(version.template, source: body)
+                    } else if case .failure(let error) = result {
+                        Text(extensionFormMessage(error)).font(.caption).foregroundStyle(.secondary)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if !status.isEmpty {
+                Text(status).font(.caption)
+            } else if pending != nil {
+                Text("上次回执待核对。「核对并继续」会沿用原提交。").font(.caption)
+            }
+            HStack {
+                Button("关闭") { dismiss() }.disabled(busy)
+                Spacer()
+                let includesEvidence = version.template.extensionConfig?.githubReview != nil
+                    || version.template.extensionConfig?.preparationSteps != nil
+                let sendLabel = includesEvidence ? "将表单和预览资料发到群聊" : "发到群聊并打开协作"
+                Button(pending == nil ? sendLabel : "核对并继续") {
+                    if let body { Task { await start(body: body) } }
+                }.buttonStyle(.borderedProminent)
+                    .disabled(busy || body == nil || state.agentReplyTarget() != target)
+            }
+        }.padding(16).frame(minWidth: 540, minHeight: 330)
+            .interactiveDismissDisabled(busy)
+    }
+
+    private func start(body: String) async {
+        guard !busy, state.agentReplyTarget() == target else { return }
+        busy = true
+        defer { busy = false }
+        let store: AgentExtensionSubmissionStore
+        let intent: AgentExtensionSubmissionIntent
+        let client: HubClient
+        do {
+            client = try state.collaborationClient(for: target)
+            store = try AgentManagementModel.shared.extensionSubmissionStore()
+            intent = try store.stage(scope: scope, reference: version.id, body: body)
+        } catch {
+            status = "无法保存或恢复提交编号。本次没有发送新表单。"
+            return
+        }
+        pending = intent
+        do {
+            let source = try await client.postExtensionInput(roomID: target.roomID, reference: version.id,
+                                                             operationID: intent.id, body: intent.body, scope: scope)
+            try store.complete(scope: scope, reference: version.id, operationID: intent.operationID)
+            await state.refresh()
+            guard state.agentReplyTarget() == target else { return }
+            onConfirmed(source)
+        } catch {
+            status = "发布回执待核对。请确认房间仍启用此版本，继续时将沿用同一次提交。"
+        }
+    }
+}
+
+@MainActor
+private struct AgentExtensionGitHubPreview: View {
+    let step: AgentGitHubReviewStep
+    let request: AgentGitHubReviewRequest?
+    @Binding var evidence: AgentGitHubReviewEvidence?
+    @State private var loading = false
+    @State private var status = ""
+    @State private var fetchID: UUID?
+    @State private var fetchTask: Task<Void, Never>?
+    @State private var showEvidence = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            LabeledContent("GitHub 仓库范围", value: step.repository)
+            if let request {
+                Text(verbatim: request.pullRequestURL).font(.caption).textSelection(.enabled)
+                HStack {
+                    Button(loading ? "正在读取…" : "从 GitHub 读取并预览") {
+                        read(request)
+                    }.disabled(loading)
+                    if loading { Button("停止读取") { cancelRead() } }
+                }
+                if let evidence, evidence.request == request {
+                    DisclosureGroup("已读取的公开资料", isExpanded: $showEvidence) {
+                        ScrollView {
+                            Text(verbatim: evidence.sourceText).font(.caption).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }.frame(maxHeight: 220)
+                    }
+                }
+            }
+            if !status.isEmpty { Text(status).font(.caption).foregroundStyle(.secondary) }
+        }.onChange(of: request) { _, _ in
+            cancelRead()
+            evidence = nil
+            showEvidence = false
+            status = ""
+        }.onDisappear { cancelRead() }
+    }
+
+    private func cancelRead() {
+        fetchID = nil
+        fetchTask?.cancel()
+        fetchTask = nil
+        loading = false
+    }
+
+    private func read(_ request: AgentGitHubReviewRequest) {
+        guard !loading else { return }
+        let id = UUID()
+        fetchID = id
+        evidence = nil
+        status = ""
+        loading = true
+        fetchTask = Task { await performRead(request, id: id) }
+    }
+
+    private func performRead(_ request: AgentGitHubReviewRequest, id: UUID) async {
+        defer {
+            if fetchID == id {
+                loading = false
+                fetchTask = nil
+            }
+        }
+        do {
+            let result = try await AgentGitHubReviewClient().read(request)
+            guard fetchID == id, !Task.isCancelled else { return }
+            evidence = result
+            showEvidence = true
+            status = "已读取提交 \(result.headSHA.prefix(10))。展开可审阅将使用的资料。"
+        } catch {
+            guard fetchID == id, !Task.isCancelled else { return }
+            switch error as? AgentGitHubReviewError {
+            case .rateLimited: status = "GitHub 暂时限制公开读取，请稍后重试。"
+            case .pullRequestChanged: status = "读取期间 PR 有更新。请重新读取新提交。"
+            case .responseTooLarge: status = "GitHub 响应超过本次预览支持的大小。"
+            default: status = "公开 PR 资料暂不可用。请核对链接和 GitHub 连接。"
+            }
+        }
+    }
+}
+
+private extension AgentExtensionInputField.Kind {
+    var displayName: String {
+        switch self {
+        case .shortText: return "短文本"
+        case .paragraph: return "多行文本"
+        case .choice: return "下拉选项"
+        }
+    }
+}
+
+private struct AgentExtensionFormFields: View {
+    let config: AgentExtensionConfiguration?
+    @Binding var legacyInput: String
+    @Binding var values: [UUID: String]
+
+    var body: some View {
+        if let fields = config?.inputFields {
+            ForEach(fields) { field in
+                let label = field.required ? field.label + "（必填）" : field.label
+                let value = Binding(get: { values[field.id] ?? field.defaultValue },
+                                    set: { values[field.id] = $0 })
+                switch field.kind {
+                case .shortText, .paragraph:
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(label).font(.caption)
+                        if field.kind == .paragraph {
+                            TextField(field.label, text: value, axis: .vertical).lineLimit(3...7)
+                        } else {
+                            TextField(field.label, text: value)
+                        }
+                    }
+                case .choice:
+                    Picker(label, selection: value) {
+                        Text("请选择").tag("")
+                        ForEach(field.options, id: \.self) { Text($0).tag($0) }
+                    }
+                }
+            }
+        } else {
+            TextField(config?.inputLabel ?? "任务资料", text: $legacyInput, axis: .vertical).lineLimit(3...7)
+        }
+    }
+}
+
+private func extensionFormSource(_ template: AgentWorkflowTemplate, input: String,
+                                 values: [UUID: String],
+                                 evidence: AgentGitHubReviewEvidence?,
+                                 preparation: AgentExtensionPreparationRun?) -> Result<String, Error> {
+    Result {
+        if let fields = template.extensionConfig?.inputFields {
+            let currentIDs = Set(fields.map(\.id))
+            let filtered = values.filter { currentIDs.contains($0.key) }
+            let request = try template.extensionGitHubRequest(values: filtered)
+            let matchingEvidence = evidence?.request == request ? evidence : nil
+            return try template.extensionSource(values: filtered, githubEvidence: matchingEvidence,
+                                                preparation: preparation)
+        }
+        return try template.extensionSource(input: input)
+    }
+}
+
+private func extensionFormMessage(_ error: Error) -> String {
+    if error is AgentExtensionPreparationError { return "请先完成并审阅所有资料步骤。" }
+    switch error as? AgentGitHubReviewError {
+    case .invalidLink: return "请填写授权仓库内的公开 GitHub PR 链接。"
+    case .evidenceRequired: return "请先读取并审阅此 PR 的公开资料。"
+    default: break
+    }
+    switch error as? AgentExtensionFormError {
+    case .required(let label): return "请填写「\(label)」。"
+    case .invalidField(let label): return "请检查「\(label)」的选项、长度或换行。"
+    case .inputTooLarge: return "表单内容太长，请缩短后再试。"
+    default: return "无法预览当前表单。"
+    }
+}
+
+private func extensionRoleLabel(_ role: String) -> String {
+    switch role {
+    case "worker": return "分工执行"
+    case "review": return "独立复核"
+    case "independent-analysis": return "独立分析"
+    case "synthesis": return "汇总与验收"
+    default: return "直接执行"
+    }
+}
+
+private func extensionRequestPreview(_ template: AgentWorkflowTemplate, source: String) -> some View {
+    DisclosureGroup("预览各角色请求") {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(String(format: "默认预算 $%.6f", Double(template.budgetMicrosUSD) / 1_000_000))
+                    .font(.caption)
+                ForEach(AgentWorkflowTemplate.roles(for: template.mode), id: \.self) { role in
+                    Text(extensionRoleLabel(role)).bold()
+                    Text(template.prompt(role: role, source: source) ?? "").textSelection(.enabled)
+                }
+                if let skills = template.extensionConfig?.skillNames, !skills.isEmpty {
+                    Text("声明的 Hub 技能：\(skills.joined(separator: "、"))").font(.caption)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }.frame(maxHeight: 190)
+    }
+}
