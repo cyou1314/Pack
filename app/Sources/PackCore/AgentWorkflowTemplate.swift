@@ -99,6 +99,7 @@ package struct AgentWorkflowVersion: Identifiable, Equatable, Sendable {
     }
 
     static func split(_ value: String) -> (templateID: String, blob: String, repositoryID: Int64?)? {
+        guard value.utf8.count <= 99 else { return nil }
         let scope = value.split(separator: "~", omittingEmptySubsequences: false)
         guard (1...2).contains(scope.count) else { return nil }
         let parts = scope[0].split(separator: "@", omittingEmptySubsequences: false)

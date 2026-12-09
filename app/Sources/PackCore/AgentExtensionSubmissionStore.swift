@@ -116,9 +116,7 @@ package final class AgentExtensionSubmissionStore {
     }
 
     private static func valid(reference: String) -> Bool {
-        reference.utf8.count <= 80 &&
-            reference.range(of: #"^[a-f0-9]{32}:[1-9][0-9]{0,5}@[a-f0-9]{40}$"#,
-                            options: .regularExpression) != nil
+        AgentWorkflowVersion.split(reference) != nil
     }
 
     private static func valid(body: String) -> Bool {
