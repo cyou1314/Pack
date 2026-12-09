@@ -4,6 +4,12 @@ import Foundation
 /// Local installations use the fixed loopback Hub port; remote discovery is
 /// restricted to the Pinggy hostname suffix used by Pack's address publisher.
 public enum PackHubURLPolicy {
+    /// Trial and loopback connections keep their configured Hub URL even
+    /// when the normal address publisher advertises another address.
+    public static func allowsPublishedDiscovery(_ url: String, pinned: Bool) -> Bool {
+        !pinned && URLComponents(string: url)?.scheme?.lowercased() == "https"
+    }
+
     public static func isAllowed(_ rawValue: String) -> Bool {
         guard let components = URLComponents(string: rawValue),
               let scheme = components.scheme?.lowercased(),

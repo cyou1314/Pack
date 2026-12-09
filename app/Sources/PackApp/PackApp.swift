@@ -224,7 +224,7 @@ final class AppState: ObservableObject {
         let loaded = PackConfig.load()
         credentialStatus = loaded.credentialStatus
         guard let cfg = loaded.config else {
-            connectionNote = "缺少配置 ~/.pack/config.json"
+            connectionNote = loaded.credentialStatus
             roomLoading = false
             showOnboarding = true
             return
@@ -553,7 +553,7 @@ final class AppState: ObservableObject {
 
     private func followPublishedHubURL(rebuildOnFailure: Bool = false) async -> Bool {
         guard !discoveryInProgress, rebuildOnFailure || !manualHubURLSaved else { return false }
-        if let host = URLComponents(string: storedHubURL)?.host?.lowercased(), ["127.0.0.1", "localhost", "::1", "[::1]"].contains(host) {
+        if !PackHubURLPolicy.allowsPublishedDiscovery(storedHubURL, pinned: PackConfig.pinHubAtLaunch) {
             return rebuildOnFailure && rebuildHubClients()
         }
         let now = ProcessInfo.processInfo.systemUptime

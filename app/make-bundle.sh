@@ -92,7 +92,8 @@ if [ -f Assets/AppIcon-1024.png ]; then
   iconutil -c icns "$ICONSET" -o "$TMP_APP/Contents/Resources/AppIcon.icns"
   echo "icon: AppIcon.icns generated"
 fi
-codesign --force --sign - "$TMP_APP" 2>/dev/null || true
+codesign --force --sign - "$TMP_APP"
+codesign --verify --deep --strict "$TMP_APP"
 
 if [ "$REPLACE_EXISTING" -eq 1 ]; then
   rm -rf "$APP"
@@ -118,6 +119,7 @@ rmdir "$TMP_APP"
   echo "App Info.plist missing after bundle publication." >&2
   exit 1
 }
+codesign --verify --deep --strict "$APP"
 RESERVED_APP=0
 
 echo "built: $APP"

@@ -12,6 +12,10 @@ struct PackConfig {
         let credentialStatus: String
     }
 
+    static var pinHubAtLaunch: Bool {
+        ProcessInfo.processInfo.environment["PACK_PIN_HUB_URL"] == "1"
+    }
+
     static var configurationURL: URL {
         if let override = ProcessInfo.processInfo.environment["PACK_CONFIG_PATH"], override.hasPrefix("/") {
             return URL(fileURLWithPath: override)
