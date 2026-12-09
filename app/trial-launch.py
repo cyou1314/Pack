@@ -120,13 +120,18 @@ def hub_python(runtime, requirements):
     venv = runtime / "venv"
     private_directory(venv)
     python = venv / "bin/python"
-    if not python.exists():
-        checked([sys.executable, "-I", "-m", "venv", venv], "无法创建隔离的 Python 环境。")
-    stamp = runtime / "python-requirements-sha256"
+    # A completion receipt belongs to this venv, not to a previous incarnation.
+    stamp = venv / ".pack-requirements-sha256"
     expected = digest(requirements)
     if stamp.is_symlink():
         raise ValueError("试用依赖标记的路径不安全。")
-    if not stamp.is_file() or stamp.read_text(encoding="utf-8").strip() != expected:
+    rebuild = not python.exists()
+    if rebuild or not stamp.is_file() or stamp.read_text(encoding="utf-8").strip() != expected:
+        # Invalidate before either operation: interrupted venv creation or pip
+        # must never leave an apparently successful receipt behind.
+        stamp.unlink(missing_ok=True)
+        if rebuild:
+            checked([sys.executable, "-I", "-m", "venv", venv], "无法创建隔离的 Python 环境。")
         print("正在安装这个候选包的测试 Hub 依赖。", flush=True)
         checked([python, "-I", "-m", "pip", "--isolated", "install",
                  "--require-virtualenv", "--disable-pip-version-check", "-r", requirements],
@@ -143,7 +148,7 @@ def running_hub(python, hub, workspace, log_path, environment=None):
             stdout=output, stderr=subprocess.STDOUT,
         )
     try:
-        until = time.monotonic() + 35
+        until = time.monotonic() + 60
         while time.monotonic() < until:
             if process.poll() is not None:
                 lines = log_path.read_text(encoding="utf-8").splitlines()

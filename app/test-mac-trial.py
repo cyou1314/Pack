@@ -10,15 +10,17 @@ import stat
 import subprocess
 import sys
 import tempfile
+from unittest import mock
 from pathlib import Path
 
-from fastmcp import Client
-from fastmcp.client.transports import StreamableHttpTransport
 
 URL = "http://127.0.0.1:8794/mcp"
 
 
 async def snapshot(path):
+    from fastmcp import Client
+    from fastmcp.client.transports import StreamableHttpTransport
+
     config = json.loads(path.read_text(encoding="utf-8"))
     assert config["hubUrl"] == URL
     results = []
@@ -40,6 +42,95 @@ async def snapshot(path):
     return owner["owner_id"], messages[0][0]
 
 
+def recovery_checks(root, launcher, hub_script):
+    # No network, package installation or existing user state in these faults.
+    runtime = root / "venv recovery"
+    runtime.mkdir(mode=0o700)
+    req = root / "requirements.fixture"
+    req.write_text("fixture", encoding="utf-8")
+    prepare = launcher["hub_python"]
+    old_stamp = runtime / "python-requirements-sha256"
+    old_stamp.write_text(launcher["digest"](req) + "\n", encoding="utf-8")
+    stamp = runtime / "venv/.pack-requirements-sha256"
+    calls = []
+    fail = False
+
+    def checked(args, message):
+        action = args[args.index("-m") + 1]
+        calls.append(action)
+        if action == "venv":
+            (runtime / "venv/bin").mkdir(exist_ok=True)
+            (runtime / "venv/bin/python").touch()
+        elif action == "pip" and fail:
+            raise RuntimeError("simulated pip failure")
+
+    with mock.patch.dict(prepare.__globals__, checked=checked):
+        python = prepare(runtime, req)
+        assert calls == ["venv", "pip"]
+        # Interpreter lost but a venv-local stamp as well as the old external
+        # one survive. Failed reinstall must leave neither a usable new receipt
+        # nor a reason to skip pip on retry.
+        python.unlink()
+        fail = True
+        try:
+            prepare(runtime, req)
+        except RuntimeError as error:
+            assert str(error) == "simulated pip failure"
+        else:
+            raise AssertionError("install failure did not propagate")
+        assert not stamp.exists() and old_stamp.is_file()
+        fail = False
+        prepare(runtime, req)
+        prepare(runtime, req)
+        assert calls == ["venv", "pip", "venv", "pip", "pip"]
+
+    script = runpy.run_path(str(hub_script))
+    resolve = script["resolve_workspace"]
+    state = root / "recover interrupted run"
+    rev = "f" * 40
+    attempts = []
+
+    def write_fixture(_listener, stage, revision):
+        attempts.append(stage)
+        write = script["write_new"]
+        write(stage / "pack.db", "synthetic data")
+        if len(attempts) == 1:
+            raise RuntimeError("simulated interruption")
+        write(stage / ".dispatcher_token", "fixture")
+        write(stage / script["CONFIG"], json.dumps({"hubUrl": script["URL"]}))
+        write(stage / script["INSTANCE_ID"], "a" * 32)
+        write(stage / script["MARKER"], revision)
+
+    with mock.patch.dict(resolve.__globals__, bootstrap=write_fixture):
+        try:
+            resolve(None, state, rev)
+        except RuntimeError as error:
+            assert str(error) == "simulated interruption"
+        else:
+            raise AssertionError("incomplete staging was published")
+        assert not state.exists()
+        resolve(None, state, rev)
+        resolve(None, state, rev)
+        assert len(attempts) == 2 and attempts[0] != attempts[1]
+        assert (attempts[0] / "pack.db").read_text() == "synthetic data"
+        assert not attempts[1].exists() and (state / script["MARKER"]).read_text() == rev
+
+    collision = root / "appeared during bootstrap"
+
+    def create_collision(listener, stage, revision):
+        write_fixture(listener, stage, revision)
+        collision.mkdir(mode=0o700)
+
+    with mock.patch.dict(resolve.__globals__, bootstrap=create_collision):
+        try:
+            resolve(None, collision, rev)
+        except FileExistsError:
+            pass
+        else:
+            raise AssertionError("unrelated empty directory was replaced")
+        assert not list(collision.iterdir()) and (attempts[-1] / "pack.db").is_file()
+
+
 def main():
     kit = Path(sys.argv[1]).resolve(strict=True)
     hub = kit / "Hub"
@@ -47,6 +138,7 @@ def main():
     run_hub = launcher["running_hub"]
     with tempfile.TemporaryDirectory(prefix="pack-trial-fixture-") as directory:
         root = Path(directory)
+        recovery_checks(root, launcher, hub / "mac-trial.py")
         tampered = root / "tampered"
         shutil.copytree(kit, tampered)
         (tampered / "Hub/SOURCE-REVISION").write_text("wrong", encoding="utf-8")
@@ -71,7 +163,7 @@ def main():
             except RuntimeError as error:
                 assert "已经在运行" in str(error)
         trial_python = launcher["hub_python"](runtime, hub / "requirements-trial.lock")
-        stamp = runtime / "python-requirements-sha256"
+        stamp = runtime / "venv/.pack-requirements-sha256"
         stamp_time = stamp.stat().st_mtime_ns
         assert launcher["hub_python"](runtime, hub / "requirements-trial.lock") == trial_python
         assert stamp.stat().st_mtime_ns == stamp_time
