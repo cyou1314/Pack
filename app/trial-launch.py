@@ -181,19 +181,28 @@ def doctor(root, scratch):
     print("候选包文件、签名及系统版本检查通过。")
     if not os.access(root, os.W_OK | os.X_OK):
         raise ValueError("试用包所在目录不可写。请解压到当前测试账户拥有的本地目录。")
-    runtime = root / ".trial-runtime"
-    if runtime.exists() or runtime.is_symlink():
-        info = runtime.lstat()
+    def check_private_writable_dir(path, message):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return
         if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
-                or stat.S_IMODE(info.st_mode) & 0o077 or not os.access(runtime, os.W_OK | os.X_OK)):
-            raise ValueError("运行缓存目录不可写或不属于当前账户。请解压到新目录，保留旧目录。")
+                or stat.S_IMODE(info.st_mode) & 0o077
+                or not (info.st_mode & stat.S_IWUSR and info.st_mode & stat.S_IXUSR)
+                or not os.access(path, os.W_OK | os.X_OK)):
+            raise ValueError(message)
+
+    runtime = root / ".trial-runtime"
+    check_private_writable_dir(runtime, "运行缓存目录不安全或不可写。请保留旧目录，并在新目录中解压。")
     workspace = root / "Pack-Trial"
     if workspace.exists() or workspace.is_symlink():
         validation = runpy.run_path(str(root / "Hub/mac-trial.py"))["validate_workspace"]
         revision = (root / "Hub/SOURCE-REVISION").read_text(encoding="utf-8").strip()
         validation(workspace, revision)
-        if not os.access(workspace, os.W_OK | os.X_OK):
-            raise ValueError("试用数据目录不可写。请保留旧目录，并在当前测试账户的新目录中解压。")
+        check_private_writable_dir(workspace, "试用数据目录不可写。请保留旧目录，并在新目录中解压。")
+        database = workspace / "pack.db"
+        if not database.stat().st_mode & stat.S_IWUSR or not os.access(database, os.W_OK):
+            raise ValueError("试用数据库不可写。请保留旧目录，在测试账户下选择可写目录。")
     with socket.socket() as probe:
         probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
@@ -201,8 +210,14 @@ def doctor(root, scratch):
         except OSError as error:
             raise ValueError("测试端口 8794 不可用。先确认占用它的服务，再重试；诊断不会关闭任何服务。") from error
     venv = runtime / "venv"
+    check_private_writable_dir(venv, "试用 Python 缓存异常或不可写。请保留旧目录，并在新目录中解压。")
     stamp = venv / ".pack-requirements-sha256"
-    ready = ((venv / "bin/python").is_file() and not stamp.is_symlink() and stamp.is_file()
+    if stamp.is_symlink() or (stamp.exists() and not stamp.is_file()):
+        raise ValueError("试用 Python 依赖标记异常。请保留旧目录，并在新目录中解压。")
+    python = venv / "bin/python"
+    if python.exists() and (not python.is_file() or not os.access(python, os.X_OK)):
+        raise ValueError("试用 Python 解释器不可执行。请保留旧目录，并在新目录中解压。")
+    ready = (python.is_file() and stamp.is_file()
              and stamp.read_text(encoding="utf-8").strip() == digest(root / "Hub/requirements-trial.lock"))
     print("DEPENDENCIES=READY" if ready else "DEPENDENCIES=INSTALL_ON_START")
     if not ready:

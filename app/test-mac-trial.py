@@ -149,6 +149,17 @@ def main():
         assert not (tampered / ".trial-runtime").exists()
 
         assert not (kit / "Pack-Trial").exists() and not (kit / ".trial-runtime").exists()
+        stale_cache = root / "invalid cache"
+        shutil.copytree(kit, stale_cache)
+        cache = stale_cache / ".trial-runtime"
+        cache.mkdir(mode=0o700)
+        (cache / "venv").write_text("preserve this unrelated file", encoding="utf-8")
+        doctor = subprocess.run([str(stale_cache / "Start-Pack-Trial.command"), "--doctor"],
+                                capture_output=True, text=True, timeout=30)
+        assert doctor.returncode == 1 and "PACK_TRIAL_DOCTOR=BLOCKED" in doctor.stderr, doctor.stderr
+        assert "Python 缓存" in doctor.stderr
+        assert (cache / "venv").read_text(encoding="utf-8") == "preserve this unrelated file"
+        assert not (stale_cache / "Pack-Trial").exists()
         runtime = root / "private-runtime"
         runtime.mkdir(mode=0o700)
         unpacked = root / "verify app"
@@ -199,6 +210,19 @@ def main():
             assert config.read_bytes() == original
             assert (state / ".pack-trial-id").read_text(encoding="utf-8") == ident
             assert asyncio.run(snapshot(config)) == before
+        read_only_kit = root / "read only database"
+        shutil.copytree(kit, read_only_kit)
+        copied_state = read_only_kit / "Pack-Trial"
+        shutil.copytree(state, copied_state)
+        database = copied_state / "pack.db"
+        database.chmod(0o400)
+        saved_database = database.read_bytes()
+        doctor = subprocess.run([str(read_only_kit / "Start-Pack-Trial.command"), "--doctor"],
+                                capture_output=True, text=True, timeout=30)
+        assert doctor.returncode == 1 and "PACK_TRIAL_DOCTOR=BLOCKED" in doctor.stderr, doctor.stderr
+        assert "试用数据库不可写" in doctor.stderr
+        assert database.read_bytes() == saved_database and stat.S_IMODE(database.stat().st_mode) == 0o400
+        assert not (read_only_kit / ".trial-runtime").exists()
         (state / ".pack-trial-revision").write_text("0" * 40 + "\n", encoding="utf-8")
         rejected = subprocess.run([sys.executable, str(hub / "mac-trial.py"), str(state)],
                                   capture_output=True, text=True, timeout=12)
