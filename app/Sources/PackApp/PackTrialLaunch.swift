@@ -81,3 +81,52 @@ enum PackTrialLaunch: Equatable {
         return permissions.intValue & 0o077 == 0 && owner.uint32Value == getuid()
     }
 }
+
+/// Each trial workspace gets its own keys even when it shares the trial App bundle ID.
+/// Regular Pack keeps its existing preference keys. Invalid trial launches read/write nothing.
+struct PackPreferences {
+    static var current: Self { .init(launch: .current, store: .standard) }
+
+    let launch: PackTrialLaunch
+    let store: UserDefaults
+
+    private func scoped(_ key: String) -> String? {
+        switch launch {
+        case .regular: return key
+        case .trial(let session): return "pack.trial.\(session.id).\(key)"
+        case .blocked: return nil
+        }
+    }
+
+    func dictionary(forKey key: String) -> [String: Any]? {
+        scoped(key).flatMap { store.dictionary(forKey: $0) }
+    }
+
+    func array(forKey key: String) -> [Any]? {
+        scoped(key).flatMap { store.array(forKey: $0) }
+    }
+
+    func string(forKey key: String) -> String? {
+        scoped(key).flatMap { store.string(forKey: $0) }
+    }
+
+    func stringArray(forKey key: String) -> [String]? {
+        scoped(key).flatMap { store.stringArray(forKey: $0) }
+    }
+
+    func bool(forKey key: String) -> Bool {
+        scoped(key).map { store.bool(forKey: $0) } ?? false
+    }
+
+    func integer(forKey key: String) -> Int {
+        scoped(key).map { store.integer(forKey: $0) } ?? 0
+    }
+
+    func set(_ value: Any?, forKey key: String) {
+        if let scopedKey = scoped(key) { store.set(value, forKey: scopedKey) }
+    }
+
+    func removeObject(forKey key: String) {
+        if let scopedKey = scoped(key) { store.removeObject(forKey: scopedKey) }
+    }
+}

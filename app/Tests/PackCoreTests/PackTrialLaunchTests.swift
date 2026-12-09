@@ -65,6 +65,38 @@ final class PackTrialLaunchTests: XCTestCase {
         }
     }
 
+    func testTrialPreferencesStayScopedAcrossWorkspacesAndReopen() throws {
+        let domain = "pack.preferences.test." + UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { store.removePersistentDomain(forName: domain) }
+        let workspace = FileManager.default.temporaryDirectory
+        func prefs(_ id: String) -> PackPreferences {
+            PackPreferences(launch: .trial(.init(workspace: workspace, id: id)), store: store)
+        }
+        let regular = PackPreferences(launch: .regular, store: store)
+        let first = prefs(String(repeating: "a", count: 32))
+        let second = prefs(String(repeating: "b", count: 32))
+        regular.set(["pack-main": "regular"], forKey: "pack.roomDrafts")
+        first.set(["pack-main": "first"], forKey: "pack.roomDrafts")
+        first.set(["pack-main": 18], forKey: "pack.lastSeen")
+        first.set(true, forKey: "pack.approvalDefault")
+        XCTAssertNil(second.dictionary(forKey: "pack.roomDrafts"))
+        XCTAssertNil(second.dictionary(forKey: "pack.lastSeen"))
+        XCTAssertFalse(second.bool(forKey: "pack.approvalDefault"))
+        second.set(["pack-main": "second"], forKey: "pack.roomDrafts")
+        second.removeObject(forKey: "pack.roomDrafts")
+        let reopened = prefs(String(repeating: "a", count: 32))
+        XCTAssertEqual(reopened.dictionary(forKey: "pack.roomDrafts")?["pack-main"] as? String, "first")
+        XCTAssertEqual(reopened.dictionary(forKey: "pack.lastSeen")?["pack-main"] as? Int, 18)
+        XCTAssertTrue(reopened.bool(forKey: "pack.approvalDefault"))
+        XCTAssertEqual(store.dictionary(forKey: "pack.roomDrafts")?["pack-main"] as? String, "regular")
+        let blocked = PackPreferences(launch: .blocked, store: store)
+        blocked.set(["pack-main": "blocked"], forKey: "pack.roomDrafts")
+        blocked.removeObject(forKey: "pack.roomDrafts")
+        XCTAssertNil(blocked.dictionary(forKey: "pack.roomDrafts"))
+        XCTAssertEqual(regular.dictionary(forKey: "pack.roomDrafts")?["pack-main"] as? String, "regular")
+    }
+
     func testTwoTrialWorkspacesHaveSeparateCredentialNamespaces() throws {
         try withDirectory { first in
             try withDirectory { second in

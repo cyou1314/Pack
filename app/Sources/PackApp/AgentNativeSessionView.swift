@@ -12,24 +12,24 @@ enum AgentNativeSessionStore {
 
     static func websiteDataStore(for profileID: UUID) -> WKWebsiteDataStore {
         let identifier = profileID.uuidString.lowercased()
-        var known = UserDefaults.standard.stringArray(forKey: storesKey) ?? []
+        var known = PackPreferences.current.stringArray(forKey: storesKey) ?? []
         if !known.contains(identifier) {
             known.append(identifier)
-            UserDefaults.standard.set(known, forKey: storesKey)
+            PackPreferences.current.set(known, forKey: storesKey)
         }
         return WKWebsiteDataStore(forIdentifier: profileID)
     }
 
     static func isConfirmed(profileID: UUID) -> Bool {
-        UserDefaults.standard.bool(forKey: confirmationPrefix + profileID.uuidString.lowercased())
+        PackPreferences.current.bool(forKey: confirmationPrefix + profileID.uuidString.lowercased())
     }
 
     static func confirm(profileID: UUID) {
-        UserDefaults.standard.set(true, forKey: confirmationPrefix + profileID.uuidString.lowercased())
+        PackPreferences.current.set(true, forKey: confirmationPrefix + profileID.uuidString.lowercased())
     }
 
     static func resetConfirmation(profileID: UUID) {
-        UserDefaults.standard.removeObject(forKey: confirmationPrefix + profileID.uuidString.lowercased())
+        PackPreferences.current.removeObject(forKey: confirmationPrefix + profileID.uuidString.lowercased())
     }
 
     /// Remove the local WebKit partition only after the user explicitly asks
@@ -37,14 +37,14 @@ enum AgentNativeSessionStore {
     /// provider account on the provider's servers.
     static func remove(profileID: UUID) async throws -> Bool {
         let identifier = profileID.uuidString.lowercased()
-        var known = UserDefaults.standard.stringArray(forKey: storesKey) ?? []
+        var known = PackPreferences.current.stringArray(forKey: storesKey) ?? []
         guard known.contains(identifier) else {
             resetConfirmation(profileID: profileID)
             return false
         }
         try await WKWebsiteDataStore.remove(forIdentifier: profileID)
         known.removeAll { $0 == identifier }
-        UserDefaults.standard.set(known, forKey: storesKey)
+        PackPreferences.current.set(known, forKey: storesKey)
         resetConfirmation(profileID: profileID)
         return true
     }
