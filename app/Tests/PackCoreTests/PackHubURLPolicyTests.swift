@@ -8,6 +8,13 @@ final class PackHubURLPolicyTests: XCTestCase {
         XCTAssertTrue(PackHubURLPolicy.isAllowed("http://[::1]:8794/mcp"))
     }
 
+    func testPublishedDiscoveryRespectsPinnedAndLoopbackHub() {
+        let remote = "https://subdomain.pinggy-free.link/mcp"
+        XCTAssertTrue(PackHubURLPolicy.allowsPublishedDiscovery(remote, pinned: false))
+        XCTAssertFalse(PackHubURLPolicy.allowsPublishedDiscovery(remote, pinned: true))
+        XCTAssertFalse(PackHubURLPolicy.allowsPublishedDiscovery("http://127.0.0.1:8794/mcp", pinned: false))
+    }
+
     func testAllowsPackPinggyTunnel() {
         XCTAssertTrue(PackHubURLPolicy.isAllowed(
             "https://uejim-2a04-4e41-8-1eea--a5a-9eea.run.pinggy-free.link/mcp"))

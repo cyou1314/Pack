@@ -101,12 +101,40 @@ jobs:
         run: bash app/test-make-bundle.sh
       - name: Swift unit tests
         run: swift test --package-path app
-      - name: Swift app bundle build
+      - name: Build and verify the first-use candidate
         run: |
           STAGE="$(mktemp -d "${TMPDIR:-/tmp}/pack-app-ci.XXXXXX")"
           trap 'rm -rf "$STAGE"' EXIT
-          bash app/make-bundle.sh "$STAGE/Pack.app"
-          test -x "$STAGE/Pack.app/Contents/MacOS/PackApp"
+          OUT="$RUNNER_TEMP/pack-macos-first-try"
+          mkdir "$OUT" "$OUT/Hub" "$STAGE/relocated"
+          APP="$STAGE/Pack.app"
+          bash app/make-bundle.sh "$APP"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          ARCH="$(lipo -archs "$APP/Contents/MacOS/PackApp")"
+          test "$ARCH" = "$(uname -m)"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "$OUT/Pack.app.zip"
+          ditto -x -k "$OUT/Pack.app.zip" "$STAGE/relocated"
+          codesign --verify --deep --strict "$STAGE/relocated/Pack.app"
+          cmp "$APP/Contents/MacOS/PackApp" "$STAGE/relocated/Pack.app/Contents/MacOS/PackApp"
+          cp hub/{hub.py,collaboration_policy.py,collaboration_store.py,collaboration_task_adapter.py,mac-trial.py,requirements-ci.txt} "$OUT/Hub/"
+          printf '%s\n' "$GITHUB_SHA" > "$OUT/Hub/SOURCE-REVISION"
+          PYTHONDONTWRITEBYTECODE=1 python app/test-mac-trial.py "$OUT/Hub"
+          {
+            printf 'Pack app commit: %s\nHub source commit: %s\n' "$GITHUB_SHA" "$GITHUB_SHA"
+            printf 'Actions run: %s (attempt %s)\nArchitecture: %s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$ARCH"
+            printf 'Minimum macOS: %s\n' "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$APP/Contents/Info.plist")"
+            echo 'Signature: ad-hoc development signature'
+          } > "$OUT/SOURCE.txt"
+          cp docs/PACK-MAC-FIRST-TRY.md "$OUT/ACCEPTANCE.md"
+          (cd "$OUT" && shasum -a 256 Pack.app.zip SOURCE.txt ACCEPTANCE.md Hub/* > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+
+      - name: Upload first-use candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: pack-first-try-${{ runner.arch }}-${{ github.sha }}
+          path: ${{ runner.temp }}/pack-macos-first-try/
+          if-no-files-found: error
+          retention-days: 30
 
   browser:
     name: Browser / Chromium isolation

@@ -88,11 +88,21 @@ final class AgentCollaborationViewModel: ObservableObject {
                 return Candidate(profile: profile, binding: binding)
             }.sorted { $0.binding.memberID < $1.binding.memberID }
             ownerID = try await connection.collaborationCapability()
-            available = targetCurrent
-            note = available ? "实验性执行接口可用；所有模型调用仍需确认。" : "群聊或连接已变化。"
+            guard targetCurrent else { throw CancellationError() }
+            available = true
+            if candidates.isEmpty {
+                note = "暂无可执行 Agent。请在设置里添加有计价的官方 API 模型，保存本机密钥，并登记到当前 Hub。"
+            } else if sources.isEmpty {
+                note = "请选择群主发出的原始消息。可以先在当前房间发送一条测试消息。"
+            } else {
+                note = "连接、群主身份与协作执行入口均已确认。模型调用需要单独确认。"
+            }
+        } catch is CancellationError {
+            available = false
+            note = "当前房间或连接已变化，请返回原任务重开。"
         } catch {
             available = false
-            note = "未开启实验性执行接口，或本机凭证不可用。仍可查看已保存的本机结果。"
+            note = "Hub 未确认群主协作能力。请核对 Hub 版本、群主凭证及 Hub 的协作开关。"
         }
     }
 

@@ -75,11 +75,17 @@ printf '#!/bin/sh\nexit 0\n' > "$FIXTURE/.build/debug/PackApp"
 chmod +x "$FIXTURE/.build/debug/PackApp"
 cat > "$STUBS/swift" <<'SH'
 #!/bin/bash
-mkdir -p "$PACK_TEST_RACE_TARGET"
-printf 'created-during-build\n' > "$PACK_TEST_RACE_TARGET/sentinel.txt"
+if [ -n "${PACK_TEST_RACE_TARGET:-}" ]; then
+  mkdir -p "$PACK_TEST_RACE_TARGET"
+  printf 'created-during-build\n' > "$PACK_TEST_RACE_TARGET/sentinel.txt"
+fi
 SH
 cat > "$STUBS/codesign" <<'SH'
 #!/bin/sh
+if [ "$1" = "${PACK_TEST_FAIL_CODESIGN:-}" ]; then
+  echo 'fixture codesign failed' >&2
+  exit 1
+fi
 exit 0
 SH
 chmod +x "$STUBS/swift" "$STUBS/codesign"
@@ -102,4 +108,26 @@ grep -Fq "Output path appeared during build" "$TMP/race.log" || {
   exit 1
 }
 
-echo "PASS make-bundle output path safety"
+# Fail both signing and validation before clobbering the normal developer
+# bundle, and before reserving any explicit output path.
+OLD_BUNDLE="$FIXTURE/Pack.app"
+mkdir "$OLD_BUNDLE"
+printf 'preserve-existing-build\n' > "$OLD_BUNDLE/sentinel.txt"
+for flag in --force --verify; do
+  if PATH="$STUBS:$PATH" PACK_TEST_FAIL_CODESIGN="$flag" \
+    bash "$FIXTURE/make-bundle.sh" > "$TMP/codesign.log" 2>&1; then
+    echo "FAIL: codesign $flag failure was ignored" >&2
+    exit 1
+  fi
+  grep -Fq 'fixture codesign failed' "$TMP/codesign.log"
+  [ "$(cat "$OLD_BUNDLE/sentinel.txt")" = preserve-existing-build ]
+  NEW_TARGET="$TMP/signing-failed.app"
+  if PATH="$STUBS:$PATH" PACK_TEST_FAIL_CODESIGN="$flag" \
+    bash "$FIXTURE/make-bundle.sh" "$NEW_TARGET" > "$TMP/codesign.log" 2>&1; then
+    echo "FAIL: invalid new bundle was published" >&2
+    exit 1
+  fi
+  [ ! -e "$NEW_TARGET" ]
+done
+
+echo "PASS make-bundle output and signature safety"
