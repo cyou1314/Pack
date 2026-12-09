@@ -407,7 +407,10 @@ final class AgentProviderAdapterTests: XCTestCase {
         let review = try await workspace.review(preview, requests: ["answer": request],
             grants: [:], maxRunMicrosUSD: 500_000)
         XCTAssertEqual(review.steps.first?.profileID, p.id)
-        XCTAssertEqual(review.steps.first?.request, request)
+        var approvedRequest = request
+        approvedRequest.approvedPricing = try XCTUnwrap(AgentModelPricingCatalog.lookup(
+            providerID: p.providerID, modelID: try XCTUnwrap(p.modelID)))
+        XCTAssertEqual(review.steps.first?.request, approvedRequest)
         let before = try await workspace.localRuns(hubURL: hub)
         let beforeArchive = try await workspace.savedRequests(for: preview)
         XCTAssertNil(beforeArchive)
@@ -427,7 +430,7 @@ final class AgentProviderAdapterTests: XCTestCase {
         let reopened = try AgentCollaborationWorkspace(directory: dir, registry: registry,
             memberBindings: links, vault: vault, journal: journal, client: client, secretBackend: secrets)
         let restored = try await reopened.savedRequests(for: preview)
-        XCTAssertEqual(restored, ["answer": request])
+        XCTAssertEqual(restored, ["answer": approvedRequest])
         let restoredReview = try await reopened.review(preview, requests: try XCTUnwrap(restored),
             grants: [:], maxRunMicrosUSD: 500_000)
         _ = try await reopened.executeApproved(restoredReview, pair: { _, _ in },
