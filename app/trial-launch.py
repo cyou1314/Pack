@@ -258,11 +258,12 @@ def doctor(root, scratch):
     return 0
 
 
-def launch(python, hub, workspace, app, runtime):
+def launch(python, hub, workspace, app, runtime, on_ready):
     with tempfile.TemporaryDirectory(prefix="hub-", dir=runtime) as log_dir:
         log = Path(log_dir) / "hub.log"
         try:
             with running_hub(python, hub, workspace, log):
+                on_ready()
                 print("测试 Hub 已就绪，正在打开 Pack 试用。", flush=True)
                 checked(["/usr/bin/open", "-n", "-W", "-a", app, "--args",
                          "--pack-trial-workspace", workspace], "无法打开 Pack 试用。")
@@ -324,8 +325,8 @@ def main():
                         print("现在可以打开本试用包。首次打开前可执行 --rollback-upgrade。")
                         return 0
                     app = runtime_app(verified, runtime)
-                    upgrade["mark_opened"](workspace, runtime, revision, link, hub)
-                    launch(python, root / "Hub", workspace, app, runtime)
+                    launch(python, root / "Hub", workspace, app, runtime,
+                           lambda: upgrade["mark_opened"](workspace, runtime, revision, link, hub))
     except KeyboardInterrupt:
         print("\n试用启动已停止。")
         return 130

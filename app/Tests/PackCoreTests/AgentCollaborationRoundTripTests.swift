@@ -577,7 +577,8 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let after = await provider.calls
         XCTAssertEqual(after, before)
         let saved = try await ws.savedRequests(for: plan)
-        XCTAssertEqual(saved, requests)
+        let reviewedRequests = Dictionary(uniqueKeysWithValues: approval.steps.map { ($0.key, $0.request) })
+        XCTAssertEqual(saved, reviewedRequests)
         _ = try await owner.cancelCollaboration(runID: plan.runID)
     }
 
