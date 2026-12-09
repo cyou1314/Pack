@@ -242,6 +242,11 @@ struct ContentView: View {
                         case "approvals": ApprovalsView(state: state)
                         case "settings": SettingsView(state: state)
                         case "members": MemberDirectory(state: state)
+                        case "extensions":
+                            AgentExtensionCenterView(state: state) { target, sourceID, version in
+                                guard target == state.agentReplyTarget() else { return }
+                                openCollaboration(.extensionSource(sourceID, version))
+                            }.id(state.collaborationScope)
                         default: RoomView(state: state) { openCollaboration(.source($0)) }
                             .id(state.currentRoom)
                             .transition(.asymmetric(insertion: .move(edge: .trailing).combined(with: .opacity), removal: .move(edge: .leading).combined(with: .opacity)))
@@ -350,6 +355,9 @@ private struct Sidebar: View {
             row("approvals", "收件箱", "tray")
             row("room", "对话", "bubble.left.and.bubble.right")
             row("tasks", "任务板", "square.grid.2x2")
+            if AgentCollaborationViewModel.executionOptedIn {
+                row("extensions", "扩展中心", "puzzlepiece.extension")
+            }
             row("members", "成员", "person.2")
             if state.showSidebar {
                 HStack { Text("房间"); Spacer() }.font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.subText).padding(.top, DesignTokens.shellInset)
@@ -454,9 +462,21 @@ private struct RoomNameDialog: View {
 
 private struct CenterHeader: View {
     @ObservedObject var state: AppState
+
+    private var headerTitle: String {
+        switch state.selection {
+        case "extensions": return "扩展中心"
+        case "tasks": return "任务板"
+        case "members": return "成员"
+        case "settings": return "设置"
+        case "approvals": return "收件箱"
+        default: return state.currentRoom
+        }
+    }
+
     var body: some View {
         HStack(spacing: DesignTokens.shellGap) {
-            Text(state.selection == "tasks" ? "任务板" : state.selection == "members" ? "成员" : state.selection == "settings" ? "设置" : state.selection == "approvals" ? "收件箱" : state.currentRoom).font(DesignTokens.shellHeaderTitle)
+            Text(headerTitle).font(DesignTokens.shellHeaderTitle)
             Spacer()
             if !state.pendingApprovals.isEmpty { Pill(title: "待批准 \(state.pendingApprovals.count)", color: PackStyle.amber) }
         }.padding(.horizontal, DesignTokens.shellHeaderInset).frame(height: DesignTokens.shellHeaderHeight)

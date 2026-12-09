@@ -377,6 +377,22 @@ def task_links_snapshot(conn, run_id):
         raise RuntimeError("collaboration run has no complete native task binding")
     for step in run["steps"]:
         step["task_id"] = links[step["key"]]
+    reference = conn.execute(
+        "SELECT workflow_ref FROM collaboration_workflow_references WHERE run_id=?",
+        (run_id,),
+    ).fetchone()
+    if reference is not None:
+        run["workflow_ref"] = reference["workflow_ref"]
+    returned = conn.execute(
+        "SELECT 1 FROM collaboration_delivery_returns WHERE run_id=?", (run_id,),
+    ).fetchone()
+    if returned:
+        run["returned_for_revision"] = True
+    revision = conn.execute(
+        "SELECT previous_run_id FROM collaboration_revisions WHERE run_id=?", (run_id,),
+    ).fetchone()
+    if revision:
+        run["revision_of"] = revision["previous_run_id"]
     return run
 
 
@@ -554,8 +570,50 @@ def recover_unstarted_claim(conn, run_id, step_key, *, actor_id, actor_role,
     return live[0] if hmac.compare_digest(live[1], expected) else None
 
 
+_SKILL_TAG = re.compile(r"【技能：([^【】\r\n]{1,80})】")
+
+
+def collaboration_skill_names(source_body):
+    """Accept only explicit Pack skill references on the original owner message."""
+    matches = list(_SKILL_TAG.finditer(source_body))
+    names = sorted({match.group(1).strip() for match in matches})
+    if (len(matches) != source_body.count("【技能：") or len(names) > 4
+            or any(not name or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
+                   for name in names)):
+        raise ValueError("invalid collaboration skill reference")
+    return names
+
+
+def collaboration_member_skills(conn, member_id, names):
+    """Resolve current dispatcher-published versions assigned to one member."""
+    selected = []
+    for name in names:
+        row = conn.execute(
+            """SELECT s.name,v.version,v.body FROM skills s
+               JOIN member_skills a ON a.skill_id=s.id AND a.member_id=? AND a.enabled=1
+               JOIN skill_versions v ON v.skill_id=s.id AND v.version=s.current_version
+               WHERE s.name=?""",
+            (member_id, name),
+        ).fetchone()
+        if row:
+            selected.append(dict(row))
+    if sum(len(item["body"].encode("utf-8")) for item in selected) > 65536:
+        raise ValueError("collaboration skills exceed the context limit")
+    return selected
+
+
+def collaboration_skill_digest(selected):
+    """Pin the exact skill names, versions and bodies without sending bodies on signed commands."""
+    material = []
+    for item in selected:
+        name = item["name"]
+        body_hash = hashlib.sha256(item["body"].encode("utf-8")).hexdigest()
+        material.append(f'{len(name.encode("utf-8"))}:{name}:{item["version"]}:{body_hash}\n')
+    return hashlib.sha256("".join(material).encode("utf-8")).hexdigest()
+
+
 def start_bound_step(conn, run_id, step_key, *, actor_id, actor_role,
-                     executor_id, execution_id, fence, now):
+                     executor_id, execution_id, fence, now, skill_digest=None):
     """Confirm the live fence and durably record the first dispatch approval."""
     _require_write(conn)
     _require_execution_owner(conn, run_id, actor_id, actor_role)
@@ -571,12 +629,29 @@ def start_bound_step(conn, run_id, step_key, *, actor_id, actor_role,
     if not hmac.compare_digest(row[0], expected):
         return False
     live = conn.execute(
-        "SELECT s.fence,r.room_id FROM collaboration_steps s "
-        "JOIN collaboration_runs r ON r.id=s.run_id WHERE s.run_id=? AND s.step_key=?",
+        "SELECT s.fence,r.room_id,m.body FROM collaboration_steps s "
+        "JOIN collaboration_runs r ON r.id=s.run_id "
+        "JOIN messages m ON m.id=r.source_message_id WHERE s.run_id=? AND s.step_key=?",
         (run_id, step_key),
     ).fetchone()
     if (not live or live[0] != fence
             or not collaboration_store._member_is_eligible(conn, row[2], live[1])):
+        return False
+    names = collaboration_skill_names(live[2])
+    expected_skills = None
+    if names:
+        for name in names:
+            available = conn.execute(
+                """SELECT 1 FROM collaboration_steps s
+                   JOIN member_skills a ON a.member_id=s.member_id AND a.enabled=1
+                   JOIN skills k ON k.id=a.skill_id
+                   JOIN skill_versions v ON v.skill_id=k.id AND v.version=k.current_version
+                   WHERE s.run_id=? AND k.name=? LIMIT 1""", (run_id, name),
+            ).fetchone()
+            if available is None:
+                return False
+        expected_skills = collaboration_skill_digest(collaboration_member_skills(conn, row[2], names))
+    if skill_digest != expected_skills:
         return False
     # A fresh signed revalidation of the same live claim is idempotent. It
     # does not allocate, renew or replace a claim and does not dispatch work.
@@ -726,7 +801,13 @@ def _command_payload(payload):
         "revalidate": common | {"step_key", "execution_id", "fence"},
         "finish": common | {"step_key", "execution_id", "fence", "succeeded"},
     }
-    if not isinstance(action, str) or action not in required or set(obj) != required[action]:
+    if not isinstance(action, str) or action not in required:
+        raise ValueError("invalid executor command fields")
+    fields = required[action]
+    if action == "revalidate" and "skill_digest" in obj:
+        fields = fields | {"skill_digest"}
+        _hex(obj["skill_digest"], 64, "skill digest")
+    if set(obj) != fields:
         raise ValueError("invalid executor command fields")
     _opaque_id(obj["run_id"], "run ID")
     if action == "bind":
@@ -824,4 +905,5 @@ def execute_signed_command(conn, *, actor_id, actor_role, executor_id, issued_at
     # Existing clients revalidate immediately before dispatch. Use the same
     # wire message and reply to record the working transition.
     return {"accepted": start_bound_step(
-        conn, run_id, step_key, execution_id=execution_id, fence=obj["fence"], **identity)}
+        conn, run_id, step_key, execution_id=execution_id, fence=obj["fence"],
+        skill_digest=obj.get("skill_digest"), **identity)}

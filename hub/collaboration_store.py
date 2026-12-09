@@ -58,6 +58,42 @@ CREATE TABLE IF NOT EXISTS collaboration_dependencies (
     FOREIGN KEY(run_id, prerequisite)
         REFERENCES collaboration_steps(run_id, step_key) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS collaboration_workflow_references (
+    run_id TEXT PRIMARY KEY REFERENCES collaboration_runs(id) ON DELETE RESTRICT,
+    workflow_ref TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS collaboration_delivery_returns (
+    run_id TEXT PRIMARY KEY REFERENCES collaboration_runs(id) ON DELETE RESTRICT,
+    returned_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS collaboration_revisions (
+    run_id TEXT PRIMARY KEY REFERENCES collaboration_runs(id) ON DELETE RESTRICT,
+    previous_run_id TEXT NOT NULL REFERENCES collaboration_delivery_returns(run_id) ON DELETE RESTRICT,
+    CHECK(run_id <> previous_run_id)
+);
+CREATE TABLE IF NOT EXISTS collaboration_room_extensions (
+    room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE RESTRICT,
+    family_id TEXT NOT NULL,
+    active_ref TEXT,
+    previous_ref TEXT,
+    PRIMARY KEY(room_id,family_id)
+);
+-- Recovery is scoped to this canonical Hub database, not to a legacy executor identity.
+CREATE TABLE IF NOT EXISTS collaboration_extension_identity (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    instance_id TEXT NOT NULL CHECK(length(instance_id)=32 AND instance_id NOT GLOB '*[^0-9a-f]*')
+);
+INSERT OR IGNORE INTO collaboration_extension_identity(singleton,instance_id)
+    VALUES(1,lower(hex(randomblob(16))));
+CREATE TABLE IF NOT EXISTS collaboration_extension_inputs (
+    room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE RESTRICT,
+    operation_id TEXT NOT NULL,
+    owner_id INTEGER NOT NULL REFERENCES members(id) ON DELETE RESTRICT,
+    workflow_ref TEXT NOT NULL,
+    message_id INTEGER NOT NULL UNIQUE REFERENCES messages(id) ON DELETE RESTRICT,
+    body_sha256 TEXT NOT NULL,
+    PRIMARY KEY(room_id,operation_id)
+);
 CREATE INDEX IF NOT EXISTS idx_collaboration_active_deadline
     ON collaboration_runs(deadline) WHERE status='active';
 CREATE INDEX IF NOT EXISTS idx_collaboration_pending_steps

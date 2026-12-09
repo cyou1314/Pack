@@ -1,6 +1,6 @@
 import Foundation
 
-enum AgentCollaborationCoordinatorError: Error, Equatable {
+package enum AgentCollaborationCoordinatorError: Error, Equatable {
     case approvalMissingOrChanged
     case identityMismatch
     case bindingRejected
@@ -154,7 +154,8 @@ struct AgentCollaborationCoordinator: Sendable {
                     approvedTarget: approval) {
                         let checked = try await command(.revalidate(
                             runID: runID, stepKey: step.key,
-                            executionID: executionID, fence: fence), binding)
+                            executionID: executionID, fence: fence,
+                            skillDigest: request.collaborationSkillDigest), binding)
                         guard checked.accepted, binding.plan.deadline > Date() else {
                             throw AgentCollaborationCoordinatorError.authorizationRevoked
                         }

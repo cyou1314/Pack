@@ -10,7 +10,7 @@ public enum AgentExecutorCommand: Sendable {
     case bind(runID: UUID, executionIDs: [String: UUID])
     case claim(runID: UUID, stepKey: String, executionID: UUID)
     case recoverClaim(runID: UUID, stepKey: String, executionID: UUID)
-    case revalidate(runID: UUID, stepKey: String, executionID: UUID, fence: String)
+    case revalidate(runID: UUID, stepKey: String, executionID: UUID, fence: String, skillDigest: String? = nil)
     case finish(runID: UUID, stepKey: String, executionID: UUID, fence: String, succeeded: Bool)
 
     fileprivate func payload() throws -> String {
@@ -32,10 +32,13 @@ public enum AgentExecutorCommand: Sendable {
             object = try stepFields("claim", run, step, id)
         case .recoverClaim(let run, let step, let id):
             object = try stepFields("recover_claim", run, step, id)
-        case .revalidate(let run, let step, let id, let fence):
-            guard Self.validFence(fence) else { throw AgentExecutorAuthenticationError.invalidCommand }
+        case .revalidate(let run, let step, let id, let fence, let skillDigest):
+            guard Self.validFence(fence), skillDigest.map(Self.validSkillDigest) ?? true else {
+                throw AgentExecutorAuthenticationError.invalidCommand
+            }
             object = try stepFields("revalidate", run, step, id)
             object["fence"] = fence
+            if let skillDigest { object["skill_digest"] = skillDigest }
         case .finish(let run, let step, let id, let fence, let succeeded):
             guard Self.validFence(fence) else { throw AgentExecutorAuthenticationError.invalidCommand }
             object = try stepFields("finish", run, step, id)
@@ -53,6 +56,12 @@ public enum AgentExecutorCommand: Sendable {
     private static func validStep(_ value: String) -> Bool {
         (1...64).contains(value.utf8.count) && value.utf8.allSatisfy {
             (48...57).contains($0) || (97...122).contains($0) || $0 == 45
+        }
+    }
+
+    static func validSkillDigest(_ value: String) -> Bool {
+        value.utf8.count == 64 && value.utf8.allSatisfy {
+            (48...57).contains($0) || (97...102).contains($0)
         }
     }
 
