@@ -39,6 +39,23 @@ public struct AgentModelPricing: Codable, Equatable, Sendable {
         self.sourceURL = sourceURL
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case providerID, modelID, inputMicrosUSDPerMillionTokens, outputMicrosUSDPerMillionTokens
+        case pricingVersion, effectiveFrom, effectiveUntil, sourceURL
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(providerID: values.decode(String.self, forKey: .providerID),
+            modelID: values.decode(String.self, forKey: .modelID),
+            inputMicrosUSDPerMillionTokens: values.decode(Int64.self, forKey: .inputMicrosUSDPerMillionTokens),
+            outputMicrosUSDPerMillionTokens: values.decode(Int64.self, forKey: .outputMicrosUSDPerMillionTokens),
+            pricingVersion: values.decode(String.self, forKey: .pricingVersion),
+            effectiveFrom: values.decode(String.self, forKey: .effectiveFrom),
+            effectiveUntil: values.decodeIfPresent(String.self, forKey: .effectiveUntil),
+            sourceURL: values.decode(String.self, forKey: .sourceURL))
+    }
+
     fileprivate func isEffective(on date: String) -> Bool {
         effectiveFrom <= date && (effectiveUntil.map { date < $0 } ?? true)
     }
@@ -50,7 +67,15 @@ public struct AgentModelPricing: Codable, Equatable, Sendable {
               [0, 1, 2, 3, 5, 6, 8, 9].allSatisfy({ (48...57).contains(bytes[$0]) }) else {
             return false
         }
-        return true
+        let parts = value.split(separator: "-")
+        guard parts.count == 3, let year = Int(parts[0]), let month = Int(parts[1]),
+              let day = Int(parts[2]), year > 0 else { return false }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let wanted = DateComponents(year: year, month: month, day: day)
+        guard let date = calendar.date(from: wanted) else { return false }
+        let actual = calendar.dateComponents([.year, .month, .day], from: date)
+        return actual.year == year && actual.month == month && actual.day == day
     }
 }
 
@@ -132,12 +157,17 @@ public enum AgentModelPricingCatalog {
 
     public static func lookup(providerID: String, modelID: String,
                               on date: String) -> AgentModelPricing? {
-        standard
-            .filter { $0.providerID == providerID && $0.modelID == modelID && $0.isEffective(on: date) }
+        lookup(providerID: providerID, modelID: modelID, in: standard, on: date)
+    }
+
+    package static func lookup(providerID: String, modelID: String, in rates: [AgentModelPricing],
+                               on date: String? = nil) -> AgentModelPricing? {
+        let date = date ?? currentDate()
+        return rates.filter { $0.providerID == providerID && $0.modelID == modelID && $0.isEffective(on: date) }
             .max { $0.effectiveFrom < $1.effectiveFrom }
     }
 
-    private static func currentDate() -> String {
+    static func currentDate() -> String {
         let formatter = DateFormatter()
         formatter.calendar = Calendar(identifier: .iso8601)
         formatter.timeZone = TimeZone(secondsFromGMT: 0)

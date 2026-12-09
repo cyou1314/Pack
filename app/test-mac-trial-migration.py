@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Rehearse the published older Hub's trial data on the matching successor kit."""
+import asyncio
+import json
+import os
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+FAMILY = "a" * 32
+VERSION = FAMILY + ":1@" + "b" * 40 + "~29387451"
+OPERATION = "c" * 32
+FORM = "Migration fixture: preserve the exact submitted form."
+LOCAL_FILES = {
+    "Agents/fixture-journal.json": b'{"execution":"fixture","status":"outcomeUnknown"}\n',
+    "attachments/fixture.txt": b"Preserve this attachment across trial versions.\n",
+}
+
+
+def run_command(kit, *args):
+    return subprocess.run([str(kit / "Start-Pack-Trial.command"), *map(str, args)],
+                          capture_output=True, text=True, timeout=100)
+
+
+async def add_form(trial, workspace, original):
+    config = trial["settings"](workspace)
+    rid = original["room_id"]
+    async with trial["client"](config["ownerToken"]) as owner:
+        await trial["call"](owner, "collaboration_extension_set", {
+            "room_id": rid, "family_id": FAMILY, "workflow_ref": VERSION,
+        })
+        posted = await trial["call"](owner, "collaboration_extension_input", {
+            "room_id": rid, "workflow_ref": VERSION, "operation_id": OPERATION, "body": FORM,
+        })
+    return posted["message_id"]
+
+
+async def verify_same_work(trial, workspace, original, message_id):
+    config = trial["settings"](workspace)
+    async with trial["client"](config["ownerToken"]) as owner:
+        for step in original["steps"]:
+            readback = await trial["call"](owner, "collaboration_run_get", {
+                "task_id": step["task_id"], "room_id": original["room_id"],
+            })
+            assert readback["run"] == original
+        receipt = await trial["call"](owner, "collaboration_extension_submissions", {
+            "room_id": original["room_id"], "lookup_operation_id": OPERATION,
+        })
+        assert receipt["submission"] == {"message_id": message_id, "workflow_ref": VERSION, "operation_id": OPERATION}
+        repeated = await trial["call"](owner, "collaboration_extension_input", {
+            "room_id": original["room_id"], "workflow_ref": VERSION, "operation_id": OPERATION, "body": FORM,
+        })
+        assert repeated["message_id"] == message_id
+        assert original["calls_used"] == 0
+
+
+def main():
+    kit, legacy = (Path(value).resolve(strict=True) for value in sys.argv[1:3])
+    old_revision = (legacy / "SOURCE-REVISION").read_text().strip()
+    new_revision = (kit / "Hub/SOURCE-REVISION").read_text().strip()
+    runner = runpy.run_path(str(kit / "trial-launch.py"))
+    run_hub = runner["running_hub"]
+    trial = runpy.run_path(str(Path(__file__).with_name("test-mac-trial-zero-cost.py")))
+    with tempfile.TemporaryDirectory(prefix="pack-cross-version-") as directory:
+        root = Path(directory).resolve()
+        old_kit = root / "previous trial"
+        old_kit.mkdir()
+        workspace = old_kit / "Pack-Trial"
+        old_runtime = old_kit / ".trial-runtime"
+        old_runtime.mkdir(mode=0o700)
+        new_kit = root / "upgraded trial"
+        shutil.copytree(kit, new_kit)
+        new_runtime = new_kit / ".trial-runtime"
+        new_runtime.mkdir(mode=0o700)
+        python = runner["hub_python"](new_runtime, new_kit / "Hub/requirements-trial.lock")
+        log = root / "hub.log"
+        with run_hub(sys.executable, legacy, workspace, log):
+            original = asyncio.run(trial["reserve"](workspace))
+            message_id = asyncio.run(add_form(trial, workspace, original))
+        for relative, data in LOCAL_FILES.items():
+            file = workspace / relative
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(data)
+        configuration = (workspace / "config.json").read_bytes()
+        identity = (workspace / ".pack-trial-id").read_bytes()
+        original_database = (workspace / "pack.db").read_bytes()
+
+        with runner["lock_runtime"](old_runtime):
+            blocked = run_command(new_kit, "--upgrade-from", workspace)
+            assert blocked.returncode == 1 and "已经在运行" in blocked.stderr, blocked.stderr
+        assert (workspace / "pack.db").read_bytes() == original_database
+
+        # Interrupt after preparing and journaling the copy, before publishing.
+        upgrade = runpy.run_path(str(new_kit / "trial-upgrade.py"))
+        hub = runpy.run_path(str(new_kit / "Hub/mac-trial.py"))
+
+        def prepare(copy):
+            subprocess.run([python, "-B", "-E", "-s", new_kit / "Hub/mac-trial.py",
+                            "--prepare-upgrade", copy], check=True)
+
+        def stop_before_exchange(_copy, _workspace):
+            raise RuntimeError("fixture interruption")
+
+        try:
+            with runner["lock_runtime"](new_runtime), runner["lock_runtime"](old_runtime):
+                upgrade["upgrade"](new_kit, new_runtime, workspace, new_revision, None,
+                                   dict(hub, exchange_workspaces=stop_before_exchange), prepare)
+        except RuntimeError as error:
+            assert str(error) == "fixture interruption"
+        else:
+            raise AssertionError("expected interruption")
+        assert (workspace / ".pack-trial-revision").read_text().strip() == old_revision
+        assert (workspace / "pack.db").read_bytes() == original_database
+        pending = upgrade["read_state"](new_runtime, new_revision, hub["private_file"])
+        assert pending and pending.backup.is_dir()
+        assert (pending.backup / ".pack-trial-revision").read_text().strip() == new_revision
+
+        def confirm_migration():
+            adopted = run_command(new_kit, "--upgrade-from", workspace)
+            assert adopted.returncode == 0, adopted.stderr
+            assert (workspace / ".pack-trial-revision").read_text().strip() == new_revision
+            assert (workspace / ".pack-trial-id").read_bytes() == identity
+            assert (workspace / "config.json").read_bytes() == configuration
+            for relative, data in LOCAL_FILES.items():
+                assert (workspace / relative).read_bytes() == data
+            diagnostic = run_command(new_kit, "--doctor")
+            assert diagnostic.returncode == 0 and "PACK_TRIAL_DOCTOR=READY" in diagnostic.stdout, diagnostic.stderr
+
+        confirm_migration()
+        assert (pending.backup / "pack.db").read_bytes() == original_database
+        old_blocked = subprocess.run([sys.executable, "-B", "-E", "-s", legacy / "mac-trial.py", workspace],
+                                     capture_output=True, text=True, timeout=15)
+        assert old_blocked.returncode == 1 and "another candidate" in old_blocked.stderr
+
+        reverted = run_command(new_kit, "--rollback-upgrade")
+        assert reverted.returncode == 0, reverted.stderr
+        assert (workspace / ".pack-trial-revision").read_text().strip() == old_revision
+        assert (workspace / "pack.db").read_bytes() == original_database
+        assert not os.path.lexists(new_runtime / upgrade["STATE"])
+        confirm_migration()
+        state = upgrade["read_state"](new_runtime, new_revision, hub["private_file"])
+        with runner["lock_runtime"](new_runtime), runner["lock_runtime"](old_runtime):
+            upgrade["mark_opened"](workspace, new_runtime, new_revision, state, hub)
+            with run_hub(python, new_kit / "Hub", workspace, log):
+                asyncio.run(verify_same_work(trial, workspace, original, message_id))
+        stopped = run_command(new_kit, "--rollback-upgrade")
+        assert stopped.returncode == 1 and "新回执" in stopped.stderr, stopped.stderr
+        assert (state.backup / "pack.db").read_bytes() == original_database
+        assert (workspace / ".pack-trial-revision").read_text().strip() == new_revision
+    print("PASS migration: previous Hub data, interrupted switch retry, old-version fence, pre-open rollback, same task and form receipt, and retained backup")
+
+
+if __name__ == "__main__":
+    main()

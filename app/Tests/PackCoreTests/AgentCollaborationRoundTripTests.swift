@@ -200,7 +200,9 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         try await links.insert(.init(profileID: profileID, hubURL: endpoint,
                                      memberID: memberID, memberName: "fixture-agent"), profile: profile)
         let provider = CollaborationFixtureProvider()
-        let workspace = try openWorkspace(workspaceDirectory, secrets: secrets, provider: provider)
+        let pricingDirectory = try AgentPricingDirectory(directory: workspaceDirectory)
+        let workspace = try openWorkspace(workspaceDirectory, secrets: secrets, provider: provider,
+                                          pricingDirectory: pricingDirectory)
         let request = AgentChatRequest(messages: [.init(role: .user, text: "LOCAL_REQUEST_FIXTURE")])
         do {
             _ = try await workspace.review(preview, requests: ["answer": request],
@@ -212,6 +214,7 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let review = try await workspace.review(preview, requests: ["answer": request],
                                                 grants: [:], maxRunMicrosUSD: 500_000)
         XCTAssertGreaterThan(try XCTUnwrap(review.steps.first?.baseHoldMicrosUSD), 1)
+        let approvedPrice = try XCTUnwrap(review.steps.first?.request.approvedPricing)
         let beforeApproval = await provider.calls
         XCTAssertEqual(beforeApproval, 0)
         let pair: AgentCollaborationWorkspace.Pair = { id, publicKey in
@@ -236,10 +239,18 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
 
         // Reopen the task, recover the claim, then interrupt after the result
         // is durable but before the Hub receives finish.
-        let afterClaim = try openWorkspace(workspaceDirectory, secrets: secrets, provider: provider)
+        let newPrice = try PricingCatalogFixture.rate(input: 20_000_000, output: 100_000_000)
+        let update = try AgentPricingRelease(object: PricingCatalogFixture.object(revision: 2, rates: [newPrice]))
+        try await pricingDirectory.apply(update)
+        let updatedDirectory = try AgentPricingDirectory(directory: workspaceDirectory)
+        let afterClaim = try openWorkspace(workspaceDirectory, secrets: secrets, provider: provider,
+                                           pricingDirectory: updatedDirectory)
+        let selected = await updatedDirectory.selection()
+        XCTAssertEqual(selected.release?.revision, 2)
         let originalRequests = try await afterClaim.savedRequests(for: claimed)
         let afterClaimReview = try await afterClaim.review(claimed, requests: XCTUnwrap(originalRequests),
                                                            grants: [:], maxRunMicrosUSD: 500_000)
+        XCTAssertEqual(afterClaimReview.steps.first?.request.approvedPricing, approvedPrice)
         do {
             _ = try await afterClaim.executeApproved(afterClaimReview, pair: pair) { signed in
                 let command = try JSONDecoder().decode(CommandAction.self, from: Data(signed.payload.utf8))
@@ -254,7 +265,8 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let afterInterruption = await provider.calls
         XCTAssertEqual(afterInterruption, 1)
 
-        let recovered = try openWorkspace(workspaceDirectory, secrets: secrets, provider: provider)
+        let recovered = try openWorkspace(workspaceDirectory, secrets: secrets, provider: provider,
+                                          pricingDirectory: updatedDirectory)
         let restoredRequests = try await recovered.savedRequests(for: pending)
         let resumedReview = try await recovered.review(pending, requests: XCTUnwrap(restoredRequests),
                                                         grants: [:], maxRunMicrosUSD: 500_000)
@@ -269,7 +281,16 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         XCTAssertEqual(local.state, .completed)
         XCTAssertEqual(local.response?.reportedModelID, "gpt-6.2-sol")
         XCTAssertEqual(local.cost?.state, .settled)
-        XCTAssertGreaterThan(try XCTUnwrap(local.cost?.actualMicrosUSD), 0)
+        let usage = try XCTUnwrap(local.response)
+        let paidInput = Int64(try XCTUnwrap(usage.inputTokens))
+        let paidOutput = Int64(try XCTUnwrap(usage.outputTokens))
+        let originalCharge = try AgentCostCalculator.actualCost(inputTokens: paidInput,
+            outputTokens: paidOutput, pricing: approvedPrice)
+        let updatedCharge = try AgentCostCalculator.actualCost(inputTokens: paidInput,
+            outputTokens: paidOutput, pricing: newPrice)
+        XCTAssertEqual(local.cost?.pricingVersion, approvedPrice.pricingVersion)
+        XCTAssertEqual(local.cost?.actualMicrosUSD, originalCharge)
+        XCTAssertNotEqual(local.cost?.actualMicrosUSD, updatedCharge)
         let complete = try await owner.readCollaboration(runID: preview.runID)
         XCTAssertEqual(complete.status, "succeeded")
         XCTAssertEqual(complete.callsUsed, 1)
@@ -556,7 +577,8 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let after = await provider.calls
         XCTAssertEqual(after, before)
         let saved = try await ws.savedRequests(for: plan)
-        XCTAssertEqual(saved, requests)
+        let reviewedRequests = Dictionary(uniqueKeysWithValues: approval.steps.map { ($0.key, $0.request) })
+        XCTAssertEqual(saved, reviewedRequests)
         _ = try await owner.cancelCollaboration(runID: plan.runID)
     }
 
@@ -934,12 +956,14 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
     }
 
     private func openWorkspace(_ directory: URL, secrets: CollaborationFixtureSecrets,
-                               provider: CollaborationFixtureProvider) throws -> AgentCollaborationWorkspace {
+                               provider: CollaborationFixtureProvider,
+                               pricingDirectory: AgentPricingDirectory? = nil) throws -> AgentCollaborationWorkspace {
         let registry = try AgentRegistryStore(directory: directory)
         let vault = AgentCredentialVault(backend: secrets)
         let journal = try AgentExecutionJournal(directory: directory)
         let client = AgentProviderClient(registry: registry, vault: vault, journal: journal,
-            costLedger: try AgentCostLedger(directory: directory), transport: provider)
+            costLedger: try AgentCostLedger(directory: directory), transport: provider,
+            pricingDirectory: pricingDirectory)
         return try AgentCollaborationWorkspace(directory: directory, registry: registry,
             memberBindings: AgentHubMemberBindingStore(directory: directory), vault: vault,
             journal: journal, client: client, secretBackend: secrets)

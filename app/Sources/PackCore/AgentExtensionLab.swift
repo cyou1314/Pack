@@ -116,10 +116,16 @@ package struct AgentExtensionComparisonRun: Sendable {
 
     package private(set) var items: [Item] = []
 
-    package init(requests: [AgentChatRequest], profiles: [AgentProfile]) {
+    package init(requests: [AgentChatRequest], profiles: [AgentProfile], rates: [AgentModelPricing]? = nil) {
+        let date = AgentModelPricingCatalog.currentDate()
         for (index, request) in requests.enumerated() {
             for profile in profiles {
-                items.append(.init(id: items.count, sample: index + 1, profile: profile, request: request))
+                var quoted = request
+                if let rates, let model = profile.modelID {
+                    quoted.approvedPricing = AgentModelPricingCatalog.lookup(
+                        providerID: profile.providerID, modelID: model, in: rates, on: date)
+                }
+                items.append(.init(id: items.count, sample: index + 1, profile: profile, request: quoted))
             }
         }
     }
@@ -142,6 +148,7 @@ package struct AgentExtensionLabReceipt: Sendable {
     package let elapsedSeconds: Double
     package let estimatedMicrosUSD: Int64?
     package let needsBillingReview: Bool
+    package var pricingVersion: String? = nil
 }
 
 extension AgentProviderClient {
@@ -178,6 +185,7 @@ extension AgentProviderClient {
         return .init(response: response,
                      elapsedSeconds: Double(components.seconds) + Double(components.attoseconds) / 1e18,
                      estimatedMicrosUSD: reservation?.actualMicrosUSD,
-                     needsBillingReview: reservation?.state != .settled)
+                     needsBillingReview: reservation?.state != .settled,
+                     pricingVersion: reservation?.pricingVersion)
     }
 }

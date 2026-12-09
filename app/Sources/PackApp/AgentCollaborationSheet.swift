@@ -118,8 +118,7 @@ final class AgentCollaborationViewModel: ObservableObject {
                     problem = "未启用文本能力"
                 } else if agents.credentialAvailability[profile.id] != .available {
                     problem = "API Key 不可用"
-                } else if let model = profile.modelID,
-                          AgentModelPricingCatalog.lookup(providerID: profile.providerID, modelID: model) != nil {
+                } else if agents.modelPrice(for: profile) != nil {
                     if let binding {
                         ready.append(.init(profile: profile, binding: binding))
                         problem = nil
@@ -908,6 +907,10 @@ struct AgentCollaborationSheet: View {
                 Text(String(format: "共享预算：$%.6f", Double(review.maxRunMicrosUSD) / 1_000_000))
                 ForEach(review.steps) { step in
                     Text("\(step.key) · \(step.displayName) · \(step.providerID)/\(step.modelID)").bold()
+                    if let rate = step.request.approvedPricing {
+                        Text("计价 \(rate.pricingVersion) · 每百万 Token 输入 \(usd(rate.inputMicrosUSDPerMillionTokens)) · 输出 \(usd(rate.outputMicrosUSDPerMillionTokens))")
+                            .font(.caption)
+                    }
                     if let hold = step.baseHoldMicrosUSD {
                         Text("基础请求预留 " + usd(hold) + "，加入已授权的依赖结果后会再核算。")
                             .font(.caption)
@@ -918,9 +921,6 @@ struct AgentCollaborationSheet: View {
                         Text(verbatim: item.element.text).textSelection(.enabled)
                     }
                     Text("输出上限：\(step.request.maxOutputTokens) tokens · 超时：\(step.request.timeoutSeconds, specifier: "%.0f") 秒").font(.caption)
-                    if let hold = step.baseHoldMicrosUSD {
-                        Text(String(format: "基础请求预计预留 $%.6f", Double(hold) / 1_000_000)).font(.caption)
-                    }
                     Text("允许的依赖结果：" + (step.allowedDependencyOutputs.isEmpty
                          ? "无" : step.allowedDependencyOutputs.sorted().joined(separator: "、")))
                         .font(.caption)

@@ -167,6 +167,7 @@ struct AgentLocalDispatcher: Sendable {
         var authorized = AgentChatRequest(messages: messages,
             maxOutputTokens: step.request.maxOutputTokens, timeoutSeconds: step.request.timeoutSeconds)
         authorized.collaborationSkillDigest = step.request.collaborationSkillDigest
+        authorized.approvedPricing = step.request.approvedPricing
         return authorized
     }
 }

@@ -17,6 +17,10 @@ final class AgentManagementModel: ObservableObject {
     @Published private(set) var pendingRecoveryOperationID: UUID?
     @Published private(set) var pendingRecoveryIntent: AgentProvisioningIntent?
     @Published private(set) var extensionLabCharges: [AgentCostReservation] = []
+    @Published private(set) var activePricingRates = AgentModelPricingCatalog.standard
+    @Published private(set) var activePricingRelease: AgentPricingRelease?
+    @Published private(set) var canRollbackPricing = false
+    @Published private(set) var pricingStorageUnavailable = false
     @Published var statusMessage = ""
     @Published var errorMessage = ""
 
@@ -25,6 +29,7 @@ final class AgentManagementModel: ObservableObject {
     private var executionJournal: AgentExecutionJournal?
     private var manualProviderClient: AgentProviderClient?
     private var budgetedProviderClient: AgentProviderClient?
+    private var pricingDirectory: AgentPricingDirectory?
     private var collaborationWorkspace: AgentCollaborationWorkspace?
     private var agentDirectory: URL?
     private var hubBindingStore: AgentHubMemberBindingStore?
@@ -112,13 +117,59 @@ final class AgentManagementModel: ObservableObject {
         return client
     }
 
+    private func pricingServices() throws -> AgentPricingDirectory {
+        if let pricingDirectory { return pricingDirectory }
+        _ = try journalServices()
+        guard let agentDirectory else { throw AgentRegistryError.unsafeStorage }
+        let directory = try AgentPricingDirectory(directory: agentDirectory)
+        pricingDirectory = directory
+        return directory
+    }
+
+    private func refreshPricingSelection() async {
+        do {
+            let directory = try pricingServices()
+            let selection = await directory.selection()
+            activePricingRelease = selection.release
+            activePricingRates = selection.release?.rates ?? AgentModelPricingCatalog.standard
+            canRollbackPricing = selection.canRollback
+            pricingStorageUnavailable = false
+        } catch {
+            // A damaged approved catalog must not silently change paid estimates.
+            activePricingRelease = nil
+            activePricingRates = []
+            canRollbackPricing = false
+            pricingStorageUnavailable = true
+        }
+    }
+
+    func checkPricingUpdate() async throws -> AgentPricingRelease {
+        try await pricingServices().checkForUpdate()
+    }
+
+    func applyPricing(_ release: AgentPricingRelease) async throws {
+        try await pricingServices().apply(release)
+        await refreshPricingSelection()
+    }
+
+    func rollbackPricing() async throws {
+        try await pricingServices().rollback()
+        await refreshPricingSelection()
+    }
+
+    func modelPrice(for profile: AgentProfile) -> AgentModelPricing? {
+        guard let model = profile.modelID else { return nil }
+        return AgentModelPricingCatalog.lookup(providerID: profile.providerID, modelID: model, in: activePricingRates)
+    }
+
     private func budgetedProviderServices() throws -> AgentProviderClient {
         if let budgetedProviderClient { return budgetedProviderClient }
         let registry = try registryServices()
         let journal = try journalServices()
         guard let agentDirectory else { throw AgentRegistryError.unsafeStorage }
         let ledger = try AgentCostLedger(directory: agentDirectory)
-        let client = AgentProviderClient(registry: registry, vault: vault, journal: journal, costLedger: ledger)
+        let client = try AgentProviderClient(registry: registry, vault: vault, journal: journal,
+                                             costLedger: ledger, pricingDirectory: pricingServices())
         budgetedProviderClient = client
         return client
     }
@@ -234,6 +285,7 @@ final class AgentManagementModel: ObservableObject {
 
     func refresh() async {
         errorMessage = ""
+        await refreshPricingSelection()
         do {
             let store = try registryServices()
             profiles = await store.list()
@@ -640,9 +692,7 @@ final class AgentManagementModel: ObservableObject {
                 && ["openai", "gemini-api"].contains(profile.providerID)
                 && profile.enabledCapabilities.contains(.chat)
                 && credentialAvailability[profile.id] == .available
-                && profile.modelID.map { model in
-                    AgentModelPricingCatalog.lookup(providerID: profile.providerID, modelID: model) != nil
-                } == true
+                && modelPrice(for: profile) != nil
         }
     }
 
@@ -673,6 +723,15 @@ final class AgentManagementModel: ObservableObject {
     }
 
     static func describe(_ error: Error) -> String {
+        if let error = error as? AgentPricingDirectoryError {
+            switch error {
+            case .invalidCatalog: return "计价文件、来源或生效区间未通过校验。"
+            case .catalogUnavailable: return "暂时无法读取 GitHub 计价目录。"
+            case .staleRevision: return "GitHub 目录版本过旧，或同一版本的文件内容已变化。"
+            case .noPreviousCatalog: return "当前没有可恢复的上个计价目录。"
+            case .unsafeStorage: return "计价目录存储未通过安全检查。"
+            }
+        }
         if let error = error as? AgentHubBindingError {
             return error.localizedDescription
         }
@@ -827,6 +886,7 @@ struct AgentManagementView: View {
                 .font(.system(size: 11)).foregroundStyle(.secondary)
 
             addProfileSection
+            AgentPricingCatalogView(model: model)
             addNativeProfileSection
 
             if let recovery = model.pendingRecoveryState {

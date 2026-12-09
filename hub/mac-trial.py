@@ -9,6 +9,7 @@ import json
 import os
 import re
 import socket
+import sqlite3
 import stat
 import sys
 import tempfile
@@ -21,6 +22,7 @@ URL = f"http://{HOST}:{PORT}/mcp"
 CONFIG = "config.json"
 MARKER = ".pack-trial-revision"
 INSTANCE_ID = ".pack-trial-id"
+LAYOUT = ".pack-trial-layout"
 
 
 def private_file(path):
@@ -60,6 +62,7 @@ def validate_workspace(path, revision):
         info = attachments.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
             raise ValueError("unsafe attachment directory in the test workspace")
+    return instance
 
 
 async def provision(config_path, dispatcher_token, revision):
@@ -84,17 +87,51 @@ async def provision(config_path, dispatcher_token, revision):
         })
     write_new(config_path, json.dumps({"hubUrl": URL, "token": dispatcher_token, "ownerToken": owner}) + "\n")
     write_new(config_path.with_name(INSTANCE_ID), uuid.uuid4().hex + "\n")
+    write_new(config_path.with_name(LAYOUT), "1\n")
     write_new(config_path.with_name(MARKER), revision + "\n")
 
 
-async def serve(listener, path, revision, bootstrap_only=False):
+def initialize_hub(path):
     import hub
-    import uvicorn
 
     hub.BASE = str(path)
     hub.DB_PATH = str(path / "pack.db")
     hub.ATTACH_DIR = str(path / "attachments")
     hub.init()
+    return hub
+
+
+def verify_staged_database(path):
+    with contextlib.closing(sqlite3.connect(path / "pack.db")) as connection:
+        check = connection.execute("PRAGMA quick_check").fetchall()
+        foreign_keys = connection.execute("PRAGMA foreign_key_check").fetchone()
+        if check != [("ok",)] or foreign_keys is not None:
+            raise ValueError("试用数据库未通过完整性检查，已保留原工作区。")
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+
+
+def prepare_upgrade(path, revision):
+    if not path.name.startswith(".Pack-Trial.upgrade-"):
+        raise ValueError("升级准备只能在私有的工作区副本上进行。")
+    marker = private_file(path / MARKER)
+    previous = marker.read_text(encoding="utf-8").strip()
+    if not re.fullmatch(r"[a-f0-9]{40}", previous):
+        raise ValueError("原工作区版本标记无效。")
+    validate_workspace(path, previous)
+    verify_staged_database(path)
+    initialize_hub(path)
+    verify_staged_database(path)
+    if not os.path.lexists(path / LAYOUT):
+        write_new(path / LAYOUT, "1\n")
+    # The staged copy is unpublished. Update its marker only after validation.
+    marker.write_text(revision + "\n", encoding="utf-8")
+    validate_workspace(path, revision)
+
+
+async def serve(listener, path, revision, bootstrap_only=False):
+    import uvicorn
+
+    hub = initialize_hub(path)
     app = hub.build_server().http_app(path="/mcp", transport="streamable-http")
     server = uvicorn.Server(uvicorn.Config(app, log_level="warning", access_log=False,
                                           timeout_graceful_shutdown=2))
@@ -118,19 +155,28 @@ async def serve(listener, path, revision, bootstrap_only=False):
             await task
 
 
-def publish_workspace(stage, path):
-    # os.rename() may silently replace an unrelated EMPTY directory. This
-    # macOS kit publishes with an atomic no-replace rename, failing closed.
+def atomic_workspace_rename(stage, path, *, exchange):
     libc = ctypes.CDLL(None, use_errno=True)
     if sys.platform == "darwin":
-        result = libc.renamex_np(os.fsencode(stage), os.fsencode(path), 4)  # RENAME_EXCL
+        flags = 2 if exchange else 4  # RENAME_SWAP / RENAME_EXCL
+        result = libc.renamex_np(os.fsencode(stage), os.fsencode(path), flags)
     elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
-        result = libc.renameat2(-100, os.fsencode(stage), -100, os.fsencode(path), 1)  # RENAME_NOREPLACE
+        flags = 2 if exchange else 1  # RENAME_EXCHANGE / RENAME_NOREPLACE
+        result = libc.renameat2(-100, os.fsencode(stage), -100, os.fsencode(path), flags)
     else:
-        raise RuntimeError("atomic no-replace workspace publication is unavailable")
+        raise RuntimeError("atomic workspace publication is unavailable")
     if result:
         error = ctypes.get_errno()
         raise OSError(error, os.strerror(error), str(path))
+
+
+def publish_workspace(stage, path):
+    # An existing directory, including an empty one, belongs to the user.
+    atomic_workspace_rename(stage, path, exchange=False)
+
+
+def exchange_workspaces(stage, path):
+    atomic_workspace_rename(stage, path, exchange=True)
 
 
 def bootstrap_child(listener, stage, revision):
@@ -173,6 +219,7 @@ def resolve_workspace(listener, path, revision):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("workspace", type=Path, help="new or existing candidate test workspace")
+    parser.add_argument("--prepare-upgrade", action="store_true", help="migrate a staged copy without starting the Hub")
     args = parser.parse_args()
     path = args.workspace.expanduser().absolute()
     try:
@@ -180,6 +227,9 @@ def main():
         if re.fullmatch(r"[a-f0-9]{40}", revision) is None:
             raise ValueError("missing candidate source revision")
         os.umask(0o077)
+        if args.prepare_upgrade:
+            prepare_upgrade(path, revision)
+            return 0
         os.environ["PACK_COLLABORATION_EXECUTOR_TRANSPORT"] = "1"
         os.environ["PACK_HUB_TIME_OFFSET"] = "0"
         # The bootstrap sends newly generated credentials only to this listener.
@@ -197,7 +247,7 @@ def main():
             asyncio.run(serve(listener, path, revision))
     except KeyboardInterrupt:
         return 0
-    except (OSError, ValueError, RuntimeError, TimeoutError) as error:
+    except (OSError, ValueError, RuntimeError, TimeoutError, sqlite3.Error) as error:
         print(f"Test Hub stopped: {error}", file=sys.stderr)
         return 1
     return 0
