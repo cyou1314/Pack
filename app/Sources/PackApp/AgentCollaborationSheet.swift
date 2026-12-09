@@ -1,0 +1,703 @@
+import SwiftUI
+import PackCore
+
+enum AgentCollaborationEntry {
+    case room
+    case source(Int)
+    case task(Int)
+}
+
+/// Functional UI only; the workspace owns approvals, credentials and execution.
+@MainActor
+final class AgentCollaborationViewModel: ObservableObject {
+    static let executionOptedIn = ProcessInfo.processInfo.environment["PACK_EXPERIMENTAL_COLLABORATION_UI"] == "1"
+
+    struct Candidate: Identifiable {
+        let profile: AgentProfile
+        let binding: AgentHubMemberBinding
+        var id: UUID { profile.id }
+    }
+
+    let target: AgentRoomReplyTarget
+    private let state: AppState
+    private let agents = AgentManagementModel.shared
+    private var workspace: AgentCollaborationWorkspace?
+    private var client: HubClient?
+    private var ownerID: Int?
+    private var execution: Task<Void, Never>?
+
+    @Published private(set) var candidates: [Candidate] = []
+    @Published private(set) var preview: AgentCollaborationPreview?
+    @Published private(set) var review: AgentCollaborationReview?
+    @Published private(set) var localRuns: [AgentCollaborationLocalRun] = []
+    @Published private(set) var available = false
+    @Published private(set) var busy = false
+    @Published private(set) var running = false
+    @Published private(set) var cancelling = false
+    @Published private(set) var note = ""
+    @Published private(set) var publicationReview: AgentCollaborationPublicationReview?
+    @Published var prompts: [String: String] = [:]
+    @Published private(set) var restoredRequests: [String: AgentChatRequest]?
+    @Published var grants: [String: Set<String>] = [:]
+    @Published var budgetUSD = "0.50"
+
+    init(state: AppState, target: AgentRoomReplyTarget) {
+        self.state = state
+        self.target = target
+    }
+
+    var targetCurrent: Bool { state.agentReplyTarget() == target }
+
+    var sources: [RoomMessage] {
+        guard targetCurrent else { return [] }
+        return state.messages.filter { $0.author == "owner" && $0.kind == "chat" && !$0.deleted }
+    }
+
+    func load() async {
+        guard !busy, !running else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let connection = try state.collaborationClient(for: target)
+            client = connection
+            do {
+                workspace = try agents.collaborationServices()
+            } catch {
+                available = false
+                note = AgentManagementModel.describe(error)
+                return
+            }
+            await refreshLocal()
+            guard Self.executionOptedIn else {
+                available = false
+                note = "协作执行未开启。可以查看任务和已有记录。"
+                return
+            }
+            await agents.refresh()
+            guard targetCurrent else { throw CancellationError() }
+            let hub = try AgentHubMemberBindingStore.canonicalHubURL(target.hubURL)
+            candidates = agents.hubBindings.compactMap { binding in
+                guard binding.hubURL == hub,
+                      let profile = agents.profiles.first(where: { $0.id == binding.profileID }),
+                      profile.mode == .officialAPI,
+                      profile.enabledCapabilities.contains(.chat),
+                      agents.credentialAvailability[profile.id] == .available,
+                      let model = profile.modelID,
+                      AgentModelPricingCatalog.lookup(providerID: profile.providerID, modelID: model) != nil
+                else { return nil }
+                return Candidate(profile: profile, binding: binding)
+            }.sorted { $0.binding.memberID < $1.binding.memberID }
+            ownerID = try await connection.collaborationCapability()
+            available = targetCurrent
+            note = available ? "实验性执行接口可用；所有模型调用仍需确认。" : "群聊或连接已变化。"
+        } catch {
+            available = false
+            note = "未开启实验性执行接口，或本机凭证不可用。仍可查看已保存的本机结果。"
+        }
+    }
+
+    func reserve(sourceID: Int, mode: String, leader: UUID?, workers: Set<UUID>,
+                 reviewer: UUID?) async {
+        guard available, targetCurrent, !busy, !running, let client, let ownerID,
+              let source = sources.first(where: { $0.id == sourceID }),
+              let leader, let lead = candidates.first(where: { $0.id == leader }) else { return }
+        let peers = candidates.filter { workers.contains($0.id) }
+        let check = candidates.first { $0.id == reviewer }
+        let peerIDs = Set(peers.map(\.id))
+        guard peerIDs == workers, !workers.contains(leader),
+              check.map({ $0.id != leader && !workers.contains($0.id) }) ?? true else {
+            note = "同一 Agent 不能承担多个独立角色。"; return
+        }
+        let calls: Int
+        switch mode {
+        case "focus" where peers.isEmpty && reviewer == nil: calls = 1
+        case "compare" where (1...2).contains(peers.count) && reviewer == nil: calls = peers.count + 2
+        case "team" where (1...3).contains(peers.count) && check != nil: calls = peers.count + 2
+        default: note = "请按协作模式选择不同 Agent。"; return
+        }
+        busy = true
+        defer { busy = false }
+        do {
+            let result = try await client.reserveCollaboration(room: target.room,
+                sourceMessageID: source.id, mode: mode, leader: lead.binding.memberName,
+                workers: peers.map { $0.binding.memberName },
+                reviewer: check?.binding.memberName ?? "", maxCalls: calls)
+            let selected = Set([lead.binding.memberID] + peers.map { $0.binding.memberID }
+                + (check.map { [$0.binding.memberID] } ?? []))
+            guard targetCurrent, result.roomID == target.roomID,
+                  result.sourceMessageID == source.id, result.ownerID == ownerID,
+                  result.mode == mode, result.maxCalls == calls,
+                  result.steps.count == calls, Set(result.steps.map(\.memberID)) == selected,
+                  result.status == "active" else {
+                note = "Hub 返回的任务与所选方案不一致，未调用模型。"; return
+            }
+            try await install(result)
+            note = restoredRequests == nil ? "已预留任务卡。请检查每一步将发给服务商的完整请求。" : "已恢复本机原授权请求，请重新审阅确认。"
+        } catch {
+            note = "预留未获得可靠回执；请先核对群聊任务卡。未调用模型。"
+        }
+    }
+
+    func read(runID: UUID) async {
+        await read { client in
+            let result = try await client.readCollaboration(runID: runID)
+            guard result.runID == runID else { throw AgentCollaborationWorkspaceError.invalidPreview }
+            return result
+        }
+    }
+
+    func read(taskID: Int) async {
+        let roomID = target.roomID
+        await read(ownerFencedTaskLookup: true) { client in
+            try await client.readCollaboration(taskID: taskID, roomID: roomID)
+        }
+    }
+
+    private func read(ownerFencedTaskLookup: Bool = false,
+                      _ fetch: (HubClient) async throws -> AgentCollaborationPreview) async {
+        // The Hub task-ID lookup itself checks owner and room, even with the
+        // executor transport disabled. UUID lookup still requires capability.
+        guard ownerFencedTaskLookup || (available && ownerID != nil),
+              targetCurrent, !busy, !running, let client else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let result = try await fetch(client)
+            guard targetCurrent, result.roomID == target.roomID,
+                  ownerID.map({ result.ownerID == $0 }) ?? ownerFencedTaskLookup else {
+                note = "任务不属于当前已确认的群聊。"; return
+            }
+            try await install(result)
+            if let messageID = result.publicationMessageID {
+                note = "最终结果已发布 · 消息 #\(messageID)"
+            } else if !available {
+                note = "协作执行未开启。可以查看任务和已有记录。"
+            } else if result.status == "succeeded" {
+                note = "任务已完成。可审阅本机保存的结果。"
+            } else if result.status != "active" {
+                note = "任务已结束。可查看本机执行记录。"
+            } else if restoredRequests != nil {
+                note = "已恢复原授权请求、预算和依赖授权，请审阅后继续。"
+            } else if sources.contains(where: { $0.id == result.sourceMessageID }) {
+                note = "请审阅将发给服务商的请求与预算。"
+            } else {
+                note = "原消息未在当前会话中加载，且本机没有已授权请求。请先打开原消息。"
+            }
+        } catch { note = "无法读取该任务或本机请求档案，请核对连接与原任务。" }
+    }
+
+    private func install(_ value: AgentCollaborationPreview) async throws {
+        // Clear the previous plan before a potentially failing restore.
+        preview = nil
+        review = nil
+        restoredRequests = nil
+        await refreshLocal()
+        let restored = try await workspace?.savedRequests(for: value)
+        guard targetCurrent else { throw CancellationError() }
+        preview = value
+        let text = sources.first(where: { $0.id == value.sourceMessageID })?.body ?? ""
+        prompts = Dictionary(uniqueKeysWithValues: value.steps.map { step in
+            (step.key, Self.defaultPrompt(role: step.role, source: text))
+        })
+        if let restored {
+            restoredRequests = restored
+            // Display all messages and their roles; execution uses the exact
+            // restored request, not this read-only presentation string.
+            prompts = restored.mapValues { request in
+                request.messages.map { "[\($0.role.rawValue)]\n\($0.text)" }.joined(separator: "\n\n")
+            }
+        }
+        grants = [:]
+        budgetUSD = "0.50"
+        if let saved = localRuns.first(where: { $0.id == value.runID }) {
+            budgetUSD = String(format: "%.6f", Double(saved.maxRunMicrosUSD) / 1_000_000)
+            grants = Dictionary(uniqueKeysWithValues: saved.steps.map { ($0.id, $0.allowedDependencyOutputs) })
+        }
+    }
+
+    private static func defaultPrompt(role: String, source: String) -> String {
+        let instruction: String
+        switch role {
+        case "worker": instruction = "独立完成分配的任务，给出结论及依据。"
+        case "independent-analysis": instruction = "独立分析问题，不假设其他 Agent 的观点。"
+        case "review": instruction = "审查任务及明确授权提供的参考结果，指出错误和缺口。"
+        case "synthesis": instruction = "综合任务及明确授权提供的参考结果，给出最终结论。"
+        default: instruction = "直接完成任务，给出可执行的答案。"
+        }
+        return source.isEmpty ? "" : instruction + "\n\n任务：\n" + source
+    }
+
+    var hasRequestSource: Bool {
+        guard let preview else { return false }
+        return restoredRequests != nil || sources.contains { $0.id == preview.sourceMessageID }
+    }
+
+    func prepareReview() async {
+        guard available, targetCurrent, !busy, !running, let preview, let workspace,
+              publicationReview == nil, preview.status == "active",
+              hasRequestSource,
+              let dollars = Double(budgetUSD), dollars.isFinite,
+              dollars > 0, dollars <= 10_000 else {
+            note = "请确认原始群聊消息、任务状态和有效预算。"; return
+        }
+        busy = true
+        defer { busy = false }
+        do {
+            let requests = restoredRequests ?? prompts.mapValues {
+                AgentChatRequest(messages: [.init(role: .user, text: $0)])
+            }
+            let result = try await workspace.review(preview, requests: requests, grants: grants,
+                maxRunMicrosUSD: Int64((dollars * 1_000_000).rounded()))
+            guard targetCurrent else { note = "群聊或连接已变化。"; return }
+            review = result
+            note = "确认后才会配对本机设备并调用模型。"
+        } catch let error as AgentCostBudgetError {
+            note = AgentManagementModel.describe(error)
+        } catch {
+            note = "授权预览失败。请检查 Agent、模型价格、凭证、请求文本和依赖授权。"
+        }
+    }
+
+    func discardReview() { if !running { review = nil } }
+
+    func stopLocalIfScopeChanged() {
+        guard !targetCurrent else { return }
+        available = false
+        review = nil
+        publicationReview = nil
+        execution?.cancel()
+        note = "群聊或连接已变化。本机已请求停止；已发送的请求或 Hub 认领仍需核对。"
+    }
+
+    func stopLocalOnDisappear() {
+        execution?.cancel()
+    }
+
+    func execute() {
+        guard available, targetCurrent, !busy, !running, !cancelling,
+              publicationReview == nil, preview?.status == "active", let review, let workspace, let client,
+              hasRequestSource else { return }
+        running = true
+        note = "执行中。结果仅保存在本机。"
+        execution = Task { [weak self] in
+            guard let self else { return }
+            defer { self.running = false; self.execution = nil }
+            do {
+                _ = try await workspace.executeApproved(review,
+                    pair: { device, key in
+                        try Task.checkCancellation()
+                        guard await self.targetCurrent else { throw CancellationError() }
+                        try await client.pairCollaborationExecutor(executorID: device,
+                            publicKey: key, hubURL: review.preview.hubURL)
+                    },
+                    transport: { command in
+                        guard await self.targetCurrent else { throw CancellationError() }
+                        return try await client.isolatedCollaborationCommand(command)
+                    })
+                self.note = "已完成；模型输出保存在本机，不会自动发送到群聊。"
+            } catch is CancellationError {
+                self.note = "本机执行已请求停止；已发出的服务商请求可能仍计费。"
+            } catch {
+                self.note = "执行中断。请打开原任务并审阅请求后继续；结果不明的模型调用需要先核对。"
+            }
+            await self.refreshLocal()
+            await self.refreshRemoteStatus()
+            self.review = nil
+        }
+    }
+
+    func cancel() async {
+        guard available, !cancelling, targetCurrent, let preview, let client else { return }
+        cancelling = true
+        defer { cancelling = false }
+        execution?.cancel()
+        do {
+            let cancelled = try await client.cancelCollaboration(runID: preview.runID)
+            guard targetCurrent, cancelled.runID == preview.runID,
+                  cancelled.roomID == target.roomID, cancelled.ownerID == preview.ownerID else {
+                note = "未取得匹配的取消回执；请核对 Hub。"; return
+            }
+            self.preview = cancelled
+            note = "Hub 状态：\(cancelled.status)。已发出的请求可能仍执行或计费。"
+        } catch {
+            note = "本机已请求停止，Hub 取消回执未知；请核对原任务，勿重复发起。"
+        }
+        await refreshLocal()
+    }
+
+    func preparePublication(runID: UUID, stepKey: String) async {
+        guard available, targetCurrent, !busy, !running, !cancelling,
+              review == nil, publicationReview == nil, let client, let workspace, let ownerID else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let remote = try await client.readCollaboration(runID: runID)
+            guard targetCurrent, remote.roomID == target.roomID, remote.ownerID == ownerID,
+                  remote.runID == runID else { throw CancellationError() }
+            if let messageID = remote.publicationMessageID {
+                preview = remote
+                note = "最终结果已发布 · 消息 #\(messageID)"
+                return
+            }
+            let review = try await workspace.preparePublication(remote, stepKey: stepKey, receiptBacked: true)
+            guard targetCurrent, !Task.isCancelled else { throw CancellationError() }
+            preview = remote
+            publicationReview = review
+            note = "请审阅以下完整最终结果，确认后才会发布。"
+        } catch {
+            note = "最终结果未通过本机记录及 Hub 回执校验，或已有发布尝试；未发送。"
+        }
+    }
+
+    func discardPublication() { if !busy { publicationReview = nil } }
+
+    func confirmPublication() async {
+        guard available, targetCurrent, !busy, !running, !cancelling,
+              let review = publicationReview, let client, let workspace, let ownerID else { return }
+        busy = true
+        defer { busy = false; publicationReview = nil }
+        let publication: AgentReplyPublication
+        do {
+            let remote = try await client.readCollaboration(runID: review.runID)
+            guard targetCurrent, remote.roomID == target.roomID, remote.ownerID == ownerID,
+                  remote.runID == review.runID else { throw CancellationError() }
+            preview = remote
+            if let messageID = remote.publicationMessageID {
+                note = "最终结果已发布 · 消息 #\(messageID)"
+                return
+            }
+            publication = try await workspace.authorizePublication(review, preview: remote)
+        } catch {
+            note = "未能确认发布授权。请在原任务重新打开结果审阅。"
+            return
+        }
+        guard targetCurrent, !Task.isCancelled else {
+            note = "群聊或连接已变化。请回到原任务继续。"
+            await refreshLocal()
+            return
+        }
+        do {
+            let id = try await client.publishCollaboration(runID: review.runID,
+                executionID: review.executionID, roomID: target.roomID, room: target.room,
+                body: publication.body)
+            note = "最终结果已发布 · 消息 #\(id)"
+            if targetCurrent { await state.refresh() }
+        } catch {
+            note = "未收到发布回执。请在当前任务核对发布状态。"
+        }
+        await refreshRemoteStatus()
+        await refreshLocal()
+    }
+
+    func refreshLocal() async {
+        guard let workspace else { return }
+        do {
+            localRuns = try await workspace.localRuns(hubURL: target.hubURL, roomID: target.roomID)
+        } catch { note = "本机协作日志读取失败，已保留原记录。" }
+    }
+
+    private func refreshRemoteStatus() async {
+        guard let preview, let client, targetCurrent else { return }
+        if let updated = try? await client.readCollaboration(runID: preview.runID),
+           targetCurrent, updated.runID == preview.runID,
+           updated.roomID == target.roomID, updated.ownerID == preview.ownerID {
+            self.preview = updated
+        }
+    }
+}
+
+@MainActor
+struct AgentCollaborationSheet: View {
+    @ObservedObject var state: AppState
+    @StateObject private var model: AgentCollaborationViewModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var sourceID = 0
+    @State private var mode = "focus"
+    @State private var leader: UUID?
+    @State private var workers: Set<UUID> = []
+    @State private var reviewer: UUID?
+    @State private var runIDText = ""
+
+    let entry: AgentCollaborationEntry
+
+    init(state: AppState, target: AgentRoomReplyTarget, entry: AgentCollaborationEntry) {
+        self.state = state
+        self.entry = entry
+        _model = StateObject(wrappedValue: AgentCollaborationViewModel(state: state, target: target))
+        if case .source(let id) = entry { _sourceID = State(initialValue: id) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Agent 协作").font(.headline)
+                Spacer()
+                Button("关闭") { dismiss() }.disabled(model.running || model.busy || model.cancelling)
+            }
+            Text("目标群聊：\(model.target.room) · #\(model.target.roomID)")
+                .foregroundStyle(.secondary)
+            Text(model.note).font(.caption).textSelection(.enabled)
+            if !model.targetCurrent { Text("群聊或连接已变化，请关闭后重新进入。").foregroundStyle(.red) }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if model.preview == nil, model.publicationReview == nil { setup }
+                    if let publication = model.publicationReview {
+                        publicationSection(publication)
+                    } else if let review = model.review {
+                        reviewSection(review)
+                    } else if let preview = model.preview {
+                        if preview.status == "succeeded" { deliverySection(preview) }
+                        else { planSection(preview) }
+                    }
+                    localResults
+                }
+            }
+        }
+        .padding(16)
+        .frame(minWidth: 580, idealWidth: 680, minHeight: 540)
+        .interactiveDismissDisabled(model.running || model.busy || model.cancelling)
+        .task {
+            await model.load()
+            if case .task(let taskID) = entry, !Task.isCancelled { await model.read(taskID: taskID) }
+        }
+        .onChange(of: state.collaborationScope) { _, _ in model.stopLocalIfScopeChanged() }
+        .onChange(of: state.connected) { _, _ in model.stopLocalIfScopeChanged() }
+        .onDisappear { model.stopLocalOnDisappear() }
+        .task(id: model.running) {
+            guard model.running else { return }
+            while !Task.isCancelled {
+                await model.refreshLocal()
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+        }
+    }
+
+    private var parsedRunID: UUID? {
+        let raw = runIDText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let id = UUID(uuidString: raw) { return id }
+        guard raw.utf8.count == 32, raw.utf8.allSatisfy({
+            (48...57).contains($0) || (97...102).contains($0) || (65...70).contains($0)
+        }) else { return nil }
+        var offset = raw.startIndex
+        let formatted = [8, 4, 4, 4, 12].map { length -> String in
+            let end = raw.index(offset, offsetBy: length)
+            defer { offset = end }
+            return String(raw[offset..<end])
+        }.joined(separator: "-")
+        return UUID(uuidString: formatted)
+    }
+
+    private var setup: some View {
+        GroupBox("任务预留与恢复") {
+            VStack(alignment: .leading, spacing: 8) {
+                Picker("群主消息", selection: $sourceID) {
+                    Text("选择原始消息").tag(0)
+                    ForEach(model.sources) { message in
+                        Text("#\(message.id) " + String(message.body.prefix(64))).tag(message.id)
+                    }
+                }
+                Picker("协作模式", selection: $mode) {
+                    Text("单 Agent").tag("focus")
+                    Text("独立对比").tag("compare")
+                    Text("分工与审查").tag("team")
+                }.onChange(of: mode) { _, _ in workers = []; reviewer = nil }
+                Picker("负责人", selection: $leader) {
+                    Text("选择 Agent").tag(UUID?.none)
+                    ForEach(model.candidates) { item in Text(item.profile.displayName).tag(Optional(item.id)) }
+                }
+                if mode != "focus" {
+                    Text("独立参与 Agent").font(.caption)
+                    ForEach(model.candidates.filter { $0.id != leader }) { item in
+                        Toggle(item.profile.displayName, isOn: Binding(
+                            get: { workers.contains(item.id) },
+                            set: { if $0 { workers.insert(item.id) } else { workers.remove(item.id) } }))
+                    }
+                }
+                if mode == "team" {
+                    Picker("审查者", selection: $reviewer) {
+                        Text("选择 Agent").tag(UUID?.none)
+                        ForEach(model.candidates.filter { $0.id != leader && !workers.contains($0.id) }) { item in
+                            Text(item.profile.displayName).tag(Optional(item.id))
+                        }
+                    }
+                }
+                Button("预留任务卡（不调用模型）") {
+                    Task { await model.reserve(sourceID: sourceID, mode: mode, leader: leader,
+                                               workers: workers, reviewer: reviewer) }
+                }.disabled(sourceID == 0 || leader == nil || model.preview != nil)
+                HStack {
+                    TextField("已预留任务的 UUID", text: $runIDText)
+                    Button("读取任务") {
+                        if let id = parsedRunID {
+                            Task { await model.read(runID: id) }
+                        }
+                    }.disabled(parsedRunID == nil)
+                }
+            }
+            .disabled(!model.available || !model.targetCurrent || model.busy || model.running || model.cancelling || model.review != nil || model.publicationReview != nil)
+        }
+    }
+
+    private func planSection(_ plan: AgentCollaborationPreview) -> some View {
+        GroupBox("执行方案") {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("任务：\(plan.runID.uuidString)").font(.caption).textSelection(.enabled)
+                Text("Hub 状态：\(plan.status) · 已认领 \(plan.callsUsed)/\(plan.maxCalls)")
+                TextField("本次共享预算（美元，估算上限）", text: $model.budgetUSD)
+                    .disabled(!model.available || model.review != nil || model.running || model.busy ||
+                              model.restoredRequests != nil || plan.status != "active")
+                ForEach(plan.steps) { step in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("\(step.key) · \(step.role) · 成员 #\(step.memberID) · \(step.status)").font(.subheadline)
+                        TextEditor(text: Binding(get: { model.prompts[step.key] ?? "" },
+                            set: { model.prompts[step.key] = $0 }))
+                            .frame(minHeight: 80)
+                            .border(Color.secondary.opacity(0.3))
+                            .disabled(!model.available || model.review != nil || model.running || model.busy ||
+                                      model.restoredRequests != nil || plan.status != "active")
+                        ForEach(step.after, id: \.self) { dependency in
+                            Toggle("允许向此 Agent 的服务商发送 \(dependency) 的本机结果", isOn: Binding(
+                                get: { model.grants[step.key]?.contains(dependency) ?? false },
+                                set: { enabled in
+                                    var allowed = model.grants[step.key] ?? []
+                                    if enabled { allowed.insert(dependency) } else { allowed.remove(dependency) }
+                                    model.grants[step.key] = allowed
+                                }))
+                                .disabled(!model.available || model.review != nil || model.running || model.busy ||
+                                      model.restoredRequests != nil || plan.status != "active")
+                        }
+                    }
+                }
+                HStack {
+                    Button("审阅实际请求与预算") { Task { await model.prepareReview() } }
+                        .disabled(!model.available || !model.targetCurrent || model.busy || model.running ||
+                                  !model.hasRequestSource || model.review != nil || plan.status != "active")
+                    Spacer()
+                    Button("取消此任务", role: .destructive) { Task { await model.cancel() } }
+                        .disabled(!model.available || model.cancelling || model.busy ||
+                                  !model.targetCurrent || plan.status != "active")
+                }
+            }
+        }
+    }
+
+    private func deliverySection(_ preview: AgentCollaborationPreview) -> some View {
+        GroupBox("最终交付") {
+            VStack(alignment: .leading, spacing: 8) {
+                if let messageID = preview.publicationMessageID {
+                    Text("已发布到群聊 · 消息 #\(messageID)")
+                } else if let finalKey = preview.finalDeliveryStep?.key,
+                          let final = model.localRuns.first(where: { $0.id == preview.runID })?.steps.first(where: {
+                              $0.id == finalKey && $0.state == .completed
+                          }) {
+                    if final.publicationAttempted && !final.receiptBackedPublication {
+                        Text("这次发布使用旧版协议，请在原群聊核对。")
+                    } else {
+                        Button(final.publicationAttempted ? "核对发布状态…" : "审阅结果并发布…") {
+                            Task { await model.preparePublication(runID: preview.runID, stepKey: final.id) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!model.available || model.busy || !model.targetCurrent)
+                    }
+                } else {
+                    Text("请在保存本次执行记录的设备上审阅结果。")
+                }
+            }
+        }
+    }
+
+    private func reviewSection(_ review: AgentCollaborationReview) -> some View {
+        GroupBox("最终授权确认") {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("确认后将使用所选 Agent 的官方 API，可能产生费用。原授权请求正文会保存到本机私有目录，供异常恢复；不会上传 Hub。预算是本机估算限制，不是账单保证。")
+                Text(String(format: "共享预算：$%.6f", Double(review.maxRunMicrosUSD) / 1_000_000))
+                ForEach(review.steps) { step in
+                    Text("\(step.key) · \(step.displayName) · \(step.providerID)/\(step.modelID)").bold()
+                    if let hold = step.baseHoldMicrosUSD {
+                        Text("基础请求预留 " + usd(hold) + "，加入已授权的依赖结果后会再核算。")
+                            .font(.caption)
+                    }
+                    ForEach(Array(step.request.messages.enumerated()), id: \.offset) { item in
+                        Text(item.element.role.rawValue).font(.caption).foregroundStyle(.secondary)
+                        Text(verbatim: item.element.text).textSelection(.enabled)
+                    }
+                    Text("输出上限：\(step.request.maxOutputTokens) tokens · 超时：\(step.request.timeoutSeconds, specifier: "%.0f") 秒").font(.caption)
+                    Text("允许的依赖结果：" + (step.allowedDependencyOutputs.isEmpty
+                         ? "无" : step.allowedDependencyOutputs.sorted().joined(separator: "、")))
+                        .font(.caption)
+                }
+                Text("仅发送上述请求与单独授权的依赖结果。群聊、记忆、附件不会自动附带；所有模型结果默认留在本机。")
+                    .font(.caption)
+                HStack {
+                    if model.running {
+                        Button("取消此任务", role: .destructive) { Task { await model.cancel() } }
+                            .disabled(model.cancelling || !model.targetCurrent)
+                    } else {
+                        Button("返回修改") { model.discardReview() }
+                    }
+                    Spacer()
+                    Button(model.running ? "执行中…" : "确认执行") { model.execute() }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(model.running || model.cancelling || !model.targetCurrent)
+                }
+            }
+        }
+    }
+
+    private func publicationSection(_ review: AgentCollaborationPublicationReview) -> some View {
+        GroupBox("最终结果发布确认") {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("目标群聊：\(model.target.room) · #\(model.target.roomID)")
+                Text("仅发送下方完整结果和来源标记；不会附带原始请求、凭证或其他步骤的结果。发送后成员可读取。").font(.caption)
+                Text(verbatim: review.publication.body).textSelection(.enabled)
+                HStack {
+                    Button("取消") { model.discardPublication() }.disabled(model.busy)
+                    Spacer()
+                    Button("确认发布") { Task { await model.confirmPublication() } }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(model.busy || model.running || !model.targetCurrent)
+                }
+            }
+        }
+    }
+
+    private var localResults: some View {
+        GroupBox("本机执行记录与结果（不上传）") {
+            VStack(alignment: .leading, spacing: 8) {
+                Button("刷新本机记录") { Task { await model.refreshLocal() } }
+                if model.localRuns.isEmpty { Text("暂无本机协作执行记录。").foregroundStyle(.secondary) }
+                ForEach(model.localRuns) { run in
+                    DisclosureGroup {
+                        ForEach(run.steps) { step in
+                            Text("\(step.id)：\(step.state?.rawValue ?? "尚未开始")")
+                            if let cost = step.cost {
+                                if let actual = cost.actualMicrosUSD {
+                                    Text("按回执估算 " + usd(actual)).font(.caption)
+                                } else {
+                                    Text("预算占用 " + usd(cost.reservedMicrosUSD) + " · 费用待核对").font(.caption)
+                                }
+                            }
+                            if let response = step.response {
+                                Text("请求模型 \(step.requestedModelID ?? response.modelID) · 回执模型 \(response.reportedModelID ?? "未报告")")
+                                    .font(.caption)
+                                Text(verbatim: response.text).textSelection(.enabled)
+                                if step.publicationAttempted && !step.receiptBackedPublication {
+                                    Text("旧版发布回执待核对。").font(.caption)
+                                }
+                            }
+                        }
+                        Button("读取原任务") { Task { await model.read(runID: run.id) } }
+                            .disabled(!model.available || model.running || model.busy || model.review != nil ||
+                                      model.publicationReview != nil || !model.targetCurrent)
+                    } label: {
+                        Text(run.id.uuidString).font(.caption).textSelection(.enabled)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private func usd(_ micros: Int64) -> String {
+    String(format: "$%.6f", Double(micros) / 1_000_000)
+}

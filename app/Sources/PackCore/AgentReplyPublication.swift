@@ -14,12 +14,23 @@ public struct AgentReplyPublication: Identifiable, Equatable, Sendable {
     public static let maximumBodyScalars = 20_000
 
     public init(profile: AgentProfile, reply: String, actualModelID: String? = nil) throws {
+        try self.init(label: profile.displayName, provider: profile.providerID,
+            mode: profile.mode == .nativeAccount ? "原生账号" : "官方 API",
+            model: profile.mode == .officialAPI ? actualModelID : nil, reply: reply)
+    }
+
+    /// Use the recorded provider/model and stable step key, not a mutable
+    /// display name, account label or credential from a current profile.
+    package init(collaborationStepKey: String, response: AgentExecutionStoredResponse) throws {
+        try self.init(label: "协作步骤 " + collaborationStepKey,
+            provider: response.providerID, mode: "官方 API", model: response.modelID,
+            reply: response.text)
+    }
+
+    private init(label: String, provider: String, mode: String, model: String?, reply: String) throws {
         guard !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw AgentReplyPublicationError.emptyReply
         }
-        let label = profile.displayName
-        let provider = profile.providerID
-        let model = profile.mode == .officialAPI ? actualModelID : nil
         let fields = [label, provider] + (model.map { [$0] } ?? [])
         guard fields.allSatisfy({
             !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
@@ -30,7 +41,6 @@ public struct AgentReplyPublication: Identifiable, Equatable, Sendable {
             }
         }) else { throw AgentReplyPublicationError.invalidSource }
 
-        let mode = profile.mode == .nativeAccount ? "原生账号" : "官方 API"
         let modelLabel = model.map { " · \($0)" } ?? ""
         let body = """
         【群主转发的 Agent 回复】

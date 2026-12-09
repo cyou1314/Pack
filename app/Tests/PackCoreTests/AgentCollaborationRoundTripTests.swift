@@ -1,0 +1,390 @@
+import Foundation
+import XCTest
+@testable import PackApp
+@testable import PackCore
+
+private actor CollaborationFixtureSecrets: AgentSecretBackend {
+    private var values: [String: Data] = [:]
+
+    func insert(account: String, secret: Data) throws {
+        guard values[account] == nil else { throw AgentVaultError.duplicate }
+        values[account] = secret
+    }
+
+    func read(account: String) throws -> Data {
+        guard let value = values[account] else { throw AgentVaultError.missing }
+        return value
+    }
+
+    func replace(account: String, secret: Data) throws {
+        _ = try read(account: account)
+        values[account] = secret
+    }
+
+    func remove(account: String) throws {
+        _ = try read(account: account)
+        values.removeValue(forKey: account)
+    }
+}
+
+private actor CollaborationFixtureProvider: AgentHTTPTransport {
+    static let result = "COLLABORATION_ROUND_TRIP_RESULT"
+    static let openAIAnalysis = "PRIVATE_OPENAI_ANALYSIS"
+    static let geminiAnalysis = "AUTHORIZED_GEMINI_ANALYSIS"
+    static let synthesis = "COMPARE_FINAL_DELIVERY"
+    private(set) var calls = 0
+    private(set) var bodies: [String] = []
+
+    func send(_ request: AgentHTTPRequest) async throws -> AgentHTTPResponse {
+        calls += 1
+        let body = String(decoding: request.body, as: UTF8.self)
+        bodies.append(body)
+        if request.url.host == "generativelanguage.googleapis.com" {
+            let response = """
+            {"id":"gemini-fixture","status":"completed","model":"gemini-4-carbon","service_tier":"standard",
+             "steps":[{"type":"model_output","content":[{"type":"text","text":"\(Self.geminiAnalysis)"}]}],
+             "usage":{"total_input_tokens":12,"total_output_tokens":7,"total_tokens":19}}
+            """
+            return .init(statusCode: 200, headers: [:], body: Data(response.utf8))
+        }
+        XCTAssertEqual(request.url.host, "api.openai.com")
+        let result: String
+        if body.contains("SYNTHESIZE_FIXTURE") { result = Self.synthesis }
+        else if body.contains("OPENAI_ANALYZE_FIXTURE") { result = Self.openAIAnalysis }
+        else { result = Self.result }
+        let response = """
+        {"id":"fixture-response","status":"completed","model":"gpt-6.2-sol",
+         "output":[{"type":"message","content":[{"type":"output_text","text":"\(result)"}]}],
+         "service_tier":"default","usage":{"input_tokens":12,"output_tokens":7}}
+        """
+        return .init(statusCode: 200, headers: [:], body: Data(response.utf8))
+    }
+}
+
+final class AgentCollaborationRoundTripTests: XCTestCase {
+    private enum Interrupt: Error {
+        case lostClaimReceipt
+        case beforeHubCompletion
+    }
+
+    private struct CommandAction: Decodable {
+        let action: String
+    }
+
+    // Bind the Pack loopback port exclusively before starting the MCP server.
+    // A port conflict fails before any fixture credentials are used.
+    private static let hubFixture = """
+    import os
+    import socket
+    import sys
+    from pathlib import Path
+
+    import uvicorn
+
+    sys.path.insert(0, sys.argv[1])
+    import hub
+
+    hub.BASE = os.getcwd()
+    hub.DB_PATH = os.path.join(hub.BASE, "pack.db")
+    hub.ATTACH_DIR = os.path.join(hub.BASE, "attachments")
+    hub.init()
+
+    class FixtureServer(uvicorn.Server):
+        async def startup(self, sockets=None):
+            await super().startup(sockets=sockets)
+            if self.started:
+                ready = Path("port.tmp")
+                ready.write_text(str(sockets[0].getsockname()[1]), encoding="utf-8")
+                ready.replace("port")
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 8794))
+        app = hub.build_server().http_app(path="/mcp", transport="streamable-http")
+        config = uvicorn.Config(app, log_level="warning", timeout_graceful_shutdown=2)
+        FixtureServer(config).run(sockets=[listener])
+    """
+
+    func testApprovedSingleProviderRunRecoversAndPublishesOnlyOnce() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard environment["GITHUB_ACTIONS"] == "true" || environment["PACK_TEST_COLLABORATION_E2E"] == "1" else {
+            throw XCTSkip("Requires the Hub Python dependencies. Enable PACK_TEST_COLLABORATION_E2E=1 to run locally.")
+        }
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PackCollaborationRoundTrip-" + UUID().uuidString, isDirectory: true)
+        let hubDirectory = directory.appendingPathComponent("Hub", isDirectory: true)
+        let workspaceDirectory = directory.appendingPathComponent("Workspace", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        for child in [hubDirectory, workspaceDirectory] {
+            try FileManager.default.createDirectory(at: child, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+        }
+
+        let hubSource = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("hub")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["python3", "-c", Self.hubFixture, hubSource.path]
+        process.currentDirectoryURL = hubDirectory
+        process.environment = [
+            "PATH": environment["PATH"] ?? "/usr/bin:/bin",
+            "HOME": hubDirectory.path,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PACK_COLLABORATION_EXECUTOR_TRANSPORT": "1"
+        ]
+        try process.run()
+        defer {
+            if process.isRunning { process.terminate() }
+            process.waitUntilExit()
+        }
+        let endpoint = try await fixtureEndpoint(hubDirectory, process: process)
+        let dispatcherToken = try String(contentsOf: hubDirectory.appendingPathComponent(".dispatcher_token"),
+                                         encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let dispatcher = HubClient(cfg: .init(hubUrl: endpoint, token: dispatcherToken, ownerToken: nil))
+        let ownerRegistration = try await dispatcher.call(name: "member_register", args: ["name": "owner"])
+        let member = try await dispatcher.call(name: "member_register", args: ["name": "fixture-agent"])
+        let ownerToken = try XCTUnwrap(ownerRegistration["token"] as? String)
+        let memberID = try XCTUnwrap(member["member_id"] as? Int)
+        let owner = HubClient(cfg: .init(hubUrl: endpoint, token: ownerToken, ownerToken: ownerToken))
+        let ownerID = try await owner.collaborationCapability()
+        let source = try await owner.call(name: "room_post", args: ["room": "pack-main", "body": "Fixture source"])
+        let sourceID = try XCTUnwrap(source["message_id"] as? Int)
+        let preview = try await owner.reserveCollaboration(room: "pack-main", sourceMessageID: sourceID,
+            mode: "focus", leader: "fixture-agent", workers: [], reviewer: "", maxCalls: 1)
+        XCTAssertEqual(preview.ownerID, ownerID)
+        XCTAssertEqual(preview.steps.map(\.key), ["answer"])
+        XCTAssertEqual(preview.steps.first?.memberID, memberID)
+        XCTAssertEqual(preview.callsUsed, 0)
+        let taskID = try XCTUnwrap(preview.steps.first?.taskID)
+        let openedCard = try await owner.readCollaboration(taskID: taskID, roomID: preview.roomID)
+        XCTAssertEqual(openedCard, preview)
+        let pendingBoard = try await dispatcher.call(name: "task_list", args: ["room": "pack-main"])
+        let pendingRows = try XCTUnwrap(pendingBoard["tasks"] as? [[String: Any]])
+        let pendingCard = try XCTUnwrap(pendingRows.first { $0["id"] as? Int == taskID })
+        XCTAssertEqual(pendingCard["status"] as? String, "blocked", "Legacy task followers must not claim this card")
+        XCTAssertEqual(pendingCard["collaboration_step_status"] as? String, "pending")
+        do {
+            _ = try await owner.readCollaboration(taskID: taskID, roomID: preview.roomID + 1)
+            XCTFail("A task card must not open across room boundaries")
+        } catch is HubError { }
+
+        let profileID = UUID()
+        let profile = AgentProfile(id: profileID, providerID: "openai", displayName: "Fixture provider",
+            mode: .officialAPI, modelID: "gpt-6.2-sol",
+            credentialReference: .forProfile(id: profileID, mode: .officialAPI),
+            contextBoundary: .packWorkspace, memoryBoundary: .packManaged, enabledCapabilities: [.chat])
+        let secrets = CollaborationFixtureSecrets()
+        let vault = AgentCredentialVault(backend: secrets)
+        let registry = try AgentRegistryStore(directory: workspaceDirectory)
+        try await registry.provisionAPIProfile(profile, apiKey: "fixture-only-provider-key", vault: vault)
+        let links = try AgentHubMemberBindingStore(directory: workspaceDirectory)
+        try await links.insert(.init(profileID: profileID, hubURL: endpoint,
+                                     memberID: memberID, memberName: "fixture-agent"), profile: profile)
+        let provider = CollaborationFixtureProvider()
+        let workspace = try openWorkspace(workspaceDirectory, secrets: secrets, provider: provider)
+        let request = AgentChatRequest(messages: [.init(role: .user, text: "LOCAL_REQUEST_FIXTURE")])
+        do {
+            _ = try await workspace.review(preview, requests: ["answer": request],
+                                           grants: [:], maxRunMicrosUSD: 1)
+            XCTFail("A base request above the budget must not reach approval")
+        } catch AgentCostBudgetError.runBudgetExceeded {}
+        let afterBudgetRejection = try await owner.readCollaboration(taskID: taskID, roomID: preview.roomID)
+        XCTAssertEqual(afterBudgetRejection.callsUsed, 0)
+        let review = try await workspace.review(preview, requests: ["answer": request],
+                                                grants: [:], maxRunMicrosUSD: 500_000)
+        XCTAssertGreaterThan(try XCTUnwrap(review.steps.first?.baseHoldMicrosUSD), 1)
+        let beforeApproval = await provider.calls
+        XCTAssertEqual(beforeApproval, 0)
+        let pair: AgentCollaborationWorkspace.Pair = { id, publicKey in
+            try await owner.pairCollaborationExecutor(executorID: id, publicKey: publicKey, hubURL: endpoint)
+        }
+
+        // Hub commits the claim, but the executor never receives the fence.
+        do {
+            _ = try await workspace.executeApproved(review, pair: pair) { signed in
+                let command = try JSONDecoder().decode(CommandAction.self, from: Data(signed.payload.utf8))
+                let reply = try await owner.collaborationExecutorCommand(signed)
+                if command.action == "claim", reply.accepted { throw Interrupt.lostClaimReceipt }
+                return reply
+            }
+            XCTFail("Expected to lose the claim receipt after the Hub accepted it")
+        } catch Interrupt.lostClaimReceipt { }
+        let claimed = try await owner.readCollaboration(taskID: taskID, roomID: preview.roomID)
+        XCTAssertEqual(claimed.steps.first?.status, "running")
+        XCTAssertEqual(claimed.callsUsed, 1)
+        let callsBeforeRecovery = await provider.calls
+        XCTAssertEqual(callsBeforeRecovery, 0)
+
+        // Reopen the task, recover the claim, then interrupt after the result
+        // is durable but before the Hub receives finish.
+        let afterClaim = try openWorkspace(workspaceDirectory, secrets: secrets, provider: provider)
+        let originalRequests = try await afterClaim.savedRequests(for: claimed)
+        let afterClaimReview = try await afterClaim.review(claimed, requests: XCTUnwrap(originalRequests),
+                                                           grants: [:], maxRunMicrosUSD: 500_000)
+        do {
+            _ = try await afterClaim.executeApproved(afterClaimReview, pair: pair) { signed in
+                let command = try JSONDecoder().decode(CommandAction.self, from: Data(signed.payload.utf8))
+                if command.action == "finish" { throw Interrupt.beforeHubCompletion }
+                return try await owner.collaborationExecutorCommand(signed)
+            }
+            XCTFail("Expected the simulated interruption before Hub completion")
+        } catch Interrupt.beforeHubCompletion { }
+        let pending = try await owner.readCollaboration(taskID: taskID, roomID: preview.roomID)
+        XCTAssertEqual(pending.status, "active")
+        XCTAssertEqual(pending.callsUsed, 1)
+        let afterInterruption = await provider.calls
+        XCTAssertEqual(afterInterruption, 1)
+
+        let recovered = try openWorkspace(workspaceDirectory, secrets: secrets, provider: provider)
+        let restoredRequests = try await recovered.savedRequests(for: pending)
+        let resumedReview = try await recovered.review(pending, requests: XCTUnwrap(restoredRequests),
+                                                        grants: [:], maxRunMicrosUSD: 500_000)
+        let resumed = try await recovered.executeApproved(resumedReview, pair: pair) { signed in
+            try await owner.collaborationExecutorCommand(signed)
+        }
+        XCTAssertEqual(resumed.values.map(\.text), [CollaborationFixtureProvider.result])
+        let afterResume = await provider.calls
+        XCTAssertEqual(afterResume, 1, "Resume should replay Hub metadata only")
+        let localRuns = try await recovered.localRuns(hubURL: endpoint, roomID: preview.roomID)
+        let local = try XCTUnwrap(localRuns.first(where: { $0.id == preview.runID })?.steps.first)
+        XCTAssertEqual(local.state, .completed)
+        XCTAssertEqual(local.response?.reportedModelID, "gpt-6.2-sol")
+        XCTAssertEqual(local.cost?.state, .settled)
+        XCTAssertGreaterThan(try XCTUnwrap(local.cost?.actualMicrosUSD), 0)
+        let complete = try await owner.readCollaboration(runID: preview.runID)
+        XCTAssertEqual(complete.status, "succeeded")
+        XCTAssertEqual(complete.callsUsed, 1)
+        let board = try await dispatcher.call(name: "task_list", args: ["room": "pack-main"])
+        let boardRows = try XCTUnwrap(board["tasks"] as? [[String: Any]])
+        let completedCard = try XCTUnwrap(boardRows.first { $0["id"] as? Int == taskID })
+        XCTAssertEqual(completedCard["collaboration_step_status"] as? String, "succeeded")
+
+        let publication = try await recovered.preparePublication(complete, stepKey: "answer", receiptBacked: true)
+        XCTAssertTrue(publication.publication.body.contains(CollaborationFixtureProvider.result))
+        XCTAssertFalse(publication.publication.body.contains("LOCAL_REQUEST_FIXTURE"))
+        // Crash after writing the local intent, before sending anything to the Hub.
+        _ = try await recovered.authorizePublication(publication, preview: complete)
+        let reopened = try openWorkspace(workspaceDirectory, secrets: secrets, provider: provider)
+        let fresh = try await owner.readCollaboration(taskID: taskID, roomID: preview.roomID)
+        XCTAssertNil(fresh.publicationMessageID)
+        let retry = try await reopened.preparePublication(fresh, stepKey: "answer", receiptBacked: true)
+        let confirmed = try await reopened.authorizePublication(retry, preview: fresh)
+        do {
+            _ = try await owner.publishCollaboration(runID: fresh.runID, executionID: UUID(),
+                roomID: fresh.roomID, room: "pack-main", body: confirmed.body)
+            XCTFail("An unrelated execution must not publish this task's result")
+        } catch is HubError { }
+        // Commit the publication and discard the response. Opening the task again
+        // must show the receipt even when the App never recorded the response.
+        _ = try await owner.publishCollaboration(runID: fresh.runID, executionID: retry.executionID,
+            roomID: fresh.roomID, room: "pack-main", body: confirmed.body)
+        let afterLostReceipt = try await owner.readCollaboration(taskID: taskID, roomID: preview.roomID)
+        let publishedID = try XCTUnwrap(afterLostReceipt.publicationMessageID)
+        let duplicate = try await owner.publishCollaboration(runID: fresh.runID, executionID: retry.executionID,
+            roomID: fresh.roomID, room: "pack-main", body: confirmed.body)
+        XCTAssertEqual(duplicate, publishedID)
+        do {
+            _ = try await owner.publishCollaboration(runID: fresh.runID, executionID: retry.executionID,
+                roomID: fresh.roomID, room: "pack-main", body: confirmed.body + " changed")
+            XCTFail("A retry must not replace the original result")
+        } catch is HubError { }
+        let history = try await owner.call(name: "room_read_new", args: ["room": "pack-main"])
+        let messages = try XCTUnwrap(history["messages"] as? [[String: Any]])
+        let matching = messages.filter {
+            ($0["body"] as? String)?.contains(CollaborationFixtureProvider.result) == true
+        }
+        XCTAssertEqual(matching.count, 1)
+        XCTAssertEqual(matching.first?["id"] as? Int, publishedID)
+        XCTAssertEqual(matching.first?["body"] as? String, confirmed.body)
+        XCTAssertEqual(matching.first?["author"] as? String, "owner")
+        XCTAssertEqual(matching.first?["kind"] as? String, "chat")
+        try await verifyCompareFlow(owner: owner, dispatcher: dispatcher, pair: pair, endpoint: endpoint,
+                                    directory: workspaceDirectory, secrets: secrets, provider: provider)
+    }
+
+    private func verifyCompareFlow(owner: HubClient, dispatcher: HubClient,
+                                   pair: @escaping AgentCollaborationWorkspace.Pair, endpoint: String, directory: URL,
+                                   secrets: CollaborationFixtureSecrets, provider: CollaborationFixtureProvider)
+        async throws {
+        let member = try await dispatcher.call(name: "member_register", args: ["name": "fixture-gemini"])
+        let memberID = try XCTUnwrap(member["member_id"] as? Int)
+        let id = UUID()
+        let profile = AgentProfile(id: id, providerID: "gemini-api", displayName: "Gemini fixture",
+            mode: .officialAPI, modelID: "gemini-4-carbon",
+            credentialReference: .forProfile(id: id, mode: .officialAPI),
+            contextBoundary: .packWorkspace, memoryBoundary: .packManaged, enabledCapabilities: [.chat])
+        let registry = try AgentRegistryStore(directory: directory)
+        try await registry.provisionAPIProfile(profile, apiKey: "fixture-only-gemini-key",
+                                               vault: AgentCredentialVault(backend: secrets))
+        let links = try AgentHubMemberBindingStore(directory: directory)
+        try await links.insert(.init(profileID: id, hubURL: endpoint, memberID: memberID,
+                                     memberName: "fixture-gemini"), profile: profile)
+
+        let source = try await owner.call(name: "room_post", args: ["room": "pack-main", "body": "Compare fixture source"])
+        let sourceID = try XCTUnwrap(source["message_id"] as? Int)
+        let plan = try await owner.reserveCollaboration(room: "pack-main", sourceMessageID: sourceID,
+            mode: "compare", leader: "fixture-agent", workers: ["fixture-gemini"], reviewer: "", maxCalls: 3)
+        let final = try XCTUnwrap(plan.finalDeliveryStep)
+        XCTAssertEqual(final.key, "final")
+        XCTAssertEqual(final.role, "synthesis")
+        let request: (String) -> AgentChatRequest = { .init(messages: [.init(role: .user, text: $0)]) }
+        let ws = try openWorkspace(directory, secrets: secrets, provider: provider)
+        let review = try await ws.review(plan, requests: [
+            "analysis-0": request("OPENAI_ANALYZE_FIXTURE"),
+            "analysis-1": request("GEMINI_ANALYZE_FIXTURE"),
+            "final": request("SYNTHESIZE_FIXTURE"),
+        ], grants: ["final": ["analysis-1"]], maxRunMicrosUSD: 500_000)
+        let results = try await ws.executeApproved(review, pair: pair) { signed in
+            try await owner.collaborationExecutorCommand(signed)
+        }
+        let resultTexts = Set(results.values.map { $0.text })
+        XCTAssertEqual(resultTexts, [
+            CollaborationFixtureProvider.openAIAnalysis, CollaborationFixtureProvider.geminiAnalysis,
+            CollaborationFixtureProvider.synthesis
+        ])
+        let bodies = await provider.bodies
+        XCTAssertEqual(bodies.count, 4)
+        let synthesis = try XCTUnwrap(bodies.last)
+        XCTAssertTrue(synthesis.contains("SYNTHESIZE_FIXTURE"))
+        XCTAssertTrue(synthesis.contains(CollaborationFixtureProvider.geminiAnalysis))
+        XCTAssertFalse(synthesis.contains(CollaborationFixtureProvider.openAIAnalysis))
+
+        let completed = try await owner.readCollaboration(taskID: final.taskID, roomID: plan.roomID)
+        XCTAssertEqual(completed.status, "succeeded")
+        XCTAssertEqual(completed.callsUsed, 3)
+        let delivery = try await ws.preparePublication(completed, stepKey: final.key, receiptBacked: true)
+        XCTAssertTrue(delivery.publication.body.contains(CollaborationFixtureProvider.synthesis))
+        let confirmed = try await ws.authorizePublication(delivery, preview: completed)
+        let messageID = try await owner.publishCollaboration(runID: completed.runID,
+            executionID: delivery.executionID, roomID: completed.roomID, room: "pack-main", body: confirmed.body)
+        let reopened = try await owner.readCollaboration(taskID: final.taskID, roomID: plan.roomID)
+        XCTAssertEqual(reopened.publicationMessageID, messageID)
+    }
+
+    private func fixtureEndpoint(_ directory: URL, process: Process) async throws -> String {
+        for _ in 0..<150 {
+            if let value = try? String(contentsOf: directory.appendingPathComponent("port"), encoding: .utf8),
+               let port = Int(value), (1...65_535).contains(port) {
+                return "http://127.0.0.1:\(port)/mcp"
+            }
+            guard process.isRunning else { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        throw NSError(domain: "PackCollaborationFixture", code: 1,
+                      userInfo: [NSLocalizedDescriptionKey: "Isolated Hub did not start; check Hub CI dependencies"])
+    }
+
+    private func openWorkspace(_ directory: URL, secrets: CollaborationFixtureSecrets,
+                               provider: CollaborationFixtureProvider) throws -> AgentCollaborationWorkspace {
+        let registry = try AgentRegistryStore(directory: directory)
+        let vault = AgentCredentialVault(backend: secrets)
+        let journal = try AgentExecutionJournal(directory: directory)
+        let client = AgentProviderClient(registry: registry, vault: vault, journal: journal,
+            costLedger: try AgentCostLedger(directory: directory), transport: provider)
+        return try AgentCollaborationWorkspace(directory: directory, registry: registry,
+            memberBindings: AgentHubMemberBindingStore(directory: directory), vault: vault,
+            journal: journal, client: client, secretBackend: secrets)
+    }
+}

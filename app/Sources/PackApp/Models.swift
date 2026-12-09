@@ -91,12 +91,34 @@ struct PackTask: Identifiable {
     var reviewNote: String? = nil
     var urgent: Bool = false
     var queueAhead: Int? = nil
+    var collaborationStepStatus: String? = nil
+
+    var isCollaborationTask: Bool {
+        collaborationStepStatus != nil || failClass == "collaboration_hold" || failClass == "collaboration_cancelled"
+    }
+
+    var boardStatus: String {
+        switch collaborationStepStatus {
+        case "pending": return "open"
+        case "running": return "working"
+        case "succeeded", "cancelled": return "done"
+        case "failed": return "blocked"
+        default: return status
+        }
+    }
 
     var isScheduled: Bool { schedAt != nil }
     var isRelayPending: Bool { status == "claimed" && leaseExpires == nil }
 
     var statusLabel: String {
-        switch status {
+        switch collaborationStepStatus {
+        case "pending": return "待执行"
+        case "succeeded": return "已执行"
+        case "failed": return "执行失败"
+        case "cancelled": return "已取消"
+        default: break
+        }
+        switch boardStatus {
         case "open": return "待认领"
         case "claimed": return "已认领"
         case "working": return "进行中"

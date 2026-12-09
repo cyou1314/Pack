@@ -202,7 +202,7 @@ final class AppState: ObservableObject {
     private var manualHubURLSaved = false
     private var lastHubDiscoveryUptime: TimeInterval?
     private var discoveryInProgress = false
-    private var clientGeneration = 0
+    @Published private(set) var clientGeneration = 0
     private var roomCatalogClientGeneration: Int?
     private var consecutiveRefreshFailures = 0
     private let hubDiscoveryInterval: TimeInterval = 60
@@ -305,7 +305,8 @@ final class AppState: ObservableObject {
                              nextClaimAt: optDoubleVal($0["next_claim_at"]),
                              schedAt: optDoubleVal($0["sched_at"]),
                              createdBy: optStringVal($0["created_by"]), reviewNote: optStringVal($0["review_note"]),
-                             urgent: boolVal($0["urgent"]), queueAhead: optIntVal($0["queue_ahead"]))
+                             urgent: boolVal($0["urgent"]), queueAhead: optIntVal($0["queue_ahead"]),
+                             collaborationStepStatus: optStringVal($0["collaboration_step_status"]))
                 }
                 if !roomLoading {
                     let claimed = Set(updatedTasks.compactMap { task -> String? in
@@ -1078,6 +1079,17 @@ final class AppState: ObservableObject {
                                     roomGeneration: roomGeneration)
     }
 
+    var collaborationScope: String { "\(clientGeneration):\(roomGeneration):\(currentRoom)" }
+
+    // Capture the existing owner connection. Each collaboration request uses
+    // a fresh session without following a later discovery or room switch.
+    func collaborationClient(for target: AgentRoomReplyTarget) throws -> HubClient {
+        guard agentReplyTarget() == target, let ownerClient else {
+            throw HubError.badResponse("collaboration target changed")
+        }
+        return ownerClient
+    }
+
     /// Current Hub endpoint used to scope device-local Agent bindings.
     var agentBindingHubURL: String { storedHubURL }
 
@@ -1617,6 +1629,10 @@ final class AppState: ObservableObject {
         selectedTaskId = tid
         selection = "tasks"
         taskEvents = []; taskRuns = []; taskTransfers = []; taskEventsTruncated = false
+        if selectedTask?.isCollaborationTask == true {
+            detailLoadNote = ""
+            return
+        }
         detailLoadNote = "正在读取任务记录…"
         guard let client else { detailLoadNote = "记录暂时无法读取"; return }
         Task {

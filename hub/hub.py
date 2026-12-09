@@ -4590,6 +4590,17 @@ def build_server():
             g = a["assignee"]
             ahead[a["id"]] = seen.get(g, 0)
             seen[g] = seen.get(g, 0) + 1
+        collaboration_steps = {}
+        if not _is_external(me):
+            ids = [row["id"] for row in rows
+                   if row["fail_class"] in ("collaboration_hold", "collaboration_cancelled")]
+            if ids:
+                placeholders = ",".join("?" for _ in ids)
+                collaboration_steps = dict(conn.execute(
+                    "SELECT l.task_id,s.status FROM collaboration_task_links l "
+                    "JOIN collaboration_steps s ON s.run_id=l.run_id AND s.step_key=l.step_key "
+                    f"WHERE l.task_id IN ({placeholders})", ids,
+                ).fetchall())
         conn.close()
         out = []
         for x in rows:
@@ -4608,6 +4619,8 @@ def build_server():
                 d["envelope"] = None
             nca = d.get("next_claim_at")
             d["backoff_remaining_sec"] = int(nca - _now()) if nca and nca > _now() else 0
+            if d["id"] in collaboration_steps:
+                d["collaboration_step_status"] = collaboration_steps[d["id"]]
             out.append(d)
         return {"tasks": out}
 
