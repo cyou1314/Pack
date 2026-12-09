@@ -12,7 +12,9 @@ package struct AgentExtensionSubmissionScope: Codable, Hashable, Sendable {
     }
 
     package var isValid: Bool {
-        AgentHubInstance(instanceId: instanceID).isValid && ownerID > 0 && roomID > 0
+        instanceID.utf8.count == 32
+            && instanceID.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+            && ownerID > 0 && roomID > 0
     }
 }
 
