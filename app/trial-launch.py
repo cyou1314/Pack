@@ -26,7 +26,7 @@ HUB_FILES = (
     "collaboration_task_adapter.py", "mac-trial.py", "requirements-trial.lock", "wheelhouse.zip", "SOURCE-REVISION",
 )
 MANIFEST_FILES = {
-    "Pack.app.zip", "SOURCE.txt", "ACCEPTANCE.md", "Start-Pack-Trial.command", "trial-launch.py",
+    "Pack.app.zip", "SOURCE.txt", "ACCEPTANCE.md", "Start-Pack-Trial.command", "trial-launch.py", "trial-upgrade.py",
     *(f"Hub/{name}" for name in HUB_FILES),
 }
 
@@ -221,11 +221,16 @@ def doctor(root, scratch):
 
     runtime = root / ".trial-runtime"
     check_private_writable_dir(runtime, "运行缓存目录不安全或不可写。请保留旧目录，并在新目录中解压。")
-    workspace = root / "Pack-Trial"
+    hub = runpy.run_path(str(root / "Hub/mac-trial.py"))
+    upgrade = runpy.run_path(str(root / "trial-upgrade.py"))
+    revision = (root / "Hub/SOURCE-REVISION").read_text(encoding="utf-8").strip()
+    link = upgrade["read_state"](runtime, revision, hub["private_file"])
+    workspace = link.live if link else (root / "Pack-Trial")
     if workspace.exists() or workspace.is_symlink():
-        validation = runpy.run_path(str(root / "Hub/mac-trial.py"))["validate_workspace"]
-        revision = (root / "Hub/SOURCE-REVISION").read_text(encoding="utf-8").strip()
-        validation(workspace, revision)
+        if link:
+            upgrade["check_identity"](hub["validate_workspace"], workspace, revision, link.instance_id)
+        else:
+            hub["validate_workspace"](workspace, revision)
         check_private_writable_dir(workspace, "试用数据目录不可写。请保留旧目录，并在新目录中解压。")
         database = workspace / "pack.db"
         if not database.stat().st_mode & stat.S_IWUSR or not os.access(database, os.W_OK):
@@ -253,11 +258,29 @@ def doctor(root, scratch):
     return 0
 
 
+def launch(python, hub, workspace, app, runtime):
+    with tempfile.TemporaryDirectory(prefix="hub-", dir=runtime) as log_dir:
+        log = Path(log_dir) / "hub.log"
+        try:
+            with running_hub(python, hub, workspace, log):
+                print("测试 Hub 已就绪，正在打开 Pack 试用。", flush=True)
+                checked(["/usr/bin/open", "-n", "-W", "-a", app, "--args",
+                         "--pack-trial-workspace", workspace], "无法打开 Pack 试用。")
+        except RuntimeError:
+            output = runtime / "hub-last-error.log"
+            if log.is_file() and not output.is_symlink():
+                shutil.copyfile(log, output)
+                print(f"启动日志：{output}", file=sys.stderr)
+            raise
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="verify the archive without starting Pack")
     mode.add_argument("--doctor", action="store_true", help="check readiness without starting or initializing the trial")
+    mode.add_argument("--upgrade-from", metavar="PACK_TRIAL", help="prepare and adopt the selected previous trial workspace")
+    mode.add_argument("--rollback-upgrade", action="store_true", help="return to the previous workspace before launching this version")
     args = parser.parse_args()
     root = Path(__file__).resolve().parent
     os.umask(0o077)
@@ -276,22 +299,33 @@ def main():
             runtime = root / ".trial-runtime"
             private_directory(runtime)
             with lock_runtime(runtime):
-                app = runtime_app(verified, runtime)
-                python = hub_python(runtime, root / "Hub/requirements-trial.lock")
-                workspace = root / "Pack-Trial"
-                with tempfile.TemporaryDirectory(prefix="hub-", dir=runtime) as log_dir:
-                    log = Path(log_dir) / "hub.log"
-                    try:
-                        with running_hub(python, root / "Hub", workspace, log):
-                            print("测试 Hub 已就绪，正在打开 Pack 试用。", flush=True)
-                            checked(["/usr/bin/open", "-n", "-W", "-a", app, "--args",
-                                     "--pack-trial-workspace", workspace], "无法打开 Pack 试用。")
-                    except RuntimeError:
-                        output = runtime / "hub-last-error.log"
-                        if log.is_file() and not output.is_symlink():
-                            shutil.copyfile(log, output)
-                            print(f"启动日志：{output}", file=sys.stderr)
-                        raise
+                hub_path = root / "Hub/mac-trial.py"
+                hub = runpy.run_path(str(hub_path))
+                upgrade = runpy.run_path(str(root / "trial-upgrade.py"))
+                revision = (root / "Hub/SOURCE-REVISION").read_text(encoding="utf-8").strip()
+                link = upgrade["read_state"](runtime, revision, hub["private_file"])
+                if args.upgrade_from:
+                    workspace = upgrade["source_workspace"](args.upgrade_from)
+                else:
+                    workspace = link.live if link else (root / "Pack-Trial")
+                with upgrade["lock_workspace"](root, workspace, private_directory, lock_runtime):
+                    if args.rollback_upgrade:
+                        restored = upgrade["rollback"](runtime, revision, link, hub)
+                        print(f"已恢复原版工作区：{restored}")
+                        return 0
+                    python = hub_python(runtime, root / "Hub/requirements-trial.lock")
+                    if args.upgrade_from:
+                        def prepare(snapshot):
+                            checked([python, "-B", "-E", "-s", hub_path, "--prepare-upgrade", snapshot],
+                                    "副本升级校验失败，原试用数据未切换。")
+                        receipt = upgrade["upgrade"](root, runtime, workspace, revision, link, hub, prepare)
+                        print(f"已关联原工作区：{receipt.live}")
+                        print(f"旧版快照：{receipt.backup}")
+                        print("现在可以打开本试用包。首次打开前可执行 --rollback-upgrade。")
+                        return 0
+                    app = runtime_app(verified, runtime)
+                    upgrade["mark_opened"](workspace, runtime, revision, link, hub)
+                    launch(python, root / "Hub", workspace, app, runtime)
     except KeyboardInterrupt:
         print("\n试用启动已停止。")
         return 130
