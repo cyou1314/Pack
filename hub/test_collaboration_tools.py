@@ -322,6 +322,26 @@ def main():
                                          {**publication, "room_id": publication["room_id"] + 1})
             assert "error" in await call(execution_port, owner["token"], "collaboration_run_publish",
                                          {**publication, "execution_id": uuid.uuid4().hex})
+            # Fail between the message insert and the receipt insert. The
+            # surrounding transaction must roll both back before a retry.
+            with closing(sqlite3.connect(hub.DB_PATH)) as conn:
+                conn.execute("""CREATE TRIGGER fixture_fail_publication_receipt
+                    BEFORE INSERT ON collaboration_run_publications
+                    BEGIN SELECT RAISE(ABORT, 'fixture receipt write failed'); END""")
+                conn.commit()
+            try:
+                failed = await call(execution_port, owner["token"], "collaboration_run_publish", publication)
+                assert "error" in failed, failed
+                with closing(sqlite3.connect(hub.DB_PATH)) as conn:
+                    assert not conn.execute(
+                        "SELECT 1 FROM messages WHERE room_id=? AND body=?",
+                        (publication["room_id"], publication["body"]),
+                    ).fetchone()
+            finally:
+                with closing(sqlite3.connect(hub.DB_PATH)) as conn:
+                    conn.execute("DROP TRIGGER fixture_fail_publication_receipt")
+                    conn.commit()
+
             receipt, concurrent = await asyncio.gather(*(
                 call(execution_port, owner["token"], "collaboration_run_publish", publication)
                 for _ in range(2)
@@ -338,6 +358,26 @@ def main():
                     (publication["room_id"], publication["body"]),
                 ).fetchall() == [(message_id, owner_id)]
                 assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+
+            another_source = await call(execution_port, owner["token"], "room_post", {
+                "room": "pack-main", "body": "revocation fixture"})
+            another = await call(execution_port, owner["token"], "collaboration_run_create", {
+                **args, "source_message_id": another_source["message_id"]})
+            another_id = another["run"]["id"]
+            another_execution = uuid.uuid4().hex
+            assert (await command({"action": "bind", "run_id": another_id,
+                                   "execution_ids": {"answer": another_execution}}))["accepted"]
+            another_claim = {"action": "claim", "run_id": another_id, "step_key": "answer",
+                             "execution_id": another_execution}
+            another_fence = (await command(another_claim))["fence"]
+            assert another_fence
+            revoked = await call(execution_port, owner["token"], "collaboration_executor_revoke",
+                                 {"executor_id": device})
+            assert revoked.get("revoked") is True, revoked
+            cancelled = await call(port, owner["token"], "collaboration_run_get", {"run_id": another_id})
+            assert cancelled["run"]["status"] == "cancelled", cancelled
+            assert "error" in await command({**another_claim, "action": "finish",
+                                            "fence": another_fence, "succeeded": True})
 
             restored_db = os.path.join(temp, "pack-restored.db")
             copy_database(backup, restored_db)
