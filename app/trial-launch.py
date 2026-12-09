@@ -8,6 +8,8 @@ import os
 import platform
 import plistlib
 import re
+import runpy
+import socket
 import shutil
 import signal
 import stat
@@ -173,9 +175,47 @@ def stop_launch(_signal, _frame):
     raise KeyboardInterrupt
 
 
+def doctor(root, scratch):
+    """Check the local prerequisites without preparing or opening the trial."""
+    unpack_verified(root, scratch)
+    print("候选包文件、签名及系统版本检查通过。")
+    if not os.access(root, os.W_OK | os.X_OK):
+        raise ValueError("试用包所在目录不可写。请解压到当前测试账户拥有的本地目录。")
+    runtime = root / ".trial-runtime"
+    if runtime.exists() or runtime.is_symlink():
+        info = runtime.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) & 0o077 or not os.access(runtime, os.W_OK | os.X_OK)):
+            raise ValueError("运行缓存目录不可写或不属于当前账户。请解压到新目录，保留旧目录。")
+    workspace = root / "Pack-Trial"
+    if workspace.exists() or workspace.is_symlink():
+        validation = runpy.run_path(str(root / "Hub/mac-trial.py"))["validate_workspace"]
+        revision = (root / "Hub/SOURCE-REVISION").read_text(encoding="utf-8").strip()
+        validation(workspace, revision)
+        if not os.access(workspace, os.W_OK | os.X_OK):
+            raise ValueError("试用数据目录不可写。请保留旧目录，并在当前测试账户的新目录中解压。")
+    with socket.socket() as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(("127.0.0.1", 8794))
+        except OSError as error:
+            raise ValueError("测试端口 8794 不可用。先确认占用它的服务，再重试；诊断不会关闭任何服务。") from error
+    venv = runtime / "venv"
+    stamp = venv / ".pack-requirements-sha256"
+    ready = ((venv / "bin/python").is_file() and not stamp.is_symlink() and stamp.is_file()
+             and stamp.read_text(encoding="utf-8").strip() == digest(root / "Hub/requirements-trial.lock"))
+    print("DEPENDENCIES=READY" if ready else "DEPENDENCIES=INSTALL_ON_START")
+    if not ready:
+        print("首次正常启动时才安装试用依赖，需要能访问 Python 软件包源。")
+    print("PACK_TRIAL_DOCTOR=READY")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true", help="verify the archive without starting Pack")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="verify the archive without starting Pack")
+    mode.add_argument("--doctor", action="store_true", help="check readiness without starting or initializing the trial")
     args = parser.parse_args()
     root = Path(__file__).resolve().parent
     os.umask(0o077)
@@ -183,6 +223,8 @@ def main():
         if sys.version_info[:2] != (3, 12):
             raise ValueError("请用 Python 3.12 启动此试用包。")
         with tempfile.TemporaryDirectory(prefix="pack-trial-verify-") as directory:
+            if args.doctor:
+                return doctor(root, Path(directory))
             verified = unpack_verified(root, Path(directory))
             if args.check:
                 print("试用包校验通过。")
@@ -212,6 +254,8 @@ def main():
         print("\n试用启动已停止。")
         return 130
     except (OSError, ValueError, RuntimeError) as error:
+        if args.doctor:
+            print("PACK_TRIAL_DOCTOR=BLOCKED", file=sys.stderr)
         print(error, file=sys.stderr)
         return 1
     return 0

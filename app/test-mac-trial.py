@@ -186,6 +186,11 @@ def main():
             ident = (state / ".pack-trial-id").read_text(encoding="utf-8")
             assert re.fullmatch(r"[a-f0-9]{32}\n", ident)
             before = asyncio.run(snapshot(config))
+            doctor = subprocess.run([str(kit / "Start-Pack-Trial.command"), "--doctor"],
+                                    capture_output=True, text=True, timeout=30)
+            assert doctor.returncode == 1, doctor.stdout + doctor.stderr
+            assert "PACK_TRIAL_DOCTOR=BLOCKED" in doctor.stderr and "8794" in doctor.stderr
+            assert not (kit / "Pack-Trial").exists() and not (kit / ".trial-runtime").exists()
             blocked = root / "port collision"
             collision = subprocess.run([sys.executable, str(hub / "mac-trial.py"), str(blocked)],
                                        capture_output=True, text=True, timeout=12)

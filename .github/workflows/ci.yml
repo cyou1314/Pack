@@ -140,6 +140,12 @@ jobs:
           VERIFIED="$STAGE/relocated-kit/Pack-First-Run"
           test -x "$VERIFIED/Start-Pack-Trial.command"
           "$VERIFIED/Start-Pack-Trial.command" --check
+          DOCTOR_OUTPUT="$("$VERIFIED/Start-Pack-Trial.command" --doctor)"
+          printf '%s\n' "$DOCTOR_OUTPUT"
+          grep -Fxq 'PACK_TRIAL_DOCTOR=READY' <<< "$DOCTOR_OUTPUT"
+          grep -Fxq 'DEPENDENCIES=INSTALL_ON_START' <<< "$DOCTOR_OUTPUT"
+          test ! -e "$VERIFIED/Pack-Trial"
+          test ! -e "$VERIFIED/.trial-runtime"
           "$HUB_PYTHON" app/test-mac-trial.py "$VERIFIED"
           "$HUB_PYTHON" app/test-mac-trial-zero-cost.py "$VERIFIED"
           (cd "$OUT" && shasum -a 256 Pack-First-Run.zip > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
