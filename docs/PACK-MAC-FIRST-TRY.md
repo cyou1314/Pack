@@ -1,34 +1,17 @@
 # Pack 首次真机试用
 
-从候选提交的 GitHub Actions 下载 macOS 试用包。解压外层 ZIP 后可看到 `Pack.app.zip`、`Hub/`、`SOURCE.txt` 和 `SHA256SUMS`。`SOURCE.txt` 里的 App 与 Hub 提交应一致。试用包使用开发签名，支持 Apple 芯片和 macOS 14 或更新版本。
+从本次 GitHub Actions 下载 Apple 芯片候选包。解开下载文件，再解开里面的 `Pack-First-Run.zip`。需要 Apple 芯片、macOS 14 或更新版本和 Python 3.12。
 
-使用专门的 macOS 测试账号。App 的 Agent 配置、钥匙串和执行记录仍归当前 macOS 用户。测试账号请使用样例资料和独立的 Provider 测试 Key。
+## 打开试用包
 
-## 启动同版测试 Hub
+双击内层目录的 `Start-Pack-Trial.command`。启动器会校验文件与 App 签名，首次安装该包固定版本的 Python 依赖，然后启动同版测试 Hub 和试用 App。按 macOS 正常的信任和打开流程启动开发构建。
 
-需要 Python 3.12。在解压后的候选包根目录打开终端，先核对归档，再启动测试 Hub。
+- 试用 App 使用独立身份。Agent 配置与执行记录存放在包旁的 `Pack-Trial`，群主凭证、Agent 凭证和设备签名使用该试用目录对应的钥匙串命名空间。每次重新打开同一启动器会复用原任务与消息。
+- 试用 Hub 仅监听 `127.0.0.1:8794`。已有 Hub 占用该端口时，启动器会停止并显示原因。请确认原服务用途后再处理端口。
+- 退出 Pack 后，启动器会停止它启动的测试 Hub。首次测试使用样例资料与独立的服务商测试 Key。
+- 可在终端执行 `./Start-Pack-Trial.command --check`，只核对试用包。这个模式不创建试用目录、不启动 App 或测试 Hub。
 
-~~~sh
-shasum -a 256 -c SHA256SUMS
-ditto -x -k Pack.app.zip .
-codesign --verify --deep --strict Pack.app
-python3.12 -m venv .trial-venv
-.trial-venv/bin/python -m pip install -r Hub/requirements-ci.txt
-.trial-venv/bin/python Hub/mac-trial.py "$PWD/Pack-Trial"
-~~~
-
-保持该终端运行。Hub 仅监听 `127.0.0.1:8794`，首次创建独立的测试配置、群主和一条样例消息。退出时按 Control-C。以后在相同目录执行最后一条命令可复用测试房间。端口被占用时先确认是哪一个 Hub，测试程序会退出并保留原内容。
-
-## 启动 App 并验收
-
-保持解压目录不变，在另一个终端执行下面的命令。通过 macOS 正常的信任与打开流程启动开发构建。固定地址开关会让这次启动只使用所选 Hub，不跟随发布地址。
-
-~~~sh
-PACK_CONFIG_PATH="$PWD/Pack-Trial/config.json" \
-PACK_PIN_HUB_URL=1 \
-PACK_EXPERIMENTAL_COLLABORATION_UI=1 \
-"$PWD/Pack.app/Contents/MacOS/PackApp"
-~~~
+## 验收顺序
 
 | 试用步骤 | 通过条件 | 要记录的证据 |
 |---|---|---|

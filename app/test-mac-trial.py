@@ -1,49 +1,21 @@
 #!/usr/bin/env python3
 """Exercise the packaged Hub without a Mac user session or real provider keys."""
 import asyncio
-import contextlib
 import json
 import os
+import re
+import runpy
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 
 URL = "http://127.0.0.1:8794/mcp"
-
-
-@contextlib.contextmanager
-def running(hub, state, log):
-    with log.open("w", encoding="utf-8") as output:
-        process = subprocess.Popen(
-            [sys.executable, str(hub / "mac-trial.py"), str(state)],
-            stdout=output, stderr=subprocess.STDOUT,
-            env={**os.environ, "HTTP_PROXY": "http://127.0.0.1:1",
-                 "ALL_PROXY": "http://127.0.0.1:1", "NO_PROXY": "", "no_proxy": ""},
-        )
-    try:
-        for _ in range(180):
-            lines = log.read_text(encoding="utf-8")
-            if "Test Hub ready" in lines:
-                break
-            assert process.poll() is None, lines
-            time.sleep(0.1)
-        else:
-            raise AssertionError(f"test Hub did not start: {log.read_text(encoding='utf-8')}")
-        yield
-    finally:
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=8)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
 
 
 async def snapshot(path):
@@ -69,9 +41,29 @@ async def snapshot(path):
 
 
 def main():
-    hub = Path(sys.argv[1]).resolve(strict=True)
+    kit = Path(sys.argv[1]).resolve(strict=True)
+    hub = kit / "Hub"
+    launcher = runpy.run_path(str(kit / "trial-launch.py"))
+    run_hub = launcher["running_hub"]
     with tempfile.TemporaryDirectory(prefix="pack-trial-fixture-") as directory:
         root = Path(directory)
+        tampered = root / "tampered"
+        shutil.copytree(kit, tampered)
+        (tampered / "Hub/SOURCE-REVISION").write_text("wrong", encoding="utf-8")
+        check = subprocess.run([sys.executable, tampered / "trial-launch.py", "--check"],
+                               capture_output=True, text=True, timeout=15)
+        assert check.returncode != 0 and "Hub/SOURCE-REVISION" in check.stderr, check.stderr
+        assert not (tampered / "Pack-Trial").exists()
+        assert not (tampered / ".trial-runtime").exists()
+
+        runtime = root / "private-runtime"
+        runtime.mkdir(mode=0o700)
+        trial_python = launcher["hub_python"](runtime, hub / "requirements-trial.lock")
+        stamp = runtime / "python-requirements-sha256"
+        stamp_time = stamp.stat().st_mtime_ns
+        assert launcher["hub_python"](runtime, hub / "requirements-trial.lock") == trial_python
+        assert stamp.stat().st_mtime_ns == stamp_time
+
         state = root / "trial with spaces"
         config = state / "config.json"
         log = root / "hub.log"
@@ -81,24 +73,29 @@ def main():
         denied = subprocess.run([sys.executable, str(hub / "mac-trial.py"), str(unrelated)],
                                 capture_output=True, text=True, timeout=12)
         assert denied.returncode != 0 and sorted(p.name for p in unrelated.iterdir()) == ["keep.txt"]
-        with running(hub, state, log):
+        proxy_env = {**os.environ, "HTTP_PROXY": "http://127.0.0.1:1",
+                     "ALL_PROXY": "http://127.0.0.1:1", "NO_PROXY": "", "no_proxy": ""}
+        with run_hub(trial_python, hub, state, log, proxy_env):
             assert stat.S_IMODE(config.stat().st_mode) == 0o600
             assert stat.S_IMODE(state.stat().st_mode) == 0o700
             original = config.read_bytes()
+            ident = (state / ".pack-trial-id").read_text(encoding="utf-8")
+            assert re.fullmatch(r"[a-f0-9]{32}\n", ident)
             before = asyncio.run(snapshot(config))
             blocked = root / "port collision"
             collision = subprocess.run([sys.executable, str(hub / "mac-trial.py"), str(blocked)],
                                        capture_output=True, text=True, timeout=12)
             assert collision.returncode != 0 and "8794" in collision.stderr and not blocked.exists()
-        with running(hub, state, log):
+        with run_hub(trial_python, hub, state, log):
             assert config.read_bytes() == original
+            assert (state / ".pack-trial-id").read_text(encoding="utf-8") == ident
             assert asyncio.run(snapshot(config)) == before
         (state / ".pack-trial-revision").write_text("0" * 40 + "\n", encoding="utf-8")
         rejected = subprocess.run([sys.executable, str(hub / "mac-trial.py"), str(state)],
                                   capture_output=True, text=True, timeout=12)
         assert rejected.returncode != 0 and "another candidate" in rejected.stderr
         assert config.read_bytes() == original
-    print("PASS packaged trial Hub: private bootstrap, port and revision gates, stable restart without a proxy")
+    print("PASS archive tamper rejection; fixed dependency setup, private trial launch and restart with stable identity")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Verify the delivered candidate and manage its local test Hub."""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import os
+import platform
+import plistlib
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+BUNDLE_ID = "com.cyou.pack.trial"
+HUB_FILES = (
+    "hub.py", "collaboration_policy.py", "collaboration_store.py",
+    "collaboration_task_adapter.py", "mac-trial.py", "requirements-trial.lock", "SOURCE-REVISION",
+)
+MANIFEST_FILES = {
+    "Pack.app.zip", "SOURCE.txt", "ACCEPTANCE.md", "Start-Pack-Trial.command", "trial-launch.py",
+    *(f"Hub/{name}" for name in HUB_FILES),
+}
+
+
+def digest(path):
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def verify_manifest(root):
+    if (root / "Hub").is_symlink():
+        raise ValueError("Hub 目录是符号链接，请重新解压试用包。")
+    found = set()
+    with (root / "SHA256SUMS").open(encoding="utf-8") as file:
+        for line in file:
+            checksum, relative = line.split(maxsplit=1)
+            relative = relative.strip()
+            if relative not in MANIFEST_FILES or relative in found:
+                raise ValueError("校验清单与试用包不匹配。")
+            path = root / relative
+            if path.is_symlink() or not path.is_file() or digest(path) != checksum:
+                raise ValueError(f"文件校验失败：{relative}")
+            found.add(relative)
+    if found != MANIFEST_FILES:
+        raise ValueError("试用包缺少必要文件，请重新下载。")
+
+
+def checked(command, message):
+    try:
+        subprocess.run(command, check=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise RuntimeError(message) from error
+
+
+def unpack_verified(root, destination):
+    verify_manifest(root)
+    revision = (root / "Hub/SOURCE-REVISION").read_text(encoding="utf-8").strip()
+    if not re.fullmatch(r"[a-f0-9]{40}", revision):
+        raise ValueError("测试 Hub 缺少有效的提交编号。")
+    if sys.platform != "darwin" or platform.machine() != "arm64":
+        raise ValueError("请在 Apple 芯片 Mac 上使用原生终端启动此包。")
+    checked(["/usr/bin/ditto", "-x", "-k", root / "Pack.app.zip", destination], "App 解压失败。")
+    app = destination / "Pack.app"
+    with (app / "Contents/Info.plist").open("rb") as file:
+        info = plistlib.load(file)
+    if info.get("CFBundleIdentifier") != BUNDLE_ID or info.get("PackTrialRevision") != revision:
+        raise ValueError("App 与测试 Hub 的候选提交不匹配。")
+    actual = tuple(map(int, platform.mac_ver()[0].split(".")))
+    minimum = tuple(map(int, info["LSMinimumSystemVersion"].split(".")))
+    if actual < minimum:
+        raise ValueError(f"此候选包需要 macOS {info['LSMinimumSystemVersion']} 或更新版本。")
+    checked(["/usr/bin/codesign", "--verify", "--deep", "--strict", app], "App 开发签名校验失败。")
+    return app
+
+
+def private_directory(path):
+    path.mkdir(mode=0o700, exist_ok=True)
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) & 0o077):
+        raise ValueError(f"启动目录权限不安全：{path.name}")
+
+
+@contextlib.contextmanager
+def lock_runtime(runtime):
+    descriptor = os.open(runtime / "launch.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError("这个试用包已经在运行。请回到原试用窗口。") from error
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def runtime_app(verified, runtime):
+    app = runtime / "Pack.app"
+    if not app.exists() and not app.is_symlink():
+        with tempfile.TemporaryDirectory(dir=runtime) as stage:
+            copy = Path(stage) / "Pack.app"
+            checked(["/usr/bin/ditto", verified, copy], "无法保存已校验的试用 App。")
+            copy.rename(app)
+    if app.is_symlink() or not app.is_dir():
+        raise ValueError("试用 App 缓存路径不安全。")
+    paths = ("Contents/Info.plist", "Contents/MacOS/PackApp", "Contents/_CodeSignature/CodeResources")
+    if any(digest(app / path) != digest(verified / path) for path in paths):
+        raise ValueError("缓存 App 与试用包不一致。请在新目录解压同一试用包。")
+    checked(["/usr/bin/codesign", "--verify", "--deep", "--strict", app], "缓存 App 签名校验失败。")
+    return app
+
+
+def hub_python(runtime, requirements):
+    venv = runtime / "venv"
+    private_directory(venv)
+    python = venv / "bin/python"
+    if not python.exists():
+        checked([sys.executable, "-I", "-m", "venv", venv], "无法创建隔离的 Python 环境。")
+    stamp = runtime / "python-requirements-sha256"
+    expected = digest(requirements)
+    if stamp.is_symlink():
+        raise ValueError("试用依赖标记的路径不安全。")
+    if not stamp.is_file() or stamp.read_text(encoding="utf-8").strip() != expected:
+        print("正在安装这个候选包的测试 Hub 依赖。", flush=True)
+        checked([python, "-I", "-m", "pip", "--isolated", "install",
+                 "--require-virtualenv", "--disable-pip-version-check", "-r", requirements],
+                "依赖安装失败。请确认能连接 Python 软件包源后重开试用包。")
+        stamp.write_text(expected + "\n", encoding="utf-8")
+    return python
+
+
+@contextlib.contextmanager
+def running_hub(python, hub, workspace, log_path, environment=None):
+    with log_path.open("w", encoding="utf-8") as output:
+        process = subprocess.Popen(
+            [python, "-B", "-E", "-s", hub / "mac-trial.py", workspace], env=environment,
+            stdout=output, stderr=subprocess.STDOUT,
+        )
+    try:
+        until = time.monotonic() + 35
+        while time.monotonic() < until:
+            if process.poll() is not None:
+                lines = log_path.read_text(encoding="utf-8").splitlines()
+                reason = next((line for line in reversed(lines) if line.startswith("Test Hub stopped:")), "")
+                raise RuntimeError(f"测试 Hub 启动失败。{reason}")
+            if "Test Hub ready" in log_path.read_text(encoding="utf-8"):
+                yield
+                return
+            time.sleep(0.1)
+        raise RuntimeError("等待测试 Hub 超时。请查看试用目录中的 Hub 日志。")
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+
+def stop_launch(_signal, _frame):
+    raise KeyboardInterrupt
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true", help="verify the archive without starting Pack")
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parent
+    os.umask(0o077)
+    try:
+        if sys.version_info[:2] != (3, 12):
+            raise ValueError("请用 Python 3.12 启动此试用包。")
+        with tempfile.TemporaryDirectory(prefix="pack-trial-verify-") as directory:
+            verified = unpack_verified(root, Path(directory))
+            if args.check:
+                print("试用包校验通过。")
+                return 0
+            signal.signal(signal.SIGTERM, stop_launch)
+            signal.signal(signal.SIGHUP, stop_launch)
+            runtime = root / ".trial-runtime"
+            private_directory(runtime)
+            with lock_runtime(runtime):
+                app = runtime_app(verified, runtime)
+                python = hub_python(runtime, root / "Hub/requirements-trial.lock")
+                workspace = root / "Pack-Trial"
+                with tempfile.TemporaryDirectory(prefix="hub-", dir=runtime) as log_dir:
+                    log = Path(log_dir) / "hub.log"
+                    try:
+                        with running_hub(python, root / "Hub", workspace, log):
+                            print("测试 Hub 已就绪，正在打开 Pack 试用。", flush=True)
+                            checked(["/usr/bin/open", "-n", "-W", "-a", app, "--args",
+                                     "--pack-trial-workspace", workspace], "无法打开 Pack 试用。")
+                    except RuntimeError:
+                        output = runtime / "hub-last-error.log"
+                        if log.is_file() and not output.is_symlink():
+                            shutil.copyfile(log, output)
+                            print(f"启动日志：{output}", file=sys.stderr)
+                        raise
+    except KeyboardInterrupt:
+        print("\n试用启动已停止。")
+        return 130
+    except (OSError, ValueError, RuntimeError) as error:
+        print(error, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

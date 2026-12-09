@@ -7,6 +7,13 @@
 set -euo pipefail
 CALLER_DIR="$(pwd -P)"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
+TRIAL_REVISION="${PACK_TRIAL_REVISION:-}"
+if [ -n "$TRIAL_REVISION" ]; then
+  case "$TRIAL_REVISION" in
+    *[!0123456789abcdef]*) echo "Invalid trial revision." >&2; exit 2 ;;
+  esac
+  [ "${#TRIAL_REVISION}" -eq 40 ] || { echo "Invalid trial revision." >&2; exit 2; }
+fi
 
 if [ "$#" -gt 1 ]; then
   echo "Usage: $0 [new-output.app]" >&2
@@ -79,6 +86,11 @@ trap cleanup EXIT
 mkdir -p "$TMP_APP/Contents/MacOS" "$TMP_APP/Contents/Resources"
 cp .build/debug/PackApp "$TMP_APP/Contents/MacOS/PackApp"
 cp Info.plist "$TMP_APP/Contents/Info.plist"
+if [ -n "$TRIAL_REVISION" ]; then
+  /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier com.cyou.pack.trial' "$TMP_APP/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c 'Set :CFBundleDisplayName Pack 试用' "$TMP_APP/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Add :PackTrialRevision string $TRIAL_REVISION" "$TMP_APP/Contents/Info.plist"
+fi
 mkdir -p "$TMP_APP/Contents/Resources/avatars"
 cp ui-mock/avatars/dispatcher.webp ui-mock/avatars/absent.webp "$TMP_APP/Contents/Resources/avatars/"
 cp ui-mock/mark.png "$TMP_APP/Contents/Resources/mark.png"

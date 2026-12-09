@@ -1350,7 +1350,7 @@ private struct SettingsView: View {
                 }
                 GroupBox("数据与备份位置") {
                     VStack(alignment: .leading, spacing: DesignTokens.detailSpacing) {
-                        Text("App 配置：~/.pack/config.json").textSelection(.enabled)
+                        Text("App 配置：\(PackConfig.configurationURL.path)").textSelection(.enabled)
                         Text("草稿和界面偏好：本机应用偏好设置")
                         Text("中枢备份位置由中枢管理，App 暂无法读取或修改。")
                             .foregroundStyle(DesignTokens.subText)
@@ -1455,12 +1455,14 @@ private struct MemberDetail: View {
                     .font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.subText)
                 Text("脑源：\(member.provider == nil || member.provider == "muse" ? "Muse" : member.provider!) · \(state.loginStatus(member.loginState) ?? "暂无登录状态")")
                     .font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.subText)
-                if member.loginState == "logged_in" && (member.provider == nil || member.provider == "muse") {
+                if !PackTrialLaunch.current.isCandidate,
+                   member.loginState == "logged_in", member.provider == nil || member.provider == "muse" {
                     Button(state.memberHandoffInProgress == member.name ? "正在交接…" : "将会话交给本机引擎") { state.handoffMember(member) }
                         .disabled(state.memberHandoffInProgress != nil)
                     if let result = state.memberHandoffResults[member.name] { Text(result).font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.subText).textSelection(.enabled) }
                 }
-                if member.provider == "muse", state.memberHandoffResults[member.name] != nil {
+                if !PackTrialLaunch.current.isCandidate,
+                   member.provider == "muse", state.memberHandoffResults[member.name] != nil {
                     Button("检查引擎会话状态") { state.checkMemberEngine(member) }
                         .disabled(state.memberHandoffInProgress != nil)
                     if member.loginState != "logged_in", let result = state.memberHandoffResults[member.name] { Text(result).font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.subText).textSelection(.enabled) }

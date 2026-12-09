@@ -106,27 +106,42 @@ jobs:
           STAGE="$(mktemp -d "${TMPDIR:-/tmp}/pack-app-ci.XXXXXX")"
           trap 'rm -rf "$STAGE"' EXIT
           OUT="$RUNNER_TEMP/pack-macos-first-try"
-          mkdir "$OUT" "$OUT/Hub" "$STAGE/relocated"
+          KIT="$STAGE/Pack-First-Run"
+          mkdir "$OUT" "$KIT" "$KIT/Hub" "$STAGE/relocated-kit"
           APP="$STAGE/Pack.app"
-          bash app/make-bundle.sh "$APP"
+
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          PACK_TRIAL_REVISION="$GITHUB_SHA" bash app/make-bundle.sh "$APP"
           ARCH="$(lipo -archs "$APP/Contents/MacOS/PackApp")"
-          test "$ARCH" = "$(uname -m)"
-          ditto -c -k --sequesterRsrc --keepParent "$APP" "$OUT/Pack.app.zip"
-          ditto -x -k "$OUT/Pack.app.zip" "$STAGE/relocated"
-          codesign --verify --deep --strict "$STAGE/relocated/Pack.app"
-          cmp "$APP/Contents/MacOS/PackApp" "$STAGE/relocated/Pack.app/Contents/MacOS/PackApp"
-          cp hub/{hub.py,collaboration_policy.py,collaboration_store.py,collaboration_task_adapter.py,mac-trial.py,requirements-ci.txt} "$OUT/Hub/"
-          printf '%s\n' "$GITHUB_SHA" > "$OUT/Hub/SOURCE-REVISION"
-          PYTHONDONTWRITEBYTECODE=1 python app/test-mac-trial.py "$OUT/Hub"
+          test "$ARCH" = "arm64"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "$KIT/Pack.app.zip"
+
+          cp hub/{hub.py,collaboration_policy.py,collaboration_store.py,collaboration_task_adapter.py,mac-trial.py} "$KIT/Hub/"
+          printf '%s\n' "$GITHUB_SHA" > "$KIT/Hub/SOURCE-REVISION"
+          python -m venv "$STAGE/hub-venv"
+          HUB_PYTHON="$STAGE/hub-venv/bin/python"
+          "$HUB_PYTHON" -m pip install --disable-pip-version-check -r hub/requirements-ci.txt
+          "$HUB_PYTHON" -m pip freeze --local > "$KIT/Hub/requirements-trial.lock"
+          test -s "$KIT/Hub/requirements-trial.lock"
+
           {
             printf 'Pack app commit: %s\nHub source commit: %s\n' "$GITHUB_SHA" "$GITHUB_SHA"
             printf 'Actions run: %s (attempt %s)\nArchitecture: %s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$ARCH"
             printf 'Minimum macOS: %s\n' "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$APP/Contents/Info.plist")"
             echo 'Signature: ad-hoc development signature'
-          } > "$OUT/SOURCE.txt"
-          cp docs/PACK-MAC-FIRST-TRY.md "$OUT/ACCEPTANCE.md"
-          (cd "$OUT" && shasum -a 256 Pack.app.zip SOURCE.txt ACCEPTANCE.md Hub/* > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+          } > "$KIT/SOURCE.txt"
+          cp docs/PACK-MAC-FIRST-TRY.md "$KIT/ACCEPTANCE.md"
+          install -m 755 app/Start-Pack-Trial.command "$KIT/Start-Pack-Trial.command"
+          cp app/trial-launch.py "$KIT/trial-launch.py"
+          (cd "$KIT" && shasum -a 256 Pack.app.zip SOURCE.txt ACCEPTANCE.md Start-Pack-Trial.command trial-launch.py Hub/* > SHA256SUMS)
+
+          ditto -c -k --sequesterRsrc --keepParent "$KIT" "$OUT/Pack-First-Run.zip"
+          ditto -x -k "$OUT/Pack-First-Run.zip" "$STAGE/relocated-kit"
+          VERIFIED="$STAGE/relocated-kit/Pack-First-Run"
+          test -x "$VERIFIED/Start-Pack-Trial.command"
+          "$VERIFIED/Start-Pack-Trial.command" --check
+          "$HUB_PYTHON" app/test-mac-trial.py "$VERIFIED"
+          (cd "$OUT" && shasum -a 256 Pack-First-Run.zip > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
 
       - name: Upload first-use candidate
         uses: actions/upload-artifact@v4

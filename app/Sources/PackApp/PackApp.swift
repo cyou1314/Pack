@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import Security
 import PackCore
 
@@ -504,6 +505,7 @@ final class AppState: ObservableObject {
             if manual { settingsMessage = message }
             return false
         }
+        guard !PackTrialLaunch.current.isCandidate else { return fail("试用 App 使用启动器指定的测试 Hub。") }
         guard let parts = URLComponents(string: text), ["http", "https"].contains(parts.scheme?.lowercased() ?? ""),
               let host = parts.host, !host.isEmpty, parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil else {
             return fail("地址格式无效，请使用不带凭证或查询参数的 HTTP(S) 地址。")
@@ -744,7 +746,7 @@ final class AppState: ObservableObject {
     }
 
     func checkMemberEngine(_ member: MemberInfo) {
-        guard memberHandoffInProgress == nil else { return }
+        guard !PackTrialLaunch.current.isCandidate, memberHandoffInProgress == nil else { return }
         memberHandoffInProgress = member.name
         Task {
             defer { memberHandoffInProgress = nil }
@@ -754,7 +756,8 @@ final class AppState: ObservableObject {
     }
 
     func handoffMember(_ member: MemberInfo) {
-        guard memberHandoffInProgress == nil, member.loginState == "logged_in" else { return }
+        guard !PackTrialLaunch.current.isCandidate,
+              memberHandoffInProgress == nil, member.loginState == "logged_in" else { return }
         memberHandoffInProgress = member.name
         Task {
             defer { memberHandoffInProgress = nil }
@@ -776,7 +779,7 @@ final class AppState: ObservableObject {
                 let data = try JSONSerialization.data(withJSONObject: combo, options: [.sortedKeys])
                 let response = try await client.call(name: "member_register", args: ["name": name, "avatar_combo": String(decoding: data, as: UTF8.self), "provider": "muse"])
                 guard let token = response["token"] as? String, let bytes = token.data(using: .utf8) else { memberActionError = "登记结果缺少凭证，请联系调度员处理"; return }
-                let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "com.cyou.pack.member", kSecAttrAccount as String: name, kSecValueData as String: bytes, kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
+                let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: PackTrialLaunch.current.service("member", regular: "com.cyou.pack.member"), kSecAttrAccount as String: name, kSecValueData as String: bytes, kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
                 let result = SecItemAdd(query as CFDictionary, nil)
                 guard result == errSecSuccess else { memberActionError = "成员已登记，但凭证未能存入钥匙串；请联系调度员重置"; return }
                 if !pendingMembers.contains(name) { pendingMembers.append(name); UserDefaults.standard.set(pendingMembers, forKey: "pack.pendingMembers") }
@@ -795,16 +798,18 @@ final class AppState: ObservableObject {
             var lines: [String] = []
             do { lines.append(try await MemberLoginWebView.removeStore(for: name) ? "登录分区：已清除" : "登录分区：无记录") }
             catch { lines.append("登录分区：清除失败（\(error.localizedDescription)）") }
-            if isProviderMember {
+            if isProviderMember, !PackTrialLaunch.current.isCandidate {
                 do {
                     let status = try await MemberHandoff.operation("remove", member: name)
                     lines.append(status == "not_found" ? "引擎账号与分区：无此账号" : "引擎账号与分区：已清除")
                 } catch { lines.append("引擎账号与分区：清除失败（\(error.localizedDescription)）") }
+            } else if PackTrialLaunch.current.isCandidate {
+                lines.append("试用 App 未连接本机引擎")
             } else { lines.append("引擎账号与分区：非登录容器成员，未操作") }
             do {
                 _ = try await client.call(name: "member_remove", args: ["name": name])
                 lines.append("中枢成员：已移除")
-                SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "com.cyou.pack.member", kSecAttrAccount as String: name] as CFDictionary)
+                SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: PackTrialLaunch.current.service("member", regular: "com.cyou.pack.member"), kSecAttrAccount as String: name] as CFDictionary)
                 pendingMembers.removeAll { $0 == name }; UserDefaults.standard.set(pendingMembers, forKey: "pack.pendingMembers")
                 selectedMemberName = nil; await refresh()
             } catch { lines.append("中枢成员：移除失败（\(error.localizedDescription)）") }
@@ -1677,12 +1682,21 @@ final class AppState: ObservableObject {
 @main
 struct PackApp: App {
     init() {
-        MemberHandoff.cleanupStaleTickets()
+        if !PackTrialLaunch.current.isCandidate { MemberHandoff.cleanupStaleTickets() }
     }
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            if PackTrialLaunch.current == .blocked {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("请从试用启动器打开 Pack").font(.headline)
+                    Text("启动器会校验版本，并准备与这个 App 对应的独立测试 Hub。")
+                    Button("退出 Pack 试用") { NSApplication.shared.terminate(nil) }
+                }
+                .padding(24)
+            } else {
+                ContentView()
+            }
         }.defaultSize(width: 1280, height: 820)
     }
 }

@@ -9,6 +9,7 @@ import re
 import socket
 import stat
 import sys
+import uuid
 from pathlib import Path
 
 HOST = "127.0.0.1"
@@ -16,6 +17,7 @@ PORT = 8794
 URL = f"http://{HOST}:{PORT}/mcp"
 CONFIG = "config.json"
 MARKER = ".pack-trial-revision"
+INSTANCE_ID = ".pack-trial-id"
 
 
 def private_file(path):
@@ -42,6 +44,9 @@ def prepare_workspace(path, revision):
             raise ValueError("choose a private test directory owned by this macOS user")
         if private_file(path / MARKER).read_text(encoding="utf-8").strip() != revision:
             raise ValueError("test workspace belongs to another candidate; choose a new path")
+        instance = private_file(path / INSTANCE_ID).read_text(encoding="utf-8").strip()
+        if re.fullmatch(r"[a-f0-9]{32}", instance) is None:
+            raise ValueError("invalid trial workspace identity")
         config = json.loads(private_file(path / CONFIG).read_text(encoding="utf-8"))
         if not isinstance(config, dict) or config.get("hubUrl") != URL:
             raise ValueError("test configuration must point to the fixed loopback Hub")
@@ -77,6 +82,7 @@ async def provision(config_path, dispatcher_token, revision):
             "room": "pack-main", "body": "首次协作试用：请用两条简短的要点说明今天的工作计划。"
         })
     write_new(config_path, json.dumps({"hubUrl": URL, "token": dispatcher_token, "ownerToken": owner}) + "\n")
+    write_new(config_path.with_name(INSTANCE_ID), uuid.uuid4().hex + "\n")
     write_new(config_path.with_name(MARKER), revision + "\n")
 
 

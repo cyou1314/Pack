@@ -438,12 +438,14 @@ public actor AgentHubMemberBindingStore {
 /// Separate Keychain namespace for Hub member tokens. It cannot collide with
 /// Agent provider API credentials and is never synchronized to another device.
 public struct AgentHubMemberKeychainBackend: AgentSecretBackend {
-    public init() {}
+    private let service: String
+
+    public init(service: String = "com.cyou.pack.agent-hub-member.v1") { self.service = service }
 
     private func query(_ account: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "com.cyou.pack.agent-hub-member.v1",
+            kSecAttrService as String: service,
             kSecAttrAccount as String: account,
             kSecUseDataProtectionKeychain as String: true,
             kSecAttrSynchronizable as String: false

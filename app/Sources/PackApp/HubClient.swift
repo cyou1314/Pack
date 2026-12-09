@@ -13,10 +13,11 @@ struct PackConfig {
     }
 
     static var pinHubAtLaunch: Bool {
-        ProcessInfo.processInfo.environment["PACK_PIN_HUB_URL"] == "1"
+        PackTrialLaunch.current.isCandidate || ProcessInfo.processInfo.environment["PACK_PIN_HUB_URL"] == "1"
     }
 
     static var configurationURL: URL {
+        if let trial = PackTrialLaunch.current.session { return trial.config }
         if let override = ProcessInfo.processInfo.environment["PACK_CONFIG_PATH"], override.hasPrefix("/") {
             return URL(fileURLWithPath: override)
         }
@@ -24,16 +25,23 @@ struct PackConfig {
     }
 
     static func load() -> LoadResult {
-        return load(path: configurationURL, service: Bundle.main.bundleIdentifier ?? "com.cyou.pack")
+        switch PackTrialLaunch.current {
+        case .regular:
+            return load(path: configurationURL, service: Bundle.main.bundleIdentifier ?? "com.cyou.pack")
+        case .trial(let trial):
+            return load(path: trial.config, service: trial.service("hub"), requiredHubURL: PackTrialLaunch.hubURL)
+        case .blocked:
+            return LoadResult(config: nil, credentialStatus: "请从试用包的启动器打开 Pack。")
+        }
     }
 
-    static func load(path: URL, service: String) -> LoadResult {
+    static func load(path: URL, service: String, requiredHubURL: String? = nil) -> LoadResult {
         guard let data = try? Data(contentsOf: path),
               var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let url = object["hubUrl"] as? String else {
             return LoadResult(config: nil, credentialStatus: "无法读取本机配置。")
         }
-        guard PackHubURLPolicy.isAllowed(url) else {
+        guard requiredHubURL.map({ $0 == url }) ?? true, PackHubURLPolicy.isAllowed(url) else {
             return LoadResult(config: nil, credentialStatus: "Hub 地址不在允许范围内，已阻止发送凭证。")
         }
         var values: [String: String] = [:]

@@ -26,8 +26,10 @@ final class AgentManagementModel: ObservableObject {
     private var collaborationWorkspace: AgentCollaborationWorkspace?
     private var agentDirectory: URL?
     private var hubBindingStore: AgentHubMemberBindingStore?
-    private let vault = AgentCredentialVault()
-    private let hubTokenVault = AgentHubMemberTokenVault()
+    private let vault = AgentCredentialVault(backend: AgentKeychainBackend(
+        service: PackTrialLaunch.current.service("api", regular: "com.cyou.pack.agent-api.v1")))
+    private let hubTokenVault = AgentHubMemberTokenVault(backend: AgentHubMemberKeychainBackend(
+        service: PackTrialLaunch.current.service("hub-member", regular: "com.cyou.pack.agent-hub-member.v1")))
 
     private func validateDirectory(_ url: URL, requirePrivate: Bool) throws {
         let values = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
@@ -50,17 +52,21 @@ final class AgentManagementModel: ObservableObject {
         if let registry { return registry }
 
         let fileManager = FileManager.default
-        let support = try fileManager.url(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
-            create: true)
-        let packDirectory = support.appendingPathComponent("Pack", isDirectory: true)
-        try fileManager.createDirectory(
-            at: packDirectory,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700])
-        try validateDirectory(packDirectory, requirePrivate: false)
+        let packDirectory: URL
+        switch PackTrialLaunch.current {
+        case .trial(let trial):
+            packDirectory = trial.workspace
+            try validateDirectory(packDirectory, requirePrivate: true)
+        case .regular:
+            let support = try fileManager.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                              appropriateFor: nil, create: true)
+            packDirectory = support.appendingPathComponent("Pack", isDirectory: true)
+            try fileManager.createDirectory(at: packDirectory, withIntermediateDirectories: true,
+                                             attributes: [.posixPermissions: 0o700])
+            try validateDirectory(packDirectory, requirePrivate: false)
+        case .blocked:
+            throw AgentRegistryError.unsafeStorage
+        }
 
         let agentDirectory = packDirectory.appendingPathComponent("Agents", isDirectory: true)
         try fileManager.createDirectory(
@@ -105,7 +111,8 @@ final class AgentManagementModel: ObservableObject {
                                          journal: journal, costLedger: ledger)
         let workspace = try AgentCollaborationWorkspace(directory: agentDirectory,
             registry: registry, memberBindings: bindings, vault: vault,
-            journal: journal, client: client)
+            journal: journal, client: client, secretBackend: AgentKeychainBackend(
+                service: PackTrialLaunch.current.service("executor", regular: "com.cyou.pack.agent-api.v1")))
         collaborationWorkspace = workspace
         return workspace
     }
