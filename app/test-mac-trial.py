@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import zipfile
 from unittest import mock
 from pathlib import Path
 
@@ -48,6 +49,8 @@ def recovery_checks(root, launcher, hub_script):
     runtime.mkdir(mode=0o700)
     req = root / "requirements.fixture"
     req.write_text("fixture", encoding="utf-8")
+    with zipfile.ZipFile(root / "wheelhouse.zip", "w") as archive:
+        archive.writestr("fixture-1.0-py3-none-any.whl", b"fixture")
     prepare = launcher["hub_python"]
     old_stamp = runtime / "python-requirements-sha256"
     old_stamp.write_text(launcher["digest"](req) + "\n", encoding="utf-8")
@@ -55,14 +58,18 @@ def recovery_checks(root, launcher, hub_script):
     calls = []
     fail = False
 
-    def checked(args, message):
+    def checked(args, message, *, env=None):
         action = args[args.index("-m") + 1]
         calls.append(action)
         if action == "venv":
             (runtime / "venv/bin").mkdir(exist_ok=True)
             (runtime / "venv/bin/python").touch()
-        elif action == "pip" and fail:
-            raise RuntimeError("simulated pip failure")
+        elif action == "pip":
+            assert "--no-index" in args and env["PIP_CONFIG_FILE"] == os.devnull
+            wheel_dir = args[args.index("--find-links") + 1]
+            assert (wheel_dir / "fixture-1.0-py3-none-any.whl").is_file()
+            if fail:
+                raise RuntimeError("simulated pip failure")
 
     with mock.patch.dict(prepare.__globals__, checked=checked):
         python = prepare(runtime, req)
@@ -147,6 +154,13 @@ def main():
         assert check.returncode != 0 and "Hub/SOURCE-REVISION" in check.stderr, check.stderr
         assert not (tampered / "Pack-Trial").exists()
         assert not (tampered / ".trial-runtime").exists()
+        shutil.copyfile(hub / "SOURCE-REVISION", tampered / "Hub/SOURCE-REVISION")
+        with (tampered / "Hub/wheelhouse.zip").open("ab") as archive:
+            archive.write(b"tampered")
+        check = subprocess.run([sys.executable, tampered / "trial-launch.py", "--check"],
+                               capture_output=True, text=True, timeout=15)
+        assert check.returncode != 0 and "Hub/wheelhouse.zip" in check.stderr, check.stderr
+        assert not (tampered / ".trial-runtime").exists()
 
         assert not (kit / "Pack-Trial").exists() and not (kit / ".trial-runtime").exists()
         stale_cache = root / "invalid cache"
@@ -228,7 +242,7 @@ def main():
                                   capture_output=True, text=True, timeout=12)
         assert rejected.returncode != 0 and "another candidate" in rejected.stderr
         assert config.read_bytes() == original
-    print("PASS archive tamper rejection, verified App cache, launch lock, fixed dependencies and isolated restart")
+    print("PASS archive and wheel tamper rejection, verified App cache, launch lock, offline dependencies and isolated restart")
 
 
 if __name__ == "__main__":

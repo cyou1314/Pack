@@ -17,12 +17,13 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 from pathlib import Path
 
 BUNDLE_ID = "com.cyou.pack.trial"
 HUB_FILES = (
     "hub.py", "collaboration_policy.py", "collaboration_store.py",
-    "collaboration_task_adapter.py", "mac-trial.py", "requirements-trial.lock", "SOURCE-REVISION",
+    "collaboration_task_adapter.py", "mac-trial.py", "requirements-trial.lock", "wheelhouse.zip", "SOURCE-REVISION",
 )
 MANIFEST_FILES = {
     "Pack.app.zip", "SOURCE.txt", "ACCEPTANCE.md", "Start-Pack-Trial.command", "trial-launch.py",
@@ -53,9 +54,9 @@ def verify_manifest(root):
         raise ValueError("试用包缺少必要文件，请重新下载。")
 
 
-def checked(command, message):
+def checked(command, message, *, env=None):
     try:
-        subprocess.run(command, check=True)
+        subprocess.run(command, check=True, env=env)
     except (OSError, subprocess.CalledProcessError) as error:
         raise RuntimeError(message) from error
 
@@ -118,13 +119,34 @@ def runtime_app(verified, runtime):
     return app
 
 
+def dependency_receipt(requirements):
+    return digest(requirements) + ":" + digest(requirements.with_name("wheelhouse.zip"))
+
+
+def extract_wheels(archive, directory):
+    """Only copy flat wheel filenames from the already verified archive."""
+    try:
+        with zipfile.ZipFile(archive) as bundle:
+            members = bundle.infolist()
+            names = {member.filename.casefold() for member in members}
+            if not members or len(names) != len(members) or any(
+                not re.fullmatch(r"[A-Za-z0-9_.+-]+\.whl", member.filename) for member in members
+            ):
+                raise ValueError("依赖归档内容不符合预期。请重新下载试用包。")
+            for member in members:
+                with bundle.open(member) as payload, (directory / member.filename).open("xb") as output:
+                    shutil.copyfileobj(payload, output)
+    except zipfile.BadZipFile as error:
+        raise ValueError("依赖归档无法读取。请重新下载试用包。") from error
+
+
 def hub_python(runtime, requirements):
     venv = runtime / "venv"
     private_directory(venv)
     python = venv / "bin/python"
     # A completion receipt belongs to this venv, not to a previous incarnation.
     stamp = venv / ".pack-requirements-sha256"
-    expected = digest(requirements)
+    expected = dependency_receipt(requirements)
     if stamp.is_symlink():
         raise ValueError("试用依赖标记的路径不安全。")
     rebuild = not python.exists()
@@ -134,10 +156,15 @@ def hub_python(runtime, requirements):
         stamp.unlink(missing_ok=True)
         if rebuild:
             checked([sys.executable, "-I", "-m", "venv", venv], "无法创建隔离的 Python 环境。")
-        print("正在安装这个候选包的测试 Hub 依赖。", flush=True)
-        checked([python, "-I", "-m", "pip", "--isolated", "install",
-                 "--require-virtualenv", "--disable-pip-version-check", "-r", requirements],
-                "依赖安装失败。请确认能连接 Python 软件包源后重开试用包。")
+        print("正在从试用包安装固定版本的测试 Hub 依赖。", flush=True)
+        with tempfile.TemporaryDirectory(prefix="wheels-", dir=runtime) as directory:
+            wheels = Path(directory)
+            extract_wheels(requirements.with_name("wheelhouse.zip"), wheels)
+            checked([python, "-I", "-m", "pip", "--isolated", "install",
+                     "--require-virtualenv", "--disable-pip-version-check", "--no-index",
+                     "--no-deps", "--only-binary=:all:", "--find-links", wheels, "-r", requirements],
+                    "无法从试用包安装依赖。请检查 Python 3.12 是否为 Apple 芯片原生版本。",
+                    env=dict(os.environ, PIP_CONFIG_FILE=os.devnull))
         stamp.write_text(expected + "\n", encoding="utf-8")
     return python
 
@@ -218,10 +245,10 @@ def doctor(root, scratch):
     if python.exists() and (not python.is_file() or not os.access(python, os.X_OK)):
         raise ValueError("试用 Python 解释器不可执行。请保留旧目录，并在新目录中解压。")
     ready = (python.is_file() and stamp.is_file()
-             and stamp.read_text(encoding="utf-8").strip() == digest(root / "Hub/requirements-trial.lock"))
+             and stamp.read_text(encoding="utf-8").strip() == dependency_receipt(root / "Hub/requirements-trial.lock"))
     print("DEPENDENCIES=READY" if ready else "DEPENDENCIES=INSTALL_ON_START")
     if not ready:
-        print("首次正常启动时才安装试用依赖，需要能访问 Python 软件包源。")
+        print("首次正常启动时从试用包安装固定依赖。")
     print("PACK_TRIAL_DOCTOR=READY")
     return 0
 

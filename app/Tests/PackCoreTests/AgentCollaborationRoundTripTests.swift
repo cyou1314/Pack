@@ -829,7 +829,7 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
             _ = try await owner.readExtensionSubmission(roomID: roomID, messageID: waitingID, reference: first.id)
             XCTFail("A deleted form must not be recoverable")
         } catch is HubError { }
-        let restoredTemplate = try await catalog.version(reference: XCTUnwrap(restored.activeReference))
+        let restoredTemplate = try await reconnected.version(reference: XCTUnwrap(restored.activeReference))
         XCTAssertEqual(restoredTemplate.template, original)
         let restoredInput = try restoredTemplate.template.extensionSource(values: [fields[0].id: "Rollback fixture"])
         XCTAssertTrue(restoredInput.contains("【输出语言】\n中文"))
