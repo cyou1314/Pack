@@ -1,0 +1,89 @@
+{
+  "schemaVersion": 1,
+  "revision": 1,
+  "rates": [
+    {
+      "providerID": "openai",
+      "modelID": "gpt-6.2-astra",
+      "inputMicrosUSDPerMillionTokens": 8000000,
+      "outputMicrosUSDPerMillionTokens": 40000000,
+      "pricingVersion": "openai-standard-2026-12-01-v1",
+      "effectiveFrom": "2026-12-01",
+      "sourceURL": "https://developers.openai.com/api/docs/pricing"
+    },
+    {
+      "providerID": "openai",
+      "modelID": "gpt-6.2-sol",
+      "inputMicrosUSDPerMillionTokens": 2000000,
+      "outputMicrosUSDPerMillionTokens": 10000000,
+      "pricingVersion": "openai-standard-2026-12-01-v1",
+      "effectiveFrom": "2026-12-01",
+      "sourceURL": "https://developers.openai.com/api/docs/pricing"
+    },
+    {
+      "providerID": "openai",
+      "modelID": "gpt-6-astra",
+      "inputMicrosUSDPerMillionTokens": 10000000,
+      "outputMicrosUSDPerMillionTokens": 50000000,
+      "pricingVersion": "openai-standard-2026-12-01-v1",
+      "effectiveFrom": "2026-12-01",
+      "sourceURL": "https://developers.openai.com/api/docs/pricing"
+    },
+    {
+      "providerID": "openai",
+      "modelID": "gpt-6.1-sol",
+      "inputMicrosUSDPerMillionTokens": 2000000,
+      "outputMicrosUSDPerMillionTokens": 10000000,
+      "pricingVersion": "openai-standard-2026-12-01-v1",
+      "effectiveFrom": "2026-12-01",
+      "sourceURL": "https://developers.openai.com/api/docs/pricing"
+    },
+    {
+      "providerID": "gemini-api",
+      "modelID": "gemini-4-carbon",
+      "inputMicrosUSDPerMillionTokens": 4000000,
+      "outputMicrosUSDPerMillionTokens": 20000000,
+      "pricingVersion": "gemini-standard-2026-12-01-v1",
+      "effectiveFrom": "2026-12-01",
+      "sourceURL": "https://ai.google.dev/gemini-api/docs/pricing"
+    },
+    {
+      "providerID": "gemini-api",
+      "modelID": "gemini-4-argon",
+      "inputMicrosUSDPerMillionTokens": 2000000,
+      "outputMicrosUSDPerMillionTokens": 10000000,
+      "pricingVersion": "gemini-standard-through-2026-11-30-v1",
+      "effectiveFrom": "2026-01-01",
+      "effectiveUntil": "2026-12-01",
+      "sourceURL": "https://ai.google.dev/gemini-api/docs/pricing"
+    },
+    {
+      "providerID": "gemini-api",
+      "modelID": "gemini-4-argon",
+      "inputMicrosUSDPerMillionTokens": 4000000,
+      "outputMicrosUSDPerMillionTokens": 20000000,
+      "pricingVersion": "gemini-standard-2026-12-01-v1",
+      "effectiveFrom": "2026-12-01",
+      "sourceURL": "https://ai.google.dev/gemini-api/docs/pricing"
+    },
+    {
+      "providerID": "gemini-api",
+      "modelID": "gemini-3.8-flash",
+      "inputMicrosUSDPerMillionTokens": 750000,
+      "outputMicrosUSDPerMillionTokens": 3750000,
+      "pricingVersion": "gemini-standard-2026-12-01-v1",
+      "effectiveFrom": "2026-12-01",
+      "effectiveUntil": "2027-01-01",
+      "sourceURL": "https://ai.google.dev/gemini-api/docs/pricing"
+    },
+    {
+      "providerID": "gemini-api",
+      "modelID": "gemini-3.8-flash",
+      "inputMicrosUSDPerMillionTokens": 1500000,
+      "outputMicrosUSDPerMillionTokens": 7500000,
+      "pricingVersion": "gemini-standard-2027-01-01-v1",
+      "effectiveFrom": "2027-01-01",
+      "sourceURL": "https://ai.google.dev/gemini-api/docs/pricing"
+    }
+  ]
+}
