@@ -41,7 +41,7 @@ async def reserve(workspace):
         b = await call(dispatcher, "member_register", {"name": "fixture-auditor"})
     async with client(config["ownerToken"]) as owner:
         history = await call(owner, "room_read_new", {"room": ROOM})
-        samples = [m for m in history["messages"] if m["author"] == "owner"]
+        samples = [m for m in history["messages"] if m["author"] == "owner" and m["kind"] == "chat"]
         assert len(samples) == 1, "fresh trial must have one owner sample"
         source = samples[0]["id"]
         args = {"room": ROOM, "source_message_id": source, "mode": "compare",
@@ -72,8 +72,11 @@ async def after_restart(workspace, original):
         assert stopped["changed"] and stopped["run"]["status"] == "cancelled"
         assert stopped["run"]["calls_used"] == 0
         history = await call(owner, "room_read_new", {"room": ROOM})
-        samples = [m for m in history["messages"] if m["author"] == "owner"]
-        assert [m["id"] for m in samples] == [original["source_message_id"]]
+        samples = [m for m in history["messages"] if m["author"] == "owner" and m["kind"] == "chat"]
+        assert [m["id"] for m in samples] == [original["source_message_id"]], "sample must not be reposted"
+        cards = [m["task_id"] for m in history["messages"] if m["kind"] == "task_card"]
+        assert sorted(cards) == sorted(step["task_id"] for step in original["steps"]), "retry must not post duplicate cards"
+        assert "publication_message_id" not in stopped["run"], "cancelling must not publish a model result"
 
 
 def main():
