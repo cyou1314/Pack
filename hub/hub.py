@@ -2941,7 +2941,7 @@ def build_server():
                 or type(deadline_seconds) is not int
                 or not 60 <= deadline_seconds <= 3600
                 or not isinstance(workflow_ref, str)
-                or (workflow_ref and not re.fullmatch(r"[a-f0-9]{32}:[1-9][0-9]{0,5}(?:@[a-f0-9]{40})?", workflow_ref))
+                or (workflow_ref and not re.fullmatch(r"[a-f0-9]{32}:[1-9][0-9]{0,5}(?:@[a-f0-9]{40}(?:~[1-9][0-9]{0,17})?)?", workflow_ref))
                 or not isinstance(revision_of, str)
                 or (revision_of and not re.fullmatch(r"[a-f0-9]{32}", revision_of))):
             raise ValueError("invalid collaboration reservation arguments")
@@ -3192,7 +3192,7 @@ def build_server():
                 raise ValueError("extension room unavailable")
 
         def _extension_ref(ref, family_id):
-            return re.fullmatch(r"[a-f0-9]{32}:[1-9][0-9]{0,5}@[a-f0-9]{40}", ref) and ref.startswith(family_id + ":")
+            return re.fullmatch(r"[a-f0-9]{32}:[1-9][0-9]{0,5}@[a-f0-9]{40}(?:~[1-9][0-9]{0,17})?", ref) and ref.startswith(family_id + ":")
 
         def _extension_submission_scope(conn, me, room_id):
             identity = conn.execute("SELECT instance_id FROM collaboration_extension_identity WHERE singleton=1").fetchone()

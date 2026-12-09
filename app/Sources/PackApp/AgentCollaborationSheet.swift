@@ -269,7 +269,11 @@ final class AgentCollaborationViewModel: ObservableObject {
             } else if restoredRequests != nil {
                 note = "已恢复原授权请求、预算和依赖授权，请审阅后继续。"
             } else if result.workflowRef != nil, workflow(for: result) == nil {
-                note = "暂时无法读取这次任务在 GitHub 上锁定的模板版本。"
+                if let reference = result.workflowRef, AgentWorkflowVersion.privateRepositoryID(for: reference) != nil {
+                    note = "请在扩展中心重新连接此任务所用的私有仓库，再打开原任务。"
+                } else {
+                    note = "暂时无法读取这次任务在 GitHub 上锁定的模板版本。"
+                }
             } else if sourceBody(result.sourceMessageID, workflowRef: result.workflowRef) != nil {
                 note = "请审阅将发给服务商的请求与预算。"
             } else {
@@ -287,7 +291,7 @@ final class AgentCollaborationViewModel: ObservableObject {
         await refreshLocal()
         let restored = try await workspace?.savedRequests(for: value)
         if let reference = value.workflowRef, !workflowChoices.contains(where: { $0.id == reference }) {
-            historicalWorkflow = try? await workflowCatalog.version(reference: reference)
+            historicalWorkflow = try? await state.workflowVersion(reference: reference)
         }
         let template = workflow(for: value)
         if restored == nil, value.status == "active", value.revisionOf == nil,

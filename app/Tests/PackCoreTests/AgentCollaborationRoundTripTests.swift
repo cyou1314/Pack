@@ -643,10 +643,10 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
                                          pair: @escaping AgentCollaborationWorkspace.Pair,
                                          roomID: Int, directory: URL, secrets: CollaborationFixtureSecrets,
                                          provider: CollaborationFixtureProvider) async throws {
-        let host = ExtensionGitHubFixture()
-        let catalog = AgentWorkflowCatalog(fetch: { try await host.read($0) }, write: { try await host.update($0) })
-        let token = "fixture_github_token_only"
-        let first = try await catalog.save(.documentReviewExample(), token: token)
+        let privateHost = PrivateExtensionGitHubFixture()
+        let privateCatalog = try await privateHost.connect()
+        let first = try await privateCatalog.savePrivate(.documentReviewExample())
+        XCTAssertEqual(first.repositoryID, PrivateExtensionGitHubFixture.repositoryID)
         let original = first.template
         let fields = try XCTUnwrap(original.extensionConfig?.inputFields)
         let body = try original.extensionSource(values: [fields[0].id: "EXTENSION_FORM_FIXTURE ACTUAL_RUN_INPUT",
@@ -757,7 +757,7 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         var revision = AgentExtensionDraft(from: original)
         revision.inputFields[2].defaultValue = "English"
         revision.outputSections[1].title = "Sources"
-        let second = try await catalog.save(revision, token: token)
+        let second = try await privateCatalog.savePrivate(revision)
         let switched = try await owner.setRoomExtension(roomID: roomID, familyKey: original.familyKey,
                                                         reference: second.id, expected: first.id)
         XCTAssertEqual(switched.previousReference, first.id)
@@ -782,7 +782,8 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
             _ = try await ws.preparePublication(completed, stepKey: "answer", receiptBacked: true, workflow: second)
             XCTFail("Publishing with the active version must fail when the run is pinned to another version")
         } catch AgentCollaborationWorkspaceError.publicationUnavailable { }
-        let historical = try await catalog.version(reference: first.id)
+        let reconnected = try await privateHost.connect()
+        let historical = try await reconnected.version(reference: first.id)
         let delivery = try await ws.preparePublication(completed, stepKey: "answer",
                                                        receiptBacked: true, workflow: historical)
         XCTAssertTrue(delivery.publication.body.contains("【依据】\nFixture source"))

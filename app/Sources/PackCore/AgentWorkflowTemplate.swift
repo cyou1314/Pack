@@ -76,19 +76,41 @@ package struct AgentWorkflowTemplate: Codable, Equatable, Identifiable, Sendable
 package struct AgentWorkflowVersion: Identifiable, Equatable, Sendable {
     package let template: AgentWorkflowTemplate
     let blobSHA: String
+    package let repositoryID: Int64?
 
-    package var id: String { "\(template.id)@\(blobSHA)" }
+    init(template: AgentWorkflowTemplate, blobSHA: String, repositoryID: Int64? = nil) {
+        self.template = template
+        self.blobSHA = blobSHA
+        self.repositoryID = repositoryID
+    }
+
+    package var id: String {
+        let base = "\(template.id)@\(blobSHA)"
+        return repositoryID.map { base + "~\($0)" } ?? base
+    }
+
+    package static func privateRepositoryID(for reference: String) -> Int64? {
+        split(reference)?.repositoryID
+    }
 
     static func validReference(_ value: String) -> Bool {
         // The previous draft used ID and version without a Git object ID.
         AgentWorkflowTemplate.validID(value) || split(value) != nil
     }
 
-    static func split(_ value: String) -> (templateID: String, blob: String)? {
-        let parts = value.split(separator: "@", omittingEmptySubsequences: false)
+    static func split(_ value: String) -> (templateID: String, blob: String, repositoryID: Int64?)? {
+        let scope = value.split(separator: "~", omittingEmptySubsequences: false)
+        guard (1...2).contains(scope.count) else { return nil }
+        let parts = scope[0].split(separator: "@", omittingEmptySubsequences: false)
         guard parts.count == 2, AgentWorkflowTemplate.validID(String(parts[0])),
               validBlobSHA(String(parts[1])) else { return nil }
-        return (String(parts[0]), String(parts[1]))
+        var repositoryID: Int64?
+        if scope.count == 2 {
+            guard let id = Int64(scope[1]), (1...999_999_999_999_999_999).contains(id),
+                  String(id) == String(scope[1]) else { return nil }
+            repositoryID = id
+        }
+        return (String(parts[0]), String(parts[1]), repositoryID)
     }
 
     static func validBlobSHA(_ value: String) -> Bool {
@@ -108,10 +130,13 @@ package enum AgentWorkflowCatalogError: Error, Equatable {
     case writeUnconfirmed
     case catalogNotFound
     case orchestrationRequiresCopy
+    case invalidRepository
+    case privateRepositoryRequired
+    case repositoryChanged
 }
 
-/// Public GitHub catalog. All reads are ephemeral. No filesystem cache, app
-/// credential, or task material is required to fetch these definitions.
+/// GitHub catalogs contain reusable definitions. A private catalog is pinned to
+/// one repository, and the connection credential lives only in memory.
 package struct AgentWorkflowCatalog: Sendable {
     private struct GitHubBlob: Decodable {
         let sha: String
@@ -138,12 +163,41 @@ package struct AgentWorkflowCatalog: Sendable {
     static let orchestrationURL = URL(string:
         "https://api.github.com/repos/cyou1314/Pack/contents/workflows/collaboration-v4.json?ref=pack-workflows")!
     private static let blobBase = URL(string: "https://api.github.com/repos/cyou1314/Pack/git/blobs")!
+    private static let privateFile = "workflows/pack-extensions.json"
+
+    private struct Repository: Decodable, Equatable, Sendable {
+        let id: Int64
+        let fullName: String
+        let isPrivate: Bool
+        let visibility: String
+        let defaultBranch: String
+
+        enum CodingKeys: String, CodingKey {
+            case id, visibility
+            case fullName = "full_name"
+            case isPrivate = "private"
+            case defaultBranch = "default_branch"
+        }
+    }
+
+    private struct PrivateTarget: Sendable {
+        let endpoint: URL
+        let repository: Repository
+        let token: String
+
+        var contentsURL: URL {
+            let url = endpoint.appending(path: "contents/" + AgentWorkflowCatalog.privateFile)
+            return url.appending(queryItems: [.init(name: "ref", value: repository.defaultBranch)])
+        }
+
+        var blobsURL: URL { endpoint.appending(path: "git/blobs") }
+    }
 
     private struct GitHubUpdate: Encodable {
         let message: String
         let content: String
         let sha: String?
-        let branch = "pack-workflows"
+        let branch: String
     }
 
     private struct GitHubReceipt: Decodable {
@@ -155,18 +209,74 @@ package struct AgentWorkflowCatalog: Sendable {
     typealias Write = @Sendable (URLRequest) async throws -> Data
     private let fetch: Fetch
     private let write: Write
+    private let privateTarget: PrivateTarget?
+
+    package var privateRepositoryName: String? { privateTarget?.repository.fullName }
+    package var privateRepositoryID: Int64? { privateTarget?.repository.id }
 
     package init() {
-        fetch = { try await Self.download($0) }
-        write = { try await Self.send($0) }
+        self.init(fetch: { try await Self.download($0) }, write: { try await Self.send($0) })
     }
 
     init(fetch: @escaping Fetch, write: @escaping Write = { _ in throw AgentWorkflowCatalogError.unavailable }) {
         self.fetch = fetch
         self.write = write
+        privateTarget = nil
+    }
+
+    private init(target: PrivateTarget, exchange: @escaping Write) {
+        fetch = { url in try await exchange(Self.makeRead(url, token: target.token)) }
+        write = exchange
+        privateTarget = target
+    }
+
+    package static func connectPrivate(repository: String, token: String) async throws -> Self {
+        try await connectPrivate(repository: repository, token: token, exchange: { try await Self.send($0) })
+    }
+
+    static func connectPrivate(repository: String, token: String,
+                               exchange: @escaping Write) async throws -> Self {
+        let name = repository.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = name.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, name.range(of: #"^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$"#,
+                                           options: .regularExpression) != nil,
+              parts[1] != ".", parts[1] != ".." else { throw AgentWorkflowCatalogError.invalidRepository }
+        let accessToken = try validatedToken(token)
+        let endpoint = URL(string: "https://api.github.com/repos/")!.appending(path: name)
+        let info = try await verifyPrivateRepository(endpoint, token: accessToken, exchange: exchange)
+        guard info.fullName.caseInsensitiveCompare(name) == .orderedSame else {
+            throw AgentWorkflowCatalogError.repositoryChanged
+        }
+        return Self(target: .init(endpoint: endpoint, repository: info, token: accessToken), exchange: exchange)
+    }
+
+    private static func verifyPrivateRepository(_ endpoint: URL, token: String, exchange: Write) async throws -> Repository {
+        let response = try await exchange(makeRead(endpoint, token: token))
+        guard let info = try? JSONDecoder().decode(Repository.self, from: response),
+              (1...999_999_999_999_999_999).contains(info.id),
+              !info.defaultBranch.isEmpty else { throw AgentWorkflowCatalogError.invalidRepository }
+        guard info.isPrivate, info.visibility == "private" else {
+            throw AgentWorkflowCatalogError.privateRepositoryRequired
+        }
+        return info
+    }
+
+    private static func validatedToken(_ token: String) throws -> String {
+        let value = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (20...256).contains(value.utf8.count), value.utf8.allSatisfy({
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 95
+        }) else { throw AgentWorkflowCatalogError.invalidToken }
+        return value
     }
 
     package func latest() async throws -> [AgentWorkflowVersion] {
+        if let privateTarget {
+            let (catalog, sha) = try await privateCatalog(privateTarget)
+            guard let sha else { return [] }
+            return catalog.templates.map {
+                AgentWorkflowVersion(template: $0, blobSHA: sha, repositoryID: privateTarget.repository.id)
+            }
+        }
         let legacy = try await legacyCatalog()
         let orchestration = try await orchestrationCatalog()
         try Self.requireDisjoint(legacy.0, orchestration?.0)
@@ -176,10 +286,12 @@ package struct AgentWorkflowCatalog: Sendable {
     }
 
     package func version(reference: String) async throws -> AgentWorkflowVersion {
-        guard let ref = AgentWorkflowVersion.split(reference) else {
+        guard let ref = AgentWorkflowVersion.split(reference),
+              ref.repositoryID == privateRepositoryID else {
             throw AgentWorkflowCatalogError.versionNotFound
         }
-        let entries = try await entries(at: Self.blobBase.appendingPathComponent(ref.blob),
+        let blobBase = privateTarget?.blobsURL ?? Self.blobBase
+        let entries = try await entries(at: blobBase.appendingPathComponent(ref.blob),
                                         expectedBlob: ref.blob)
         guard let selected = entries.first(where: { $0.template.id == ref.templateID }) else {
             throw AgentWorkflowCatalogError.versionNotFound
@@ -188,10 +300,8 @@ package struct AgentWorkflowCatalog: Sendable {
     }
 
     package func save(_ draft: AgentExtensionDraft, token: String) async throws -> AgentWorkflowVersion {
-        let accessToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (20...256).contains(accessToken.utf8.count), accessToken.utf8.allSatisfy({
-            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 95
-        }) else { throw AgentWorkflowCatalogError.invalidToken }
+        guard privateTarget == nil else { throw AgentWorkflowCatalogError.invalidRepository }
+        let accessToken = try Self.validatedToken(token)
         let version = try draft.definition()
         let legacy = try await legacyCatalog()
         let orchestration = try await orchestrationCatalog()
@@ -210,10 +320,38 @@ package struct AgentWorkflowCatalog: Sendable {
             current = legacy.0
             sha = legacy.1
         }
+        let destination = useOrchestration ? Self.orchestrationURL : Self.contentsURL
+        return try await save(version, draft: draft, in: current, sha: sha,
+                              to: destination, branch: "pack-workflows", token: accessToken)
+    }
+
+    package func savePrivate(_ draft: AgentExtensionDraft) async throws -> AgentWorkflowVersion {
+        guard let target = privateTarget else { throw AgentWorkflowCatalogError.privateRepositoryRequired }
+        let definition = try draft.definition()
+        let (current, sha) = try await privateCatalog(target)
+        let info = try await Self.verifyPrivateRepository(target.endpoint, token: target.token, exchange: write)
+        guard info == target.repository else { throw AgentWorkflowCatalogError.repositoryChanged }
+        return try await save(definition, draft: draft, in: current, sha: sha,
+                              to: target.contentsURL, branch: info.defaultBranch, token: target.token)
+    }
+
+    private func privateCatalog(_ target: PrivateTarget) async throws -> (Document, String?) {
+        do {
+            let (document, sha) = try await document(at: target.contentsURL)
+            guard document.schemaVersion == 4 else { throw AgentWorkflowCatalogError.invalidCatalog }
+            return (document, sha)
+        } catch AgentWorkflowCatalogError.catalogNotFound {
+            return (Document(schemaVersion: 4, templates: []), nil)
+        }
+    }
+
+    private func save(_ version: AgentWorkflowTemplate, draft: AgentExtensionDraft,
+                      in current: Document, sha: String?, to destination: URL,
+                      branch: String, token: String) async throws -> AgentWorkflowVersion {
         if let existing = current.templates.first(where: { $0.id == version.id }) {
             guard existing == version, let sha else { throw AgentWorkflowCatalogError.conflict }
             // The same save may have committed before its receipt was received.
-            return .init(template: existing, blobSHA: sha)
+            return .init(template: existing, blobSHA: sha, repositoryID: privateRepositoryID)
         }
         let latest = current.templates.filter { $0.familyKey == version.familyKey }.max { $0.version < $1.version }
         guard latest == draft.base, (latest?.version ?? 0) + 1 == version.version else {
@@ -229,22 +367,21 @@ package struct AgentWorkflowCatalog: Sendable {
         bytes.append(0x0a)
         guard bytes.count <= Self.maxBlobSize else { throw AgentWorkflowCatalogError.invalidCatalog }
 
-        let destination = useOrchestration ? Self.orchestrationURL : Self.contentsURL
         var components = URLComponents(url: destination, resolvingAgainstBaseURL: false)!
         components.query = nil
         var request = URLRequest(url: components.url!, timeoutInterval: 15)
         request.httpMethod = "PUT"
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer " + accessToken, forHTTPHeaderField: "Authorization")
+        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         request.httpBody = try encoder.encode(GitHubUpdate(message: "Save Pack extension " + version.id,
-                                                           content: bytes.base64EncodedString(), sha: sha))
+                                                           content: bytes.base64EncodedString(), sha: sha, branch: branch))
         let receipt = try await write(request)
         guard let decoded = try? JSONDecoder().decode(GitHubReceipt.self, from: receipt),
               decoded.content.sha == Self.gitBlobSHA(bytes) else {
             throw AgentWorkflowCatalogError.writeUnconfirmed
         }
-        return .init(template: version, blobSHA: decoded.content.sha)
+        return .init(template: version, blobSHA: decoded.content.sha, repositoryID: privateRepositoryID)
     }
 
     private func legacyCatalog() async throws -> (Document, String) {
@@ -273,7 +410,9 @@ package struct AgentWorkflowCatalog: Sendable {
 
     private func entries(at url: URL, expectedBlob: String? = nil) async throws -> [AgentWorkflowVersion] {
         let (catalog, sha) = try await document(at: url, expectedBlob: expectedBlob)
-        return catalog.templates.map { AgentWorkflowVersion(template: $0, blobSHA: sha) }
+        return catalog.templates.map {
+            AgentWorkflowVersion(template: $0, blobSHA: sha, repositoryID: privateRepositoryID)
+        }
     }
 
     private func document(at url: URL, expectedBlob: String? = nil) async throws -> (Document, String) {
@@ -311,10 +450,15 @@ package struct AgentWorkflowCatalog: Sendable {
         return URLSession(configuration: configuration, delegate: AgentRejectRedirectsDelegate(), delegateQueue: nil)
     }()
 
-    private static func download(_ url: URL) async throws -> Data {
+    private static func makeRead(_ url: URL, token: String? = nil) -> URLRequest {
         var request = URLRequest(url: url, timeoutInterval: 8)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        return try await send(request)
+        if let token { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
+        return request
+    }
+
+    private static func download(_ url: URL) async throws -> Data {
+        try await send(makeRead(url))
     }
 
     private static func send(_ request: URLRequest) async throws -> Data {
@@ -328,8 +472,12 @@ package struct AgentWorkflowCatalog: Sendable {
             case 409, 422: throw AgentWorkflowCatalogError.conflict
             default: throw AgentWorkflowCatalogError.writeUnconfirmed
             }
-        } else if http.statusCode == 404, request.url == Self.orchestrationURL {
+        } else if http.statusCode == 404,
+                  request.url == Self.orchestrationURL
+                    || request.url?.path.hasSuffix("/contents/" + Self.privateFile) == true {
             throw AgentWorkflowCatalogError.catalogNotFound
+        } else if http.statusCode == 401 || http.statusCode == 403 {
+            throw AgentWorkflowCatalogError.invalidToken
         } else if http.statusCode != 200 {
             throw AgentWorkflowCatalogError.unavailable
         }

@@ -15,6 +15,7 @@ struct AgentExtensionCenterView: View {
     @State private var target: AgentRoomReplyTarget?
     @State private var editor: Edit?
     @State private var authoring = false
+    @State private var showPrivateRepository = false
     @State private var authoredDraft: AgentExtensionDraft?
     @State private var launch: Launch?
     @State private var readyToOpen: (Launch, Int)?
@@ -36,7 +37,9 @@ struct AgentExtensionCenterView: View {
     }
 
     private var latest: [AgentWorkflowVersion] {
-        Dictionary(grouping: entries, by: { $0.template.familyKey }).values.compactMap {
+        Dictionary(grouping: entries, by: { entry in
+            "\(entry.repositoryID ?? 0):\(entry.template.familyKey)"
+        }).values.compactMap {
             $0.max { $0.template.version < $1.template.version }
         }.sorted { $0.template.name.localizedStandardCompare($1.template.name) == .orderedAscending }
     }
@@ -47,6 +50,9 @@ struct AgentExtensionCenterView: View {
                 Text("当前房间：\(state.currentRoom)").foregroundStyle(.secondary)
                 Spacer()
                 Button("从 GitHub 刷新") { Task { await refresh() } }
+                Button(state.privateExtensionCatalog?.privateRepositoryName ?? "连接私有扩展仓库…") {
+                    showPrivateRepository = true
+                }
                 Menu("从示例创建") {
                     Button("资料审阅") { editor = .init(draft: .documentReviewExample()) }
                     Button("GitHub 变更审阅") { editor = .init(draft: .githubReviewExample()) }
@@ -71,6 +77,9 @@ struct AgentExtensionCenterView: View {
         }
         .padding(16)
         .task { await refresh() }
+        .sheet(isPresented: $showPrivateRepository, onDismiss: { Task { await refresh() } }) {
+            AgentPrivateExtensionRepositoryView(state: state)
+        }
         .sheet(isPresented: $authoring, onDismiss: {
             if let draft = authoredDraft {
                 authoredDraft = nil
@@ -83,11 +92,11 @@ struct AgentExtensionCenterView: View {
             }
         }
         .sheet(item: $editor) { edit in
-            AgentExtensionEditorView(catalog: catalog, knownSkills: skills, draft: edit.draft) { saved in
+            AgentExtensionEditorView(catalog: state.privateExtensionCatalog, knownSkills: skills, draft: edit.draft) { saved in
                 editor = nil
-                entries.removeAll { $0.template.id == saved.template.id }
+                entries.removeAll { $0.repositoryID == saved.repositoryID && $0.template.id == saved.template.id }
                 entries.append(saved)
-                status = "已保存 \(saved.template.name) v\(saved.template.version) 到 GitHub。"
+                status = "已保存 \(saved.template.name) v\(saved.template.version) 到私有 GitHub 仓库。"
             }
         }
         .sheet(item: $launch, onDismiss: openConfirmed) { item in
@@ -111,7 +120,10 @@ struct AgentExtensionCenterView: View {
                 HStack {
                     Button("复制…") { editor = .init(draft: .init(from: template, copying: true)) }
                     if template.extensionConfig != nil {
-                        Button("编辑新版本…") { editor = .init(draft: .init(from: template)) }
+                        if let repositoryID = entry.repositoryID,
+                           repositoryID == state.privateExtensionCatalog?.privateRepositoryID {
+                            Button("编辑新版本…") { editor = .init(draft: .init(from: template)) }
+                        }
                         Button("启用 v\(template.version)") {
                             Task { await activate(reference: entry.id, family: template.familyKey, replacing: release?.activeReference) }
                         }.disabled(target == nil || release?.activeReference == entry.id)
@@ -204,11 +216,19 @@ struct AgentExtensionCenterView: View {
         guard !busy else { return }
         busy = true
         defer { busy = false }
+        status = ""
         do {
             entries = try await catalog.latest()
-            status = ""
         } catch {
-            status = "暂时无法读取 GitHub 扩展目录。"
+            entries = []
+            status = "暂时无法读取公开扩展示例。"
+        }
+        if let privateCatalog = state.privateExtensionCatalog {
+            do {
+                entries += try await privateCatalog.latest()
+            } catch {
+                status = "暂时无法读取已连接的私有目录。请核对仓库和令牌。"
+            }
         }
         target = nil
         submissionScope = nil
@@ -255,7 +275,7 @@ struct AgentExtensionCenterView: View {
         defer { busy = false }
         do {
             if let reference {
-                let version = try await catalog.version(reference: reference)
+                let version = try await state.workflowVersion(reference: reference)
                 guard version.template.extensionConfig != nil, version.template.familyKey == family else {
                     throw AgentWorkflowCatalogError.invalidDraft
                 }
@@ -279,7 +299,7 @@ struct AgentExtensionCenterView: View {
         busy = true
         defer { busy = false }
         do {
-            let version = try await catalog.version(reference: reference)
+            let version = try await state.workflowVersion(reference: reference)
             guard version.template.extensionConfig != nil, state.agentReplyTarget() == target else {
                 throw AgentWorkflowCatalogError.invalidDraft
             }
@@ -322,8 +342,69 @@ struct AgentExtensionCenterView: View {
 }
 
 @MainActor
+private struct AgentPrivateExtensionRepositoryView: View {
+    @ObservedObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var repository = ""
+    @State private var token = ""
+    @State private var busy = false
+    @State private var status = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("GitHub 私有扩展仓库").font(.headline)
+            if let name = state.privateExtensionCatalog?.privateRepositoryName {
+                Text("当前连接 \(name)").foregroundStyle(.secondary)
+            }
+            TextField("仓库所有者/仓库名", text: $repository)
+            SecureField("GitHub 令牌", text: $token)
+            Text("令牌需具备该仓库的 Contents 读写权限，仅用于本次 App 会话。保存版本前会显示目标仓库。")
+                .font(.caption).foregroundStyle(.secondary)
+            if !status.isEmpty { Text(status).font(.caption).textSelection(.enabled) }
+            HStack {
+                Button("关闭") { dismiss() }
+                if state.privateExtensionCatalog != nil {
+                    Button("断开连接") {
+                        state.privateExtensionCatalog = nil
+                        dismiss()
+                    }
+                }
+                Spacer()
+                Button("核验并连接") { Task { await connect() } }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(repository.isEmpty || token.isEmpty)
+            }
+        }
+        .padding(16)
+        .frame(minWidth: 460)
+        .disabled(busy)
+        .interactiveDismissDisabled(busy)
+    }
+
+    private func connect() async {
+        guard !busy else { return }
+        busy = true
+        status = "正在核验仓库…"
+        let credential = token
+        token = ""
+        defer { busy = false }
+        do {
+            state.privateExtensionCatalog = try await AgentWorkflowCatalog.connectPrivate(repository: repository,
+                                                                                           token: credential)
+            dismiss()
+        } catch AgentWorkflowCatalogError.privateRepositoryRequired {
+            status = "请选择你有权限的 GitHub 私有仓库。"
+        } catch AgentWorkflowCatalogError.invalidRepository {
+            status = "请用「仓库所有者/仓库名」填写一个可用仓库。"
+        } catch {
+            status = "连接未确认。请检查仓库和令牌访问权限。"
+        }
+    }
+}
+
+@MainActor
 private struct AgentExtensionEditorView: View {
-    let catalog: AgentWorkflowCatalog
+    let catalog: AgentWorkflowCatalog?
     let knownSkills: [String]
     let onSave: (AgentWorkflowVersion) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -335,7 +416,6 @@ private struct AgentExtensionEditorView: View {
     @State private var previewEvidence: AgentGitHubReviewEvidence?
     @State private var previewPreparation: AgentExtensionPreparationRun?
     @State private var lab: Lab?
-    @State private var token = ""
     @State private var busy = false
     @State private var status = ""
 
@@ -345,7 +425,7 @@ private struct AgentExtensionEditorView: View {
         let sample: String
     }
 
-    init(catalog: AgentWorkflowCatalog, knownSkills: [String], draft: AgentExtensionDraft,
+    init(catalog: AgentWorkflowCatalog?, knownSkills: [String], draft: AgentExtensionDraft,
          onSave: @escaping (AgentWorkflowVersion) -> Void) {
         self.catalog = catalog
         self.knownSkills = knownSkills
@@ -442,22 +522,22 @@ private struct AgentExtensionEditorView: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                if PackTrialLaunch.current.session == nil {
-                    SecureField("GitHub 令牌（此仓库 Contents 写权限）", text: $token)
+                if let name = catalog?.privateRepositoryName {
+                    Text("保存到 \(name)。版本包含角色指令、表单字段和默认值。")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text("可先预览。保存版本需要在扩展中心连接一个 GitHub 私有仓库。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-                Text("模板及默认值会提交到公开的 Pack 目录。试填内容和令牌仅用于本窗口。")
-                    .font(.caption).foregroundStyle(.secondary)
             }
             .disabled(busy)
             if !status.isEmpty { Text(status).font(.caption).textSelection(.enabled) }
             HStack {
                 Button("关闭") { dismiss() }.disabled(busy)
                 Spacer()
-                if PackTrialLaunch.current.session == nil {
-                    Button("将新版本保存到 GitHub") { Task { await save() } }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(busy || token.isEmpty || configured.flatMap { try? $0.definition() } == nil)
-                }
+                Button("保存到私有仓库") { Task { await save() } }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(busy || catalog == nil || configured.flatMap { try? $0.definition() } == nil)
             }
         }.padding(16).frame(minWidth: 560, minHeight: 490)
             .interactiveDismissDisabled(busy)
@@ -583,18 +663,16 @@ private struct AgentExtensionEditorView: View {
     }
 
     private func save() async {
-        guard PackTrialLaunch.current.session == nil, !busy, let configured, !token.isEmpty else { return }
+        guard !busy, let configured, let catalog else { return }
         busy = true
-        let credential = token
-        token = ""
         status = "正在提交 GitHub 版本…"
         defer { busy = false }
         do {
-            onSave(try await catalog.save(configured, token: credential))
+            onSave(try await catalog.savePrivate(configured))
         } catch AgentWorkflowCatalogError.invalidToken {
-            status = "GitHub 拒绝写入，请核对令牌和仓库写权限。"
-        } catch AgentWorkflowCatalogError.orchestrationRequiresCopy {
-            status = "原扩展仍供旧版使用。请从目录选择「复制…」，再保存带编排步骤的新扩展。"
+            status = "GitHub 拒绝写入。请检查当前令牌的 Contents 写权限。"
+        } catch AgentWorkflowCatalogError.privateRepositoryRequired, AgentWorkflowCatalogError.repositoryChanged {
+            status = "仓库身份、可见性或默认分支已变化。请在扩展中心核对后重新连接。"
         } catch AgentWorkflowCatalogError.conflict {
             status = "GitHub 目录已变化。请刷新并从最新版本重新编辑。"
         } catch {

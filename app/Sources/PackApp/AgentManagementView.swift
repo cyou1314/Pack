@@ -24,6 +24,7 @@ final class AgentManagementModel: ObservableObject {
     private var workspaceLease: AgentWorkspaceLease?
     private var executionJournal: AgentExecutionJournal?
     private var manualProviderClient: AgentProviderClient?
+    private var budgetedProviderClient: AgentProviderClient?
     private var collaborationWorkspace: AgentCollaborationWorkspace?
     private var agentDirectory: URL?
     private var hubBindingStore: AgentHubMemberBindingStore?
@@ -35,7 +36,7 @@ final class AgentManagementModel: ObservableObject {
 
     func extensionSubmissionStore() throws -> AgentExtensionSubmissionStore {
         if let pendingExtensionSubmissions { return pendingExtensionSubmissions }
-        if agentDirectory == nil { _ = try services() }
+        _ = try journalServices()
         guard let agentDirectory else { throw AgentExtensionSubmissionStoreError.unsafeStorage }
         let store = try AgentExtensionSubmissionStore(directory: agentDirectory)
         pendingExtensionSubmissions = store
@@ -111,18 +112,25 @@ final class AgentManagementModel: ObservableObject {
         return client
     }
 
-    func collaborationServices() throws -> AgentCollaborationWorkspace {
-        if let collaborationWorkspace { return collaborationWorkspace }
+    private func budgetedProviderServices() throws -> AgentProviderClient {
+        if let budgetedProviderClient { return budgetedProviderClient }
         let registry = try registryServices()
         let journal = try journalServices()
-        let bindings = try bindingServices()
         guard let agentDirectory else { throw AgentRegistryError.unsafeStorage }
         let ledger = try AgentCostLedger(directory: agentDirectory)
-        let client = AgentProviderClient(registry: registry, vault: vault,
-                                         journal: journal, costLedger: ledger)
+        let client = AgentProviderClient(registry: registry, vault: vault, journal: journal, costLedger: ledger)
+        budgetedProviderClient = client
+        return client
+    }
+
+    func collaborationServices() throws -> AgentCollaborationWorkspace {
+        if let collaborationWorkspace { return collaborationWorkspace }
+        let client = try budgetedProviderServices()
+        let bindings = try bindingServices()
+        guard let agentDirectory else { throw AgentRegistryError.unsafeStorage }
         let workspace = try AgentCollaborationWorkspace(directory: agentDirectory,
-            registry: registry, memberBindings: bindings, vault: vault,
-            journal: journal, client: client, secretBackend: AgentKeychainBackend(
+            registry: registryServices(), memberBindings: bindings, vault: vault,
+            journal: journalServices(), client: client, secretBackend: AgentKeychainBackend(
                 service: PackTrialLaunch.current.service("executor", regular: "com.cyou.pack.agent-api.v1")))
         collaborationWorkspace = workspace
         return workspace
@@ -641,7 +649,7 @@ final class AgentManagementModel: ObservableObject {
     func runExtensionLab(_ request: AgentChatRequest, profile: AgentProfile,
                          executionID: UUID = UUID(), scopeID: UUID,
                          budgetMicrosUSD: Int64) async throws -> AgentExtensionLabReceipt {
-        let (_, client) = try services()
+        let client = try budgetedProviderServices()
         do {
             let receipt = try await client.runExtensionLab(request, profile: profile,
                 executionID: executionID, scopeID: scopeID, budgetMicrosUSD: budgetMicrosUSD)
@@ -654,12 +662,12 @@ final class AgentManagementModel: ObservableObject {
     }
 
     func refreshExtensionLabCharges() async {
-        guard let (_, client) = try? services() else { return }
+        guard let client = try? budgetedProviderServices() else { return }
         extensionLabCharges = await client.pendingExtensionLabCharges()
     }
 
     func acknowledgeExtensionLabCharges(_ ids: Set<UUID>) async throws {
-        let (_, client) = try services()
+        let client = try budgetedProviderServices()
         try await client.acknowledgeExtensionLabCharges(ids)
         extensionLabCharges = await client.pendingExtensionLabCharges()
     }
