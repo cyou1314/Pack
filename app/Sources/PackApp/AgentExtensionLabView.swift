@@ -222,7 +222,8 @@ struct AgentExtensionComparisonView: View {
             guard !Task.isCancelled else { return }
             do {
                 let receipt = try await agents.runExtensionLab(item.request, profile: item.profile,
-                    scopeID: scopeID, budgetMicrosUSD: template.budgetMicrosUSD)
+                    executionID: item.executionID, scopeID: scopeID,
+                    budgetMicrosUSD: template.budgetMicrosUSD)
                 run?.record(id: item.id, outcome: .completed(receipt))
                 if receipt.needsBillingReview { return }
             } catch {

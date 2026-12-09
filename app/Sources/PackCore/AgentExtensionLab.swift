@@ -107,6 +107,7 @@ package struct AgentExtensionComparisonRun: Sendable {
 
     package struct Item: Identifiable, Sendable {
         package let id: Int
+        package let executionID = UUID()
         package let sample: Int
         package let profile: AgentProfile
         package let request: AgentChatRequest
@@ -147,28 +148,33 @@ extension AgentProviderClient {
     /// Called only from an explicit Pack editor review. It uses the same
     /// pinned-target check, budget ledger and execution journal as collaboration.
     package func runExtensionLab(_ request: AgentChatRequest, profile: AgentProfile,
-                                 scopeID: UUID, budgetMicrosUSD: Int64) async throws -> AgentExtensionLabReceipt {
+                                 executionID: UUID = UUID(), scopeID: UUID,
+                                 budgetMicrosUSD: Int64) async throws -> AgentExtensionLabReceipt {
         guard profile.mode == .officialAPI, let model = profile.modelID else {
             throw AgentExtensionLabError.unavailable
         }
         let approval = try AgentCollaborationRequestApproval(
             profileID: profile.id, providerID: profile.providerID, modelID: model, request: request)
-        let id = UUID()
         let start = ContinuousClock.now
         let response: AgentChatResponse
         do {
-            response = try await sendApproved(request, profileID: profile.id, executionID: id,
+            response = try await sendApproved(request, profileID: profile.id, executionID: executionID,
                 budgetScopeID: scopeID, runBudgetLimitMicrosUSD: budgetMicrosUSD,
                 approvedTarget: approval, isExtensionLab: true, beforeDispatch: {})
         } catch {
-            if await pendingExtensionLabCharges().contains(where: { $0.executionID == id }) {
+            // Human billing review can clear the pause independently. The
+            // execution journal still decides whether this request can be sent.
+            if await mayHaveDispatchedExtensionLabExecution(executionID) {
+                throw AgentExtensionLabError.outcomeUnknown
+            }
+            if await pendingExtensionLabCharges().contains(where: { $0.executionID == executionID }) {
                 throw AgentExtensionLabError.outcomeUnknown
             }
             throw error
         }
         let components = start.duration(to: .now).components
         let reservation = await collaborationCostReservations(scopeID: scopeID)
-            .first { $0.executionID == id }
+            .first { $0.executionID == executionID }
         return .init(response: response,
                      elapsedSeconds: Double(components.seconds) + Double(components.attoseconds) / 1e18,
                      estimatedMicrosUSD: reservation?.actualMicrosUSD,

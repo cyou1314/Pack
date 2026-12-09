@@ -628,11 +628,12 @@ final class AgentManagementModel: ObservableObject {
     }
 
     func runExtensionLab(_ request: AgentChatRequest, profile: AgentProfile,
-                         scopeID: UUID, budgetMicrosUSD: Int64) async throws -> AgentExtensionLabReceipt {
+                         executionID: UUID = UUID(), scopeID: UUID,
+                         budgetMicrosUSD: Int64) async throws -> AgentExtensionLabReceipt {
         let (_, client) = try services()
         do {
             let receipt = try await client.runExtensionLab(request, profile: profile,
-                scopeID: scopeID, budgetMicrosUSD: budgetMicrosUSD)
+                executionID: executionID, scopeID: scopeID, budgetMicrosUSD: budgetMicrosUSD)
             extensionLabCharges = await client.pendingExtensionLabCharges()
             return receipt
         } catch {
@@ -699,8 +700,10 @@ final class AgentManagementModel: ObservableObject {
             case .credentialCleanupRequired: return "配置提交失败且凭证清理未完成；请勿重复添加，先处理恢复状态"
             }
         }
-        if (error as? AgentExtensionLabError) == .outcomeUnknown
-            || (error as? AgentCostLedgerError) == .extensionReviewRequired {
+        if (error as? AgentExtensionLabError) == .outcomeUnknown {
+            return "这次模型请求可能已发出，本机没有可用回执。请核对服务商记录。"
+        }
+        if (error as? AgentCostLedgerError) == .extensionReviewRequired {
             return "存在待核对的模型请求。确认账单前，本机暂停新的扩展试跑。"
         }
         if let ledgerError = error as? AgentCostLedgerError, case .runBudgetExceeded = ledgerError {

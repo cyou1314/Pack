@@ -326,18 +326,22 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
             costLedger: try AgentCostLedger(directory: directory), transport: provider)
         let brief = try AgentExtensionAuthoring.request(brief: "创建一个检查输入资料的扩展")
         let callsBeforeDraft = await provider.calls
-        do {
-            _ = try await authorClient.runExtensionLab(brief, profile: profile, scopeID: UUID(), budgetMicrosUSD: 1)
-            XCTFail("The extension lab must not exceed the approved model budget")
-        } catch AgentCostLedgerError.runBudgetExceeded {}
-        let afterDenied = await provider.calls
-        XCTAssertEqual(afterDenied, callsBeforeDraft)
         let timeout = AgentChatRequest(messages: [.init(role: .user, text: "EXTENSION_LAB_TIMEOUT_FIXTURE")])
         let heldScope = UUID()
         var comparison = AgentExtensionComparisonRun(requests: [brief, timeout, brief], profiles: [profile])
         let first = try XCTUnwrap(comparison.remaining.first)
+        do {
+            _ = try await authorClient.runExtensionLab(first.request, profile: first.profile,
+                executionID: first.executionID, scopeID: heldScope, budgetMicrosUSD: 1)
+            XCTFail("The extension lab must not exceed the approved model budget")
+        } catch AgentCostLedgerError.runBudgetExceeded {}
+        let afterDenied = await provider.calls
+        XCTAssertEqual(afterDenied, callsBeforeDraft)
         let receipt = try await authorClient.runExtensionLab(first.request, profile: first.profile,
-                                                           scopeID: heldScope, budgetMicrosUSD: 500_000)
+            executionID: first.executionID, scopeID: heldScope, budgetMicrosUSD: 500_000)
+        let replay = try await authorClient.runExtensionLab(first.request, profile: first.profile,
+            executionID: first.executionID, scopeID: heldScope, budgetMicrosUSD: 500_000)
+        XCTAssertEqual(replay.response.text, receipt.response.text)
         comparison.record(id: first.id, outcome: .completed(receipt))
         let draft = try AgentExtensionAuthoring.draft(from: receipt.response.text)
         XCTAssertEqual(draft.name, "测试扩展")
@@ -348,7 +352,7 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let uncertain = try XCTUnwrap(comparison.remaining.first)
         do {
             _ = try await authorClient.runExtensionLab(uncertain.request, profile: uncertain.profile,
-                                                       scopeID: heldScope, budgetMicrosUSD: 500_000)
+                executionID: uncertain.executionID, scopeID: heldScope, budgetMicrosUSD: 500_000)
             XCTFail("A lost model receipt must put the lab on hold")
         } catch AgentExtensionLabError.outcomeUnknown {
             comparison.record(id: uncertain.id, outcome: .outcomeUnknown("receipt missing"))
@@ -356,6 +360,7 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let interrupted = await authorClient.pendingExtensionLabCharges()
         let held = try XCTUnwrap(interrupted.first)
         XCTAssertEqual(interrupted.count, 1)
+        XCTAssertEqual(held.executionID, uncertain.executionID)
         XCTAssertEqual(held.scopeID, heldScope)
         XCTAssertEqual(held.state, .unknown)
 
@@ -378,10 +383,18 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         XCTAssertEqual(originalHold?.state, .unknown)
         XCTAssertEqual(originalHold?.reservedMicrosUSD, held.reservedMicrosUSD)
 
+        do {
+            _ = try await reopenedLab.runExtensionLab(uncertain.request, profile: uncertain.profile,
+                executionID: uncertain.executionID, scopeID: heldScope, budgetMicrosUSD: 500_000)
+            XCTFail("Billing acknowledgement must not make the original request retryable")
+        } catch AgentExtensionLabError.outcomeUnknown {}
+        let afterOriginalRetry = await provider.calls
+        XCTAssertEqual(afterOriginalRetry, afterBlocked)
+
         XCTAssertEqual(comparison.remaining.map(\.id), [2])
         for item in comparison.remaining {
             let result = try await reopenedLab.runExtensionLab(item.request, profile: item.profile,
-                                                               scopeID: heldScope, budgetMicrosUSD: 500_000)
+                executionID: item.executionID, scopeID: heldScope, budgetMicrosUSD: 500_000)
             comparison.record(id: item.id, outcome: .completed(result))
         }
         let afterContinue = await provider.calls

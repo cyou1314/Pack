@@ -341,6 +341,23 @@ public struct AgentProviderClient: Sendable {
         await costLedger?.pendingExtensionLabCharges() ?? []
     }
 
+    func mayHaveDispatchedExtensionLabExecution(_ id: UUID) async -> Bool {
+        switch await journal.record(id)?.state {
+        case .dispatching, .completed, .rejected, .outcomeUnknown:
+            return true
+        case .prepared, .cancelledBeforeDispatch, nil:
+            return false
+        }
+    }
+
+    private func cancelPreparedInvocation(_ id: UUID, isExtensionLab: Bool) async {
+        // A confirmed comparison keeps the same ID when a pre-dispatch
+        // cancellation can safely be retried.
+        if !isExtensionLab {
+            try? await journal.cancelBeforeDispatch(id)
+        }
+    }
+
     package func acknowledgeExtensionLabCharges(_ ids: Set<UUID>) async throws {
         guard let costLedger, !ids.isEmpty else { throw AgentCostLedgerError.extensionReviewRequired }
         for id in ids {
@@ -503,7 +520,7 @@ public struct AgentProviderClient: Sendable {
         do {
             try Task.checkCancellation()
         } catch {
-            try? await journal.cancelBeforeDispatch(executionID)
+            await cancelPreparedInvocation(executionID, isExtensionLab: isExtensionLab)
             throw error
         }
 
@@ -533,7 +550,7 @@ public struct AgentProviderClient: Sendable {
         do {
             try Task.checkCancellation()
         } catch {
-            try? await journal.cancelBeforeDispatch(executionID)
+            await cancelPreparedInvocation(executionID, isExtensionLab: isExtensionLab)
             throw error
         }
 
@@ -550,7 +567,7 @@ public struct AgentProviderClient: Sendable {
             if let costLedger, estimate != nil {
                 try? await costLedger.releaseBeforeDispatch(executionID: executionID)
             }
-            try? await journal.cancelBeforeDispatch(executionID)
+            await cancelPreparedInvocation(executionID, isExtensionLab: isExtensionLab)
             throw error
         }
 
