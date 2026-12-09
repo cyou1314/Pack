@@ -56,8 +56,20 @@ def main():
         assert not (tampered / "Pack-Trial").exists()
         assert not (tampered / ".trial-runtime").exists()
 
+        assert not (kit / "Pack-Trial").exists() and not (kit / ".trial-runtime").exists()
         runtime = root / "private-runtime"
         runtime.mkdir(mode=0o700)
+        unpacked = root / "verify app"
+        unpacked.mkdir()
+        verified = launcher["unpack_verified"](kit, unpacked)
+        with launcher["lock_runtime"](runtime):
+            cached = launcher["runtime_app"](verified, runtime)
+            assert launcher["runtime_app"](verified, runtime) == cached
+            try:
+                with launcher["lock_runtime"](runtime):
+                    raise AssertionError("a second launcher acquired the same workspace lock")
+            except RuntimeError as error:
+                assert "已经在运行" in str(error)
         trial_python = launcher["hub_python"](runtime, hub / "requirements-trial.lock")
         stamp = runtime / "python-requirements-sha256"
         stamp_time = stamp.stat().st_mtime_ns
@@ -95,7 +107,7 @@ def main():
                                   capture_output=True, text=True, timeout=12)
         assert rejected.returncode != 0 and "another candidate" in rejected.stderr
         assert config.read_bytes() == original
-    print("PASS archive tamper rejection; fixed dependency setup, private trial launch and restart with stable identity")
+    print("PASS archive tamper rejection, verified App cache, launch lock, fixed dependencies and isolated restart")
 
 
 if __name__ == "__main__":
