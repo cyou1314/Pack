@@ -122,6 +122,10 @@ def main():
         os.umask(0o077)
         os.environ["PACK_COLLABORATION_EXECUTOR_TRANSPORT"] = "1"
         os.environ["PACK_HUB_TIME_OFFSET"] = "0"
+        # The bootstrap sends newly generated credentials only to this listener.
+        # Do not inherit proxy routing from the user's terminal session.
+        os.environ["NO_PROXY"] = HOST
+        os.environ["no_proxy"] = HOST
         with socket.socket() as listener:
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:

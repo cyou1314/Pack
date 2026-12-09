@@ -23,6 +23,8 @@ def running(hub, state, log):
         process = subprocess.Popen(
             [sys.executable, str(hub / "mac-trial.py"), str(state)],
             stdout=output, stderr=subprocess.STDOUT,
+            env={**os.environ, "HTTP_PROXY": "http://127.0.0.1:1",
+                 "ALL_PROXY": "http://127.0.0.1:1", "NO_PROXY": "", "no_proxy": ""},
         )
     try:
         for _ in range(180):
@@ -91,7 +93,12 @@ def main():
         with running(hub, state, log):
             assert config.read_bytes() == original
             assert asyncio.run(snapshot(config)) == before
-    print("PASS packaged trial Hub: private first start, pinned port, stable owner and room on restart")
+        (state / ".pack-trial-revision").write_text("0" * 40 + "\n", encoding="utf-8")
+        rejected = subprocess.run([sys.executable, str(hub / "mac-trial.py"), str(state)],
+                                  capture_output=True, text=True, timeout=12)
+        assert rejected.returncode != 0 and "another candidate" in rejected.stderr
+        assert config.read_bytes() == original
+    print("PASS packaged trial Hub: private bootstrap, port and revision gates, stable restart without a proxy")
 
 
 if __name__ == "__main__":
