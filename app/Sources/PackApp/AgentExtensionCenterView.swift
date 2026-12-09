@@ -8,6 +8,7 @@ struct AgentExtensionCenterView: View {
 
     private let catalog = AgentWorkflowCatalog()
     @State private var entries: [AgentWorkflowVersion] = []
+    @State private var listedRepositoryID: Int64?
     @State private var skills: [String] = []
     @State private var roomVersions: [AgentRoomExtension] = []
     @State private var submissions: [HubClient.ExtensionSubmission] = []
@@ -26,6 +27,7 @@ struct AgentExtensionCenterView: View {
     private struct Edit: Identifiable {
         let id = UUID()
         let draft: AgentExtensionDraft
+        var expectedRepositoryID: Int64? = nil
     }
 
     private struct Launch: Identifiable {
@@ -91,8 +93,13 @@ struct AgentExtensionCenterView: View {
                 authoring = false
             }
         }
-        .sheet(item: $editor) { edit in
-            AgentExtensionEditorView(catalog: state.privateExtensionCatalog, knownSkills: skills, draft: edit.draft) { saved in
+        .sheet(item: $editor, onDismiss: {
+            if listedRepositoryID != state.privateExtensionCatalog?.privateRepositoryID {
+                Task { await refresh() }
+            }
+        }) { edit in
+            AgentExtensionEditorView(state: state, knownSkills: skills, draft: edit.draft,
+                                     expectedRepositoryID: edit.expectedRepositoryID) { saved in
                 editor = nil
                 entries.removeAll { $0.repositoryID == saved.repositoryID && $0.template.id == saved.template.id }
                 entries.append(saved)
@@ -122,7 +129,9 @@ struct AgentExtensionCenterView: View {
                     if template.extensionConfig != nil {
                         if let repositoryID = entry.repositoryID,
                            repositoryID == state.privateExtensionCatalog?.privateRepositoryID {
-                            Button("编辑新版本…") { editor = .init(draft: .init(from: template)) }
+                            Button("编辑新版本…") {
+                                editor = .init(draft: .init(from: template), expectedRepositoryID: repositoryID)
+                            }
                         }
                         Button("启用 v\(template.version)") {
                             Task { await activate(reference: entry.id, family: template.familyKey, replacing: release?.activeReference) }
@@ -223,7 +232,9 @@ struct AgentExtensionCenterView: View {
             entries = []
             status = "暂时无法读取公开扩展示例。"
         }
-        if let privateCatalog = state.privateExtensionCatalog {
+        let privateCatalog = state.privateExtensionCatalog
+        listedRepositoryID = privateCatalog?.privateRepositoryID
+        if let privateCatalog {
             do {
                 entries += try await privateCatalog.latest()
             } catch {
@@ -404,8 +415,9 @@ private struct AgentPrivateExtensionRepositoryView: View {
 
 @MainActor
 private struct AgentExtensionEditorView: View {
-    let catalog: AgentWorkflowCatalog?
+    @ObservedObject var state: AppState
     let knownSkills: [String]
+    let expectedRepositoryID: Int64?
     let onSave: (AgentWorkflowVersion) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var draft: AgentExtensionDraft
@@ -416,6 +428,7 @@ private struct AgentExtensionEditorView: View {
     @State private var previewEvidence: AgentGitHubReviewEvidence?
     @State private var previewPreparation: AgentExtensionPreparationRun?
     @State private var lab: Lab?
+    @State private var showPrivateRepository = false
     @State private var busy = false
     @State private var status = ""
 
@@ -425,14 +438,21 @@ private struct AgentExtensionEditorView: View {
         let sample: String
     }
 
-    init(catalog: AgentWorkflowCatalog?, knownSkills: [String], draft: AgentExtensionDraft,
-         onSave: @escaping (AgentWorkflowVersion) -> Void) {
-        self.catalog = catalog
+    init(state: AppState, knownSkills: [String], draft: AgentExtensionDraft,
+         expectedRepositoryID: Int64?, onSave: @escaping (AgentWorkflowVersion) -> Void) {
+        self.state = state
         self.knownSkills = knownSkills
+        self.expectedRepositoryID = expectedRepositoryID
         self.onSave = onSave
         _draft = State(initialValue: draft)
         _budget = State(initialValue: String(format: "%.6f", Double(draft.budgetMicrosUSD) / 1_000_000))
         _skillNames = State(initialValue: draft.skillNames.joined(separator: "、"))
+    }
+
+    private var catalog: AgentWorkflowCatalog? {
+        guard let catalog = state.privateExtensionCatalog,
+              expectedRepositoryID == nil || catalog.privateRepositoryID == expectedRepositoryID else { return nil }
+        return catalog
     }
 
     private var configured: AgentExtensionDraft? {
@@ -522,12 +542,17 @@ private struct AgentExtensionEditorView: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                if let name = catalog?.privateRepositoryName {
-                    Text("保存到 \(name)。版本包含角色指令、表单字段和默认值。")
-                        .font(.caption).foregroundStyle(.secondary)
-                } else {
-                    Text("可先预览。保存版本需要在扩展中心连接一个 GitHub 私有仓库。")
-                        .font(.caption).foregroundStyle(.secondary)
+                Section("保存位置") {
+                    if let name = catalog?.privateRepositoryName {
+                        Text("保存到 \(name)。版本包含角色指令、表单字段和默认值。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else if expectedRepositoryID != nil {
+                        Text("重新连接此版本原来的私有仓库后继续编辑。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Button(catalog == nil ? "连接 GitHub 私有仓库…" : "更换或重新连接仓库…") {
+                        showPrivateRepository = true
+                    }
                 }
             }
             .disabled(busy)
@@ -541,6 +566,9 @@ private struct AgentExtensionEditorView: View {
             }
         }.padding(16).frame(minWidth: 560, minHeight: 490)
             .interactiveDismissDisabled(busy)
+            .sheet(isPresented: $showPrivateRepository) {
+                AgentPrivateExtensionRepositoryView(state: state)
+            }
             .sheet(item: $lab) { item in
                 AgentExtensionComparisonView(template: item.template, sample: item.sample)
             }
