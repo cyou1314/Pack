@@ -84,6 +84,13 @@ CREATE TABLE IF NOT EXISTS collaboration_room_extensions (
     previous_ref TEXT,
     PRIMARY KEY(room_id,family_id)
 );
+-- Recovery is scoped to this canonical Hub database, not to a legacy executor identity.
+CREATE TABLE IF NOT EXISTS collaboration_extension_identity (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    instance_id TEXT NOT NULL CHECK(length(instance_id)=32 AND instance_id NOT GLOB '*[^0-9a-f]*')
+);
+INSERT OR IGNORE INTO collaboration_extension_identity(singleton,instance_id)
+    VALUES(1,lower(hex(randomblob(16))));
 CREATE TABLE IF NOT EXISTS collaboration_extension_inputs (
     room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE RESTRICT,
     operation_id TEXT NOT NULL,

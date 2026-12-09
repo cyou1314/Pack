@@ -4,7 +4,8 @@ import XCTest
 
 actor ExtensionGitHubFixture {
     private var files: [String: Data]
-    private var currentSHA: String
+    private var legacySHA: String
+    private var orchestrationSHA: String?
     private var loseNextReceipt = false
     private(set) var updates = 0
     private(set) var writtenSchemas: [Int] = []
@@ -12,34 +13,47 @@ actor ExtensionGitHubFixture {
     init() {
         let initial = Data(#"{"schemaVersion":1,"templates":[]}"#.utf8)
         let sha = AgentWorkflowCatalog.gitBlobSHA(initial)
-        currentSHA = sha
+        legacySHA = sha
         files = [sha: initial]
     }
 
     func loseReceiptOnce() { loseNextReceipt = true }
 
     func read(_ url: URL) throws -> Data {
-        let sha = url == AgentWorkflowCatalog.contentsURL ? currentSHA : url.lastPathComponent
+        let sha: String
+        if url == AgentWorkflowCatalog.contentsURL {
+            sha = legacySHA
+        } else if url == AgentWorkflowCatalog.orchestrationURL {
+            guard let orchestrationSHA else { throw AgentWorkflowCatalogError.catalogNotFound }
+            sha = orchestrationSHA
+        } else {
+            sha = url.lastPathComponent
+        }
         guard let bytes = files[sha] else { throw AgentWorkflowCatalogError.unavailable }
         return try AgentWorkflowGitHubFixture.envelope(bytes: bytes, sha: sha)
     }
 
     func update(_ request: URLRequest) throws -> Data {
         XCTAssertEqual(request.url?.host, "api.github.com")
-        XCTAssertEqual(request.url?.path, "/repos/cyou1314/Pack/contents/workflows/collaboration.json")
+        let path = try XCTUnwrap(request.url?.path)
+        let orchestration = path.hasSuffix("/collaboration-v4.json")
+        XCTAssertEqual(path, (orchestration ? AgentWorkflowCatalog.orchestrationURL : AgentWorkflowCatalog.contentsURL).path)
         XCTAssertNil(request.url?.query)
         XCTAssertEqual(request.httpMethod, "PUT")
         XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture_github_token_only")
         let body = try XCTUnwrap(request.httpBody)
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
         XCTAssertEqual(json["branch"] as? String, "pack-workflows")
-        guard json["sha"] as? String == currentSHA else { throw AgentWorkflowCatalogError.conflict }
+        guard (json["sha"] as? String) == (orchestration ? orchestrationSHA : legacySHA) else {
+            throw AgentWorkflowCatalogError.conflict
+        }
         let bytes = try XCTUnwrap(Data(base64Encoded: XCTUnwrap(json["content"] as? String)))
         XCTAssertFalse(String(decoding: bytes, as: UTF8.self).contains("ACTUAL_RUN_INPUT"))
         XCTAssertFalse(String(decoding: bytes, as: UTF8.self).contains("fixture_github_token_only"))
         let document = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
         writtenSchemas.append(try XCTUnwrap(document["schemaVersion"] as? Int))
-        currentSHA = AgentWorkflowCatalog.gitBlobSHA(bytes)
+        let currentSHA = AgentWorkflowCatalog.gitBlobSHA(bytes)
+        if orchestration { orchestrationSHA = currentSHA } else { legacySHA = currentSHA }
         files[currentSHA] = bytes
         updates += 1
         if loseNextReceipt {
@@ -51,6 +65,43 @@ actor ExtensionGitHubFixture {
 }
 
 final class AgentExtensionCatalogTests: XCTestCase {
+    func testOrchestrationDoesNotRewriteLegacyCatalog() async throws {
+        let host = ExtensionGitHubFixture()
+        let repo = AgentWorkflowCatalog(fetch: { try await host.read($0) }, write: { try await host.update($0) })
+        let token = "fixture_github_token_only"
+        let old = try await repo.save(.documentReviewExample(), token: token)
+        let before = try await host.read(AgentWorkflowCatalog.contentsURL)
+        var legacyRevision = AgentExtensionDraft(from: old.template)
+        legacyRevision.preparationSteps = [.init(kind: .confirm, label: "Confirm")]
+        do {
+            _ = try await repo.save(legacyRevision, token: token)
+            XCTFail("A legacy family must be copied before adding orchestration")
+        } catch AgentWorkflowCatalogError.orchestrationRequiresCopy {}
+
+        var copy = AgentExtensionDraft(from: old.template, copying: true)
+        copy.preparationSteps = legacyRevision.preparationSteps
+        await host.loseReceiptOnce()
+        do {
+            _ = try await repo.save(copy, token: token)
+            XCTFail("Expected an unconfirmed first write to the new catalog")
+        } catch AgentWorkflowCatalogError.writeUnconfirmed {}
+        let new = try await repo.save(copy, token: token)
+        let after = try await host.read(AgentWorkflowCatalog.contentsURL)
+        XCTAssertEqual(before, after)
+        let all = try await repo.latest()
+        XCTAssertEqual(Set(all.map(\.id)), Set([old.id, new.id]))
+        let pinned = try await repo.version(reference: new.id)
+        XCTAssertEqual(pinned, new)
+
+        var revised = AgentExtensionDraft(from: new.template)
+        revised.preparationSteps = []
+        _ = try await repo.save(revised, token: token)
+        let afterRevision = try await host.read(AgentWorkflowCatalog.contentsURL)
+        XCTAssertEqual(before, afterRevision)
+        let schemas = await host.writtenSchemas
+        XCTAssertEqual(schemas, [2, 4, 4])
+    }
+
     func testInAppSaveAppendsAVersionAndReconcilesALostReceipt() async throws {
         let host = ExtensionGitHubFixture()
         let repo = AgentWorkflowCatalog(fetch: { try await host.read($0) }, write: { try await host.update($0) })
@@ -164,8 +215,9 @@ final class AgentExtensionCatalogTests: XCTestCase {
             "templates": [try JSONSerialization.jsonObject(with: JSONEncoder().encode(manuallyEdited))]
         ])
         let legacySHA = AgentWorkflowCatalog.gitBlobSHA(legacyBytes)
-        let legacyCatalog = AgentWorkflowCatalog(fetch: { _ in
-            try AgentWorkflowGitHubFixture.envelope(bytes: legacyBytes, sha: legacySHA)
+        let legacyCatalog = AgentWorkflowCatalog(fetch: { url in
+            if url == AgentWorkflowCatalog.orchestrationURL { throw AgentWorkflowCatalogError.catalogNotFound }
+            return try AgentWorkflowGitHubFixture.envelope(bytes: legacyBytes, sha: legacySHA)
         })
         let imported = try await legacyCatalog.latest()
         XCTAssertEqual(imported.first?.template, manuallyEdited)

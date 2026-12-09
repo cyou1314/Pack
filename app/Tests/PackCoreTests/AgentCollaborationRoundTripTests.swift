@@ -38,6 +38,7 @@ private actor CollaborationFixtureProvider: AgentHTTPTransport {
     static let teamRevised = "TEAM_REVISED_DELIVERY"
     static let extensionDelivery = #"["Verified","Fixture source","No open items"]"#
     static let githubDelivery = #"["Installer updated","Verify install on a Mac","https://github.com/cyou1314/pack/pull/86/files"]"#
+    static let draftDelivery = #"{"name":"测试扩展","fields":[{"label":"输入","kind":"shortText","required":true}],"sections":["结果"],"instruction":"核对输入。"}"#
     private(set) var calls = 0
     private(set) var bodies: [String] = []
 
@@ -45,6 +46,7 @@ private actor CollaborationFixtureProvider: AgentHTTPTransport {
         calls += 1
         let body = String(decoding: request.body, as: UTF8.self)
         bodies.append(body)
+        if body.contains("EXTENSION_LAB_TIMEOUT_FIXTURE") { throw AgentProviderError.requestTimedOut }
         if request.url.host == "generativelanguage.googleapis.com" {
             let output = body.contains("TEAM_REVIEW_FIXTURE") ? Self.teamReview : Self.geminiAnalysis
             let response = """
@@ -59,6 +61,7 @@ private actor CollaborationFixtureProvider: AgentHTTPTransport {
         if body.contains("EXTENSION_MALFORMED_FIXTURE") { result = "Too few sections" }
         else if body.contains("EXTENSION_FORM_FIXTURE") { result = Self.extensionDelivery }
         else if body.contains(AgentGitHubReviewFixture.diffMarker) { result = Self.githubDelivery }
+        else if body.contains("转换为可编辑的单 Agent 草稿") { result = Self.draftDelivery }
         else if body.contains("SYNTHESIZE_FIXTURE") { result = Self.synthesis }
         else if body.contains("OPENAI_ANALYZE_FIXTURE") { result = Self.openAIAnalysis }
         else if body.contains("TEAM_FINAL_REVISED_FIXTURE") { result = Self.teamRevised }
@@ -310,6 +313,97 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
                                           directory: workspaceDirectory, secrets: secrets, provider: provider)
         try await verifyGitHubReviewFlow(owner: owner, pair: pair, roomID: preview.roomID,
                                          directory: workspaceDirectory, secrets: secrets, provider: provider)
+
+        try await verifyExtensionLabBillingReview(registry: registry, vault: vault, profile: profile,
+                                                  directory: workspaceDirectory, provider: provider)
+    }
+
+    private func verifyExtensionLabBillingReview(registry: AgentRegistryStore, vault: AgentCredentialVault,
+                                                   profile: AgentProfile, directory: URL,
+                                                   provider: CollaborationFixtureProvider) async throws {
+        let authorClient = AgentProviderClient(registry: registry, vault: vault,
+            journal: try AgentExecutionJournal(directory: directory),
+            costLedger: try AgentCostLedger(directory: directory), transport: provider)
+        let brief = try AgentExtensionAuthoring.request(brief: "创建一个检查输入资料的扩展")
+        let callsBeforeDraft = await provider.calls
+        let timeout = AgentChatRequest(messages: [.init(role: .user, text: "EXTENSION_LAB_TIMEOUT_FIXTURE")])
+        let heldScope = UUID()
+        var comparison = AgentExtensionComparisonRun(requests: [brief, timeout, brief], profiles: [profile])
+        let first = try XCTUnwrap(comparison.remaining.first)
+        do {
+            _ = try await authorClient.runExtensionLab(first.request, profile: first.profile,
+                executionID: first.executionID, scopeID: heldScope, budgetMicrosUSD: 1)
+            XCTFail("The extension lab must not exceed the approved model budget")
+        } catch AgentCostLedgerError.runBudgetExceeded {}
+        let afterDenied = await provider.calls
+        XCTAssertEqual(afterDenied, callsBeforeDraft)
+        let receipt = try await authorClient.runExtensionLab(first.request, profile: first.profile,
+            executionID: first.executionID, scopeID: heldScope, budgetMicrosUSD: 500_000)
+        let replay = try await authorClient.runExtensionLab(first.request, profile: first.profile,
+            executionID: first.executionID, scopeID: heldScope, budgetMicrosUSD: 500_000)
+        XCTAssertEqual(replay.response.text, receipt.response.text)
+        comparison.record(id: first.id, outcome: .completed(receipt))
+        let draft = try AgentExtensionAuthoring.draft(from: receipt.response.text)
+        XCTAssertEqual(draft.name, "测试扩展")
+        XCTAssertNotNil(receipt.estimatedMicrosUSD)
+        let callsAfterDraft = await provider.calls
+        XCTAssertEqual(callsAfterDraft, callsBeforeDraft + 1)
+
+        let uncertain = try XCTUnwrap(comparison.remaining.first)
+        do {
+            _ = try await authorClient.runExtensionLab(uncertain.request, profile: uncertain.profile,
+                executionID: uncertain.executionID, scopeID: heldScope, budgetMicrosUSD: 500_000)
+            XCTFail("A lost model receipt must put the lab on hold")
+        } catch AgentExtensionLabError.outcomeUnknown {
+            comparison.record(id: uncertain.id, outcome: .outcomeUnknown("receipt missing"))
+        }
+        let interrupted = await authorClient.pendingExtensionLabCharges()
+        let held = try XCTUnwrap(interrupted.first)
+        XCTAssertEqual(interrupted.count, 1)
+        XCTAssertEqual(held.executionID, uncertain.executionID)
+        XCTAssertEqual(held.scopeID, heldScope)
+        XCTAssertEqual(held.state, .unknown)
+
+        let reopenedLab = AgentProviderClient(registry: registry, vault: vault,
+            journal: try AgentExecutionJournal(directory: directory),
+            costLedger: try AgentCostLedger(directory: directory), transport: provider)
+        do {
+            _ = try await reopenedLab.runExtensionLab(brief, profile: profile,
+                                                   scopeID: UUID(), budgetMicrosUSD: 500_000)
+            XCTFail("A new budget scope cannot bypass an unknown charge")
+        } catch AgentCostLedgerError.extensionReviewRequired {}
+        let afterBlocked = await provider.calls
+        XCTAssertEqual(afterBlocked, callsAfterDraft + 1)
+
+        try await reopenedLab.acknowledgeExtensionLabCharges([held.executionID])
+        let remainingCharges = await reopenedLab.pendingExtensionLabCharges()
+        XCTAssertTrue(remainingCharges.isEmpty)
+        let preserved = await reopenedLab.collaborationCostReservations(scopeID: heldScope)
+        let originalHold = preserved.first { $0.executionID == held.executionID }
+        XCTAssertEqual(originalHold?.state, .unknown)
+        XCTAssertEqual(originalHold?.reservedMicrosUSD, held.reservedMicrosUSD)
+
+        do {
+            _ = try await reopenedLab.runExtensionLab(uncertain.request, profile: uncertain.profile,
+                executionID: uncertain.executionID, scopeID: heldScope, budgetMicrosUSD: 500_000)
+            XCTFail("Billing acknowledgement must not make the original request retryable")
+        } catch AgentExtensionLabError.outcomeUnknown {}
+        let afterOriginalRetry = await provider.calls
+        XCTAssertEqual(afterOriginalRetry, afterBlocked)
+
+        XCTAssertEqual(comparison.remaining.map(\.id), [2])
+        for item in comparison.remaining {
+            let result = try await reopenedLab.runExtensionLab(item.request, profile: item.profile,
+                executionID: item.executionID, scopeID: heldScope, budgetMicrosUSD: 500_000)
+            comparison.record(id: item.id, outcome: .completed(result))
+        }
+        let afterContinue = await provider.calls
+        XCTAssertEqual(afterContinue, afterBlocked + 1)
+        XCTAssertTrue(comparison.remaining.isEmpty)
+        guard case .completed(let original)? = comparison.item(id: first.id)?.outcome else {
+            return XCTFail("Continue must preserve the first result")
+        }
+        XCTAssertEqual(original.response.text, receipt.response.text)
     }
 
     private func verifyCompareFlow(owner: HubClient, dispatcher: HubClient,
@@ -553,17 +647,54 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let active = try await owner.setRoomExtension(roomID: roomID, familyKey: original.familyKey,
                                                       reference: first.id, expected: nil)
         XCTAssertEqual(active.activeReference, first.id)
-        let operation = UUID()
+        let (_, submissionScope) = try await owner.scopedRoomExtensions(roomID: roomID)
+        let intent = try await AgentExtensionSubmissionStore(directory: directory)
+            .stage(scope: submissionScope, reference: first.id, body: body)
+        let operation = intent.id
+        let wrongOwner = AgentExtensionSubmissionScope(instanceID: submissionScope.instanceID,
+            ownerID: submissionScope.ownerID + 1, roomID: roomID)
+        do {
+            _ = try await owner.postExtensionInput(roomID: roomID, reference: first.id,
+                                                   operationID: operation, body: body, scope: wrongOwner)
+            XCTFail("A different owner scope must not create a message")
+        } catch is HubError { }
         let source = try await owner.postExtensionInput(roomID: roomID, reference: first.id,
-                                                        operationID: operation, body: body)
+                                                        operationID: operation, body: body, scope: submissionScope)
+        // Simulate the first receipt being lost and relaunching from the saved intent.
+        let reopened = try await AgentExtensionSubmissionStore(directory: directory)
+        let oldIntent = try await reopened.intent(scope: submissionScope, reference: first.id)
+        let restoredIntent = try XCTUnwrap(oldIntent)
+        XCTAssertEqual(restoredIntent, intent)
         let replayed = try await owner.postExtensionInput(roomID: roomID, reference: first.id,
-                                                          operationID: operation, body: body)
+            operationID: restoredIntent.id, body: restoredIntent.body, scope: submissionScope)
         XCTAssertEqual(source, replayed)
         do {
             _ = try await owner.postExtensionInput(roomID: roomID, reference: first.id,
                                                    operationID: operation, body: body + " changed")
             XCTFail("A repeated form submission must match the original body")
         } catch is HubError { }
+
+        // An inactive version vanishes from the normal list, but the local
+        // intent can still find the exact receipt without posting another form.
+        _ = try await owner.setRoomExtension(roomID: roomID, familyKey: original.familyKey,
+                                            reference: nil, expected: first.id)
+        let inactive = try await owner.roomExtensionSubmissions(roomID: roomID)
+        XCTAssertTrue(inactive.isEmpty)
+        let pendingLocal = try await reopened.intents(scope: submissionScope)
+        XCTAssertEqual(pendingLocal.map(\.intent), [intent])
+        let byOperation = try await owner.lookupExtensionSubmission(operationID: intent.operationID,
+            reference: first.id, scope: submissionScope)
+        XCTAssertEqual(byOperation, source)
+        let absent = try await owner.lookupExtensionSubmission(operationID: "00000000000000000000000000000000",
+            reference: first.id, scope: submissionScope)
+        XCTAssertNil(absent)
+        do {
+            _ = try await owner.lookupExtensionSubmission(operationID: intent.operationID,
+                reference: first.id, scope: wrongOwner)
+            XCTFail("A receipt must stay scoped to its original owner")
+        } catch is HubError {}
+        _ = try await owner.setRoomExtension(roomID: roomID, familyKey: original.familyKey,
+                                            reference: first.id, expected: nil)
 
         // Recover the committed message from the Hub without using the launch's operation ID.
         let listed = try await owner.roomExtensionSubmissions(roomID: roomID)
@@ -573,6 +704,12 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let recovered = try await owner.readExtensionSubmission(roomID: roomID, messageID: pending.id,
                                                                 reference: pending.reference)
         XCTAssertEqual(recovered, body)
+        let receiptID = try await owner.extensionSubmissionOperation(messageID: source, reference: first.id,
+                                                                      scope: submissionScope)
+        XCTAssertEqual(receiptID, intent.operationID)
+        try await reopened.complete(scope: submissionScope, reference: first.id, operationID: receiptID)
+        let cleared = try await reopened.intent(scope: submissionScope, reference: first.id)
+        XCTAssertNil(cleared)
         do {
             _ = try await dispatcher.call(name: "collaboration_extension_submissions",
                                           args: ["room_id": roomID, "message_id": source])
@@ -691,17 +828,34 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let repository = ExtensionGitHubFixture()
         let catalog = AgentWorkflowCatalog(
             fetch: { try await repository.read($0) }, write: { try await repository.update($0) })
-        let saved = try await catalog.save(.githubReviewExample(), token: "fixture_github_token_only")
+        var draft = AgentExtensionDraft.githubReviewExample()
+        let githubStep = AgentExtensionPreparationStep(kind: .github, label: "GitHub PR")
+        var resourceStep = AgentExtensionPreparationStep(kind: .mcp, label: "MCP 资料")
+        resourceStep.resource = .init(endpoint: MCPReadingFixture.endpoint, resourceURI: MCPReadingFixture.uri)
+        var mergeStep = AgentExtensionPreparationStep(kind: .assemble, label: "汇总审阅资料")
+        mergeStep.upstreamIDs = [githubStep.id, resourceStep.id]
+        draft.preparationSteps = [githubStep, resourceStep, mergeStep, .init(kind: .confirm, label: "确认资料")]
+        let saved = try await catalog.save(draft, token: "fixture_github_token_only")
         let pinned = try await catalog.version(reference: saved.id)
+        let schemas = await repository.writtenSchemas
+        XCTAssertEqual(schemas, [4])
         _ = try await owner.setRoomExtension(roomID: roomID, familyKey: pinned.template.familyKey,
                                             reference: pinned.id, expected: nil)
 
         let fixture = AgentGitHubReviewFixture()
         let linkField = try XCTUnwrap(pinned.template.extensionConfig?.githubReview?.linkFieldID)
         let values = [linkField: AgentGitHubReviewFixture.link]
-        let request = try XCTUnwrap(pinned.template.extensionGitHubRequest(values: values))
-        let evidence = try await AgentGitHubReviewClient(fetch: { try await fixture.read($0) }).read(request)
-        let body = try pinned.template.extensionSource(values: values, githubEvidence: evidence)
+        let preparationPlan = try XCTUnwrap(pinned.template.extensionPreparationPlan(values: values))
+        var prepared = AgentExtensionPreparationRun(plan: preparationPlan)
+        let mcp = MCPReadingFixture()
+        let preparationClient = AgentExtensionPreparationClient(
+            github: .init(fetch: { try await fixture.read($0) }),
+            mcp: .init(transport: { try await mcp.send($0, id: $1) }))
+        while let step = prepared.nextStep {
+            let output = try await preparationClient.run(step, upstream: prepared.completedEvidence)
+            try prepared.finish(id: step.id, output: output)
+        }
+        let body = try pinned.template.extensionSource(values: values, preparation: prepared)
         let beforeApproval = await provider.calls
         let source = try await owner.postExtensionInput(roomID: roomID, reference: pinned.id,
                                                         operationID: UUID(), body: body)
@@ -724,6 +878,9 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let sent = try XCTUnwrap(bodies.last)
         XCTAssertTrue(sent.contains(AgentGitHubReviewFixture.diffMarker))
         XCTAssertTrue(sent.contains(AgentGitHubReviewFixture.head))
+        XCTAssertTrue(sent.contains("MCP_FIXTURE_RESOURCE"))
+        XCTAssertTrue(sent.contains("汇总审阅资料"))
+        XCTAssertFalse(sent.contains("【技能：UNTRUSTED】"))
         XCTAssertFalse(sent.contains("【技能：UNAPPROVED】"))
 
         let completed = try await owner.readCollaboration(runID: plan.runID)

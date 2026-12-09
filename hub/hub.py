@@ -3692,8 +3692,14 @@ def build_server(*, _legacy_rehearsal=False):
         def _extension_ref(ref, family_id):
             return re.fullmatch(r"[a-f0-9]{32}:[1-9][0-9]{0,5}@[a-f0-9]{40}", ref) and ref.startswith(family_id + ":")
 
+        def _extension_submission_scope(conn, me, room_id):
+            identity = conn.execute("SELECT instance_id FROM collaboration_extension_identity WHERE singleton=1").fetchone()
+            if not identity:
+                raise ValueError("extension submission scope unavailable")
+            return {"instance_id": identity[0], "owner_id": me["id"], "room_id": room_id}
+
         @mcp.tool
-        def collaboration_extension_list(room_id: int) -> dict:
+        def collaboration_extension_list(room_id: int, include_submission_scope: bool = False) -> dict:
             """Read the enabled and previous extension release in a room."""
             me = authenticate()
             conn = db()
@@ -3703,35 +3709,58 @@ def build_server(*, _legacy_rehearsal=False):
                     "SELECT family_id,active_ref,previous_ref FROM collaboration_room_extensions "
                     "WHERE room_id=? ORDER BY family_id", (room_id,),
                 )
-                return {"room_id": room_id, "extensions": [dict(row) for row in rows]}
+                result = {"room_id": room_id, "extensions": [dict(row) for row in rows]}
+                if include_submission_scope:
+                    result["submission_scope"] = _extension_submission_scope(conn, me, room_id)
+                return result
             finally:
                 conn.close()
 
         @mcp.tool
-        def collaboration_extension_submissions(room_id: int, message_id: int = 0) -> dict:
+        def collaboration_extension_submissions(room_id: int, message_id: int = 0,
+                                                include_operation_id: bool = False,
+                                                lookup_operation_id: str = "") -> dict:
             """List recent resumable forms, or recover one exact owner submission by message ID."""
-            if message_id < 0:
+            if message_id < 0 or (lookup_operation_id and (
+                message_id or not re.fullmatch(r"[a-f0-9]{32}", lookup_operation_id)
+            )):
                 raise ValueError("invalid submission ID")
             me = authenticate()
             conn = db()
             try:
                 _extension_room(conn, me, room_id)
-                query = """SELECT i.message_id,i.workflow_ref,i.body_sha256,m.body
+                query = """SELECT i.message_id,i.workflow_ref,i.body_sha256,i.operation_id,m.body
                            FROM collaboration_extension_inputs i
                            JOIN messages m ON m.id=i.message_id AND m.room_id=i.room_id
                            LEFT JOIN collaboration_room_extensions e
                              ON e.room_id=i.room_id AND e.family_id=substr(i.workflow_ref,1,32)
                            WHERE i.room_id=? AND i.owner_id=? AND m.author_id=i.owner_id
                              AND m.kind='chat' AND m.deleted_at IS NULL AND m.edited_at IS NULL"""
+                if lookup_operation_id:
+                    query_args = (room_id, me["id"], lookup_operation_id)
+                    row = conn.execute(query + " AND i.operation_id=?", query_args).fetchone()
+                    scope = _extension_submission_scope(conn, me, room_id)
+                    if row is None:
+                        return {"room_id": room_id, "submission_scope": scope, "submission": None}
+                    if not hmac.compare_digest(row["body_sha256"], hashlib.sha256(row["body"].encode("utf-8")).hexdigest()):
+                        raise ValueError("extension submission unavailable")
+                    return {"room_id": room_id, "submission_scope": scope, "submission": {
+                        "message_id": row["message_id"], "workflow_ref": row["workflow_ref"],
+                        "operation_id": row["operation_id"],
+                    }}
                 if message_id:
                     row = conn.execute(query + " AND i.message_id=?", (room_id, me["id"], message_id)).fetchone()
                     if not row or not hmac.compare_digest(
                         row["body_sha256"], hashlib.sha256(row["body"].encode("utf-8")).hexdigest()
                     ):
                         raise ValueError("extension submission unavailable")
-                    return {"room_id": room_id, "submission": {
+                    result = {"room_id": room_id, "submission": {
                         "message_id": row["message_id"], "workflow_ref": row["workflow_ref"], "body": row["body"],
                     }}
+                    if include_operation_id:
+                        result["submission"]["operation_id"] = row["operation_id"]
+                        result["submission_scope"] = _extension_submission_scope(conn, me, room_id)
+                    return result
                 rows = conn.execute(query + """
                     AND e.active_ref=i.workflow_ref AND NOT EXISTS (
                         SELECT 1 FROM collaboration_runs r
@@ -3787,7 +3816,8 @@ def build_server(*, _legacy_rehearsal=False):
                 conn.close()
 
         @mcp.tool
-        def collaboration_extension_input(room_id: int, workflow_ref: str, operation_id: str, body: str) -> dict:
+        def collaboration_extension_input(room_id: int, workflow_ref: str, operation_id: str, body: str,
+                                          expected_instance_id: str = "", expected_owner_id: int = 0) -> dict:
             """Post a confirmed form input once as the owner, without running the Provider."""
             family_id = workflow_ref.split(":", 1)[0]
             if (not _extension_ref(workflow_ref, family_id)
@@ -3801,6 +3831,10 @@ def build_server(*, _legacy_rehearsal=False):
             try:
                 with write_transaction(conn):
                     _extension_room(conn, me, room_id)
+                    if expected_instance_id or expected_owner_id:
+                        scope = _extension_submission_scope(conn, me, room_id)
+                        if scope["instance_id"] != expected_instance_id or scope["owner_id"] != expected_owner_id:
+                            raise ValueError("extension submission scope changed")
                     prior = conn.execute(
                         "SELECT owner_id,workflow_ref,message_id,body_sha256 FROM collaboration_extension_inputs "
                         "WHERE room_id=? AND operation_id=?", (room_id, operation_id),

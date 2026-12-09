@@ -273,6 +273,7 @@ package struct AgentGitHubReviewClient: Sendable {
         config.urlCredentialStorage = nil
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForResource = 30
         return URLSession(configuration: config, delegate: AgentRejectRedirectsDelegate(), delegateQueue: nil)
     }()
 

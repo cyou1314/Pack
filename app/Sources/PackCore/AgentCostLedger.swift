@@ -17,6 +17,9 @@ public struct AgentCostReservation: Codable, Equatable, Sendable {
     public var state: AgentCostReservationState
     public var actualMicrosUSD: Int64?
     public var updatedAt: Date
+    /// Optional metadata preserves existing saved ledgers.
+    var isExtensionLab: Bool? = nil
+    var extensionLabReviewedAt: Date? = nil
 }
 
 public enum AgentCostLedgerError: Error, Equatable, Sendable {
@@ -30,6 +33,7 @@ public enum AgentCostLedgerError: Error, Equatable, Sendable {
                            limitMicrosUSD: Int64)
     case reservationNotFound
     case invalidTransition
+    case extensionReviewRequired
 }
 
 /// Local-only cost reservation ledger. One Pack process owns this file.
@@ -105,7 +109,7 @@ public actor AgentCostLedger {
     /// reservations in this logical run. A retry must use a new execution ID.
     public func reserve(executionID: UUID, scopeID: UUID, profileID: UUID,
                         estimate: AgentCostEstimate, policy: AgentBudgetPolicy,
-                        now: Date = Date()) throws {
+                        now: Date = Date(), isExtensionLab: Bool = false) throws {
         guard !storageFailed else { throw AgentCostLedgerError.unsafeStorage }
         try policy.validate()
         guard estimate.reservedMicrosUSD > 0,
@@ -118,12 +122,16 @@ public actor AgentCostLedger {
                   existing.profileID == profileID,
                   existing.reservedMicrosUSD == estimate.reservedMicrosUSD,
                   existing.pricingVersion == estimate.pricingVersion,
+                  (existing.isExtensionLab == true) == isExtensionLab,
                   existing.state == .reserved else {
                 throw AgentCostLedgerError.reservationConflict
             }
             return
         }
 
+        if isExtensionLab, !pendingExtensionLabCharges().isEmpty {
+            throw AgentCostLedgerError.extensionReviewRequired
+        }
         let scopeRows = reservations.values.filter { $0.scopeID == scopeID }
         // A different profile must never raise an existing run's ceiling.
         let scopeLimit = scopeRows.compactMap { $0.scopeLimitMicrosUSD }
@@ -147,7 +155,7 @@ public actor AgentCostLedger {
             reservedMicrosUSD: estimate.reservedMicrosUSD,
             pricingVersion: estimate.pricingVersion, scopeLimitMicrosUSD: scopeLimit,
             state: .reserved,
-            actualMicrosUSD: nil, updatedAt: now)
+            actualMicrosUSD: nil, updatedAt: now, isExtensionLab: isExtensionLab ? true : nil)
         reservations[executionID] = item
         do {
             try persist()
@@ -209,6 +217,32 @@ public actor AgentCostLedger {
     public func snapshot(scopeID: UUID) -> [AgentCostReservation] {
         reservations.values.filter { $0.scopeID == scopeID }
             .sorted { $0.updatedAt < $1.updatedAt }
+    }
+
+    func pendingExtensionLabCharges() -> [AgentCostReservation] {
+        reservations.values.filter {
+            $0.isExtensionLab == true && $0.state != .settled && $0.extensionLabReviewedAt == nil
+        }.sorted { $0.updatedAt < $1.updatedAt }
+    }
+
+    /// Releases the admission pause while keeping the original hold and run
+    /// budget intact. This does not record a settlement or revise a cost.
+    func acknowledgeExtensionLabCharges(_ ids: Set<UUID>, now: Date = Date()) throws {
+        guard !storageFailed else { throw AgentCostLedgerError.unsafeStorage }
+        let pending = pendingExtensionLabCharges()
+        guard !ids.isEmpty, Set(pending.map(\.executionID)) == ids else {
+            throw AgentCostLedgerError.extensionReviewRequired
+        }
+        for var entry in pending {
+            entry.extensionLabReviewedAt = now
+            reservations[entry.executionID] = entry
+        }
+        do {
+            try persist()
+        } catch {
+            for entry in pending { reservations[entry.executionID] = entry }
+            throw error
+        }
     }
 
     private func persist() throws {
