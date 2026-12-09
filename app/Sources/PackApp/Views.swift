@@ -1232,10 +1232,14 @@ private struct BoardTaskCard: View {
                     .fixedSize(horizontal: false, vertical: true)
                 if task.urgent { UrgentBadge() }
                 Spacer(minLength: 0)
-                if let tag { Text(tag).font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.faintText).lineLimit(1) }
+                if !task.isCollaborationTask, let tag {
+                    Text(tag).font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.faintText).lineLimit(1)
+                }
             }
-            Text((task.status == "open" ? (task.reviewNote ?? state.reviewNotes[task.id]) : nil).map { "打回：\($0)" } ?? (task.status == "review" ? (task.envelope?.summary ?? task.result ?? task.body) : task.body))
-                .font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.subText).lineLimit(1)
+            if !task.isCollaborationTask {
+                Text((task.status == "open" ? (task.reviewNote ?? state.reviewNotes[task.id]) : nil).map { "打回：\($0)" } ?? (task.status == "review" ? (task.envelope?.summary ?? task.result ?? task.body) : task.body))
+                    .font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.subText).lineLimit(1)
+            }
             if let ahead = task.queueAhead {
                 Text(ahead == 0 ? "队首" : "前面还有 \(ahead) 个")
                     .font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.subText)
@@ -1600,34 +1604,36 @@ private struct TaskDetail: View {
                 Button("打开协作任务…", action: openCollaboration)
                     .buttonStyle(.borderedProminent)
                     .disabled(state.agentReplyTarget() == nil)
-            } else if !["done", "cancelled"].contains(task.status) {
-                Button(task.urgent ? "取消加急" : "标为加急") { state.setTaskUrgent(task) }
-                    .buttonStyle(.bordered).disabled(state.urgentUpdating.contains(task.id))
-            }
-            if let error = state.urgentErrors[task.id] {
-                Text("加急状态更新失败：\(error)").font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.danger).textSelection(.enabled)
-            }
-            if !task.body.isEmpty { Text(task.body).font(DesignTokens.fontUI).textSelection(.enabled) }
-            ChatTaskDetail(state: state, task: task)
-            ForEach(state.messages.filter { $0.kind == "report" && $0.taskId == task.id && !$0.deleted && !$0.attachments.isEmpty }) { report in
-                MessageAttachmentGroup(state: state, attachments: report.attachments)
-            }
-            if let artifacts = task.envelope?.artifacts, !artifacts.isEmpty {
-                ArtifactGroup(state: state, taskId: task.id, artifacts: artifacts)
-            }
-            if task.status == "review" {
-                if state.reviewInputTaskId == task.id {
-                    TextField("填写打回理由，回车提交", text: $state.reviewInput)
-                        .focused($reasonFocused).onSubmit { state.reviewTask(task.id, approve: false, note: state.reviewInput) }
-                        .onExitCommand { state.reviewInputTaskId = nil; state.reviewInput = "" }
-                } else {
-                    HStack {
-                        Button("通过") { state.reviewTask(task.id, approve: true) }.buttonStyle(.borderedProminent).tint(DesignTokens.ink)
-                        Button("打回") { state.reviewInput = ""; state.reviewInputTaskId = task.id; reasonFocused = true }.buttonStyle(.plain)
-                    }.font(DesignTokens.fontSmall)
+            } else {
+                if !["done", "cancelled"].contains(task.status) {
+                    Button(task.urgent ? "取消加急" : "标为加急") { state.setTaskUrgent(task) }
+                        .buttonStyle(.bordered).disabled(state.urgentUpdating.contains(task.id))
                 }
+                if let error = state.urgentErrors[task.id] {
+                    Text("加急状态更新失败：\(error)").font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.danger).textSelection(.enabled)
+                }
+                if !task.body.isEmpty { Text(task.body).font(DesignTokens.fontUI).textSelection(.enabled) }
+                ChatTaskDetail(state: state, task: task)
+                ForEach(state.messages.filter { $0.kind == "report" && $0.taskId == task.id && !$0.deleted && !$0.attachments.isEmpty }) { report in
+                    MessageAttachmentGroup(state: state, attachments: report.attachments)
+                }
+                if let artifacts = task.envelope?.artifacts, !artifacts.isEmpty {
+                    ArtifactGroup(state: state, taskId: task.id, artifacts: artifacts)
+                }
+                if task.status == "review" {
+                    if state.reviewInputTaskId == task.id {
+                        TextField("填写打回理由，回车提交", text: $state.reviewInput)
+                            .focused($reasonFocused).onSubmit { state.reviewTask(task.id, approve: false, note: state.reviewInput) }
+                            .onExitCommand { state.reviewInputTaskId = nil; state.reviewInput = "" }
+                    } else {
+                        HStack {
+                            Button("通过") { state.reviewTask(task.id, approve: true) }.buttonStyle(.borderedProminent).tint(DesignTokens.ink)
+                            Button("打回") { state.reviewInput = ""; state.reviewInputTaskId = task.id; reasonFocused = true }.buttonStyle(.plain)
+                        }.font(DesignTokens.fontSmall)
+                    }
+                }
+                if ["open", "claimed", "working"].contains(task.status) { Button("取消任务", role: .destructive) { state.cancelTask(task.id) }.buttonStyle(.bordered) }
             }
-            if ["open", "claimed", "working"].contains(task.status) { Button("取消任务", role: .destructive) { state.cancelTask(task.id) }.buttonStyle(.bordered) }
         }.frame(maxWidth: .infinity, alignment: .leading).padding(DesignTokens.detailPadding).card()
     }
 }

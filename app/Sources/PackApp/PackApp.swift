@@ -1629,6 +1629,10 @@ final class AppState: ObservableObject {
         selectedTaskId = tid
         selection = "tasks"
         taskEvents = []; taskRuns = []; taskTransfers = []; taskEventsTruncated = false
+        if selectedTask?.isCollaborationTask == true {
+            detailLoadNote = ""
+            return
+        }
         detailLoadNote = "正在读取任务记录…"
         guard let client else { detailLoadNote = "记录暂时无法读取"; return }
         Task {
