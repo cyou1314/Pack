@@ -190,9 +190,9 @@ def lane_plan(conn, room_id, lanes, *, child=False):
             raise ValueError("a work item can have at most 3 standby accounts")
         backups = [candidate(conn, name, room_id) for name in backup_names]
         if backups and (not member.get("provider") or member.get("kind") == "external"
-                        or any(alt.get("kind") == "external" or alt.get("provider") != member["provider"]
+                        or any(alt.get("kind") == "external" or not alt.get("provider")
                                for alt in backups)):
-            raise ValueError("standby accounts must share the primary account's provider")
+            raise ValueError("standby AIs must be eligible task-queue members with a provider")
         if child and (backups or member.get("kind") == "external"):
             raise ValueError("subteam requires members who can join another room")
         for account in [member, *backups]:
@@ -265,15 +265,12 @@ def standby(conn, task, now, heartbeat_fresh, quota_fresh, threshold):
     route = lane(conn, task["id"])
     if not route:
         return None
-    primary = conn.execute("SELECT provider FROM members WHERE id=?", (route["primary_id"],)).fetchone()
-    if not primary or not primary["provider"]:
-        return None
     used = {r["to_member"] for r in conn.execute("SELECT to_member FROM task_transfers WHERE task_id=?",
                                                  (task["id"],))}
     for member_id in json.loads(route["backup_ids"]):
         member = conn.execute("SELECT * FROM members WHERE id=? AND removed_at IS NULL", (member_id,)).fetchone()
-        if (not member or member["id"] == task["assignee"] or member["name"] in used
-                or member["provider"] != primary["provider"] or member["role"] != "member"
+        if (not member or not member["provider"] or member["id"] == task["assignee"]
+                or member["name"] in used or member["role"] != "member"
                 or member["kind"] == "external" or member["access_mode"] == "readonly"
                 or member["last_heartbeat"] is None or not 0 <= now - member["last_heartbeat"] <= heartbeat_fresh
                 or member["quota_updated_at"] is None or not 0 <= now - member["quota_updated_at"] <= quota_fresh

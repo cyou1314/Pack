@@ -79,15 +79,15 @@ async def scenario(port, dispatcher):
     denied(await send("dispatcher", "task_create", room=root["name"], title="outside roster",
                       body="input", assignee_name="outsider"))
     invalid = {"room_id": room_id, "title": "Invalid plan", "brief": "Prepare results",
-               "operation_id": op(), "lanes": [{"member": "muse-a", "work": "Review", "backups": ["other-ai"]}]}
+               "operation_id": op(), "lanes": [{"member": "muse-a", "work": "Review", "backups": ["outsider"]}]}
     denied(await send("owner", "room_team_launch", **invalid))
     denied(await send("owner", "room_team_launch", **{**invalid, "lanes": [
         {"member": "pack-agent-openai-fixture", "work": "Use the approved local route"}
     ]}))
     team = {"room_id": room_id, "title": "Different AIs in parallel", "brief": "Inspect both workstreams",
             "operation_id": op(), "delegate": True, "lanes": [
-                {"member": "muse-a", "work": "Analyze data", "backups": ["muse-b", "muse-c"]},
-                {"member": "other-ai", "work": "Review requirements independently"},
+                {"member": "muse-a", "work": "Analyze data", "backups": ["other-ai", "muse-b"]},
+                {"member": "muse-c", "work": "Review requirements independently"},
             ]}
     first = confirmed(await send("owner", "room_team_launch", **team))
     task_a, task_other = first["task_ids"]
@@ -99,12 +99,13 @@ async def scenario(port, dispatcher):
     denied(await send("muse-b", "task_claim", task_id=task_a))
     claim_a, claim_other = map(confirmed, await asyncio.gather(
         send("muse-a", "task_claim", task_id=task_a),
-        send("other-ai", "task_claim", task_id=task_other),
+        send("muse-c", "task_claim", task_id=task_other),
     ))
     token_a, token_other = claim_a["claim_token"], claim_other["claim_token"]
     await quota("muse-a", 100)
     await quota("muse-b", 50)
     await quota("muse-c", 3)
+    await quota("other-ai", 40)
     await quota("outsider", 0)
     saved = confirmed(await send("muse-a", "task_team_checkpoint", task_id=task_a,
                                  claim_token=token_a, body="Part one complete; continue part two.",
@@ -114,11 +115,11 @@ async def scenario(port, dispatcher):
                       claim_token=token_a, body="Conflicting save", expected_revision=0))
     handoff = confirmed(await send("muse-a", "task_block", task_id=task_a, claim_token=token_a,
                                    reason="Confirmed prior to send", fail_class="quota", verified_not_sent=True))
-    assert handoff["relayed_to"] == "muse-b", handoff
+    assert handoff["relayed_to"] == "other-ai", handoff
     denied(await send("muse-c", "task_accept_transfer", task_id=task_a))
     denied(await send("muse-a", "task_team_context", task_id=task_a, claim_token=token_a))
-    token_b = confirmed(await send("muse-b", "task_accept_transfer", task_id=task_a))["claim_token"]
-    context = confirmed(await send("muse-b", "task_team_context", task_id=task_a, claim_token=token_b))
+    token_b = confirmed(await send("other-ai", "task_accept_transfer", task_id=task_a))["claim_token"]
+    context = confirmed(await send("other-ai", "task_team_context", task_id=task_a, claim_token=token_b))
     assert context["checkpoint"]["body"] == saved["body"]
     assert context["summary"]["decided"] == ["Room-only decision"]
     assert "Global legacy memory" not in str(context)
@@ -127,20 +128,20 @@ async def scenario(port, dispatcher):
     proposed = {"task_id": task_a, "claim_token": token_b, "name": "private-subteam", "title": "Evidence review",
                 "brief": "Verify this specific source", "operation_id": op(),
                 "lanes": [{"member": "muse-c", "work": "Review the source evidence"}]}
-    denied(await send("muse-b", "task_team_child_create", **{**proposed, "lanes": [
+    denied(await send("other-ai", "task_team_child_create", **{**proposed, "lanes": [
         {"member": "outsider", "work": "Outside the authorized roster"}
     ]}))
-    denied(await send("other-ai", "task_team_child_create", **{**proposed, "task_id": task_other,
+    denied(await send("muse-a", "task_team_child_create", **{**proposed, "task_id": task_other,
                       "operation_id": op(), "claim_token": token_other}))
-    child = confirmed(await send("muse-b", "task_team_child_create", **proposed))
-    assert confirmed(await send("muse-b", "task_team_child_create", **proposed))["task_ids"] == child["task_ids"]
-    denied(await send("muse-b", "task_team_child_create", **{**proposed, "name": "second-child", "operation_id": op()}))
+    child = confirmed(await send("other-ai", "task_team_child_create", **proposed))
+    assert confirmed(await send("other-ai", "task_team_child_create", **proposed))["task_ids"] == child["task_ids"]
+    denied(await send("other-ai", "task_team_child_create", **{**proposed, "name": "second-child", "operation_id": op()}))
     denied(await send("other-ai", "room_read_new", room=proposed["name"]))
     child_id = child["task_ids"][0]
     token_child = confirmed(await send("muse-c", "task_claim", task_id=child_id))["claim_token"]
     denied(await send("muse-c", "task_team_child_create", **{**proposed, "task_id": child_id,
                       "operation_id": op(), "claim_token": token_child}))
-    confirmed(await send("other-ai", "task_complete", task_id=task_other,
+    confirmed(await send("muse-c", "task_complete", task_id=task_other,
                          claim_token=token_other, result="Independent findings"))
     confirmed(await send("muse-c", "run_start", task_id=child_id, claim_token=token_child))
     confirmed(await send("muse-c", "task_complete", task_id=child_id,
@@ -151,9 +152,9 @@ async def scenario(port, dispatcher):
     returns = [m for m in reports if "Evidence verified" in m["body"]]
     assert len(returns) == 1 and returns[0]["task_id"] == task_a, reports
 
-    confirmed(await send("muse-b", "run_start", task_id=task_a, claim_token=token_b))
-    await quota("muse-b", 100)
-    denied(await send("muse-b", "task_block", task_id=task_a, claim_token=token_b,
+    confirmed(await send("other-ai", "run_start", task_id=task_a, claim_token=token_b))
+    await quota("other-ai", 100)
+    denied(await send("other-ai", "task_block", task_id=task_a, claim_token=token_b,
                       reason="Too late for pre-dispatch handoff", fail_class="quota", verified_not_sent=True))
     with sqlite3.connect(hub.DB_PATH) as db:
         db.execute("UPDATE tasks SET lease_expires=? WHERE id=?", (time.time() - 10, task_a))
@@ -161,7 +162,7 @@ async def scenario(port, dispatcher):
     jobs = confirmed(await send("owner", "task_list", room=root["name"]))["tasks"]
     by_id = {j["id"]: j for j in jobs}
     assert by_id[task_a]["status"] == "blocked" and by_id[task_a]["fail_class"] == "unknown", by_id[task_a]
-    assert by_id[task_a]["assignee"] == "muse-b" and by_id[task_other]["result"] == "Independent findings"
+    assert by_id[task_a]["assignee"] == "other-ai" and by_id[task_other]["result"] == "Independent findings"
 
 
     joined = confirmed(await send("owner", "room_team_launch", room_id=room_id, title="Parallel accounts and review",
@@ -195,7 +196,7 @@ async def scenario(port, dispatcher):
     assert len(api["run"]["steps"]) == 3, api
     assert len({step["member_id"] for step in api["run"]["steps"]}) == 2
     denied(await send("outsider", "collaboration_run_get", run_id=api["run"]["id"]))
-    print("PASS selected room, multi-AI lanes, ordered account handoff, scoped checkpoint, one child return and API roster")
+    print("PASS selected room, multi-AI lanes, cross-provider quota handoff, scoped checkpoint, one child return and API roster")
 
 
 if __name__ == "__main__":
