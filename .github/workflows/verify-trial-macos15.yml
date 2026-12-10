@@ -1,0 +1,65 @@
+name: Pack trial on macOS 15
+
+on:
+  push:
+    branches: ["verify/pack-long-tasks-macos15-20261210"]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  packaged-trial:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: d28991fde0b223ec7cb78c97e5f1fa36a4d4e0b4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Run long-task recovery and budget tests on macOS 15
+        run: swift test --package-path app --filter AgentLongTaskQueueTests
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 48461658119
+          name: pack-first-try-ARM64-d28991fde0b223ec7cb78c97e5f1fa36a4d4e0b4
+          path: ${{ runner.temp }}/pack-trial-download
+      - name: Verify and exercise the original candidate on macOS 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          test "$(uname -m)" = arm64
+          [[ "$(sw_vers -productVersion)" == 15.* ]]
+          cd "$RUNNER_TEMP/pack-trial-download"
+          shasum -a 256 -c SHA256SUMS
+          ditto -x -k Pack-First-Run.zip "$RUNNER_TEMP/pack-compat"
+          KIT="$RUNNER_TEMP/pack-compat/Pack-First-Run"
+          grep -Fx 'Pack app commit: d28991fde0b223ec7cb78c97e5f1fa36a4d4e0b4' "$KIT/SOURCE.txt"
+          grep -Fx 'd28991fde0b223ec7cb78c97e5f1fa36a4d4e0b4' "$KIT/Hub/SOURCE-REVISION"
+          "$KIT/Start-Pack-Trial.command" --check
+          "$KIT/Start-Pack-Trial.command" --doctor
+          RUNTIME="$RUNNER_TEMP/pack-compat-runtime"
+          python3.12 -I - "$KIT" "$RUNTIME" <<'PY'
+          import runpy
+          import sys
+          from pathlib import Path
+
+          kit, runtime = map(Path, sys.argv[1:])
+          runtime.mkdir(mode=0o700)
+          launch = runpy.run_path(str(kit / "trial-launch.py"))
+          launch["hub_python"](runtime, kit / "Hub/requirements-trial.lock")
+          PY
+          "$RUNTIME/venv/bin/python" "$GITHUB_WORKSPACE/app/test-mac-trial.py" "$KIT"
+          "$RUNTIME/venv/bin/python" "$GITHUB_WORKSPACE/app/test-mac-trial-zero-cost.py" "$KIT"
+          LEGACY="c3e916542f521d904505e6d59d0267672f5a2cc9"
+          git -C "$GITHUB_WORKSPACE" fetch --no-tags --depth=1 origin "$LEGACY"
+          mkdir "$RUNNER_TEMP/pack-legacy"
+          git -C "$GITHUB_WORKSPACE" archive "$LEGACY" hub/{hub.py,collaboration_policy.py,collaboration_store.py,collaboration_task_adapter.py,mac-trial.py} \
+            | tar -xf - -C "$RUNNER_TEMP/pack-legacy"
+          printf '%s\n' "$LEGACY" > "$RUNNER_TEMP/pack-legacy/hub/SOURCE-REVISION"
+          "$RUNTIME/venv/bin/python" "$GITHUB_WORKSPACE/app/test-mac-trial-migration.py" \
+            "$KIT" "$RUNNER_TEMP/pack-legacy/hub"
