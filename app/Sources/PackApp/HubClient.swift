@@ -274,6 +274,11 @@ actor HubClient {
             data: JSONSerialization.data(withJSONObject: run))
     }
 
+    func roomTeamRoster(room: String) async throws -> PackRoomTeam {
+        let result = try await call(name: "room_team_get", args: ["room": room])
+        return try JSONDecoder().decode(PackRoomTeam.self, from: JSONSerialization.data(withJSONObject: result))
+    }
+
     func reserveCollaboration(room: String, sourceMessageID: Int, mode: String,
                               leader: String, workers: [String], reviewer: String,
                               maxCalls: Int, workflowRef: String? = nil,

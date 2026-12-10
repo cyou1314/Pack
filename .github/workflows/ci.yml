@@ -50,6 +50,7 @@ jobs:
           python hub/test_collaboration_store.py
           python hub/test_collaboration_task_adapter.py
           python hub/test_collaboration_tools.py
+          python hub/test_room_team_tools.py
           python installer/test_manager_paths.py
           python installer/test_engine_lock.py
           python -m py_compile runtime/l2-handoff/prepare-electron.py runtime/l2-handoff/verify-electron.py runtime/l2-handoff/test_prepare_electron.py runtime/l2-handoff/test_verify_electron.py
@@ -116,7 +117,7 @@ jobs:
           test "$ARCH" = "arm64"
           ditto -c -k --sequesterRsrc --keepParent "$APP" "$KIT/Pack.app.zip"
 
-          cp hub/{hub.py,collaboration_policy.py,collaboration_store.py,collaboration_task_adapter.py,mac-trial.py} "$KIT/Hub/"
+          cp hub/{hub.py,collaboration_policy.py,collaboration_store.py,collaboration_task_adapter.py,room_team.py,mac-trial.py} "$KIT/Hub/"
           printf '%s\n' "$GITHUB_SHA" > "$KIT/Hub/SOURCE-REVISION"
           python -m venv "$STAGE/hub-venv"
           HUB_PYTHON="$STAGE/hub-venv/bin/python"

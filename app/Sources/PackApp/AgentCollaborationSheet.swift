@@ -110,6 +110,9 @@ final class AgentCollaborationViewModel: ObservableObject {
             await agents.refresh()
             guard targetCurrent else { throw CancellationError() }
             let hub = try AgentHubMemberBindingStore.canonicalHubURL(target.hubURL)
+            let roster = try? await connection.roomTeamRoster(room: target.room)
+            guard targetCurrent else { throw CancellationError() }
+            let permitted = roster?.scoped == true ? Set(roster?.members.map(\.name) ?? []) : nil
             var ready: [Candidate] = []
             agentChecks = agents.profiles.filter { $0.mode == .officialAPI }.map { profile in
                 let binding = agents.hubBindings.first { $0.hubURL == hub && $0.profileID == profile.id }
@@ -120,8 +123,12 @@ final class AgentCollaborationViewModel: ObservableObject {
                     problem = "API Key 不可用"
                 } else if agents.modelPrice(for: profile) != nil {
                     if let binding {
-                        ready.append(.init(profile: profile, binding: binding))
-                        problem = nil
+                        if permitted?.contains(binding.memberName) == false {
+                            problem = "此 Agent 未加入当前房间"
+                        } else {
+                            ready.append(.init(profile: profile, binding: binding))
+                            problem = nil
+                        }
                     } else {
                         problem = "尚未绑定当前 Hub"
                     }

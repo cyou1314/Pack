@@ -1,0 +1,316 @@
+"""Scoped execution groups and immutable task/room links.
+
+Callers own the Hub transaction and authenticate the current task holder.
+Room roster checks also apply to legacy tools that can carry room data.
+"""
+import hashlib
+import json
+import re
+
+
+MAX_MEMBERS = 12
+MAX_LANES = 6
+MAX_BACKUPS = 3
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS room_teams (
+    room_id INTEGER PRIMARY KEY REFERENCES rooms(id),
+    parent_task_id INTEGER UNIQUE REFERENCES tasks(id),
+    return_message_id INTEGER REFERENCES messages(id)
+);
+CREATE TABLE IF NOT EXISTS room_team_members (
+    room_id INTEGER NOT NULL REFERENCES room_teams(room_id),
+    member_id INTEGER NOT NULL REFERENCES members(id),
+    PRIMARY KEY(room_id, member_id)
+);
+CREATE INDEX IF NOT EXISTS room_team_member_rooms ON room_team_members(member_id, room_id);
+CREATE TABLE IF NOT EXISTS room_team_operations (
+    actor_id INTEGER NOT NULL REFERENCES members(id),
+    operation_id TEXT NOT NULL,
+    request_digest TEXT NOT NULL,
+    room_id INTEGER NOT NULL REFERENCES rooms(id),
+    task_ids TEXT NOT NULL,
+    PRIMARY KEY(actor_id, operation_id)
+);
+CREATE TABLE IF NOT EXISTS room_team_lanes (
+    task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
+    primary_id INTEGER NOT NULL REFERENCES members(id),
+    backup_ids TEXT NOT NULL,
+    may_delegate INTEGER NOT NULL CHECK(may_delegate IN (0,1))
+);
+CREATE TABLE IF NOT EXISTS room_task_checkpoints (
+    task_id INTEGER PRIMARY KEY REFERENCES room_team_lanes(task_id),
+    revision INTEGER NOT NULL CHECK(revision > 0),
+    saved_by INTEGER NOT NULL REFERENCES members(id),
+    body TEXT NOT NULL,
+    saved_at REAL NOT NULL
+);
+"""
+
+
+def initialize(conn):
+    conn.executescript(SCHEMA)
+
+
+def administrator(member):
+    return member["role"] == "dispatcher" or (member["name"] == "owner" and member.get("kind") != "external")
+
+
+def managed(conn, room_id):
+    return conn.execute("SELECT 1 FROM room_teams WHERE room_id=?", (room_id,)).fetchone() is not None
+
+
+def allowed(conn, member, room_id):
+    if member.get("kind") == "external":
+        return room_id == member.get("bound_room_id")
+    if administrator(member) or not managed(conn, room_id):
+        return True
+    return conn.execute(
+        "SELECT 1 FROM room_team_members WHERE room_id=? AND member_id=?",
+        (room_id, member["id"]),
+    ).fetchone() is not None
+
+
+def require_room(conn, member, room_id):
+    if not allowed(conn, member, room_id):
+        raise ValueError("forbidden: room is outside this member's scope")
+
+
+def visible_rooms(member, column):
+    """Predicate for joined room IDs. Callers supply constant SQL identifiers."""
+    if member.get("kind") == "external":
+        return f"{column}=?", [member.get("bound_room_id")]
+    if administrator(member):
+        return "1=1", []
+    return (
+        f"(NOT EXISTS (SELECT 1 FROM room_teams x WHERE x.room_id={column}) "
+        f"OR EXISTS (SELECT 1 FROM room_team_members x WHERE x.room_id={column} AND x.member_id=?))",
+        [member["id"]],
+    )
+
+
+def members(conn, room_id):
+    return conn.execute("""
+        SELECT m.* FROM members m
+        WHERE m.removed_at IS NULL AND m.role='member' AND m.name<>'owner'
+          AND ((COALESCE(m.kind,'')<>'external' AND EXISTS (
+              SELECT 1 FROM room_team_members g WHERE g.room_id=? AND g.member_id=m.id))
+            OR (m.kind='external' AND m.bound_room_id=?))
+        ORDER BY m.id""", (room_id, room_id)).fetchall()
+
+
+def candidate(conn, name, room_id=None):
+    if not isinstance(name, str) or not 1 <= len(name) <= 128:
+        raise ValueError("invalid AI member name")
+    row = conn.execute("SELECT * FROM members WHERE name=? AND removed_at IS NULL", (name,)).fetchone()
+    if not row or row["role"] != "member" or row["name"] == "owner" or row["access_mode"] == "readonly":
+        raise ValueError("AI member is unavailable")
+    member = dict(row)
+    if room_id is None:
+        if member.get("kind") == "external":
+            raise ValueError("external members require an invitation bound to this room")
+    else:
+        require_room(conn, member, room_id)
+    return member
+
+
+def operation(conn, actor_id, operation_id, request):
+    if not isinstance(operation_id, str) or not re.fullmatch(r"[0-9a-f]{32}", operation_id):
+        raise ValueError("invalid room operation ID")
+    digest = hashlib.sha256(json.dumps(request, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    row = conn.execute("SELECT * FROM room_team_operations WHERE actor_id=? AND operation_id=?",
+                       (actor_id, operation_id)).fetchone()
+    if not row:
+        return digest, None
+    if row["request_digest"] != digest:
+        raise ValueError("room operation ID already used for a different request")
+    return digest, {"room_id": row["room_id"], "task_ids": json.loads(row["task_ids"]), "replayed": True}
+
+
+def record(conn, actor_id, operation_id, digest, room_id, task_ids):
+    conn.execute("INSERT INTO room_team_operations VALUES(?,?,?,?,?)",
+                 (actor_id, operation_id, digest, room_id, json.dumps(task_ids)))
+    return {"room_id": room_id, "task_ids": task_ids, "replayed": False}
+
+
+def room_name(name):
+    if (not isinstance(name, str) or not 1 <= len(name) <= 40
+            or any(c.isspace() or c in "/\\" or not c.isprintable() for c in name)):
+        raise ValueError("room name must be 1–40 characters without whitespace or slashes")
+    return name
+
+
+def create(conn, name, selected, now, parent_task=None):
+    room_name(name)
+    if conn.execute("SELECT 1 FROM rooms WHERE name=?", (name,)).fetchone():
+        raise ValueError("room name is already in use")
+    room_id = conn.execute("INSERT INTO rooms(name, created_at) VALUES(?,?)", (name, now)).lastrowid
+    conn.execute("INSERT INTO room_teams(room_id,parent_task_id) VALUES(?,?)", (room_id, parent_task))
+    conn.executemany("INSERT INTO room_team_members(room_id,member_id) VALUES(?,?)",
+                     [(room_id, member["id"]) for member in selected])
+    return room_id
+
+
+def active(conn, room_id):
+    if not conn.execute("SELECT 1 FROM rooms WHERE id=? AND archived_at IS NULL", (room_id,)).fetchone():
+        raise ValueError("active room required")
+
+
+def text(value, cap, label):
+    if not isinstance(value, str) or not value.strip() or len(value.encode()) > cap or "\0" in value:
+        raise ValueError(f"invalid {label}")
+    return value.strip()
+
+
+def local_api(member):
+    # Pack API profiles are registered for the signed local collaboration
+    # transport. They don't poll the native/external task queue.
+    return member["name"].startswith("pack-agent-") and (member.get("profile") or "").startswith("Pack API Agent · ")
+
+
+def lane_plan(conn, room_id, lanes, *, child=False):
+    if not isinstance(lanes, list) or not 1 <= len(lanes) <= MAX_LANES:
+        raise ValueError("a team needs 1–6 independently assigned work items")
+    result = []
+    used = set()
+    for lane in lanes:
+        if not isinstance(lane, dict) or set(lane) - {"member", "work", "backups"}:
+            raise ValueError("invalid team work item")
+        member = candidate(conn, lane.get("member"), room_id)
+        work = text(lane.get("work"), 3000, "work item")
+        backup_names = lane.get("backups", [])
+        if not isinstance(backup_names, list) or len(backup_names) > MAX_BACKUPS:
+            raise ValueError("a work item can have at most 3 standby accounts")
+        backups = [candidate(conn, name, room_id) for name in backup_names]
+        if backups and (not member.get("provider") or member.get("kind") == "external"
+                        or any(alt.get("kind") == "external" or alt.get("provider") != member["provider"]
+                               for alt in backups)):
+            raise ValueError("standby accounts must share the primary account's provider")
+        if child and (backups or member.get("kind") == "external"):
+            raise ValueError("subteam requires members who can join another room")
+        for account in [member, *backups]:
+            if local_api(account):
+                raise ValueError("this account executes through approved local API collaboration")
+            if account["id"] in used:
+                raise ValueError("assign each account to one work item or standby position")
+            used.add(account["id"])
+        result.append((member, work, backups))
+    return result
+
+
+def insert_lanes(conn, *, room_id, actor_id, title, brief, plan, now, delegate=False):
+    task_ids = []
+    for index, (member, work, backups) in enumerate(plan, 1):
+        lane_title = f"{title} · {index}/{len(plan)}"
+        body = f"共同目标\n{brief}\n\n你的分工\n{work}"
+        task_id = conn.execute(
+            "INSERT INTO tasks(room_id,title,body,created_by,assignee,status,created_at,updated_at)"
+            " VALUES(?,?,?,?,?,'open',?,?)", (room_id, lane_title, body, actor_id, member["id"], now, now),
+        ).lastrowid
+        conn.execute("INSERT INTO room_team_lanes VALUES(?,?,?,?)",
+                     (task_id, member["id"], json.dumps([a["id"] for a in backups]), int(delegate and index == 1)))
+        conn.execute(
+            "INSERT INTO messages(room_id,author_id,kind,body,task_id,created_at) VALUES(?,?,'task_card',?,?,?)",
+            (room_id, actor_id, f"任务#{task_id} {lane_title}", task_id, now),
+        )
+        task_ids.append(task_id)
+    return task_ids
+
+
+def lane(conn, task_id):
+    return conn.execute("SELECT * FROM room_team_lanes WHERE task_id=?", (task_id,)).fetchone()
+
+
+def live_holder(conn, task, now):
+    active(conn, task["room_id"])
+    if task["lease_expires"] is None or task["lease_expires"] <= now:
+        raise ValueError("task claim expired")
+    row = lane(conn, task["id"])
+    if not row:
+        raise ValueError("task is not part of a managed team")
+    return row
+
+
+def quota_exhausted(member, now, freshness):
+    used = member["quota_week_used_pct"]
+    stamp = member["quota_updated_at"]
+    return bool(used is not None and used >= 100 and stamp is not None and 0 <= now - stamp <= freshness)
+
+
+def prior_dispatch(conn, task):
+    return conn.execute(
+        "SELECT 1 FROM runs WHERE task_id=? AND claim_token=?",
+        (task["id"], task["claim_token"]),
+    ).fetchone() is not None
+
+
+def standby(conn, task, now, heartbeat_fresh, quota_fresh, threshold):
+    route = lane(conn, task["id"])
+    if not route:
+        return None
+    primary = conn.execute("SELECT provider FROM members WHERE id=?", (route["primary_id"],)).fetchone()
+    if not primary or not primary["provider"]:
+        return None
+    used = {r["to_member"] for r in conn.execute("SELECT to_member FROM task_transfers WHERE task_id=?",
+                                                 (task["id"],))}
+    for member_id in json.loads(route["backup_ids"]):
+        member = conn.execute("SELECT * FROM members WHERE id=? AND removed_at IS NULL", (member_id,)).fetchone()
+        if (not member or member["id"] == task["assignee"] or member["name"] in used
+                or member["provider"] != primary["provider"] or member["role"] != "member"
+                or member["kind"] == "external" or member["access_mode"] == "readonly"
+                or member["last_heartbeat"] is None or not 0 <= now - member["last_heartbeat"] <= heartbeat_fresh
+                or member["quota_updated_at"] is None or not 0 <= now - member["quota_updated_at"] <= quota_fresh
+                or member["quota_week_used_pct"] is None or member["quota_week_used_pct"] >= threshold
+                or not allowed(conn, dict(member), task["room_id"])):
+            continue
+        return member
+    return None
+
+
+def checkpoint(conn, task_id):
+    row = conn.execute("SELECT revision,body,saved_at FROM room_task_checkpoints WHERE task_id=?",
+                       (task_id,)).fetchone()
+    return dict(row) if row else {"revision": 0, "body": "", "saved_at": None}
+
+
+def save_checkpoint(conn, task_id, member_id, expected_revision, body, now):
+    body = text(body, 4096, "task checkpoint")
+    current = checkpoint(conn, task_id)
+    if current["revision"] == expected_revision + 1 and current["body"] == body:
+        return current
+    if current["revision"] != expected_revision:
+        raise ValueError("task checkpoint revision changed")
+    conn.execute("""
+        INSERT INTO room_task_checkpoints(task_id,revision,saved_by,body,saved_at) VALUES(?,?,?,?,?)
+        ON CONFLICT(task_id) DO UPDATE SET revision=excluded.revision,saved_by=excluded.saved_by,
+                                          body=excluded.body,saved_at=excluded.saved_at
+    """, (task_id, expected_revision + 1, member_id, body, now))
+    return checkpoint(conn, task_id)
+
+
+def return_child(conn, room_id, now):
+    link = conn.execute("SELECT * FROM room_teams WHERE room_id=?", (room_id,)).fetchone()
+    if not link or not link["parent_task_id"] or link["return_message_id"]:
+        return None
+    rows = conn.execute("""
+        SELECT t.id,t.title,t.status,t.result FROM tasks t JOIN room_team_lanes w ON w.task_id=t.id
+        WHERE t.room_id=? ORDER BY t.id""", (room_id,)).fetchall()
+    if not rows or any(r["status"] not in ("review", "done") for r in rows):
+        return None
+    parent = conn.execute("""
+        SELECT t.* FROM tasks t JOIN rooms r ON r.id=t.room_id WHERE t.id=? AND r.archived_at IS NULL
+    """, (link["parent_task_id"],)).fetchone()
+    if not parent or parent["status"] == "cancelled":
+        return None
+    child = conn.execute("SELECT name FROM rooms WHERE id=?", (room_id,)).fetchone()
+    lines = [f"任务#{parent['id']} 的子群「{child['name']}」已提交结果，待验收"]
+    for row in rows:
+        result = (row["result"] or "").strip()[:800]
+        lines.append(f"任务#{row['id']} {row['title']}\n{result}")
+    dispatcher = conn.execute("SELECT id FROM members WHERE role='dispatcher'").fetchone()
+    message_id = conn.execute(
+        "INSERT INTO messages(room_id,author_id,kind,body,task_id,created_at) VALUES(?,?,'report',?,?,?)",
+        (parent["room_id"], dispatcher["id"], "\n\n".join(lines), parent["id"], now),
+    ).lastrowid
+    conn.execute("UPDATE room_teams SET return_message_id=? WHERE room_id=?", (message_id, room_id))
+    return message_id

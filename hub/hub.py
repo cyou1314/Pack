@@ -63,6 +63,8 @@ import threading
 import time
 import urllib.parse
 
+import room_team
+
 BASE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE, "pack.db")
 PORT = int(os.environ.get("PACK_HUB_PORT", "8794"))
@@ -1088,6 +1090,7 @@ def init():
     initialize_collaboration_store(conn)
     from collaboration_task_adapter import initialize as initialize_collaboration_task_adapter
     initialize_collaboration_task_adapter(conn)
+    room_team.initialize(conn)
     conn.close()
     print("init ok")
 
@@ -1209,7 +1212,7 @@ def _apply_quota(conn, member_id, week_used_pct, week_reset_at, extra_tokens_lef
     return fields
 
 
-def _auto_relay(conn, t, from_name, reason_label):
+def _auto_relay(conn, t, from_name, reason_label, *, team_quota=False):
     """尝试把任务自动接力给一名合格成员，走 §4.8 留痕转交的账（pending 转交行
     + assignee 换人 + 令牌/租约置空，接收方 task_accept_transfer 才算接手）。
     调用者负责事务与 _lock，并保证任务状态适合转交（blocked，或刚被 sweeper
@@ -1232,14 +1235,20 @@ def _auto_relay(conn, t, from_name, reason_label):
     if pend:
         return None
     now = _now()
-    cand = conn.execute(
-        """SELECT * FROM members WHERE role='member' AND removed_at IS NULL AND (kind IS NULL OR kind<>'external') AND name<>? AND name<>'owner'
-             AND last_heartbeat IS NOT NULL AND last_heartbeat>=?
-             AND quota_updated_at IS NOT NULL AND quota_updated_at>=?
-             AND quota_week_used_pct IS NOT NULL AND quota_week_used_pct<?
-           ORDER BY quota_week_used_pct ASC LIMIT 1""",
-        (from_name, now - RELAY_HEARTBEAT_FRESH, now - RELAY_QUOTA_FRESH,
-         RELAY_QUOTA_HEADROOM)).fetchone()
+    if room_team.managed(conn, t["room_id"]):
+        if not team_quota:
+            return None
+        cand = room_team.standby(conn, t, now, RELAY_HEARTBEAT_FRESH, RELAY_QUOTA_FRESH,
+                                 RELAY_QUOTA_HEADROOM)
+    else:
+        cand = conn.execute(
+            """SELECT * FROM members WHERE role='member' AND removed_at IS NULL AND (kind IS NULL OR kind<>'external') AND name<>? AND name<>'owner'
+                 AND last_heartbeat IS NOT NULL AND last_heartbeat>=?
+                 AND quota_updated_at IS NOT NULL AND quota_updated_at>=?
+                 AND quota_week_used_pct IS NOT NULL AND quota_week_used_pct<?
+               ORDER BY quota_week_used_pct ASC LIMIT 1""",
+            (from_name, now - RELAY_HEARTBEAT_FRESH, now - RELAY_QUOTA_FRESH,
+             RELAY_QUOTA_HEADROOM)).fetchone()
     if not cand:
         return None
     conn.execute("SAVEPOINT pack_auto_relay")
@@ -1349,10 +1358,12 @@ def sweep_once():
                     snd = conn.execute("SELECT id, removed_at FROM members WHERE name=?",
                                        (x["from_member"],)).fetchone()
                     back_to = snd["id"] if (snd and not snd["removed_at"]) else None
+                    next_status = "blocked" if room_team.lane(conn, t["id"]) else "open"
                     cur = conn.execute(
-                        "UPDATE tasks SET status='open', assignee=?, claim_token=NULL, lease_expires=NULL, updated_at=? WHERE id=? AND claim_token IS NULL AND status IN ('claimed','working')",
-                        (back_to, now, t["id"]))
-                    requeued = cur.rowcount == 1
+                        "UPDATE tasks SET status=?, assignee=?, claim_token=NULL, lease_expires=NULL, updated_at=? "
+                        "WHERE id=? AND claim_token IS NULL AND status IN ('claimed','working')",
+                        (next_status, back_to, now, t["id"]))
+                    requeued = cur.rowcount == 1 and next_status == "open"
             audit(conn, "sweeper", "transfer_expired",
                   f"task {x['task_id']} transfer {x['id']} {x['from_member']}->{x['to_member']} requeued={requeued}")
             n_expired += 1
@@ -1365,6 +1376,17 @@ def sweep_once():
             # （staging14 复检 SW2）。rowcount=0 说明任务已变，整行跳过
             # （run 不关、审计不写）。
             # 租约超时 = 执行体失联，一律归 transient（合成清单第 3 项定死口径）。
+            if room_team.lane(conn, t["id"]):
+                cur = conn.execute(
+                    "UPDATE tasks SET status='blocked',claim_token=NULL,lease_expires=NULL,"
+                    "fail_class='unknown',next_claim_at=NULL,updated_at=? "
+                    "WHERE id=? AND claim_token=? AND lease_expires<?",
+                    (now, t["id"], t["claim_token"], now))
+                if cur.rowcount:
+                    _close_run(conn, t["id"], "reaped", "sweeper")
+                    _desktop_release_for_task(conn, t["id"], "sweeper", "team_receipt_unknown")
+                    audit(conn, "sweeper", "team_receipt_unknown", f"task {t['id']} needs receipt reconciliation")
+                continue
             if t["attempts"] >= MAX_ATTEMPTS:
                 cur = conn.execute("UPDATE tasks SET status='blocked', claim_token=NULL, lease_expires=NULL, fail_class='transient', next_claim_at=NULL, updated_at=? WHERE id=? AND lease_expires IS NOT NULL AND lease_expires<?",
                                    (now, t["id"], now))
@@ -1647,6 +1669,7 @@ EXTERNAL_ALLOWED_TOOLS = frozenset({
     "message_edit", "message_delete",
     "attachment_put", "attachment_list", "attachment_get",
     "task_list", "task_claim", "task_update", "task_complete", "task_block",
+    "room_team_get", "task_team_context", "task_team_checkpoint",
     "run_start", "run_finish", "egress_check",
 })
 
@@ -1708,7 +1731,7 @@ ACCESS_MODES = ("full", "workspace", "readonly")
 # 给）与写形态（给了 enabled），而模式闸按工具名判定、无法区分形态，
 # 按施工单口径整工具移出名单（且它本是调度员专属、成员进不去）。
 READONLY_ALLOWED_TOOLS = frozenset({
-    "member_list", "room_list", "room_summary_get", "room_read_new",
+    "member_list", "room_list", "room_summary_get", "room_read_new", "room_team_get",
     "collaboration_run_get", "inbox_pull", "task_list", "task_transfers_list", "task_audit",
     "run_list", "rule_list", "egress_rule_list", "template_list",
     "skill_list", "skill_read", "memory_read", "attachment_list",
@@ -1870,6 +1893,7 @@ def _inbox_resolve_room(me, room):
                          (room,)).fetchone()
         if not r:
             raise ValueError(f"no such room: {room}")
+        room_team.require_room(conn, me, r["id"])
         return r["id"], r["name"]
     finally:
         conn.close()
@@ -2697,6 +2721,9 @@ def build_server():
         if not r:
             conn.close()
             raise ValueError(f"no such room: {room}")
+        if not ext and not room_team.allowed(conn, me, r["id"]):
+            conn.close()
+            raise ValueError("forbidden: room is outside this member's scope")
         if ext:
             if r["id"] != me["bound_room_id"]:
                 conn.close()
@@ -2715,11 +2742,15 @@ def build_server():
             m = TASK_REF_RE.search(body or "")
             t = None
             if m:
-                t = conn.execute("SELECT assignee, status FROM tasks WHERE id=?",
+                t = conn.execute("SELECT assignee, status, room_id FROM tasks WHERE id=?",
                                  (int(m.group(1)),)).fetchone()
             if not t:
                 conn.close()
                 raise ValueError("approval_request must reference an existing task")
+            if t["room_id"] != r["id"] and (room_team.managed(conn, t["room_id"])
+                                             or room_team.managed(conn, r["id"])):
+                conn.close()
+                raise ValueError("task reference is outside this room")
             if me["role"] != "dispatcher" and (
                     t["assignee"] != me["id"] or t["status"] not in ("claimed", "working")):
                 conn.close()
@@ -2730,11 +2761,15 @@ def build_server():
             m = TASK_REF_RE.search(body or "")
             t = None
             if m:
-                t = conn.execute("SELECT id, assignee, status FROM tasks WHERE id=?",
+                t = conn.execute("SELECT id, assignee, status, room_id FROM tasks WHERE id=?",
                                  (int(m.group(1)),)).fetchone()
             if not t:
                 conn.close()
                 raise ValueError("question must reference an existing task")
+            if t["room_id"] != r["id"] and (room_team.managed(conn, t["room_id"])
+                                             or room_team.managed(conn, r["id"])):
+                conn.close()
+                raise ValueError("task reference is outside this room")
             if me["role"] != "dispatcher" and (
                     t["assignee"] != me["id"] or t["status"] not in ("claimed", "working")):
                 conn.close()
@@ -2976,10 +3011,11 @@ def build_server():
                 selected_ids = {}
                 for name in selected_names:
                     member = conn.execute(
-                        "SELECT id FROM members WHERE name=? AND removed_at IS NULL",
+                        "SELECT * FROM members WHERE name=? AND removed_at IS NULL",
                         (name,),
                     ).fetchone()
-                    if not member or not _member_is_eligible(conn, member["id"], room_id):
+                    if (not member or not _member_is_eligible(conn, member["id"], room_id)
+                            or not room_team.allowed(conn, dict(member), room_id)):
                         raise ValueError(f"collaboration member is not eligible: {name}")
                     selected_ids[name] = member["id"]
                 eligible_ids = {
@@ -3098,6 +3134,7 @@ def build_server():
                 raise ValueError("collaboration run not found")
             if _is_external(me) and row["room_id"] != me["bound_room_id"]:
                 raise ValueError("forbidden: external member room boundary")
+            room_team.require_room(conn, me, row["room_id"])
             if me["role"] != "dispatcher" and not conn.execute(
                 "SELECT 1 FROM members WHERE id=? AND removed_at IS NULL",
                 (me["id"],),
@@ -3582,6 +3619,174 @@ def build_server():
         return {"room_id": rid, "name": name}
 
     @mcp.tool
+    def room_team_create(name: str, member_names: list[str], operation_id: str) -> dict:
+        """Create a room for explicitly selected Hub AI members. Replays reuse its ID."""
+        me = authenticate()
+        require(me)
+        if not room_team.administrator(me) or _is_external(me):
+            raise ValueError("forbidden: room owner or dispatcher required")
+        if (not isinstance(member_names, list) or len(member_names) > room_team.MAX_MEMBERS
+                or any(not isinstance(n, str) for n in member_names)
+                or len(set(member_names)) != len(member_names)):
+            raise ValueError("invalid room member list")
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            digest, prior = room_team.operation(conn, me["id"], operation_id,
+                                                ["create", name, sorted(member_names)])
+            if prior:
+                return prior
+            selected = [room_team.candidate(conn, name) for name in member_names]
+            rid = room_team.create(conn, name, selected, _now())
+            out = room_team.record(conn, me["id"], operation_id, digest, rid, [])
+            audit(conn, me["name"], "room_team_create", f"room {rid} members={len(selected)}")
+            conn.commit()
+            return out
+        finally:
+            conn.close()
+
+    @mcp.tool
+    def room_team_get(room: str) -> dict:
+        """Read the roster of a selected room. An invited external member remains bound to its room."""
+        me = authenticate()
+        require(me)
+        conn = db()
+        try:
+            row = conn.execute("SELECT id,name,archived_at FROM rooms WHERE name=?", (room,)).fetchone()
+            if not row:
+                raise ValueError("room unavailable")
+            room_team.require_room(conn, me, row["id"])
+            scoped = room_team.managed(conn, row["id"])
+            roster = room_team.members(conn, row["id"]) if scoped else []
+            return {"room_id": row["id"], "scoped": scoped, "archived": row["archived_at"] is not None,
+                    "members": [{**{k: m[k] for k in ("id", "name", "display_name", "provider", "kind", "access_mode")},
+                                 "local_api": room_team.local_api(dict(m))} for m in roster]}
+        finally:
+            conn.close()
+
+    @mcp.tool
+    def room_team_launch(room_id: int, title: str, brief: str, lanes: list[dict],
+                         operation_id: str, delegate: bool = False) -> dict:
+        """Assign parallel work in a selected room. Optionally authorize the first assignee to form one subteam."""
+        me = authenticate()
+        require(me)
+        if not room_team.administrator(me) or _is_external(me):
+            raise ValueError("forbidden: room owner or dispatcher required")
+        title = room_team.text(title, 180, "team title")
+        brief = room_team.text(brief, 6000, "team brief")
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            digest, prior = room_team.operation(conn, me["id"], operation_id,
+                                                ["launch", room_id, title, brief, lanes, delegate])
+            if prior:
+                return prior
+            room_team.active(conn, room_id)
+            if not room_team.managed(conn, room_id):
+                raise ValueError("select a room with an explicit roster")
+            if conn.execute("SELECT parent_task_id FROM room_teams WHERE room_id=?", (room_id,)).fetchone()[0]:
+                raise ValueError("the authorized child room already has its work items")
+            plan = room_team.lane_plan(conn, room_id, lanes)
+            if delegate and plan[0][0].get("kind") == "external":
+                raise ValueError("a room-bound agent cannot create subteams")
+            for member, work, backups in plan:
+                if _is_executor_pinned(title, brief + "\n" + work) and (backups or member.get("kind") == "external"):
+                    raise ValueError("executor-pinned work requires its original execution route")
+            ids = room_team.insert_lanes(conn, room_id=room_id, actor_id=me["id"], title=title,
+                                         brief=brief, plan=plan, now=_now(), delegate=delegate)
+            out = room_team.record(conn, me["id"], operation_id, digest, room_id, ids)
+            audit(conn, me["name"], "room_team_launch", f"room {room_id} lanes={len(ids)} delegation={delegate}")
+            conn.commit()
+            return out
+        finally:
+            conn.close()
+
+    @mcp.tool
+    def task_team_context(task_id: int, claim_token: str) -> dict:
+        """Read only the holding task's scoped room decisions and saved checkpoint."""
+        me = authenticate()
+        require(me)
+        conn = db()
+        try:
+            conn.execute("BEGIN")
+            task = _holder(conn, me, task_id, claim_token)
+            route = room_team.live_holder(conn, task, _now())
+            row = conn.execute("SELECT data FROM room_summaries WHERE room_id=?", (task["room_id"],)).fetchone()
+            member = conn.execute("SELECT * FROM members WHERE id=? AND removed_at IS NULL", (me["id"],)).fetchone()
+            existing = conn.execute("SELECT room_id FROM room_teams WHERE parent_task_id=?", (task_id,)).fetchone()
+            may_create = bool(route["may_delegate"] and not existing and not _is_external(me))
+            return {"room_id": task["room_id"], "checkpoint": room_team.checkpoint(conn, task_id),
+                    "summary": json.loads(row["data"]) if row else {key: [] for key in SUMMARY_SECTIONS},
+                    "quota_exhausted": bool(member and room_team.quota_exhausted(member, _now(), RELAY_QUOTA_FRESH)),
+                    "has_standby": bool(json.loads(route["backup_ids"])),
+                    "may_delegate": may_create, "child_room_id": existing["room_id"] if existing else None,
+                    "allowed_team": [m["name"] for m in room_team.members(conn, task["room_id"])
+                                     if m["id"] != me["id"] and m["kind"] != "external"
+                                     and m["access_mode"] != "readonly"] if may_create else []}
+        finally:
+            conn.close()
+
+    @mcp.tool
+    def task_team_checkpoint(task_id: int, claim_token: str, expected_revision: int, body: str) -> dict:
+        """Save the current task's completed work and remaining steps before transferring the lease."""
+        me = authenticate()
+        require(me)
+        if expected_revision < 0:
+            raise ValueError("invalid checkpoint revision")
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            task = _holder(conn, me, task_id, claim_token)
+            room_team.live_holder(conn, task, _now())
+            output = room_team.save_checkpoint(conn, task_id, me["id"], expected_revision, body, _now())
+            conn.commit()
+            return output
+        finally:
+            conn.close()
+
+    @mcp.tool
+    def task_team_child_create(task_id: int, claim_token: str, name: str, title: str, brief: str,
+                               lanes: list[dict], operation_id: str) -> dict:
+        """An authorized holder may create one child room with members drawn from the parent roster."""
+        me = authenticate()
+        require(me)
+        if _is_external(me):
+            raise ValueError("forbidden: a room-bound agent cannot create subteams")
+        title = room_team.text(title, 180, "team title")
+        brief = room_team.text(brief, 6000, "team brief")
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            digest, prior = room_team.operation(conn, me["id"], operation_id,
+                                                ["child", task_id, name, title, brief, lanes])
+            if prior:
+                room_team.require_room(conn, me, prior["room_id"])
+                return prior
+            task = _holder(conn, me, task_id, claim_token)
+            route = room_team.live_holder(conn, task, _now())
+            if not route["may_delegate"] or conn.execute(
+                    "SELECT 1 FROM room_teams WHERE parent_task_id=?", (task_id,)).fetchone():
+                raise ValueError("task has no remaining child-room authorization")
+            plan = room_team.lane_plan(conn, task["room_id"], lanes, child=True)
+            if any(m["id"] == me["id"] for m, _, _ in plan):
+                raise ValueError("the coordinator cannot also claim a child work item")
+            if any(_is_executor_pinned(title, brief + "\n" + work) for _, work, _ in plan):
+                raise ValueError("delegated work must use the selected agents' normal route")
+            now = _now()
+            rid = room_team.create(conn, name, [me, *(m for m, _, _ in plan)], now, parent_task=task_id)
+            ids = room_team.insert_lanes(conn, room_id=rid, actor_id=me["id"], title=title, brief=brief,
+                                         plan=plan, now=now)
+            out = room_team.record(conn, me["id"], operation_id, digest, rid, ids)
+            conn.execute("INSERT INTO messages(room_id,author_id,kind,body,task_id,created_at)"
+                         " VALUES(?,?,'report',?,?,?)",
+                         (task["room_id"], me["id"], f"任务#{task_id} 已建立子群「{name}」", task_id, now))
+            audit(conn, me["name"], "task_team_child_create", f"task {task_id} room={rid} lanes={len(ids)}")
+            conn.commit()
+            return out
+        finally:
+            conn.close()
+
+    @mcp.tool
     def room_rename(room: str, new_name: str) -> dict:
         """调度员给房间改名。new_name 校验与 room_create 同口径（非空、≤40、
         不含空白与斜杠、不重名）。主房间 pack-main 不可改名（App 与转换器以此为锚）。"""
@@ -3641,13 +3846,14 @@ def build_server():
         me = authenticate()
         require(me)
         conn = db()
+        visible, bindings = room_team.visible_rooms(me, "r.id")
         rows = conn.execute(
-            """SELECT r.id, r.name, r.created_at, r.archived_at,
+            f"""SELECT r.id, r.name, r.created_at, r.archived_at,
                       COALESCE((SELECT MAX(m.id) FROM messages m
                                 WHERE m.room_id=r.id), 0) AS last_message_id
                FROM rooms r
-               WHERE (? OR r.archived_at IS NULL)
-               ORDER BY r.id ASC""", (1 if include_archived else 0,)).fetchall()
+               WHERE (? OR r.archived_at IS NULL) AND {visible}
+               ORDER BY r.id ASC""", [1 if include_archived else 0, *bindings]).fetchall()
         conn.close()
         out = []
         for x in rows:
@@ -3673,6 +3879,7 @@ def build_server():
             if _is_external(me) and r["id"] != me["bound_room_id"]:
                 raise ValueError(
                     "forbidden: external members may only access their bound room")
+            room_team.require_room(conn, me, r["id"])
             row = conn.execute(
                 "SELECT data, updated_at, updated_by FROM room_summaries WHERE room_id=?",
                 (r["id"],)).fetchone()
@@ -3728,6 +3935,9 @@ def build_server():
         if not r:
             conn.close()
             raise ValueError(f"no such room: {room}")
+        if not _is_external(me) and not room_team.allowed(conn, me, r["id"]):
+            conn.close()
+            raise ValueError("forbidden: room is outside this member's scope")
         if _is_external(me):
             if r["id"] != me["bound_room_id"]:
                 conn.close()
@@ -3978,6 +4188,8 @@ def build_server():
                 room_row = conn.execute("SELECT id FROM rooms WHERE name=?", (room,)).fetchone()
                 if not room_row:
                     raise ValueError(f"no such room: {room}")
+                if not ext:
+                    room_team.require_room(conn, me, room_row["id"])
                 if ext:
                     if room_row["id"] != me["bound_room_id"]:
                         raise ValueError(
@@ -4050,6 +4262,8 @@ def build_server():
                                (attachment_id,)).fetchone()
             if not row:
                 raise ValueError(f"no such attachment: {attachment_id}")
+            if not _is_external(me):
+                room_team.require_room(conn, me, row["room_id"])
             if _is_external(me):
                 if row["room_id"] != me["bound_room_id"]:
                     raise ValueError("forbidden: attachment is outside the bound room")
@@ -4090,6 +4304,9 @@ def build_server():
             conn.close()
             raise ValueError(
                 "forbidden: external members may only list their bound room")
+        if not room_team.allowed(conn, me, r["id"]):
+            conn.close()
+            raise ValueError("forbidden: attachment room is outside this member's scope")
         q = ("SELECT a.id, a.message_id, a.mime, a.size, a.original_name, "
              "a.created_at, mb.name AS uploader FROM attachments a "
              "JOIN members mb ON mb.id=a.uploader_id WHERE a.room_id=?")
@@ -4129,6 +4346,9 @@ def build_server():
         if _is_external(me) and m["room_id"] != me["bound_room_id"]:
             conn.close()
             raise ValueError("forbidden: message is outside the bound room")
+        if not room_team.allowed(conn, me, m["room_id"]):
+            conn.close()
+            raise ValueError("forbidden: message is outside this member's room")
         if m["kind"] != "chat":
             conn.close()
             raise ValueError(f"only chat messages can be deleted (kind={m['kind']})")
@@ -4170,6 +4390,9 @@ def build_server():
         if _is_external(me) and m["room_id"] != me["bound_room_id"]:
             conn.close()
             raise ValueError("forbidden: message is outside the bound room")
+        if not room_team.allowed(conn, me, m["room_id"]):
+            conn.close()
+            raise ValueError("forbidden: message is outside this member's room")
         if m["kind"] != "chat":
             conn.close()
             raise ValueError(f"only chat messages can be edited (kind={m['kind']})")
@@ -4200,7 +4423,7 @@ def build_server():
             raise ValueError(f"no such room: {room}")
         assignee = None
         if assignee_name:
-            a = conn.execute("SELECT id, removed_at, kind, bound_room_id FROM members WHERE name=?", (assignee_name,)).fetchone()
+            a = conn.execute("SELECT * FROM members WHERE name=?", (assignee_name,)).fetchone()
             if not a:
                 conn.close()
                 raise ValueError(f"no such member: {assignee_name}")
@@ -4225,6 +4448,11 @@ def build_server():
                         f" to external member {assignee_name}")
             assignee = a["id"]
         now = time.time()
+        if assignee_name and room_team.managed(conn, r["id"]) and (
+                a["role"] != "member" or a["name"] == "owner" or a["access_mode"] == "readonly"
+                or not room_team.allowed(conn, dict(a), r["id"])):
+            conn.close()
+            raise ValueError("permanent: assignee is outside this room or cannot execute")
         cur = conn.execute(
             "INSERT INTO tasks(room_id,title,body,created_by,assignee,status,urgent,created_at,updated_at) VALUES(?,?,?,?,?,'open',?,?,?)",
             (r["id"], title, body, me["id"], assignee, 1 if urgent else 0, now, now))
@@ -4278,7 +4506,7 @@ def build_server():
             r = conn.execute("SELECT id FROM rooms WHERE name=?", (room,)).fetchone()
             if not r:
                 raise ValueError(f"no such room: {room}")
-            a = conn.execute("SELECT id, role, removed_at, kind, bound_room_id FROM members WHERE name=?", (member_name,)).fetchone()
+            a = conn.execute("SELECT * FROM members WHERE name=?", (member_name,)).fetchone()
             if not a:
                 raise ValueError(f"no such member: {member_name}")
             if a["removed_at"] is not None:
@@ -4298,6 +4526,9 @@ def build_server():
                     raise ValueError(
                         f"permanent: executor-pinned tasks cannot be assigned"
                         f" to external member {member_name}")
+            if room_team.managed(conn, r["id"]) and (a["access_mode"] == "readonly"
+                    or not room_team.allowed(conn, dict(a), r["id"])):
+                raise ValueError("permanent: assignee is outside this room or cannot execute")
             cur = conn.execute(
                 "INSERT INTO tasks(room_id,title,body,created_by,assignee,status,next_claim_at,sched_at,created_at,updated_at)"
                 " VALUES(?,?,?,?,?,'open',?,?,?,?)",
@@ -4443,6 +4674,16 @@ def build_server():
         tok = secrets.token_urlsafe(24)
         now = _now()
         with _lock:
+            t0 = conn.execute("SELECT room_id,assignee FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if t0 and room_team.lane(conn, task_id) and t0["assignee"] != me["id"]:
+                conn.close()
+                raise ValueError("managed work can only be claimed by its assigned AI")
+            if t0 and not _is_external(me) and not room_team.allowed(conn, me, t0["room_id"]):
+                conn.close()
+                raise ValueError("forbidden: task is outside this member's room")
+            if t0 and room_team.managed(conn, t0["room_id"]) and room_team.administrator(me):
+                conn.close()
+                raise ValueError("room administration cannot claim an AI work item")
             if _is_external(me):
                 # 件二：external 只许认领绑定房内、指派给本人、非引擎
                 # 标记的卡（未指派卡不许抢）。staging51 红队修复：
@@ -4500,6 +4741,8 @@ def build_server():
             raise ValueError(f"task is not actively held (status={t['status']})")
         if t["assignee"] != me["id"] or not t["claim_token"] or not hmac.compare_digest(t["claim_token"], claim_token or ""):
             raise ValueError("not the current holder (claim_token mismatch)")
+        if not _is_external(me):
+            room_team.require_room(conn, me, t["room_id"])
         return t
 
     def _task_update_impl(me, task_id: int, claim_token: str, note: str = "") -> dict:
@@ -4633,6 +4876,10 @@ def build_server():
             audit(conn, me["name"], "task_complete",
                   f"task {task_id}" + (f" verdict={env['verdict']}" if env else "")
                   + (f" attachments={n_att}" if n_att else ""))
+            if room_team.lane(conn, task_id):
+                returned = room_team.return_child(conn, t["room_id"], now)
+                if returned:
+                    audit(conn, "room-team", "task_team_child_return", f"room {t['room_id']} message={returned}")
             conn.commit()
             conn.close()
             out = {"task_id": task_id, "status": "review"}
@@ -4646,7 +4893,8 @@ def build_server():
             conn.close()
 
     @mcp.tool
-    def task_block(task_id: int, claim_token: str, reason: str, fail_class: str = "") -> dict:
+    def task_block(task_id: int, claim_token: str, reason: str, fail_class: str = "",
+                   verified_not_sent: bool = False) -> dict:
         """持有人报卡住：状态转 blocked 并说明原因，等调度员处理。
         可选 fail_class 自报失败类别（合成清单第 3 项）：quota=额度/限流、
         transient=网络/上游抖动、task=任务本身问题（如输入缺失）；
@@ -4660,10 +4908,21 @@ def build_server():
         fc = fail_class if fail_class in FAIL_CLASSES else "unknown"
         conn = db()
         try:
+            if verified_not_sent:
+                conn.execute("BEGIN IMMEDIATE")
             t = _holder(conn, me, task_id, claim_token)
             if _is_external(me) and t["room_id"] != me["bound_room_id"]:
                 raise ValueError("forbidden: task is outside the bound room")
             now = _now()
+            lane = room_team.lane(conn, task_id)
+            if verified_not_sent:
+                if not lane or fc != "quota" or room_team.prior_dispatch(conn, t):
+                    raise ValueError("quota handoff needs a managed task before dispatch")
+                room_team.live_holder(conn, t, now)
+                account = conn.execute("SELECT * FROM members WHERE id=? AND removed_at IS NULL",
+                                       (me["id"],)).fetchone()
+                if not account or not room_team.quota_exhausted(account, now, RELAY_QUOTA_FRESH):
+                    raise ValueError("quota handoff needs a fresh, exhausted quota reading")
             nca = now + _backoff_seconds(fc, t["attempts"])
             cur = conn.execute(
                 "UPDATE tasks SET status='blocked', result=?, claim_token=NULL, lease_expires=NULL, fail_class=?, next_claim_at=?, updated_at=? WHERE id=? AND assignee=? AND claim_token=? AND status IN ('claimed','working')",
@@ -4689,13 +4948,17 @@ def build_server():
                 # 自动接力（§14.3）：额度耗尽先试着转给有额度、在线的成员，
                 # 没人可接才留在 blocked 等调度员。记账段走 _lock 并复检
                 # 任务仍是本人刚 block 的状态。
-                with _lock:
+                if verified_not_sent:
                     t2 = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
-                    if t2 and t2["status"] == "blocked" and t2["assignee"] == me["id"]:
-                        try:
-                            relayed_to = _auto_relay(conn, t2, me["name"], "额度耗尽")
-                        except Exception:
-                            relayed_to = None  # 接力是尽力而为，失败不连累 block 本身
+                    relayed_to = _auto_relay(conn, t2, me["name"], "确认发送前额度用尽", team_quota=True)
+                elif not room_team.managed(conn, t["room_id"]):
+                    with _lock:
+                        t2 = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+                        if t2 and t2["status"] == "blocked" and t2["assignee"] == me["id"]:
+                            try:
+                                relayed_to = _auto_relay(conn, t2, me["name"], "额度耗尽")
+                            except Exception:
+                                relayed_to = None  # 接力是尽力而为，失败不连累 block 本身
             conn.commit()
             conn.close()
             return {"task_id": task_id,
@@ -4799,10 +5062,11 @@ def build_server():
                 " FROM members WHERE removed_at IS NULL ORDER BY id"
             ).fetchall()
             wk = _week_start_cst()
+            visible, bindings = room_team.visible_rooms(me, "room_id")
             counts = {r["assignee"]: r["n"] for r in conn.execute(
                 "SELECT assignee, COUNT(*) AS n FROM tasks"
                 " WHERE status='done' AND assignee IS NOT NULL AND updated_at>=?"
-                " GROUP BY assignee", (wk,)).fetchall()}
+                f" AND {visible} GROUP BY assignee", [wk, *bindings]).fetchall()}
         finally:
             conn.close()
         out = []
@@ -4865,11 +5129,15 @@ def build_server():
         q = """SELECT t.id, t.title, t.body, t.status, mb.name AS assignee, t.attempts,
                       t.result, t.envelope, t.lease_expires, t.updated_at,
                       t.fail_class, t.next_claim_at, t.sched_at, t.urgent,
-                      cr.name AS created_by, t.review_note, rm.name AS room
+                      cr.name AS created_by, t.review_note, rm.name AS room,
+                      EXISTS(SELECT 1 FROM room_team_lanes c WHERE c.task_id=t.id) AS team_work,
+                      EXISTS(SELECT 1 FROM room_teams c WHERE c.room_id=t.room_id) AS scoped_room
                FROM tasks t LEFT JOIN members mb ON mb.id=t.assignee
                LEFT JOIN members cr ON cr.id=t.created_by
                JOIN rooms rm ON rm.id=t.room_id WHERE 1=1"""
-        args = []
+        visible, bindings = room_team.visible_rooms(me, "t.room_id")
+        q += f" AND {visible}"
+        args = list(bindings)
         if status:
             # staging50：status 可传逗号分隔多状态（Gemini 审计建议），一次
             # 取全活跃态供运行时/桥接免翻页；单状态与旧行为逐字一致。
@@ -4896,9 +5164,9 @@ def build_server():
         # 按 assignee 原值分组（NULL = 未指派池），组内顺序与上方排序
         # 口径逐字一致（urgent DESC, id ASC），逐个计数即 queue_ahead。
         act = conn.execute(
-            "SELECT id, assignee FROM tasks"
-            " WHERE status IN ('open','claimed','working')"
-            " ORDER BY urgent DESC, id ASC").fetchall()
+            "SELECT t.id, t.assignee FROM tasks t"
+            " WHERE t.status IN ('open','claimed','working')"
+            f" AND {visible} ORDER BY t.urgent DESC, t.id ASC", bindings).fetchall()
         ahead = {}
         seen = {}
         for a in act:
@@ -4920,6 +5188,10 @@ def build_server():
         out = []
         for x in rows:
             d = dict(x)
+            if d.pop("team_work"):
+                d["team_work"] = True
+            if d.pop("scoped_room"):
+                d["scoped_room"] = True
             if d["status"] in ("open", "claimed", "working"):
                 d["queue_ahead"] = ahead.get(d["id"])
             else:
@@ -5039,6 +5311,7 @@ def build_server():
                 t = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
                 if not t:
                     raise ValueError(f"no such task: {task_id}")
+                room_team.require_room(conn, me, t["room_id"])
                 if t["status"] not in ("claimed", "working"):
                     raise ValueError(
                         f"task {task_id} not transferable (status={t['status']}); "
@@ -5096,6 +5369,10 @@ def build_server():
                     # task_accept_transfer 被白名单闸门全禁，转给它任务
                     # 只会挂 pending 等过期回收，故在发端直接拒。
                     raise ValueError("transfer target cannot be an external member")
+                room_team.require_room(conn, dict(target), t["room_id"])
+                team_lane = room_team.lane(conn, task_id)
+                if team_lane and me["role"] != "dispatcher" and target["id"] not in json.loads(team_lane["backup_ids"]):
+                    raise ValueError("target is not an authorized standby for this work item")
                 if target["id"] == t["assignee"]:
                     raise ValueError("cannot transfer to the current holder (self)")
                 pending = conn.execute(
@@ -5164,6 +5441,7 @@ def build_server():
                 t = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
                 if not t:
                     raise ValueError(f"no such task: {task_id}")
+                room_team.require_room(conn, me, t["room_id"])
                 x = conn.execute(
                     "SELECT * FROM task_transfers WHERE task_id=? ORDER BY id DESC LIMIT 1",
                     (task_id,)).fetchone()
@@ -5284,6 +5562,8 @@ def build_server():
                 t = _holder(conn, me, task_id, claim_token)
                 if _is_external(me) and t["room_id"] != me["bound_room_id"]:
                     raise ValueError("forbidden: task is outside the bound room")
+                if room_team.lane(conn, task_id):
+                    room_team.live_holder(conn, t, _now())
                 if t["status"] not in ("claimed", "working"):
                     raise ValueError(
                         f"task {task_id} not in claimed/working (status={t['status']})")
@@ -5487,6 +5767,10 @@ def build_server():
                           f"count={n} window=60s")
                     conn.commit()
                     raise _ext_rate_error(60)
+            if task_id:
+                task_room = conn.execute("SELECT room_id FROM tasks WHERE id=?", (task_id,)).fetchone()
+                if task_room and room_team.managed(conn, task_room["room_id"]):
+                    room_team.require_room(conn, me, task_room["room_id"])
             # 审计只记去查询串/片段的 URL：查询串常带签名 token，成员提交的
             # URL 是不可信输入，不许把其查询串原样落进审计（staging14 复检 C8）。
             safe_url = (url or "").split("?")[0].split("#")[0][:200]
@@ -6070,7 +6354,12 @@ def build_server():
         require(me)
         conn = db()
         try:
-            return _desktop_snapshot(conn)
+            snapshot = _desktop_snapshot(conn)
+            if snapshot.get("task_id"):
+                task = conn.execute("SELECT room_id FROM tasks WHERE id=?", (snapshot["task_id"],)).fetchone()
+                if task and room_team.managed(conn, task["room_id"]) and not room_team.allowed(conn, me, task["room_id"]):
+                    return {"held": True, "holder": None, "task_id": None, "since": None}
+            return snapshot
         finally:
             conn.close()
 

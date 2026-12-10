@@ -3,6 +3,7 @@ import {completeWithEnvelope, discoverPublishedHub, settleTaskMemory, loadTaskMe
 import {classifyChat, quotaAllowsChat} from './chat-policy.mjs';
 import {listActiveTasks, approvalDecision, validHost, isHubNetworkFailure, isHubRetryableFailure} from './runtime-helpers.mjs';
 import {parseQuotaSnapshot, quotaDue} from './quota-policy.mjs';
+import {parseTeamReply, teamInstructions, teamMemory, teamOperationID} from './room-team-contract.mjs';
 /**
  * Pack Mac runtime v1 (stage B1) - hosted member agent (absent).
  *
@@ -267,8 +268,8 @@ const receiptPath = path.join(DIR, "delivery-receipts.json");
 let deliveryReceipts;
 try { deliveryReceipts = JSON.parse(readFileSync(receiptPath, "utf8")); }
 catch (e) { if (e.code === "ENOENT") deliveryReceipts = {}; else throw e; }
-function storeReceipt(task, reply, chatUrl) {
-  deliveryReceipts[task.id] = { taskId: task.id, title: task.title, body: task.body, reply, chatUrl, state: "pending" };
+function storeReceipt(task, reply, chatUrl, childPlan = null) {
+  deliveryReceipts[task.id] = { taskId: task.id, title: task.title, body: task.body, reply, chatUrl, childPlan, state: "pending" };
   saveReceipts();
 }
 function saveReceipts() {
@@ -282,7 +283,16 @@ function matchingReceipt(task) {
 }
 async function completeSafely(task, claimToken, receipt, expectedAttempt = task.attempts + 1) {
   const artifacts=[];
-  if (!receipt.memorySettlement) { receipt.memorySettlement=await settleTaskMemory({call:tool},task,receipt.reply); saveReceipts(); if(receipt.memorySettlement.written) console.log(`task ${task.id} memory version=${receipt.memorySettlement.version_id} written`); }
+  if (task.team_work && receipt.childPlan) {
+    const plan = receipt.childPlan;
+    const child = await tool("task_team_child_create", {
+      ...plan, task_id: task.id, claim_token: claimToken, operation_id: teamOperationID(task.id, plan),
+    });
+    receipt.reply = `已建立子群「${plan.name}」，共 ${child.task_ids.length} 项分工。完成后结果会回到原群。`;
+    receipt.childPlan = null;
+    saveReceipts();
+  }
+  if (!task.scoped_room && !receipt.memorySettlement) { receipt.memorySettlement=await settleTaskMemory({call:tool},task,receipt.reply); saveReceipts(); if(receipt.memorySettlement.written) console.log(`task ${task.id} memory version=${receipt.memorySettlement.version_id} written`); }
   if (Array.from(receipt.reply).length > 500) {
     const dir=path.join(DIR,"results"); mkdirSync(dir,{recursive:true,mode:0o700});
     const target=path.join(dir,`task-${task.id}-attempt-${expectedAttempt}.txt`);
@@ -356,7 +366,7 @@ async function processTask(task) {
   const ctok = claim.claim_token;
   if (!ctok) throw new Error("missing_claim_token");
   const state = { runStarted: false, memories: null, transferChecked: false,
-    approvalRequested: false, approvalDone: false, approvalWait: null,
+    approvalRequested: false, approvalDone: false, approvalWait: null, teamContext: null,
     approvedHosts: new Set(), driverResult: null, driverError: null };
   for (let attempt = 1; attempt <= 3; attempt++) {
     try { await processClaimedTask(task, ctok, transferred, expectedAttempt, state); return; }
@@ -385,6 +395,21 @@ async function processClaimedTask(task, ctok, transferred, expectedAttempt, stat
     await completeSafely(task, ctok, saved, expectedAttempt);
     return;
   }
+  if (task.team_work && !state.teamContext) {
+    let context = await tool("task_team_context", {task_id: task.id, claim_token: ctok});
+    if (!context.quota_exhausted && context.has_standby && Date.now() - quotaLastSuccess >= 60000) {
+      await collectQuota();
+      context = await tool("task_team_context", {task_id: task.id, claim_token: ctok});
+    }
+    if (context.quota_exhausted && context.has_standby) {
+      await tool("task_block", {
+        task_id: task.id, claim_token: ctok, fail_class: "quota",
+        reason: "发送前确认账号额度用尽", verified_not_sent: true,
+      });
+      return;
+    }
+    state.teamContext = context;
+  }
   if (!state.runStarted) {
   try {
     const run = await tool("run_start", {task_id:task.id, claim_token:ctok});
@@ -396,6 +421,10 @@ async function processClaimedTask(task, ctok, transferred, expectedAttempt, stat
     }
     throw e;
   }
+  }
+  if (!state.memories && task.scoped_room) {
+    const context = state.teamContext || await tool("room_summary_get", {room: task.room});
+    state.memories = [{scope: "task-room", text: teamMemory(context)}];
   }
   if (!state.memories) state.memories = await loadTaskMemory({call:tool},task);
   const memories = state.memories;
@@ -494,7 +523,7 @@ async function processClaimedTask(task, ctok, transferred, expectedAttempt, stat
     approvedHosts.add(host);
   }
   await tool("task_update", { task_id: task.id, claim_token: ctok, note: "开始执行" });
-  const prompt = `${memoryText}\n\n任务#${task.id}：${task.title}\n${task.body}\n完成后请把成果作为回复正文给出。${transferInstructions(task)}`;
+  const prompt = `${memoryText}\n\n任务#${task.id}：${task.title}\n${task.body}\n完成后请把成果作为回复正文给出。${transferInstructions(task)}${teamInstructions(state.teamContext)}`;
   if (state.driverError) {
     await tool("task_block", { task_id: task.id, claim_token: ctok, reason: `驾驶层失败: ${state.driverError}` });
     return;
@@ -532,6 +561,14 @@ async function processClaimedTask(task, ctok, transferred, expectedAttempt, stat
   if (!res.threadVerified) {
     await tool("task_block", { task_id: task.id, claim_token: ctok, reason: "落点核对失败，未发送" });
     return;
+  }
+  if (task.team_work) {
+    const proposal = parseTeamReply(res.reply, state.teamContext);
+    if (proposal) {
+      storeReceipt(task, "", res.chatUrl || "", proposal);
+      await completeSafely(task, ctok, deliveryReceipts[task.id], expectedAttempt);
+      return;
+    }
   }
   try {
     const moved=await transferFromReply({call:tool},task,res.reply,ctok);

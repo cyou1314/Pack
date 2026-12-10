@@ -80,6 +80,9 @@ final class AppState: ObservableObject {
     @Published var roomDialogName = ""
     @Published var roomRenameFrom: String?
     @Published var roomDialogError = ""
+    @Published var selectedRoomAgents: Set<String> = []
+    @Published var roomSaving = false
+    private var roomCreationOperation = UUID()
     @Published var memberRunDurations: [Int: TimeInterval] = [:]
     @Published var memberRunsLoading = false
     @Published var memberSkills: [AssignedSkill] = []
@@ -336,6 +339,7 @@ final class AppState: ObservableObject {
                                provider: optStringVal($0["provider"]).flatMap { $0.isEmpty ? nil : $0 },
                                loginState: optStringVal($0["login_state"]),
                                kind: optStringVal($0["kind"]),
+                               accessMode: optStringVal($0["access_mode"]),
                                quotaWeekUsedPct: optDoubleVal($0["quota_week_used_pct"]),
                                quotaWeekResetAt: optDoubleVal($0["quota_week_reset_at"]),
                                quotaExtraLeft: optIntVal($0["quota_extra_left"]),
@@ -881,26 +885,73 @@ final class AppState: ObservableObject {
 
     func openRoomDialog(rename: String? = nil) {
         roomRenameFrom = rename; roomDialogName = rename ?? ""; roomDialogError = ""; showRoomDialog = true
+        selectedRoomAgents = []
+        roomCreationOperation = UUID()
     }
 
     func saveRoom() {
+        guard !roomSaving else { return }
         guard let client else { roomDialogError = "中枢未连接"; return }
         let name = roomDialogName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, name.count <= 40, !name.contains(where: { $0.isWhitespace || $0 == "/" || $0 == "\\" }) else {
             roomDialogError = "名称须为 1–40 字，不能包含空格或斜杠"; return
         }
         let old = roomRenameFrom
+        let selected = selectedRoomAgents.sorted()
+        let operation = roomCreationOperation.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let generation = clientGeneration
+        roomSaving = true
         Task {
+            defer { roomSaving = false }
             do {
                 if let old {
                     _ = try await client.call(name: "room_rename", args: ["room": old, "new_name": name])
                     if let draft = roomDrafts.removeValue(forKey: old) { roomDrafts[name] = draft; PackPreferences.current.set(roomDrafts, forKey: "pack.roomDrafts") }
                     if currentRoom == old { currentRoom = name }
-                } else { _ = try await client.call(name: "room_create", args: ["name": name]) }
+                } else if selected.isEmpty {
+                    _ = try await client.call(name: "room_create", args: ["name": name])
+                } else {
+                    _ = try await client.call(name: "room_team_create", args: [
+                        "name": name, "member_names": selected, "operation_id": operation
+                    ])
+                }
+                guard generation == clientGeneration else { return }
                 showRoomDialog = false
                 if currentRoom != name { selectRoom(name) } else { await refresh() }
-            } catch { roomDialogError = "操作未完成，请检查连接后重试" }
+            } catch HubError.toolError(let detail) {
+                roomDialogError = detail
+            } catch {
+                roomDialogError = "没有收到可靠回执。请保持原房间名和成员选择，再次核对提交。"
+            }
         }
+    }
+
+    func roomTeam() async throws -> PackRoomTeam {
+        guard let client else { throw HubError.badResponse("Hub unavailable") }
+        let scope = collaborationScope
+        let response = try await client.roomTeamRoster(room: currentRoom)
+        let knownRoom = rooms.first { $0.name == currentRoom }
+        guard collaborationScope == scope, knownRoom.map({ $0.id == response.id }) ?? true else {
+            throw HubError.badResponse("Room changed")
+        }
+        return response
+    }
+
+    func launchRoomTeam(roomID: Int, title: String, brief: String, work: [PackRoomWorkItem],
+                        delegate: Bool, operation: UUID) async throws -> [Int] {
+        guard let client, rooms.contains(where: { $0.id == roomID && $0.name == currentRoom }) else {
+            throw HubError.badResponse("Room changed")
+        }
+        let scope = collaborationScope
+        let response = try await client.call(name: "room_team_launch", args: [
+            "room_id": roomID, "title": title, "brief": brief, "lanes": work.map(\.arguments),
+            "delegate": delegate, "operation_id": operation.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        ])
+        guard scope == collaborationScope, intVal(response["room_id"]) == roomID,
+              let taskIDs = response["task_ids"] as? [Int], taskIDs.count == work.count else {
+            throw HubError.badResponse("Team operation receipt could not be verified")
+        }
+        return taskIDs
     }
 
     func archiveRoom(_ name: String) {
