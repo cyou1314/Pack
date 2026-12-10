@@ -136,7 +136,7 @@ async def scenario(port, dispatcher):
     child = confirmed(await send("other-ai", "task_team_child_create", **proposed))
     assert confirmed(await send("other-ai", "task_team_child_create", **proposed))["task_ids"] == child["task_ids"]
     denied(await send("other-ai", "task_team_child_create", **{**proposed, "name": "second-child", "operation_id": op()}))
-    denied(await send("other-ai", "room_read_new", room=proposed["name"]))
+    denied(await send("muse-a", "room_read_new", room=proposed["name"]))
     child_id = child["task_ids"][0]
     token_child = confirmed(await send("muse-c", "task_claim", task_id=child_id))["claim_token"]
     denied(await send("muse-c", "task_team_child_create", **{**proposed, "task_id": child_id,
