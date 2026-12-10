@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 package enum AgentLongTaskError: Error, Equatable {
     case invalidInput
@@ -44,6 +45,12 @@ struct AgentLongTaskStep: Codable, Sendable {
 }
 
 struct AgentLongTaskJob: Codable, Sendable {
+    struct Retry: Codable, Sendable {
+        let stepID: UUID
+        let attempt: Int
+        let notBefore: Date
+    }
+
     let schemaVersion: Int
     let id: UUID
     let title: String
@@ -55,6 +62,7 @@ struct AgentLongTaskJob: Codable, Sendable {
     var deadline: Date
     var budgetMicrosUSD: Int64
     var state: AgentLongTaskPhase = .queued
+    var retry: Retry? = nil
     var steps: [AgentLongTaskStep]
 
     func isValid() throws -> Bool {
@@ -64,6 +72,8 @@ struct AgentLongTaskJob: Codable, Sendable {
               deadline.timeIntervalSince1970.isFinite, deadline > createdAt, budgetMicrosUSD > 0,
               (1...AgentLongTaskInput.maximumItems).contains(steps.count),
               Set(steps.map(\.id)).count == steps.count,
+              retry.map({ (1...6).contains($0.attempt) && $0.notBefore.timeIntervalSince1970.isFinite
+                  && $0.stepID == steps.first(where: { $0.state == .pending })?.id }) ?? true,
               state == .finished || steps.contains(where: { $0.state == .pending }) else {
             return false
         }
@@ -114,6 +124,7 @@ package struct AgentLongTaskSnapshot: Identifiable, Sendable {
     package let phase: AgentLongTaskPhase
     package let inFlight: UUID?
     package let waitingForNetwork: Bool
+    package let retryAfter: Date?
     package let deadline: Date
     package let budgetMicrosUSD: Int64
     package let items: [Item]
@@ -131,6 +142,7 @@ package actor AgentLongTaskQueue {
     private let now: @Sendable () -> Date
     private var jobs: [UUID: AgentLongTaskJob]
     private var worker: Task<Void, Never>?
+    private var retryWake: Task<Void, Never>?
     private var active: (job: UUID, step: UUID)?
     private var online = false
     private var restoring = false
@@ -177,6 +189,7 @@ package actor AgentLongTaskQueue {
     package func setOnline(_ available: Bool) {
         guard online != available else { return }
         online = available
+        if !available { retryWake?.cancel(); retryWake = nil }
         changed()
         startWorker()
     }
@@ -213,6 +226,7 @@ package actor AgentLongTaskQueue {
             let phase = storageFailed && job.state != .finished ? .blocked : job.state
             return .init(id: job.id, title: job.title, profileName: job.profileName, phase: phase,
                 inFlight: inFlight, waitingForNetwork: phase == .queued && !online && inFlight == nil,
+                retryAfter: phase == .queued && online && inFlight == nil ? job.retry?.notBefore : nil,
                 deadline: job.deadline, budgetMicrosUSD: job.budgetMicrosUSD,
                 items: job.steps.map { .init(id: $0.id, source: $0.source, state: $0.state) })
         }
@@ -309,6 +323,7 @@ package actor AgentLongTaskQueue {
               job.deadline > now() || renewDeadline else { throw AgentLongTaskError.stateChanged }
         if job.state == .budget && newBudget == nil { throw AgentLongTaskError.budgetOutsideProfile }
         job.budgetMicrosUSD = budget
+        job.retry = nil
         if job.deadline <= now() { job.deadline = now().addingTimeInterval(Double(job.hours * 3600)) }
         job.state = .queued
         try save(job)
@@ -322,6 +337,7 @@ package actor AgentLongTaskQueue {
             throw AgentLongTaskError.stateChanged
         }
         job.steps[index].state = .omitted
+        job.retry = nil
         job.state = job.steps.contains(where: { $0.state == .pending }) ? .paused : .finished
         try save(job)
     }
@@ -332,6 +348,7 @@ package actor AgentLongTaskQueue {
             throw AgentLongTaskError.stateChanged
         }
         job.state = .finished
+        job.retry = nil
         try save(job)
     }
 
@@ -388,7 +405,7 @@ package actor AgentLongTaskQueue {
         try requireStorage()
         do {
             try store.save(job, existingCount: jobs.count, replacing: jobs[job.id] != nil)
-        } catch AgentLongTaskError.capacity {
+        } catch AgentLongTaskError.capacity where jobs[job.id] == nil {
             throw AgentLongTaskError.capacity
         } catch {
             storageFailed = true
@@ -399,17 +416,52 @@ package actor AgentLongTaskQueue {
         changed()
     }
 
+    private var nextReady: AgentLongTaskJob? {
+        let date = now()
+        return orderedJobs.first { job in
+            job.state == .queued && (job.deadline <= date || (job.retry?.notBefore ?? .distantPast) <= date)
+        }
+    }
+
     private func startWorker() {
-        guard restored, online, !storageFailed, worker == nil,
-              jobs.values.contains(where: { $0.state == .queued }) else { return }
+        guard restored, online, !storageFailed, worker == nil else { return }
+        retryWake?.cancel()
+        retryWake = nil
+        guard nextReady != nil else {
+            let wakes = jobs.values.compactMap { job -> Date? in
+                guard job.state == .queued, let retry = job.retry else { return nil }
+                return min(retry.notBefore, job.deadline)
+            }
+            if let next = wakes.min() {
+                let delay = min(60, max(0.1, next.timeIntervalSince(now())))
+                retryWake = Task { [weak self] in
+                    do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                    await self?.wakeRetries()
+                }
+            }
+            return
+        }
         worker = Task { await drain() }
+    }
+
+    private func wakeRetries() {
+        retryWake = nil
+        startWorker()
     }
 
     func waitForWorker() async { await worker?.value }
 
     private func drain() async {
-        defer { active = nil; worker = nil; changed() }
-        while online && !storageFailed, let job = orderedJobs.first(where: { $0.state == .queued }),
+        let activity = ProcessInfo.processInfo.beginActivity(
+            options: .userInitiatedAllowingIdleSystemSleep, reason: "Run approved Pack long tasks")
+        defer {
+            ProcessInfo.processInfo.endActivity(activity)
+            active = nil
+            worker = nil
+            changed()
+            startWorker()
+        }
+        while online && !storageFailed, let job = nextReady,
               let step = job.steps.first(where: { $0.state == .pending }) {
             active = (job.id, step.id)
             changed()
@@ -441,6 +493,7 @@ package actor AgentLongTaskQueue {
             guard job.state != .finished,
                   job.steps.first(where: { $0.state == .pending })?.id == step.id else { return true }
             job.state = .needsReview
+            job.retry = nil
             try save(job)
             return true
         }
@@ -460,6 +513,9 @@ package actor AgentLongTaskQueue {
             return
         } catch AgentCostLedgerError.runBudgetExceeded {
             fail(snapshot.id, phase: .budget)
+        } catch AgentVaultError.keychainFailure(let status)
+            where status == errSecInteractionNotAllowed || status == errSecNotAvailable {
+            await deferLockedKeychain(snapshot.id, step: step)
         } catch {
             do {
                 if try await recover(jobID: snapshot.id, step: step) { return }
@@ -470,12 +526,29 @@ package actor AgentLongTaskQueue {
         }
     }
 
+    private func deferLockedKeychain(_ id: UUID, step: AgentLongTaskStep) async {
+        do {
+            if try await recover(jobID: id, step: step) { return }
+            var job = try job(id)
+            guard job.state == .queued else { return }
+            let attempt = (job.retry?.attempt ?? 0) + 1
+            guard attempt <= 6 else { fail(id, phase: .blocked); return }
+            let delay = min(60, 5 * (1 << (attempt - 1)))
+            job.retry = .init(stepID: step.id, attempt: attempt,
+                              notBefore: now().addingTimeInterval(Double(delay)))
+            try save(job)
+        } catch {
+            fail(id, phase: .blocked)
+        }
+    }
+
     private func permitDispatch(_ id: UUID) throws {
         try requireStorage()
         var job = try job(id)
         guard job.state == .queued else { throw AgentLongTaskError.dispatchDeferred }
         guard job.deadline > now() else {
             job.state = .expired
+            job.retry = nil
             try save(job)
             throw AgentLongTaskError.dispatchDeferred
         }
@@ -489,6 +562,7 @@ package actor AgentLongTaskQueue {
             return
         }
         job.steps[index].state = .completed
+        job.retry = nil
         if job.steps.allSatisfy({ $0.state != .pending }) { job.state = .finished }
         try save(job)
     }
@@ -496,6 +570,7 @@ package actor AgentLongTaskQueue {
     private func fail(_ id: UUID, phase: AgentLongTaskPhase) {
         guard var job = jobs[id], job.state != .finished else { return }
         job.state = phase
+        job.retry = nil
         // save already disables dispatch if the writer cannot establish the durable state.
         try? save(job)
     }

@@ -305,6 +305,7 @@ struct AgentLongTaskView: View {
 
     private func status(_ job: AgentLongTaskSnapshot) -> String {
         if job.waitingForNetwork { return "等待联网" }
+        if let retry = job.retryAfter { return "等待钥匙串 · \(retry.formatted(date: .omitted, time: .standard)) 重试" }
         switch job.phase {
         case .queued: return job.inFlight == nil ? "排队中" : "处理中"
         case .paused: return "已暂停"

@@ -63,7 +63,9 @@ struct AgentLongTaskStore: Sendable {
             throw AgentLongTaskError.storage
         }
         let data = try JSONEncoder().encode(job)
-        guard data.count <= Self.fileLimit else { throw AgentLongTaskError.capacity }
+        // Reserve room for retry metadata and longer terminal state names.
+        let writeLimit = replacing ? Self.fileLimit : Self.fileLimit - 4096
+        guard data.count <= writeLimit else { throw AgentLongTaskError.capacity }
         let temporary = directory.appendingPathComponent(".write-" + UUID().uuidString + ".tmp")
         let fd = Darwin.open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
                              mode_t(0o600))

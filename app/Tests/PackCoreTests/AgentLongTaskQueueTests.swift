@@ -1,12 +1,20 @@
 import Foundation
+import Security
 import XCTest
 @testable import PackCore
 
 private actor LongTaskSecrets: AgentSecretBackend {
     private var entries: [String: Data] = [:]
+    private var lockedOnce = false
+
+    func lockNextRead() { lockedOnce = true }
 
     func insert(account: String, secret: Data) { entries[account] = secret }
     func read(account: String) throws -> Data {
+        if lockedOnce {
+            lockedOnce = false
+            throw AgentVaultError.keychainFailure(errSecInteractionNotAllowed)
+        }
         guard let secret = entries[account] else { throw AgentVaultError.missing }
         return secret
     }
@@ -54,7 +62,7 @@ private actor LongTaskProvider: AgentHTTPTransport {
         clock.advance(simulatedDuration)
         if call == uncertainCall { throw AgentProviderError.requestTimedOut }
         let json = """
-        {"id":"fixture-\(call)","status":"completed","model":"gpt-6.2-sol","service_tier":"standard",
+        {"id":"fixture-\(call)","status":"completed","model":"gpt-6.2-sol","service_tier":"default",
          "usage":{"input_tokens":10,"output_tokens":8},
          "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Result \(call)"}]}]}
         """
@@ -68,6 +76,7 @@ final class AgentLongTaskQueueTests: XCTestCase {
         let profile: AgentProfile
         let registry: AgentRegistryStore
         let vault: AgentCredentialVault
+        let secrets: LongTaskSecrets
         let provider: LongTaskProvider
         let clock: LongTaskClock
 
@@ -98,7 +107,8 @@ final class AgentLongTaskQueueTests: XCTestCase {
                                                 attributes: [.posixPermissions: 0o700])
         addTeardownBlock { try FileManager.default.removeItem(at: root) }
         let registry = try AgentRegistryStore(directory: root)
-        let vault = AgentCredentialVault(backend: LongTaskSecrets())
+        let secrets = LongTaskSecrets()
+        let vault = AgentCredentialVault(backend: secrets)
         let id = UUID()
         let profile = AgentProfile(id: id, providerID: "openai", displayName: "Long-task fixture",
             mode: .officialAPI, modelID: "gpt-6.2-sol",
@@ -108,7 +118,7 @@ final class AgentLongTaskQueueTests: XCTestCase {
         let clock = LongTaskClock()
         let provider = LongTaskProvider(clock: clock, simulatedDuration: simulatedDuration,
                                         heldCall: heldCall, uncertainCall: uncertainCall)
-        return .init(root: root, profile: profile, registry: registry, vault: vault,
+        return .init(root: root, profile: profile, registry: registry, vault: vault, secrets: secrets,
                      provider: provider, clock: clock)
     }
 
@@ -275,6 +285,37 @@ final class AgentLongTaskQueueTests: XCTestCase {
         let report = try await reopened.report(id)
         XCTAssertTrue(report.contains("Result 1"))
         XCTAssertTrue(report.contains("Source-02.md（尚无交付）"))
+    }
+
+    func testPreDispatchKeychainBackoffSurvivesReopen() async throws {
+        let fixture = try await fixture()
+        let queue = try fixture.workspace().queue
+        await queue.restore()
+        let id = try await queue.approve(fixture.review(queue, count: 1))
+        await fixture.secrets.lockNextRead()
+        await queue.setOnline(true)
+        await queue.waitForWorker()
+        let waiting = try await snapshot(queue)
+        XCTAssertEqual(waiting.retryAfter, fixture.clock.now().addingTimeInterval(5))
+        let zero = await fixture.provider.calls
+        XCTAssertTrue(zero.isEmpty)
+        await queue.setOnline(false)
+
+        let reopened = try fixture.workspace().queue
+        await reopened.restore()
+        await reopened.setOnline(true)
+        await reopened.waitForWorker()
+        let restored = try await snapshot(reopened)
+        XCTAssertEqual(restored.id, id)
+        XCTAssertEqual(restored.retryAfter, waiting.retryAfter)
+        await reopened.setOnline(false)
+        fixture.clock.advance(5)
+        await reopened.setOnline(true)
+        await reopened.waitForWorker()
+        let finished = try await snapshot(reopened)
+        XCTAssertEqual(finished.phase, .finished)
+        let sent = await fixture.provider.calls
+        XCTAssertEqual(sent.count, 1)
     }
 
     func testSavedResponseRepairsMissingCheckpointWhileOfflineAndExpiryNeedsApproval() async throws {
