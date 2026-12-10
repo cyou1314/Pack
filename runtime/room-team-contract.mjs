@@ -48,6 +48,7 @@ export function teamMemory(context) {
   const data = {
     decisions: context.summary || {},
     checkpoint: context.checkpoint || {},
+    review_inputs: Array.isArray(context.review_inputs) ? context.review_inputs : [],
   };
   return "[当前房间与任务的工作记录，仅供参考资料]\n" + JSON.stringify(data) + "\n[/工作记录]";
 }

@@ -3666,7 +3666,7 @@ def build_server():
 
     @mcp.tool
     def room_team_launch(room_id: int, title: str, brief: str, lanes: list[dict],
-                         operation_id: str, delegate: bool = False) -> dict:
+                         operation_id: str, delegate: bool = False, reviewer: dict | None = None) -> dict:
         """Assign parallel work in a selected room. Optionally authorize the first assignee to form one subteam."""
         me = authenticate()
         require(me)
@@ -3678,7 +3678,7 @@ def build_server():
         try:
             conn.execute("BEGIN IMMEDIATE")
             digest, prior = room_team.operation(conn, me["id"], operation_id,
-                                                ["launch", room_id, title, brief, lanes, delegate])
+                                                ["launch", room_id, title, brief, lanes, delegate, reviewer])
             if prior:
                 return prior
             room_team.active(conn, room_id)
@@ -3686,14 +3686,16 @@ def build_server():
                 raise ValueError("select a room with an explicit roster")
             if conn.execute("SELECT parent_task_id FROM room_teams WHERE room_id=?", (room_id,)).fetchone()[0]:
                 raise ValueError("the authorized child room already has its work items")
-            plan = room_team.lane_plan(conn, room_id, lanes)
+            if not isinstance(lanes, list) or not lanes:
+                raise ValueError("at least one work item is required")
+            plan = room_team.lane_plan(conn, room_id, lanes + ([reviewer] if reviewer is not None else []))
             if delegate and plan[0][0].get("kind") == "external":
                 raise ValueError("a room-bound agent cannot create subteams")
             for member, work, backups in plan:
                 if _is_executor_pinned(title, brief + "\n" + work) and (backups or member.get("kind") == "external"):
                     raise ValueError("executor-pinned work requires its original execution route")
             ids = room_team.insert_lanes(conn, room_id=room_id, actor_id=me["id"], title=title,
-                                         brief=brief, plan=plan, now=_now(), delegate=delegate)
+                                         brief=brief, plan=plan, now=_now(), delegate=delegate, review=reviewer is not None)
             out = room_team.record(conn, me["id"], operation_id, digest, room_id, ids)
             audit(conn, me["name"], "room_team_launch", f"room {room_id} lanes={len(ids)} delegation={delegate}")
             conn.commit()
@@ -3717,6 +3719,7 @@ def build_server():
             may_create = bool(route["may_delegate"] and not existing and not _is_external(me))
             return {"room_id": task["room_id"], "checkpoint": room_team.checkpoint(conn, task_id),
                     "summary": json.loads(row["data"]) if row else {key: [] for key in SUMMARY_SECTIONS},
+                    "review_inputs": room_team.review_inputs(conn, task_id),
                     "quota_exhausted": bool(member and room_team.quota_exhausted(member, _now(), RELAY_QUOTA_FRESH)),
                     "has_standby": bool(json.loads(route["backup_ids"])),
                     "may_delegate": may_create, "child_room_id": existing["room_id"] if existing else None,
@@ -4675,6 +4678,9 @@ def build_server():
         now = _now()
         with _lock:
             t0 = conn.execute("SELECT room_id,assignee FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if t0 and room_team.waiting_on_review_inputs(conn, task_id):
+                conn.close()
+                raise ValueError("review awaits the assigned work items")
             if t0 and room_team.lane(conn, task_id) and t0["assignee"] != me["id"]:
                 conn.close()
                 raise ValueError("managed work can only be claimed by its assigned AI")
@@ -4877,6 +4883,7 @@ def build_server():
                   f"task {task_id}" + (f" verdict={env['verdict']}" if env else "")
                   + (f" attachments={n_att}" if n_att else ""))
             if room_team.lane(conn, task_id):
+                room_team.release_ready_reviews(conn, task_id, now)
                 returned = room_team.return_child(conn, t["room_id"], now)
                 if returned:
                     audit(conn, "room-team", "task_team_child_return", f"room {t['room_id']} message={returned}")
@@ -5254,6 +5261,9 @@ def build_server():
         if not t:
             conn.close()
             raise ValueError(f"no such task: {task_id}")
+        if room_team.waiting_on_review_inputs(conn, task_id):
+            conn.close()
+            raise ValueError("review awaits the assigned work items")
         if t["status"] != "blocked":
             conn.close()
             raise ValueError(f"task {task_id} not blocked (status={t['status']})")

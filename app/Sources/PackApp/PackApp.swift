@@ -938,17 +938,19 @@ final class AppState: ObservableObject {
     }
 
     func launchRoomTeam(roomID: Int, title: String, brief: String, work: [PackRoomWorkItem],
-                        delegate: Bool, operation: UUID) async throws -> [Int] {
+                        reviewer: PackRoomWorkItem?, delegate: Bool, operation: UUID) async throws -> [Int] {
         guard let client, rooms.contains(where: { $0.id == roomID && $0.name == currentRoom }) else {
             throw HubError.badResponse("Room changed")
         }
         let scope = collaborationScope
-        let response = try await client.call(name: "room_team_launch", args: [
+        var arguments: [String: Any] = [
             "room_id": roomID, "title": title, "brief": brief, "lanes": work.map(\.arguments),
             "delegate": delegate, "operation_id": operation.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        ])
+        ]
+        if let reviewer { arguments["reviewer"] = reviewer.arguments }
+        let response = try await client.call(name: "room_team_launch", args: arguments)
         guard scope == collaborationScope, intVal(response["room_id"]) == roomID,
-              let taskIDs = response["task_ids"] as? [Int], taskIDs.count == work.count else {
+              let taskIDs = response["task_ids"] as? [Int], taskIDs.count == work.count + (reviewer == nil ? 0 : 1) else {
             throw HubError.badResponse("Team operation receipt could not be verified")
         }
         return taskIDs

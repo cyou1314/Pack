@@ -41,8 +41,8 @@ async def scenario(port, dispatcher):
         "outsider": await register("outsider", "muse"),
     }
 
-    async def send(actor, name, **args):
-        return await call(port, dispatcher if actor == "dispatcher" else tokens[actor], name, args)
+    async def send(actor, tool_name, **args):
+        return await call(port, dispatcher if actor == "dispatcher" else tokens[actor], tool_name, args)
 
     async def quota(member, percent):
         confirmed(await send(member, "heartbeat"))
@@ -162,6 +162,28 @@ async def scenario(port, dispatcher):
     by_id = {j["id"]: j for j in jobs}
     assert by_id[task_a]["status"] == "blocked" and by_id[task_a]["fail_class"] == "unknown", by_id[task_a]
     assert by_id[task_a]["assignee"] == "muse-b" and by_id[task_other]["result"] == "Independent findings"
+
+
+    joined = confirmed(await send("owner", "room_team_launch", room_id=room_id, title="Parallel accounts and review",
+                                  operation_id=op(), brief="Compare two independent passes",
+                                  lanes=[{"member": "muse-a", "work": "First pass"},
+                                         {"member": "muse-b", "work": "Second pass"}],
+                                  reviewer={"member": "other-ai", "work": "Reconcile both passes"}))
+    work_a, work_b, review_id = joined["task_ids"]
+    denied(await send("other-ai", "task_claim", task_id=review_id))
+    denied(await send("dispatcher", "task_release", task_id=review_id))
+    first_a, first_b = map(confirmed, await asyncio.gather(
+        send("muse-a", "task_claim", task_id=work_a), send("muse-b", "task_claim", task_id=work_b)))
+    confirmed(await send("muse-a", "task_complete", task_id=work_a,
+                         claim_token=first_a["claim_token"], result="Independent evidence A"))
+    denied(await send("other-ai", "task_claim", task_id=review_id))
+    confirmed(await send("muse-b", "task_complete", task_id=work_b,
+                         claim_token=first_b["claim_token"], result="Independent evidence B"))
+    review = confirmed(await send("other-ai", "task_claim", task_id=review_id))
+    inputs = confirmed(await send("other-ai", "task_team_context", task_id=review_id,
+                                  claim_token=review["claim_token"]))["review_inputs"]
+    assert [item["task_id"] for item in inputs] == [work_a, work_b], inputs
+    assert [item["excerpt"] for item in inputs] == ["Independent evidence A", "Independent evidence B"]
 
     # The same room admits a multi-provider official API plan through the
     # existing signed, budgeted client path.

@@ -38,6 +38,13 @@ CREATE TABLE IF NOT EXISTS room_team_lanes (
     backup_ids TEXT NOT NULL,
     may_delegate INTEGER NOT NULL CHECK(may_delegate IN (0,1))
 );
+CREATE TABLE IF NOT EXISTS room_team_review_inputs (
+    reviewer_task_id INTEGER NOT NULL REFERENCES room_team_lanes(task_id),
+    source_task_id INTEGER NOT NULL REFERENCES room_team_lanes(task_id),
+    snapshot TEXT,
+    PRIMARY KEY(reviewer_task_id, source_task_id)
+);
+CREATE INDEX IF NOT EXISTS room_team_review_source ON room_team_review_inputs(source_task_id);
 CREATE TABLE IF NOT EXISTS room_task_checkpoints (
     task_id INTEGER PRIMARY KEY REFERENCES room_team_lanes(task_id),
     revision INTEGER NOT NULL CHECK(revision > 0),
@@ -198,14 +205,17 @@ def lane_plan(conn, room_id, lanes, *, child=False):
     return result
 
 
-def insert_lanes(conn, *, room_id, actor_id, title, brief, plan, now, delegate=False):
+def insert_lanes(conn, *, room_id, actor_id, title, brief, plan, now, delegate=False, review=False):
     task_ids = []
     for index, (member, work, backups) in enumerate(plan, 1):
-        lane_title = f"{title} · {index}/{len(plan)}"
+        final_review = review and index == len(plan)
+        lane_title = f"{title} · " + ("汇总复核" if final_review else f"{index}/{len(plan) - int(review)}")
         body = f"共同目标\n{brief}\n\n你的分工\n{work}"
+        state = "blocked" if final_review else "open"
+        failure = "team_dependencies" if final_review else None
         task_id = conn.execute(
-            "INSERT INTO tasks(room_id,title,body,created_by,assignee,status,created_at,updated_at)"
-            " VALUES(?,?,?,?,?,'open',?,?)", (room_id, lane_title, body, actor_id, member["id"], now, now),
+            "INSERT INTO tasks(room_id,title,body,created_by,assignee,status,fail_class,created_at,updated_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?)", (room_id, lane_title, body, actor_id, member["id"], state, failure, now, now),
         ).lastrowid
         conn.execute("INSERT INTO room_team_lanes VALUES(?,?,?,?)",
                      (task_id, member["id"], json.dumps([a["id"] for a in backups]), int(delegate and index == 1)))
@@ -213,6 +223,11 @@ def insert_lanes(conn, *, room_id, actor_id, title, brief, plan, now, delegate=F
             "INSERT INTO messages(room_id,author_id,kind,body,task_id,created_at) VALUES(?,?,'task_card',?,?,?)",
             (room_id, actor_id, f"任务#{task_id} {lane_title}", task_id, now),
         )
+        if final_review:
+            conn.executemany(
+                "INSERT INTO room_team_review_inputs(reviewer_task_id,source_task_id) VALUES(?,?)",
+                [(task_id, source_id) for source_id in task_ids],
+            )
         task_ids.append(task_id)
     return task_ids
 
@@ -234,7 +249,9 @@ def live_holder(conn, task, now):
 def quota_exhausted(member, now, freshness):
     used = member["quota_week_used_pct"]
     stamp = member["quota_updated_at"]
-    return bool(used is not None and used >= 100 and stamp is not None and 0 <= now - stamp <= freshness)
+    reset = member["quota_week_reset_at"]
+    return bool(used is not None and used >= 100 and stamp is not None and 0 <= now - stamp <= freshness
+                and (reset is None or reset > now))
 
 
 def prior_dispatch(conn, task):
@@ -260,6 +277,7 @@ def standby(conn, task, now, heartbeat_fresh, quota_fresh, threshold):
                 or member["kind"] == "external" or member["access_mode"] == "readonly"
                 or member["last_heartbeat"] is None or not 0 <= now - member["last_heartbeat"] <= heartbeat_fresh
                 or member["quota_updated_at"] is None or not 0 <= now - member["quota_updated_at"] <= quota_fresh
+                or (member["quota_week_reset_at"] is not None and member["quota_week_reset_at"] <= now)
                 or member["quota_week_used_pct"] is None or member["quota_week_used_pct"] >= threshold
                 or not allowed(conn, dict(member), task["room_id"])):
             continue
@@ -286,6 +304,45 @@ def save_checkpoint(conn, task_id, member_id, expected_revision, body, now):
                                           body=excluded.body,saved_at=excluded.saved_at
     """, (task_id, expected_revision + 1, member_id, body, now))
     return checkpoint(conn, task_id)
+
+
+def waiting_on_review_inputs(conn, task_id):
+    return conn.execute(
+        "SELECT 1 FROM room_team_review_inputs WHERE reviewer_task_id=? AND snapshot IS NULL",
+        (task_id,),
+    ).fetchone() is not None
+
+
+def review_inputs(conn, task_id):
+    return [json.loads(r["snapshot"]) for r in conn.execute(
+        "SELECT snapshot FROM room_team_review_inputs WHERE reviewer_task_id=? AND snapshot IS NOT NULL"
+        " ORDER BY source_task_id", (task_id,),
+    )]
+
+
+def release_ready_reviews(conn, source_task_id, now):
+    """Freeze the agreed results and release the review in the same transaction."""
+    reviewers = conn.execute("""
+        SELECT r.id FROM room_team_review_inputs d
+        JOIN tasks r ON r.id=d.reviewer_task_id
+        JOIN rooms rm ON rm.id=r.room_id AND rm.archived_at IS NULL
+        WHERE d.source_task_id=? AND r.status='blocked' AND r.fail_class='team_dependencies'
+    """, (source_task_id,)).fetchall()
+    for reviewer in reviewers:
+        sources = conn.execute("""
+            SELECT s.id,s.title,s.result,s.status FROM room_team_review_inputs d
+            JOIN tasks s ON s.id=d.source_task_id WHERE d.reviewer_task_id=? ORDER BY s.id
+        """, (reviewer["id"],)).fetchall()
+        if any(s["status"] not in ("review", "done") for s in sources):
+            continue
+        for source in sources:
+            text = source["result"] or ""
+            snap = {"task_id": source["id"], "title": source["title"], "excerpt": text[:1000],
+                    "truncated": len(text) > 1000}
+            conn.execute("UPDATE room_team_review_inputs SET snapshot=? WHERE reviewer_task_id=? AND source_task_id=?",
+                         (json.dumps(snap, ensure_ascii=False), reviewer["id"], source["id"]))
+        conn.execute("UPDATE tasks SET status='open',fail_class=NULL,updated_at=? WHERE id=?",
+                     (now, reviewer["id"]))
 
 
 def return_child(conn, room_id, now):

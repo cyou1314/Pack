@@ -73,6 +73,7 @@ private struct RoomTeamComposer: View {
     @State private var brief = ""
     @State private var lanes = [PackRoomWorkItem()]
     @State private var delegate = false
+    @State private var reviewer = ""
     @State private var busy = false
     @State private var uncertain = false
     @State private var operation = UUID()
@@ -83,7 +84,7 @@ private struct RoomTeamComposer: View {
     }
 
     private var names: [String] {
-        lanes.flatMap { [$0.member, $0.backup] }.filter { !$0.isEmpty }
+        (lanes.flatMap { [$0.member, $0.backup] } + [reviewer]).filter { !$0.isEmpty }
     }
 
     private var delegationAvailable: Bool {
@@ -171,7 +172,16 @@ private struct RoomTeamComposer: View {
                 .onChange(of: lane.member) { _, _ in lane.backup = "" }
             }
             Button("添加并行分工") { lanes.append(.init()) }
-                .disabled(lanes.count >= min(eligible.count, 6))
+                    .disabled(lanes.count + (reviewer.isEmpty ? 0 : 1) >= min(eligible.count, 6))
+            if lanes.count < 6 {
+                Picker("完成后汇总复核", selection: $reviewer) {
+                    Text("不另设复核").tag("")
+                    ForEach(eligible) { Text($0.title).tag($0.name) }
+                }
+                if !reviewer.isEmpty {
+                    Text("收齐本批成果后，将结果摘录交给该 AI 复核。").font(.caption)
+                }
+            }
             if delegationAvailable {
                 Toggle("允许第一位执行成员从本群名单建立一个任务子群", isOn: $delegate)
             }
@@ -192,8 +202,10 @@ private struct RoomTeamComposer: View {
         Task {
             defer { busy = false }
             do {
+                let review = reviewer.isEmpty ? nil : PackRoomWorkItem(member: reviewer,
+                    work: "汇总本批已提交的结果。核对一致性、证据与缺项，给出复核结论。")
                 _ = try await state.launchRoomTeam(roomID: team.id, title: title, brief: brief, work: lanes,
-                    delegate: delegate && delegationAvailable, operation: operation)
+                    reviewer: review, delegate: delegate && delegationAvailable, operation: operation)
                 uncertain = false
                 dismiss()
             } catch HubError.toolError(let detail) {
@@ -205,7 +217,7 @@ private struct RoomTeamComposer: View {
                 }
             } catch {
                 uncertain = true
-                error = "派发回执暂未确认。可使用同一提交编号重试。"
+                self.error = "派发回执暂未确认。可使用同一提交编号重试。"
             }
         }
     }
