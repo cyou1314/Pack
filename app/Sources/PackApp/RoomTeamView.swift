@@ -17,7 +17,21 @@ struct PackRoomTeam: Codable, Identifiable {
             case localAPI = "local_api"
         }
 
-        var title: String { displayName.flatMap { $0.isEmpty ? nil : $0 } ?? name }
+        var title: String {
+            let label = displayName.flatMap { $0.isEmpty ? nil : $0 } ?? name
+            guard let provider, !provider.isEmpty else { return label }
+            let platform: String
+            switch provider.lowercased() {
+            case "muse", "muse4ai": platform = "Muse4AI"
+            case "openai": platform = "OpenAI"
+            case "gemini", "gemini-api": platform = "Gemini"
+            case "doubao": platform = "豆包"
+            case "chatgpt": platform = "ChatGPT"
+            case "claude": platform = "Claude"
+            default: platform = provider
+            }
+            return label.localizedCaseInsensitiveContains(platform) ? label : "\(label) · \(platform)"
+        }
     }
 
     let id: Int
@@ -35,10 +49,10 @@ struct PackRoomWorkItem: Identifiable {
     let id = UUID()
     var member = ""
     var work = ""
-    var backup = ""
+    var backups = [String]()
 
     var arguments: [String: Any] {
-        ["member": member, "work": work, "backups": backup.isEmpty ? [] : [backup]]
+        ["member": member, "work": work, "backups": backups]
     }
 }
 
@@ -84,7 +98,7 @@ private struct RoomTeamComposer: View {
     }
 
     private var names: [String] {
-        (lanes.flatMap { [$0.member, $0.backup] } + [reviewer]).filter { !$0.isEmpty }
+        (lanes.flatMap { [$0.member] + $0.backups } + [reviewer]).filter { !$0.isEmpty }
     }
 
     private var delegationAvailable: Bool {
@@ -97,8 +111,14 @@ private struct RoomTeamComposer: View {
         !busy && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !brief.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && Set(names).count == names.count && lanes.allSatisfy { lane in
-                !lane.member.isEmpty && !lane.work.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    && (lane.backup.isEmpty || backupChoices(for: lane).contains { $0.name == lane.backup })
+                let validBackups = lane.backups.count <= 3 && lane.backups.indices.allSatisfy { index in
+                    let name = lane.backups[index]
+                    return !name.isEmpty
+                        && backupChoices(for: lane, excludingBackupAt: index).contains { $0.name == name }
+                }
+                return !lane.member.isEmpty
+                    && !lane.work.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && validBackups
             }
     }
 
@@ -153,11 +173,8 @@ private struct RoomTeamComposer: View {
                                 Text("选择 AI").tag("")
                                 ForEach(eligible) { Text($0.title).tag($0.name) }
                             }
-                            if !backupChoices(for: lane).isEmpty {
-                                Picker("备用账号", selection: $lane.backup) {
-                                    Text("无").tag("")
-                                    ForEach(backupChoices(for: lane)) { Text($0.title).tag($0.name) }
-                                }
+                            if lane.backups.isEmpty && !backupChoices(for: lane).isEmpty {
+                                Button("添加额度接力 AI") { lane.backups.append("") }
                             }
                             if lanes.count > 1 {
                                 Button("移除分工") {
@@ -166,10 +183,30 @@ private struct RoomTeamComposer: View {
                                 }
                             }
                         }
+                        if !lane.backups.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(lane.backups.indices, id: \.self) { index in
+                                    HStack {
+                                        Picker(index == 0 ? "额度接力 AI" : "接力顺序 \(index + 1)",
+                                               selection: $lane.backups[index]) {
+                                            Text("选择 AI").tag("")
+                                            ForEach(backupChoices(for: lane, excludingBackupAt: index)) {
+                                                Text($0.title).tag($0.name)
+                                            }
+                                        }
+                                        Button("移除") { lane.backups.remove(at: index) }
+                                    }
+                                }
+                                if lane.backups.count < 3 && !backupChoices(for: lane).isEmpty {
+                                    Button("添加下一位接力 AI") { lane.backups.append("") }
+                                }
+                                Text("按顺序尝试。仅在发送前确认额度耗尽且接收 AI 在线、额度有余量时接力，并继续同一任务的房间摘要与已保存进度。").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
                         TextField("这位成员的具体分工", text: $lane.work, axis: .vertical).lineLimit(2...4)
                     }
                 }
-                .onChange(of: lane.member) { _, _ in lane.backup = "" }
+                .onChange(of: lane.member) { _, _ in lane.backups = [] }
             }
             Button("添加并行分工") { lanes.append(.init()) }
                     .disabled(lanes.count + (reviewer.isEmpty ? 0 : 1) >= min(eligible.count, 6))
@@ -189,10 +226,21 @@ private struct RoomTeamComposer: View {
         .disabled(busy || uncertain)
     }
 
-    private func backupChoices(for lane: PackRoomWorkItem) -> [PackRoomTeam.Member] {
+    private func backupChoices(for lane: PackRoomWorkItem,
+                                excludingBackupAt index: Int? = nil) -> [PackRoomTeam.Member] {
         guard let primary = eligible.first(where: { $0.name == lane.member }),
               primary.kind != "external", let provider = primary.provider, !provider.isEmpty else { return [] }
-        return eligible.filter { $0.name != primary.name && $0.provider == provider && $0.kind != "external" }
+        var reserved = Set(lanes.flatMap { item -> [String] in
+            let selected = item.backups.enumerated().compactMap { offset, name in
+                item.id == lane.id && offset == index ? nil : name
+            }
+            return [item.member] + selected
+        }.filter { !$0.isEmpty })
+        if !reviewer.isEmpty { reserved.insert(reviewer) }
+        return eligible.filter { candidate in
+            candidate.name != primary.name && candidate.kind != "external"
+                && candidate.provider?.isEmpty == false && !reserved.contains(candidate.name)
+        }
     }
 
     private func submit() {
