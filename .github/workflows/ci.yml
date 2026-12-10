@@ -156,7 +156,7 @@ jobs:
           test ! -e "$VERIFIED/.trial-runtime"
           "$HUB_PYTHON" app/test-mac-trial.py "$VERIFIED"
           "$HUB_PYTHON" app/test-mac-trial-zero-cost.py "$VERIFIED"
-          OLD_TRIAL_REVISION="aa714951588b781fe39b2372ff121612772f6a40"
+          OLD_TRIAL_REVISION="d28991fde0b223ec7cb78c97e5f1fa36a4d4e0b4"
           git fetch --no-tags --depth=1 origin "$OLD_TRIAL_REVISION"
           mkdir "$STAGE/previous"
           git archive "$OLD_TRIAL_REVISION" hub/{hub.py,collaboration_policy.py,collaboration_store.py,collaboration_task_adapter.py,mac-trial.py} | tar -xf - -C "$STAGE/previous"

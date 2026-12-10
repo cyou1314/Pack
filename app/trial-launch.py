@@ -23,7 +23,8 @@ from pathlib import Path
 BUNDLE_ID = "com.cyou.pack.trial"
 HUB_FILES = (
     "hub.py", "collaboration_policy.py", "collaboration_store.py",
-    "collaboration_task_adapter.py", "mac-trial.py", "requirements-trial.lock", "wheelhouse.zip", "SOURCE-REVISION",
+    "collaboration_task_adapter.py", "room_team.py", "mac-trial.py", "requirements-trial.lock",
+    "wheelhouse.zip", "SOURCE-REVISION",
 )
 MANIFEST_FILES = {
     "Pack.app.zip", "SOURCE.txt", "ACCEPTANCE.md", "Start-Pack-Trial.command", "trial-launch.py", "trial-upgrade.py",

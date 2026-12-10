@@ -3725,7 +3725,8 @@ def build_server():
                     "may_delegate": may_create, "child_room_id": existing["room_id"] if existing else None,
                     "allowed_team": [m["name"] for m in room_team.members(conn, task["room_id"])
                                      if m["id"] != me["id"] and m["kind"] != "external"
-                                     and m["access_mode"] != "readonly"] if may_create else []}
+                                     and m["access_mode"] != "readonly" and not room_team.local_api(dict(m))]
+                                     if may_create else []}
         finally:
             conn.close()
 
@@ -5069,7 +5070,7 @@ def build_server():
                 " FROM members WHERE removed_at IS NULL ORDER BY id"
             ).fetchall()
             wk = _week_start_cst()
-            visible, bindings = room_team.visible_rooms(me, "room_id")
+            visible, bindings = room_team.visible_rooms(me, "tasks.room_id")
             counts = {r["assignee"]: r["n"] for r in conn.execute(
                 "SELECT assignee, COUNT(*) AS n FROM tasks"
                 " WHERE status='done' AND assignee IS NOT NULL AND updated_at>=?"

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import {listActiveTasks, approvalDecision, validHost} from '../runtime-helpers.mjs';
+import {parseTeamReply, teamInstructions, teamMemory, teamOperationID} from '../room-team-contract.mjs';
 import {completeWithEnvelope, discoverPublishedHub, settleTaskMemory, loadTaskMemory, transferFromReply, transferInstructions} from './pack-contracts.mjs';
 import { readFileSync, writeFileSync, renameSync, existsSync, mkdirSync, createWriteStream } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -197,7 +198,14 @@ async function run() {
               throw e;
             }
           } else if (active.phase === 'memory') {
-            active.memory=await loadTaskMemory(hub,active.task);
+            if (active.task.scoped_room) {
+              active.teamContext = active.task.team_work
+                ? await hub.call('task_team_context', {task_id: task.id, claim_token: active.claimToken})
+                : await hub.call('room_summary_get', {room: task.room});
+              active.memory = [{scope: 'task-room', text: teamMemory(active.teamContext)}];
+            } else {
+              active.memory=await loadTaskMemory(hub,active.task);
+            }
             for(const item of active.memory) log(`task ${task.id} memory ${item.scope} version=${item.version_id ?? 'none'} origin=${item.origin ?? 'none'} loaded`);
             active.urls=urlsForTask(active.task); active.urlIndex=0; active.approvedHosts=[];
             // A transferred approval may already be pending. Never bypass it or
@@ -279,7 +287,7 @@ async function run() {
               persist(active);
             }
           } else if (active.phase === 'claimed') {
-            const body = {kind:kind(active.task.body), prompt:memoryBlock(active.memory || []) + '\n\n' + promptFor(active.task) + transferInstructions(active.task), account:'absent'};
+            const body = {kind:kind(active.task.body), prompt:memoryBlock(active.memory || []) + '\n\n' + promptFor(active.task) + transferInstructions(active.task) + teamInstructions(active.teamContext), account:'absent'};
             const result = await muse.request('/v1/jobs','POST',body,`pack-task-${task.id}-attempt-${active.attempt}-fence-${active.fence}`);
             if (!result.jobs?.[0]?.id) throw Error('missing_muse_job');
             active.jobId = result.jobs[0].id; active.phase = 'running'; persist(active); log(`task ${task.id} submitted to Muse4AI`);
@@ -294,8 +302,21 @@ async function run() {
               active.phase = 'blocked'; active.reason = 'Muse4AI 任务未完成，需人工检查'; persist(active);
             }
           } else if (active.phase === 'complete') {
+            if (active.task.team_work && kind(active.task.body) === 'chat') {
+              let proposal;
+              try { proposal = parseTeamReply(active.result, active.teamContext); }
+              catch { active.phase = 'blocked'; active.reason = '子群提案未通过授权校验'; persist(active); continue; }
+              if (proposal) {
+                const child = await hub.call('task_team_child_create', {
+                  ...proposal, task_id: task.id, claim_token: active.claimToken,
+                  operation_id: teamOperationID(task.id, proposal),
+                });
+                active.result = `已建立子群「${proposal.name}」，共 ${child.task_ids.length} 项分工。`;
+                persist(active);
+              }
+            }
             try { const moved=await transferFromReply(hub,active.task,active.result,active.claimToken); if(moved){log(`task ${task.id} transferred to ${moved.to_member}`);active=null;persist(null);continue;} } catch(e) { if(e.message==='invalid_transfer_target'){active.phase='blocked';active.reason='转交目标无效';persist(active);continue;} throw e; }
-            if (!active.memorySettlement) { active.memorySettlement=await settleTaskMemory(hub,active.task,active.result); persist(active); if(active.memorySettlement.written) log(`task ${task.id} memory version=${active.memorySettlement.version_id} written`); }
+            if (!active.task.scoped_room && !active.memorySettlement) { active.memorySettlement=await settleTaskMemory(hub,active.task,active.result); persist(active); if(active.memorySettlement.written) log(`task ${task.id} memory version=${active.memorySettlement.version_id} written`); }
             await completeWithEnvelope(hub, {taskId:task.id, claimToken:active.claimToken, result:active.result, envelope:envelopeFor(active)});
             log(`task ${task.id} delivered`); active = null; persist(null);
           } else if (active.phase === 'blocked') {

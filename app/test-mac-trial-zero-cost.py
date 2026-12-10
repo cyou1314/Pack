@@ -79,6 +79,27 @@ async def after_restart(workspace, original):
         assert "publication_message_id" not in stopped["run"], "cancelling must not publish a model result"
 
 
+async def verify_selected_room(workspace, team=None):
+    config = settings(workspace)
+    async with client(config["ownerToken"]) as owner:
+        if team is None:
+            room = await call(owner, "room_team_create", {
+                "name": "trial-team", "member_names": ["fixture-coder", "fixture-auditor"], "operation_id": "d" * 32,
+            })
+            return await call(owner, "room_team_launch", {
+                "room_id": room["room_id"], "title": "Trial parallel work", "brief": "Use synthetic input only",
+                "lanes": [{"member": "fixture-coder", "work": "Inspect"}],
+                "reviewer": {"member": "fixture-auditor", "work": "Review the saved result"},
+                "operation_id": "e" * 32,
+            })
+        roster = await call(owner, "room_team_get", {"room": "trial-team"})
+        assert roster["room_id"] == team["room_id"] and roster["scoped"]
+        assert {m["name"] for m in roster["members"]} == {"fixture-coder", "fixture-auditor"}
+        rows = await call(owner, "task_list", {"room": "trial-team"})
+        assert [row["id"] for row in rows["tasks"]] == team["task_ids"]
+        assert [row["status"] for row in rows["tasks"]] == ["open", "blocked"]
+
+
 def main():
     kit = Path(sys.argv[1]).resolve(strict=True)
     hub = kit / "Hub"
@@ -92,9 +113,11 @@ def main():
         # exercise the packaged Hub, not a historical regression fixture.
         with run_hub(sys.executable, hub, work, log):
             original = asyncio.run(reserve(work))
+            team = asyncio.run(verify_selected_room(work))
         with run_hub(sys.executable, hub, work, log):
             asyncio.run(after_restart(work, original))
-    print("PASS packaged trial: two synthetic Agents, idempotent reservation, task-card reopen, cancellation, zero model calls")
+            asyncio.run(verify_selected_room(work, team))
+    print("PASS packaged trial: two synthetic Agents, idempotent reservation, task-card reopen, cancellation, selected roster and review queue, zero model calls")
 
 
 if __name__ == "__main__":
