@@ -20,6 +20,7 @@ public struct AgentCostReservation: Codable, Equatable, Sendable {
     /// Optional metadata preserves existing saved ledgers.
     var isExtensionLab: Bool? = nil
     var extensionLabReviewedAt: Date? = nil
+    var isLongTask: Bool? = nil
 }
 
 public enum AgentCostLedgerError: Error, Equatable, Sendable {
@@ -109,13 +110,18 @@ public actor AgentCostLedger {
     /// reservations in this logical run. A retry must use a new execution ID.
     public func reserve(executionID: UUID, scopeID: UUID, profileID: UUID,
                         estimate: AgentCostEstimate, policy: AgentBudgetPolicy,
-                        now: Date = Date(), isExtensionLab: Bool = false) throws {
+                        now: Date = Date(), isExtensionLab: Bool = false, isLongTask: Bool = false) throws {
         guard !storageFailed else { throw AgentCostLedgerError.unsafeStorage }
         try policy.validate()
         guard estimate.reservedMicrosUSD > 0,
               estimate.reservedMicrosUSD <= policy.maxRequestMicrosUSD,
               !estimate.pricingVersion.isEmpty else {
             throw AgentCostLedgerError.invalidReservation
+        }
+        let scopeRows = reservations.values.filter { $0.scopeID == scopeID }
+        guard !isLongTask || !isExtensionLab,
+              scopeRows.allSatisfy({ ($0.isLongTask == true) == isLongTask }) else {
+            throw AgentCostLedgerError.reservationConflict
         }
         if let existing = reservations[executionID] {
             guard existing.scopeID == scopeID,
@@ -126,42 +132,49 @@ public actor AgentCostLedger {
                   existing.state == .reserved else {
                 throw AgentCostLedgerError.reservationConflict
             }
+            // Recheck the approved ceiling when recovering an existing hold.
+            if isLongTask {
+                try Self.checkScope(scopeRows, adding: 0, limit: policy.maxRunMicrosUSD)
+            }
             return
         }
 
         if isExtensionLab, !pendingExtensionLabCharges().isEmpty {
             throw AgentCostLedgerError.extensionReviewRequired
         }
-        let scopeRows = reservations.values.filter { $0.scopeID == scopeID }
-        // A different profile must never raise an existing run's ceiling.
-        let scopeLimit = scopeRows.compactMap { $0.scopeLimitMicrosUSD }
-            .reduce(policy.maxRunMicrosUSD, min)
-        let committed = scopeRows.reduce(Int64(0)) { partial, item in
-                let amount = item.actualMicrosUSD ?? (
-                    item.state == .settled ? 0 : item.reservedMicrosUSD)
-                let sum = partial.addingReportingOverflow(amount)
-                return sum.overflow ? Int64.max : sum.partialValue
-            }
-        let next = committed.addingReportingOverflow(estimate.reservedMicrosUSD)
-        guard !next.overflow, next.partialValue <= scopeLimit else {
-            throw AgentCostLedgerError.runBudgetExceeded(
-                reservedMicrosUSD: committed,
-                requestedMicrosUSD: estimate.reservedMicrosUSD,
-                limitMicrosUSD: scopeLimit)
-        }
+        // Long tasks use the latest explicit approval from their durable queue.
+        // Earlier settled and unresolved charges still count.
+        let scopeLimit = isLongTask ? policy.maxRunMicrosUSD
+            : scopeRows.compactMap { $0.scopeLimitMicrosUSD }.reduce(policy.maxRunMicrosUSD, min)
+        try Self.checkScope(scopeRows, adding: estimate.reservedMicrosUSD, limit: scopeLimit)
 
         let item = AgentCostReservation(
             executionID: executionID, scopeID: scopeID, profileID: profileID,
             reservedMicrosUSD: estimate.reservedMicrosUSD,
             pricingVersion: estimate.pricingVersion, scopeLimitMicrosUSD: scopeLimit,
             state: .reserved,
-            actualMicrosUSD: nil, updatedAt: now, isExtensionLab: isExtensionLab ? true : nil)
+            actualMicrosUSD: nil, updatedAt: now, isExtensionLab: isExtensionLab ? true : nil,
+            isLongTask: isLongTask ? true : nil)
         reservations[executionID] = item
         do {
             try persist()
         } catch {
             reservations.removeValue(forKey: executionID)
             throw error
+        }
+    }
+
+    private static func checkScope(_ rows: [AgentCostReservation], adding amount: Int64,
+                                   limit: Int64) throws {
+        let committed = rows.reduce(Int64(0)) { total, item in
+            let reserved = item.actualMicrosUSD ?? (item.state == .settled ? 0 : item.reservedMicrosUSD)
+            let sum = total.addingReportingOverflow(reserved)
+            return sum.overflow ? Int64.max : sum.partialValue
+        }
+        let next = committed.addingReportingOverflow(amount)
+        guard !next.overflow, next.partialValue <= limit else {
+            throw AgentCostLedgerError.runBudgetExceeded(reservedMicrosUSD: committed,
+                requestedMicrosUSD: amount, limitMicrosUSD: limit)
         }
     }
 

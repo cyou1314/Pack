@@ -360,10 +360,8 @@ public struct AgentProviderClient: Sendable {
         }
     }
 
-    private func cancelPreparedInvocation(_ id: UUID, isExtensionLab: Bool) async {
-        // A confirmed comparison keeps the same ID when a pre-dispatch
-        // cancellation can safely be retried.
-        if !isExtensionLab {
+    private func cancelPreparedInvocation(_ id: UUID, retainingForRetry: Bool) async {
+        if !retainingForRetry {
             try? await journal.cancelBeforeDispatch(id)
         }
     }
@@ -427,7 +425,7 @@ public struct AgentProviderClient: Sendable {
                       executionID: UUID, budgetScopeID: UUID,
                       runBudgetLimitMicrosUSD: Int64,
                       approvedTarget: AgentCollaborationRequestApproval,
-                      isExtensionLab: Bool = false,
+                      isExtensionLab: Bool = false, isLongTask: Bool = false,
                       beforeDispatch: @escaping @Sendable () async throws -> Void) async throws -> AgentChatResponse {
         guard approvedTarget.isValid, approvedTarget.profileID == profileID else {
             throw AgentCollaborationBindingError.conflict
@@ -436,7 +434,7 @@ public struct AgentProviderClient: Sendable {
                                    budgetScopeID: budgetScopeID,
                                    runBudgetLimitMicrosUSD: runBudgetLimitMicrosUSD,
                                    approvedTarget: approvedTarget, beforeDispatch: beforeDispatch,
-                                   onTextDelta: nil, isExtensionLab: isExtensionLab)
+                                   onTextDelta: nil, isExtensionLab: isExtensionLab, isLongTask: isLongTask)
     }
 
     private func sendOwned(_ request: AgentChatRequest, profileID: UUID,
@@ -445,10 +443,11 @@ public struct AgentProviderClient: Sendable {
                            approvedTarget: AgentCollaborationRequestApproval?,
                            beforeDispatch: (@Sendable () async throws -> Void)?,
                            onTextDelta: AgentProviderStream.TextDelta?,
-                           isExtensionLab: Bool = false) async throws -> AgentChatResponse {
+                           isExtensionLab: Bool = false, isLongTask: Bool = false) async throws -> AgentChatResponse {
         guard (budgetScopeID == nil || costLedger != nil),
               (runBudgetLimitMicrosUSD == nil || budgetScopeID != nil),
-              runBudgetLimitMicrosUSD.map({ $0 > 0 }) ?? true else {
+              runBudgetLimitMicrosUSD.map({ $0 > 0 }) ?? true,
+              !isLongTask || (budgetScopeID != nil && approvedTarget != nil && !isExtensionLab) else {
             throw AgentCostBudgetError.invalidPolicy
         }
         if onTextDelta != nil, !(transport is any AgentHTTPStreamingTransport) {
@@ -462,7 +461,7 @@ public struct AgentProviderClient: Sendable {
                                                 runBudgetLimitMicrosUSD: runBudgetLimitMicrosUSD,
                                                 approvedTarget: approvedTarget,
                                                 beforeDispatch: beforeDispatch, onTextDelta: onTextDelta,
-                                                isExtensionLab: isExtensionLab)
+                                                isExtensionLab: isExtensionLab, isLongTask: isLongTask)
             await journal.releaseInvocation(executionID)
             return response
         } catch {
@@ -478,7 +477,7 @@ public struct AgentProviderClient: Sendable {
                              approvedTarget: AgentCollaborationRequestApproval?,
                              beforeDispatch: (@Sendable () async throws -> Void)?,
                            onTextDelta: AgentProviderStream.TextDelta?,
-                           isExtensionLab: Bool) async throws -> AgentChatResponse {
+                           isExtensionLab: Bool, isLongTask: Bool) async throws -> AgentChatResponse {
         try request.validate()
         let profiles = await registry.list()
         guard let profile = profiles.first(where: { $0.id == profileID }) else {
@@ -530,7 +529,7 @@ public struct AgentProviderClient: Sendable {
         do {
             try Task.checkCancellation()
         } catch {
-            await cancelPreparedInvocation(executionID, isExtensionLab: isExtensionLab)
+            await cancelPreparedInvocation(executionID, retainingForRetry: isExtensionLab || isLongTask)
             throw error
         }
 
@@ -572,7 +571,7 @@ public struct AgentProviderClient: Sendable {
         do {
             try Task.checkCancellation()
         } catch {
-            await cancelPreparedInvocation(executionID, isExtensionLab: isExtensionLab)
+            await cancelPreparedInvocation(executionID, retainingForRetry: isExtensionLab || isLongTask)
             throw error
         }
 
@@ -580,7 +579,7 @@ public struct AgentProviderClient: Sendable {
         if let costLedger, let estimate {
             try await costLedger.reserve(
                 executionID: executionID, scopeID: scopeID, profileID: profileID,
-                estimate: estimate, policy: policy, isExtensionLab: isExtensionLab)
+                estimate: estimate, policy: policy, isExtensionLab: isExtensionLab, isLongTask: isLongTask)
         }
 
         do {
@@ -589,7 +588,7 @@ public struct AgentProviderClient: Sendable {
             if let costLedger, estimate != nil {
                 try? await costLedger.releaseBeforeDispatch(executionID: executionID)
             }
-            await cancelPreparedInvocation(executionID, isExtensionLab: isExtensionLab)
+            await cancelPreparedInvocation(executionID, retainingForRetry: isExtensionLab || isLongTask)
             throw error
         }
 
