@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: 9e3db2eaf8dc539664e61050c9bcdf7906f4cfa1
+          ref: c4e6e37684f941a492b78ae4681293d321d4fa0c
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -24,8 +24,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 48467508738
-          name: pack-first-try-ARM64-9e3db2eaf8dc539664e61050c9bcdf7906f4cfa1
+          run-id: 48469002981
+          name: pack-first-try-ARM64-c4e6e37684f941a492b78ae4681293d321d4fa0c
           path: ${{ runner.temp }}/pack-trial-download
       - name: Verify and exercise the original candidate on macOS 15
         shell: bash
@@ -38,8 +38,8 @@ jobs:
           shasum -a 256 -c SHA256SUMS
           ditto -x -k Pack-First-Run.zip "$RUNNER_TEMP/pack-compat"
           KIT="$RUNNER_TEMP/pack-compat/Pack-First-Run"
-          grep -Fx 'Pack app commit: 9e3db2eaf8dc539664e61050c9bcdf7906f4cfa1' "$KIT/SOURCE.txt"
-          grep -Fx '9e3db2eaf8dc539664e61050c9bcdf7906f4cfa1' "$KIT/Hub/SOURCE-REVISION"
+          grep -Fx 'Pack app commit: c4e6e37684f941a492b78ae4681293d321d4fa0c' "$KIT/SOURCE.txt"
+          grep -Fx 'c4e6e37684f941a492b78ae4681293d321d4fa0c' "$KIT/Hub/SOURCE-REVISION"
           "$KIT/Start-Pack-Trial.command" --check
           "$KIT/Start-Pack-Trial.command" --doctor
           RUNTIME="$RUNNER_TEMP/pack-compat-runtime"
