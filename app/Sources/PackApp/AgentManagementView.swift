@@ -31,6 +31,7 @@ final class AgentManagementModel: ObservableObject {
     private var budgetedProviderClient: AgentProviderClient?
     private var pricingDirectory: AgentPricingDirectory?
     private var collaborationWorkspace: AgentCollaborationWorkspace?
+    private var longTaskQueue: AgentLongTaskQueue?
     private var agentDirectory: URL?
     private var hubBindingStore: AgentHubMemberBindingStore?
     private var pendingExtensionSubmissions: AgentExtensionSubmissionStore?
@@ -172,6 +173,16 @@ final class AgentManagementModel: ObservableObject {
                                              costLedger: ledger, pricingDirectory: pricingServices())
         budgetedProviderClient = client
         return client
+    }
+
+    func longTaskServices() throws -> AgentLongTaskQueue {
+        if let longTaskQueue { return longTaskQueue }
+        let client = try budgetedProviderServices()
+        guard let agentDirectory else { throw AgentLongTaskError.storage }
+        let queue = try AgentLongTaskQueue(directory: agentDirectory, registry: registryServices(),
+            journal: journalServices(), client: client)
+        longTaskQueue = queue
+        return queue
     }
 
     func collaborationServices() throws -> AgentCollaborationWorkspace {

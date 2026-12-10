@@ -239,6 +239,7 @@ struct ContentView: View {
                     } else {
                         switch state.selection {
                         case "tasks": TaskBoard(state: state)
+                        case "long-tasks": AgentLongTaskView()
                         case "approvals": ApprovalsView(state: state)
                         case "settings": SettingsView(state: state)
                         case "members": MemberDirectory(state: state)
@@ -356,6 +357,7 @@ private struct Sidebar: View {
             row("room", "对话", "bubble.left.and.bubble.right")
             row("tasks", "任务板", "square.grid.2x2")
             if AgentCollaborationViewModel.executionOptedIn {
+                row("long-tasks", "长任务", "list.bullet.clipboard")
                 row("extensions", "扩展中心", "puzzlepiece.extension")
             }
             row("members", "成员", "person.2")
@@ -466,6 +468,7 @@ private struct CenterHeader: View {
     private var headerTitle: String {
         switch state.selection {
         case "extensions": return "扩展中心"
+        case "long-tasks": return "长任务"
         case "tasks": return "任务板"
         case "members": return "成员"
         case "settings": return "设置"

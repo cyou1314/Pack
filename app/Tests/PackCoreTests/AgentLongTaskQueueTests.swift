@@ -1,0 +1,355 @@
+import Foundation
+import Security
+import XCTest
+@testable import PackCore
+
+private actor LongTaskSecrets: AgentSecretBackend {
+    private var entries: [String: Data] = [:]
+    private var lockedOnce = false
+
+    func lockNextRead() { lockedOnce = true }
+
+    func insert(account: String, secret: Data) { entries[account] = secret }
+    func read(account: String) throws -> Data {
+        if lockedOnce {
+            lockedOnce = false
+            throw AgentVaultError.keychainFailure(errSecInteractionNotAllowed)
+        }
+        guard let secret = entries[account] else { throw AgentVaultError.missing }
+        return secret
+    }
+    func replace(account: String, secret: Data) { entries[account] = secret }
+    func remove(account: String) { entries.removeValue(forKey: account) }
+}
+
+private final class LongTaskClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var date = Date(timeIntervalSince1970: 1_827_000_000)
+
+    func now() -> Date { lock.withLock { date } }
+    func advance(_ seconds: TimeInterval) {
+        lock.withLock { date = date.addingTimeInterval(seconds) }
+    }
+}
+
+private actor LongTaskProvider: AgentHTTPTransport {
+    let clock: LongTaskClock
+    let simulatedDuration: TimeInterval
+    let heldCall: Int?
+    let uncertainCall: Int?
+    private(set) var calls: [String] = []
+    private var released = false
+
+    init(clock: LongTaskClock, simulatedDuration: TimeInterval = 0, heldCall: Int? = nil, uncertainCall: Int? = nil) {
+        self.clock = clock
+        self.simulatedDuration = simulatedDuration
+        self.heldCall = heldCall
+        self.uncertainCall = uncertainCall
+    }
+
+    func release() { released = true }
+
+    func send(_ request: AgentHTTPRequest) async throws -> AgentHTTPResponse {
+        let call = calls.count + 1
+        calls.append(String(decoding: request.body, as: UTF8.self))
+        if call == heldCall {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            while !released {
+                guard ContinuousClock.now < deadline else { throw AgentProviderError.requestTimedOut }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        clock.advance(simulatedDuration)
+        if call == uncertainCall { throw AgentProviderError.requestTimedOut }
+        let json = """
+        {"id":"fixture-\(call)","status":"completed","model":"gpt-6.2-sol","service_tier":"default",
+         "usage":{"input_tokens":10,"output_tokens":8},
+         "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Result \(call)"}]}]}
+        """
+        return .init(statusCode: 200, headers: ["x-request-id": "fixture-\(call)"], body: Data(json.utf8))
+    }
+}
+
+final class AgentLongTaskQueueTests: XCTestCase {
+    private struct Fixture {
+        let root: URL
+        let profile: AgentProfile
+        let registry: AgentRegistryStore
+        let vault: AgentCredentialVault
+        let secrets: LongTaskSecrets
+        let provider: LongTaskProvider
+        let clock: LongTaskClock
+
+        func workspace() throws -> (queue: AgentLongTaskQueue, journal: AgentExecutionJournal) {
+            let journal = try AgentExecutionJournal(directory: root)
+            let ledger = try AgentCostLedger(directory: root)
+            let client = AgentProviderClient(registry: registry, vault: vault, journal: journal,
+                                             costLedger: ledger, transport: provider)
+            return (try AgentLongTaskQueue(directory: root, registry: registry, journal: journal,
+                                           client: client, now: { clock.now() }), journal)
+        }
+
+        func review(_ queue: AgentLongTaskQueue, count: Int = 3, budget: Int64 = 5_000_000,
+                    hours: Int = 8) async throws -> AgentLongTaskReview {
+            let inputs = (1...count).map {
+                AgentLongTaskInput(name: String(format: "Source-%02d.md", $0),
+                                   text: String(format: "SYNTHETIC-ITEM-%02d", $0))
+            }
+            return try await queue.review(title: "Fixture document review", instruction: "Summarize the source.",
+                inputs: inputs, profileID: profile.id, budgetMicrosUSD: budget, hours: hours)
+        }
+    }
+
+    private func fixture(simulatedDuration: TimeInterval = 0, heldCall: Int? = nil,
+                         uncertainCall: Int? = nil) async throws -> Fixture {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("PackLongTask-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let registry = try AgentRegistryStore(directory: root)
+        let secrets = LongTaskSecrets()
+        let vault = AgentCredentialVault(backend: secrets)
+        let id = UUID()
+        let profile = AgentProfile(id: id, providerID: "openai", displayName: "Long-task fixture",
+            mode: .officialAPI, modelID: "gpt-6.2-sol",
+            credentialReference: .forProfile(id: id, mode: .officialAPI),
+            contextBoundary: .packWorkspace, memoryBoundary: .packManaged)
+        try await registry.provisionAPIProfile(profile, apiKey: "synthetic-long-task-key", vault: vault)
+        let clock = LongTaskClock()
+        let provider = LongTaskProvider(clock: clock, simulatedDuration: simulatedDuration,
+                                        heldCall: heldCall, uncertainCall: uncertainCall)
+        return .init(root: root, profile: profile, registry: registry, vault: vault, secrets: secrets,
+                     provider: provider, clock: clock)
+    }
+
+    private func snapshot(_ queue: AgentLongTaskQueue) async throws -> AgentLongTaskSnapshot {
+        let states = await queue.snapshots()
+        XCTAssertEqual(states.count, 1)
+        return try XCTUnwrap(states.first)
+    }
+
+    private func waitForCall(_ provider: LongTaskProvider, _ count: Int) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while await provider.calls.count < count {
+            guard ContinuousClock.now < deadline else { throw AgentProviderError.requestTimedOut }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    func testFiftyItemsOverEightSimulatedHoursResumeAfterOfflineAndReopen() async throws {
+        let fixture = try await fixture(simulatedDuration: 600, heldCall: 20)
+        let original = try fixture.workspace().queue
+        await original.restore()
+        let review = try await fixture.review(original, count: 50, hours: 24)
+        let id = try await original.approve(review)
+        let duplicate = try await original.approve(review)
+        XCTAssertEqual(duplicate, id)
+        let beforeConnection = await fixture.provider.calls
+        XCTAssertTrue(beforeConnection.isEmpty)
+        await original.setOnline(true)
+        try await waitForCall(fixture.provider, 20)
+        await original.setOnline(false)
+        await fixture.provider.release()
+        await original.waitForWorker()
+        let midway = try await snapshot(original)
+        XCTAssertEqual(midway.completed, 20)
+        XCTAssertTrue(midway.waitingForNetwork)
+        let partial = try await original.report(id)
+        XCTAssertTrue(partial.contains("Result 20"))
+        XCTAssertTrue(partial.contains("## 缺项"))
+
+        // Simulate a restart with the same private journal, ledger and queue.
+        let reopened = try fixture.workspace().queue
+        await reopened.restore()
+        let offlineAfterReopen = try await snapshot(reopened)
+        XCTAssertEqual(offlineAfterReopen.id, id)
+        XCTAssertEqual(offlineAfterReopen.completed, 20)
+        XCTAssertTrue(offlineAfterReopen.waitingForNetwork)
+        await reopened.setOnline(true)
+        await reopened.waitForWorker()
+        let final = try await snapshot(reopened)
+        XCTAssertEqual(final.phase, .finished)
+        XCTAssertEqual(final.completed, 50)
+        XCTAssertEqual(fixture.clock.now().timeIntervalSince(final.deadline.addingTimeInterval(-24 * 3600)), 30_000)
+        let report = try await reopened.report(id)
+        XCTAssertTrue(report.contains("## 50. Source-50.md\n\nResult 50"))
+        XCTAssertFalse(report.contains("## 缺项"))
+        let calls = await fixture.provider.calls
+        XCTAssertEqual(calls.count, 50)
+        for number in 1...50 {
+            let marker = String(format: "SYNTHETIC-ITEM-%02d", number)
+            XCTAssertEqual(calls.filter { $0.contains(marker) }.count, 1)
+        }
+        let finalReopen = try fixture.workspace().queue
+        await finalReopen.restore()
+        await finalReopen.setOnline(true)
+        await finalReopen.waitForWorker()
+        let reportAfterReopen = try await finalReopen.report(id)
+        XCTAssertEqual(reportAfterReopen, report)
+        let finalCalls = await fixture.provider.calls
+        XCTAssertEqual(finalCalls.count, 50)
+    }
+
+    func testBudgetPausesBeforeDispatchAndSameTaskResumesAfterExplicitIncrease() async throws {
+        let fixture = try await fixture()
+        let queue = try fixture.workspace().queue
+        await queue.restore()
+        let estimate = try await fixture.review(queue)
+        let review = try await fixture.review(queue, budget: estimate.largestReservation)
+        let id = try await queue.approve(review)
+        await queue.setOnline(true)
+        await queue.waitForWorker()
+        let paused = try await snapshot(queue)
+        XCTAssertEqual(paused.phase, .budget)
+        XCTAssertEqual(paused.completed, 1)
+        let firstCosts = await queue.costs(jobID: id)
+        XCTAssertEqual(firstCosts.count, 1)
+        XCTAssertEqual(firstCosts.first?.state, .settled)
+        let firstCalls = await fixture.provider.calls
+        XCTAssertEqual(firstCalls.count, 1)
+
+        let reopened = try fixture.workspace().queue
+        await reopened.restore()
+        await reopened.setOnline(true)
+        await reopened.waitForWorker()
+        let afterRestart = try await snapshot(reopened)
+        XCTAssertEqual(afterRestart.phase, .budget)
+        do {
+            try await reopened.resume(id, newBudget: 5_000_001)
+            XCTFail("The task cannot widen the configured profile cap")
+        } catch AgentLongTaskError.budgetOutsideProfile {}
+        try await reopened.resume(id, newBudget: estimate.totalReservation)
+        await reopened.waitForWorker()
+        let completed = try await snapshot(reopened)
+        XCTAssertEqual(completed.id, id)
+        XCTAssertEqual(completed.completed, 3)
+        let finalCosts = await reopened.costs(jobID: id)
+        XCTAssertEqual(finalCosts.count, 3)
+        XCTAssertTrue(finalCosts.contains { $0.executionID == firstCosts.first?.executionID })
+        let finalCalls = await fixture.provider.calls
+        XCTAssertEqual(finalCalls.count, 3)
+    }
+
+    func testUncertainDispatchIsNeverRepeatedAndCanBeListedAsMissing() async throws {
+        let fixture = try await fixture(uncertainCall: 2)
+        let queue = try fixture.workspace().queue
+        await queue.restore()
+        let id = try await queue.approve(fixture.review(queue))
+        await queue.setOnline(true)
+        await queue.waitForWorker()
+        let stopped = try await snapshot(queue)
+        XCTAssertEqual(stopped.phase, .needsReview)
+        XCTAssertEqual(stopped.completed, 1)
+        let reopened = try fixture.workspace().queue
+        await reopened.restore()
+        await reopened.setOnline(true)
+        await reopened.waitForWorker()
+        let prior = await fixture.provider.calls
+        XCTAssertEqual(prior.count, 2)
+        let reserved = await reopened.costs(jobID: id)
+        XCTAssertEqual(reserved.filter { $0.state == .unknown }.count, 1)
+        try await reopened.skipUncertain(id)
+        try await reopened.resume(id)
+        await reopened.waitForWorker()
+        let final = try await snapshot(reopened)
+        XCTAssertEqual(final.phase, .finished)
+        XCTAssertEqual(final.completed, 2)
+        XCTAssertEqual(final.omitted, 1)
+        let report = try await reopened.report(id)
+        XCTAssertTrue(report.contains("Source-02.md（需人工核对，已跳过）"))
+        let calls = await fixture.provider.calls
+        XCTAssertEqual(calls.count, 3)
+        XCTAssertEqual(calls.filter { $0.contains("SYNTHETIC-ITEM-02") }.count, 1)
+    }
+
+    func testPauseDrainsCurrentItemAndStaysPausedAcrossReopen() async throws {
+        let fixture = try await fixture(heldCall: 1)
+        let queue = try fixture.workspace().queue
+        await queue.restore()
+        let id = try await queue.approve(fixture.review(queue))
+        await queue.setOnline(true)
+        try await waitForCall(fixture.provider, 1)
+        try await queue.pause(id)
+        await fixture.provider.release()
+        await queue.waitForWorker()
+        let paused = try await snapshot(queue)
+        XCTAssertEqual(paused.phase, .paused)
+        XCTAssertEqual(paused.completed, 1)
+        let reopened = try fixture.workspace().queue
+        await reopened.restore()
+        await reopened.setOnline(true)
+        await reopened.waitForWorker()
+        let calls = await fixture.provider.calls
+        XCTAssertEqual(calls.count, 1)
+        try await reopened.finishPartial(id)
+        let report = try await reopened.report(id)
+        XCTAssertTrue(report.contains("Result 1"))
+        XCTAssertTrue(report.contains("Source-02.md（尚无交付）"))
+    }
+
+    func testPreDispatchKeychainBackoffSurvivesReopen() async throws {
+        let fixture = try await fixture()
+        let queue = try fixture.workspace().queue
+        await queue.restore()
+        let id = try await queue.approve(fixture.review(queue, count: 1))
+        await fixture.secrets.lockNextRead()
+        await queue.setOnline(true)
+        await queue.waitForWorker()
+        let waiting = try await snapshot(queue)
+        XCTAssertEqual(waiting.retryAfter, fixture.clock.now().addingTimeInterval(5))
+        let zero = await fixture.provider.calls
+        XCTAssertTrue(zero.isEmpty)
+        await queue.setOnline(false)
+
+        let reopened = try fixture.workspace().queue
+        await reopened.restore()
+        await reopened.setOnline(true)
+        await reopened.waitForWorker()
+        let restored = try await snapshot(reopened)
+        XCTAssertEqual(restored.id, id)
+        XCTAssertEqual(restored.retryAfter, waiting.retryAfter)
+        await reopened.setOnline(false)
+        fixture.clock.advance(5)
+        await reopened.setOnline(true)
+        await reopened.waitForWorker()
+        let finished = try await snapshot(reopened)
+        XCTAssertEqual(finished.phase, .finished)
+        let sent = await fixture.provider.calls
+        XCTAssertEqual(sent.count, 1)
+    }
+
+    func testSavedResponseRepairsMissingCheckpointWhileOfflineAndExpiryNeedsApproval() async throws {
+        let fixture = try await fixture()
+        let workspace = try fixture.workspace()
+        await workspace.queue.restore()
+        let review = try await fixture.review(workspace.queue, hours: 2)
+        let id = try await workspace.queue.approve(review)
+        let step = try XCTUnwrap(review.job.steps.first)
+        _ = try await workspace.journal.prepare(executionID: step.id, profileID: fixture.profile.id,
+            providerID: step.approval.providerID, modelID: step.approval.modelID,
+            requestFingerprint: step.approval.fingerprint, budgetScopeID: id)
+        try await workspace.journal.markDispatching(step.id)
+        try await workspace.journal.markCompleted(step.id, response: .init(providerID: step.approval.providerID,
+            modelID: step.approval.modelID, text: "Before crash", inputTokens: 9, outputTokens: 8,
+            requestID: "committed-before-crash"))
+        fixture.clock.advance(2 * 3600 + 1)
+
+        let reopened = try fixture.workspace().queue
+        await reopened.restore()
+        let offline = try await snapshot(reopened)
+        XCTAssertEqual(offline.completed, 1)
+        let recovered = try await reopened.result(jobID: id, stepID: step.id)
+        XCTAssertEqual(recovered.text, "Before crash")
+        await reopened.setOnline(true)
+        await reopened.waitForWorker()
+        let expired = try await snapshot(reopened)
+        XCTAssertEqual(expired.phase, .expired)
+        let zero = await fixture.provider.calls
+        XCTAssertTrue(zero.isEmpty)
+        try await reopened.resume(id, renewDeadline: true)
+        await reopened.waitForWorker()
+        let later = await fixture.provider.calls
+        XCTAssertEqual(later.count, 2)
+        XCTAssertFalse(later.contains { $0.contains("SYNTHETIC-ITEM-01") })
+    }
+}

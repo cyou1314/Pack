@@ -1710,6 +1710,8 @@ final class AppState: ObservableObject {
 
 @main
 struct PackApp: App {
+    @NSApplicationDelegateAdaptor(AgentLongTaskAppDelegate.self) private var longTaskLifecycle
+
     init() {
         if !PackTrialLaunch.current.isCandidate { MemberHandoff.cleanupStaleTickets() }
     }
