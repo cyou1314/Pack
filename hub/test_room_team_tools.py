@@ -67,7 +67,7 @@ async def scenario(port, dispatcher):
     source = confirmed(await send("owner", "room_post", room=root["name"], body="Restricted room brief"))
     confirmed(await send("dispatcher", "room_summary_set", room=root["name"],
                          summary='{"decided":["Room-only decision"]}'))
-    confirmed(await send("dispatcher", "memory_write", scope="room-shared",
+    confirmed(await send("dispatcher", "memory_write", scope="room-shared", key="",
                          text="Global legacy memory must not be copied into the team context"))
     denied(await send("outsider", "room_read_new", room=root["name"]))
     denied(await send("outsider", "room_summary_get", room=root["name"]))
