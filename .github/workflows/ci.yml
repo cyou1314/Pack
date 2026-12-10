@@ -50,6 +50,7 @@ jobs:
           python hub/test_collaboration_store.py
           python hub/test_collaboration_task_adapter.py
           python hub/test_collaboration_tools.py
+          python hub/test_room_team_tools.py
           python installer/test_manager_paths.py
           python installer/test_engine_lock.py
           python -m py_compile runtime/l2-handoff/prepare-electron.py runtime/l2-handoff/verify-electron.py runtime/l2-handoff/test_prepare_electron.py runtime/l2-handoff/test_verify_electron.py
@@ -116,7 +117,7 @@ jobs:
           test "$ARCH" = "arm64"
           ditto -c -k --sequesterRsrc --keepParent "$APP" "$KIT/Pack.app.zip"
 
-          cp hub/{hub.py,collaboration_policy.py,collaboration_store.py,collaboration_task_adapter.py,mac-trial.py} "$KIT/Hub/"
+          cp hub/{hub.py,collaboration_policy.py,collaboration_store.py,collaboration_task_adapter.py,room_team.py,mac-trial.py} "$KIT/Hub/"
           printf '%s\n' "$GITHUB_SHA" > "$KIT/Hub/SOURCE-REVISION"
           python -m venv "$STAGE/hub-venv"
           HUB_PYTHON="$STAGE/hub-venv/bin/python"
@@ -155,7 +156,7 @@ jobs:
           test ! -e "$VERIFIED/.trial-runtime"
           "$HUB_PYTHON" app/test-mac-trial.py "$VERIFIED"
           "$HUB_PYTHON" app/test-mac-trial-zero-cost.py "$VERIFIED"
-          OLD_TRIAL_REVISION="aa714951588b781fe39b2372ff121612772f6a40"
+          OLD_TRIAL_REVISION="d28991fde0b223ec7cb78c97e5f1fa36a4d4e0b4"
           git fetch --no-tags --depth=1 origin "$OLD_TRIAL_REVISION"
           mkdir "$STAGE/previous"
           git archive "$OLD_TRIAL_REVISION" hub/{hub.py,collaboration_policy.py,collaboration_store.py,collaboration_task_adapter.py,mac-trial.py} | tar -xf - -C "$STAGE/previous"

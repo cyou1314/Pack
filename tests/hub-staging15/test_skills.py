@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Pack hub Skill 模组 S1 专测（只打 staging13：8813 + 全新 DB）。
-覆盖：工具数 79（新增三个 collaboration 控制工具）含六个 skill 工具 / publish v1→v2 版本递增且全量留版 /
+覆盖：新版工具目录含协作控制、房间分工和六个 skill 工具 / publish v1→v2 版本递增且全量留版 /
 成员读未指派被拒 / assign 后可读、目录只见自己的 / 成员间隔离 /
 调度员全读 / rollback 生成新版本且正文等于目标版、回滚不存在版本被拒 /
 超限 publish（正文 20001 字、简介 201 字）整笔拒绝不落版 /
@@ -72,7 +72,11 @@ async def main():
 
     # ---------- 工具面 ----------
     tools = await tools_of(disp)
-    check("工具数 79", len(tools) == 79, f"got {len(tools)}")
+    check("工具数 85", len(tools) == 85, f"got {len(tools)}")
+    check("含六个房间分工工具", all(name in tools for name in (
+        "room_team_create", "room_team_get", "room_team_launch",
+        "task_team_context", "task_team_checkpoint", "task_team_child_create",
+    )))
     check("含三个协作控制工具", all(t in tools for t in (
         "collaboration_run_create", "collaboration_run_get",
         "collaboration_run_cancel")))

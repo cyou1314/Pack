@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""Exercise selected rooms, parallel work, account handoff and delegated subrooms."""
+import asyncio
+import os
+import sqlite3
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+import hub
+from test_collaboration_tools import call, start_hub
+
+
+def op():
+    return uuid.uuid4().hex
+
+
+def confirmed(value):
+    assert "error" not in value, value
+    return value
+
+
+def denied(value):
+    assert "error" in value, value
+
+
+async def scenario(port, dispatcher):
+    async def register(name, provider="", profile=""):
+        return confirmed(await call(port, dispatcher, "member_register",
+                                    {"name": name, "provider": provider, "profile": profile}))["token"]
+
+    tokens = {
+        "owner": await register("owner"),
+        "muse-a": await register("muse-a", "muse"),
+        "muse-b": await register("muse-b", "muse"),
+        "muse-c": await register("muse-c", "muse"),
+        "other-ai": await register("other-ai", "other-provider"),
+        "pack-agent-openai-fixture": await register("pack-agent-openai-fixture", profile="Pack API Agent · openai"),
+        "pack-agent-gemini-fixture": await register("pack-agent-gemini-fixture", profile="Pack API Agent · gemini-api"),
+        "outsider": await register("outsider", "muse"),
+    }
+
+    async def send(actor, tool_name, **args):
+        return await call(port, dispatcher if actor == "dispatcher" else tokens[actor], tool_name, args)
+
+    async def quota(member, percent):
+        confirmed(await send(member, "heartbeat"))
+        confirmed(await send("dispatcher", "member_quota_set", member_name=member, week_used_pct=percent))
+
+    root = {"name": "selected-room", "member_names": [
+        "muse-a", "muse-b", "muse-c", "other-ai", "pack-agent-openai-fixture", "pack-agent-gemini-fixture"
+    ], "operation_id": op()}
+    created = confirmed(await send("owner", "room_team_create", **root))
+    room_id = created["room_id"]
+    repeated = confirmed(await send("owner", "room_team_create", **root))
+    assert repeated["room_id"] == room_id and repeated["replayed"], repeated
+    denied(await send("owner", "room_team_create", **{**root, "name": "changed-room"}))
+    denied(await send("muse-a", "room_team_create", **{**root, "operation_id": op()}))
+    roster = confirmed(await send("muse-a", "room_team_get", room=root["name"]))
+    assert roster["scoped"] and len(roster["members"]) == 6
+    assert sum(m["local_api"] for m in roster["members"]) == 2
+    denied(await send("outsider", "room_team_get", room=root["name"]))
+    outsider_rooms = confirmed(await send("outsider", "room_list"))["rooms"]
+    assert [room["name"] for room in outsider_rooms] == ["pack-main"], outsider_rooms
+
+    source = confirmed(await send("owner", "room_post", room=root["name"], body="Restricted room brief"))
+    confirmed(await send("dispatcher", "room_summary_set", room=root["name"],
+                         summary='{"decided":["Room-only decision"]}'))
+    confirmed(await send("dispatcher", "memory_write", scope="room-shared", key="",
+                         text="Global legacy memory must not be copied into the team context"))
+    denied(await send("outsider", "room_read_new", room=root["name"]))
+    denied(await send("outsider", "room_summary_get", room=root["name"]))
+    denied(await send("outsider", "inbox_pull", room=root["name"]))
+    denied(await send("outsider", "room_post", room=root["name"], body="Not a roster member"))
+    legacy = confirmed(await send("outsider", "room_read_new", room="pack-main"))
+    assert isinstance(legacy["messages"], list)
+
+    denied(await send("dispatcher", "task_create", room=root["name"], title="outside roster",
+                      body="input", assignee_name="outsider"))
+    invalid = {"room_id": room_id, "title": "Invalid plan", "brief": "Prepare results",
+               "operation_id": op(), "lanes": [{"member": "muse-a", "work": "Review", "backups": ["other-ai"]}]}
+    denied(await send("owner", "room_team_launch", **invalid))
+    denied(await send("owner", "room_team_launch", **{**invalid, "lanes": [
+        {"member": "pack-agent-openai-fixture", "work": "Use the approved local route"}
+    ]}))
+    team = {"room_id": room_id, "title": "Different AIs in parallel", "brief": "Inspect both workstreams",
+            "operation_id": op(), "delegate": True, "lanes": [
+                {"member": "muse-a", "work": "Analyze data", "backups": ["muse-b", "muse-c"]},
+                {"member": "other-ai", "work": "Review requirements independently"},
+            ]}
+    first = confirmed(await send("owner", "room_team_launch", **team))
+    task_a, task_other = first["task_ids"]
+    same = confirmed(await send("owner", "room_team_launch", **team))
+    assert same["task_ids"] == [task_a, task_other] and same["replayed"]
+    hidden = confirmed(await send("outsider", "task_list", room=root["name"]))["tasks"]
+    assert not hidden, hidden
+    denied(await send("outsider", "task_claim", task_id=task_a))
+    denied(await send("muse-b", "task_claim", task_id=task_a))
+    claim_a, claim_other = map(confirmed, await asyncio.gather(
+        send("muse-a", "task_claim", task_id=task_a),
+        send("other-ai", "task_claim", task_id=task_other),
+    ))
+    token_a, token_other = claim_a["claim_token"], claim_other["claim_token"]
+    await quota("muse-a", 100)
+    await quota("muse-b", 50)
+    await quota("muse-c", 3)
+    await quota("outsider", 0)
+    saved = confirmed(await send("muse-a", "task_team_checkpoint", task_id=task_a,
+                                 claim_token=token_a, body="Part one complete; continue part two.",
+                                 expected_revision=0))
+    assert saved["revision"] == 1
+    denied(await send("muse-a", "task_team_checkpoint", task_id=task_a,
+                      claim_token=token_a, body="Conflicting save", expected_revision=0))
+    handoff = confirmed(await send("muse-a", "task_block", task_id=task_a, claim_token=token_a,
+                                   reason="Confirmed prior to send", fail_class="quota", verified_not_sent=True))
+    assert handoff["relayed_to"] == "muse-b", handoff
+    denied(await send("muse-c", "task_accept_transfer", task_id=task_a))
+    denied(await send("muse-a", "task_team_context", task_id=task_a, claim_token=token_a))
+    token_b = confirmed(await send("muse-b", "task_accept_transfer", task_id=task_a))["claim_token"]
+    context = confirmed(await send("muse-b", "task_team_context", task_id=task_a, claim_token=token_b))
+    assert context["checkpoint"]["body"] == saved["body"]
+    assert context["summary"]["decided"] == ["Room-only decision"]
+    assert "Global legacy memory" not in str(context)
+    assert context["may_delegate"] and "outsider" not in context["allowed_team"], context
+
+    proposed = {"task_id": task_a, "claim_token": token_b, "name": "private-subteam", "title": "Evidence review",
+                "brief": "Verify this specific source", "operation_id": op(),
+                "lanes": [{"member": "muse-c", "work": "Review the source evidence"}]}
+    denied(await send("muse-b", "task_team_child_create", **{**proposed, "lanes": [
+        {"member": "outsider", "work": "Outside the authorized roster"}
+    ]}))
+    denied(await send("other-ai", "task_team_child_create", **{**proposed, "task_id": task_other,
+                      "operation_id": op(), "claim_token": token_other}))
+    child = confirmed(await send("muse-b", "task_team_child_create", **proposed))
+    assert confirmed(await send("muse-b", "task_team_child_create", **proposed))["task_ids"] == child["task_ids"]
+    denied(await send("muse-b", "task_team_child_create", **{**proposed, "name": "second-child", "operation_id": op()}))
+    denied(await send("other-ai", "room_read_new", room=proposed["name"]))
+    child_id = child["task_ids"][0]
+    token_child = confirmed(await send("muse-c", "task_claim", task_id=child_id))["claim_token"]
+    denied(await send("muse-c", "task_team_child_create", **{**proposed, "task_id": child_id,
+                      "operation_id": op(), "claim_token": token_child}))
+    confirmed(await send("other-ai", "task_complete", task_id=task_other,
+                         claim_token=token_other, result="Independent findings"))
+    confirmed(await send("muse-c", "run_start", task_id=child_id, claim_token=token_child))
+    confirmed(await send("muse-c", "task_complete", task_id=child_id,
+                         claim_token=token_child, result="Evidence verified"))
+    denied(await send("muse-c", "task_complete", task_id=child_id, claim_token=token_child,
+                      result="Duplicate result"))
+    reports = confirmed(await send("owner", "room_read_new", room=root["name"]))["messages"]
+    returns = [m for m in reports if "Evidence verified" in m["body"]]
+    assert len(returns) == 1 and returns[0]["task_id"] == task_a, reports
+
+    confirmed(await send("muse-b", "run_start", task_id=task_a, claim_token=token_b))
+    await quota("muse-b", 100)
+    denied(await send("muse-b", "task_block", task_id=task_a, claim_token=token_b,
+                      reason="Too late for pre-dispatch handoff", fail_class="quota", verified_not_sent=True))
+    with sqlite3.connect(hub.DB_PATH) as db:
+        db.execute("UPDATE tasks SET lease_expires=? WHERE id=?", (time.time() - 10, task_a))
+    hub.sweep_once()
+    jobs = confirmed(await send("owner", "task_list", room=root["name"]))["tasks"]
+    by_id = {j["id"]: j for j in jobs}
+    assert by_id[task_a]["status"] == "blocked" and by_id[task_a]["fail_class"] == "unknown", by_id[task_a]
+    assert by_id[task_a]["assignee"] == "muse-b" and by_id[task_other]["result"] == "Independent findings"
+
+
+    joined = confirmed(await send("owner", "room_team_launch", room_id=room_id, title="Parallel accounts and review",
+                                  operation_id=op(), brief="Compare two independent passes",
+                                  lanes=[{"member": "muse-a", "work": "First pass"},
+                                         {"member": "muse-b", "work": "Second pass"}],
+                                  reviewer={"member": "other-ai", "work": "Reconcile both passes"}))
+    work_a, work_b, review_id = joined["task_ids"]
+    denied(await send("other-ai", "task_claim", task_id=review_id))
+    denied(await send("dispatcher", "task_release", task_id=review_id))
+    first_a, first_b = map(confirmed, await asyncio.gather(
+        send("muse-a", "task_claim", task_id=work_a), send("muse-b", "task_claim", task_id=work_b)))
+    confirmed(await send("muse-a", "task_complete", task_id=work_a,
+                         claim_token=first_a["claim_token"], result="Independent evidence A"))
+    denied(await send("other-ai", "task_claim", task_id=review_id))
+    confirmed(await send("muse-b", "task_complete", task_id=work_b,
+                         claim_token=first_b["claim_token"], result="Independent evidence B"))
+    review = confirmed(await send("other-ai", "task_claim", task_id=review_id))
+    inputs = confirmed(await send("other-ai", "task_team_context", task_id=review_id,
+                                  claim_token=review["claim_token"]))["review_inputs"]
+    assert [item["task_id"] for item in inputs] == [work_a, work_b], inputs
+    assert [item["excerpt"] for item in inputs] == ["Independent evidence A", "Independent evidence B"]
+
+    # The same room admits a multi-provider official API plan through the
+    # existing signed, budgeted client path.
+    registration = {"room": root["name"], "source_message_id": source["message_id"], "mode": "compare",
+                    "leader_name": "pack-agent-openai-fixture", "worker_names": ["pack-agent-gemini-fixture"],
+                    "max_calls": 3}
+    denied(await send("owner", "collaboration_run_create", **{**registration, "worker_names": ["outsider"]}))
+    api = confirmed(await send("owner", "collaboration_run_create", **registration))
+    assert len(api["run"]["steps"]) == 3, api
+    assert len({step["member_id"] for step in api["run"]["steps"]}) == 2
+    denied(await send("outsider", "collaboration_run_get", run_id=api["run"]["id"]))
+    print("PASS selected room, multi-AI lanes, ordered account handoff, scoped checkpoint, one child return and API roster")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="pack-room-teams-") as base:
+        hub.BASE = base
+        hub.DB_PATH = os.path.join(base, "pack.db")
+        hub.ATTACH_DIR = os.path.join(base, "attachments")
+        hub.init()
+        token = Path(base, ".dispatcher_token").read_text().strip()
+        asyncio.run(scenario(start_hub(enabled=True), token))

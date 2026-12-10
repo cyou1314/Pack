@@ -213,6 +213,7 @@ struct ContentView: View {
                 if state.selection == "room", AgentCollaborationViewModel.executionOptedIn {
                     HStack {
                         Spacer()
+                        RoomTeamButton(state: state)
                         Button("本机协作…") { openCollaboration(.room) }
                             .disabled(state.agentReplyTarget() == nil)
                     }
@@ -454,11 +455,30 @@ private struct RoomNameDialog: View {
         VStack(alignment: .leading, spacing: DesignTokens.shellInset) {
             Text(state.roomRenameFrom == nil ? "新对话" : "重命名房间").font(DesignTokens.fontTitle)
             TextField("房间名称", text: $state.roomDialogName).textFieldStyle(.roundedBorder).onSubmit { state.saveRoom() }
-            Text("名称不能含空格或斜杠，最多 40 字。新房间是一段独立对话。")
-                .font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.subText)
+            if state.roomRenameFrom == nil {
+                Text("选择参与群聊的 AI").font(.subheadline)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(state.members.filter { $0.role == "member" && $0.name != "owner" && $0.kind != "external"
+                            && $0.accessMode != "readonly" }) { member in
+                            Toggle(member.name, isOn: Binding(
+                                get: { state.selectedRoomAgents.contains(member.name) },
+                                set: { selected in
+                                    if selected { state.selectedRoomAgents.insert(member.name) }
+                                    else { state.selectedRoomAgents.remove(member.name) }
+                                }))
+                                .disabled(state.selectedRoomAgents.count >= 12
+                                    && !state.selectedRoomAgents.contains(member.name))
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(maxHeight: 150)
+                Text(state.selectedRoomAgents.isEmpty ? "当前选择为共享房间" : "\(state.selectedRoomAgents.count) 位 AI · 已限定房间成员")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             if !state.roomDialogError.isEmpty { Text(state.roomDialogError).font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.danger) }
             HStack { Spacer(); Button("取消") { state.showRoomDialog = false }; Button(state.roomRenameFrom == nil ? "创建" : "保存") { state.saveRoom() }.buttonStyle(.borderedProminent).tint(DesignTokens.blue) }
-        }.padding(DesignTokens.chatInset).frame(width: DesignTokens.roomDialogWidth)
+        }.disabled(state.roomSaving).interactiveDismissDisabled(state.roomSaving)
+            .padding(DesignTokens.chatInset).frame(width: DesignTokens.roomDialogWidth)
     }
 }
 
