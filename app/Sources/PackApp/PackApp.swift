@@ -1886,8 +1886,8 @@ final class AppState: ObservableObject {
 
     func submitComposer() {
         if showInlineTask {
-            if mediaTrialSession != nil && CharacterChat.claims(draftMessage) {
-                inlineTaskError = "请关闭派活。角色参考仅在本机对话处理。"
+            if mediaTrialSession != nil && CharacterChat.claims(draftMessage, active: chatMedia?.character.adopted != nil) {
+                inlineTaskError = "请关闭派活。角色参考仅在本机对话处理。" + CharacterChat.draftNote
                 return
             }
             guard replyByRoom[currentRoom] == nil else { inlineTaskError = "回复消息请先关闭派活"; return }

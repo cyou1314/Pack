@@ -110,7 +110,7 @@ final class ChatMediaTests: XCTestCase {
         let (state, _) = try fixture(wire)
         let media = try XCTUnwrap(state.chatMedia)
         let original = state.attachments.first?.id
-        for text in [adopt, edit, style, "忘记角色参考", "只换服装", "只参考风格", "服装换成黑色或蓝色",
+        for text in [adopt, edit, style, "只把服装改一下", "只把发型换一下", "忘记角色参考", "只换服装", "只参考风格", "服装换成黑色或蓝色",
                      "@小林 只把服装改成黑裙，其他不变", "采用这张图作为角色参考，服装：灰色，服装：红色"] {
             XCTAssertTrue(CharacterChat.claims(text))
             state.draftMessage = text
@@ -124,7 +124,9 @@ final class ChatMediaTests: XCTestCase {
         XCTAssertThrowsError(try CharacterChat.parse("只把服装改成灰色或蓝色"))
         XCTAssertThrowsError(try CharacterChat.parse("只把服装改成灰色，发型改成卷发"))
         XCTAssertThrowsError(try CharacterChat.parse("只参考风格，生成一张图"))
-        XCTAssertFalse(CharacterChat.claims("明天见"))
+        XCTAssertTrue(CharacterChat.claims("换一下", active: true))
+        XCTAssertFalse(CharacterChat.claims("明天见", active: true))
+        XCTAssertThrowsError(try CharacterChat.parse("只把服装改成黑裙同时发型变长"))
         XCTAssertFalse(CharacterChat.claims("生成一张图片，两个人在雨中散步"))
         XCTAssertNil(media.currentEdit)
         XCTAssertNil(media.currentCharacter)
@@ -650,10 +652,13 @@ final class ChatMediaTests: XCTestCase {
         XCTAssertEqual(state.draftMessage, edit)
         XCTAssertNil(media.currentEdit)
         try await adoptSource()
-        for text in ["只换服装", "只把发型改成长发", "只把服装改成红色或蓝色", "只参考风格"] {
+        for text in ["只把服装改一下", "只把发型换一下", "换一下", "再改改",
+                     "只换服装", "只把发型改成长发", "只把服装改成红色或蓝色", "只参考风格"] {
             say(text)
             XCTAssertNil(media.currentEdit)
             XCTAssertEqual(state.draftMessage, text)
+            XCTAssertEqual(state.roomDrafts[target.room], text)
+            XCTAssertTrue(state.attachmentNoticeByRoom[target.room]?.contains(CharacterChat.draftNote) == true)
         }
         say(edit)
         let dismissed = try XCTUnwrap(media.currentEdit?.card)
@@ -661,7 +666,10 @@ final class ChatMediaTests: XCTestCase {
         await media.confirm(dismissed, room: target.roomID, key: key)
         say(edit)
         let forgotten = try XCTUnwrap(media.currentEdit?.card)
+        state.connected = false
         say("忘记角色参考")
+        XCTAssertNil(media.character.adopted)
+        state.connected = true
         XCTAssertNil(media.currentCharacter)
         await media.confirm(forgotten, room: target.roomID, key: key)
         try await adoptSource()

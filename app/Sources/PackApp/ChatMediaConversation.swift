@@ -66,13 +66,20 @@ final class ChatMediaConversation: ObservableObject {
     func prepareCharacter(_ text: String, owner state: AppState, selected: [PendingAttachment],
                           anchor: Int?) throws -> UUID? {
         expireCharacterDraft()
-        guard owner === state, let target = characterTarget, !unavailable,
+        guard owner === state, state.chatMedia === self, state.mediaTrialSession == store.session,
               state.replyByRoom[state.currentRoom] == nil, !state.showInlineTask,
               state.attachmentPostReview == nil, state.sendingMessage == nil,
               text == state.draftMessage.trimmingCharacters(in: .whitespacesAndNewlines),
               selected.map(\.id) == state.attachments.map(\.id)
         else { throw ChatMediaError.stale }
-        return try character.apply(CharacterChat.parse(text), trial: store.session.id, target: target,
+        let request = try CharacterChat.parse(text)
+        if case .forget = request, selected.isEmpty {
+            // Forgetting requires no Hub connection or readable payment ledger.
+            forgetCharacter()
+            return nil
+        }
+        guard let target = characterTarget, !unavailable else { throw ChatMediaError.stale }
+        return try character.apply(request, trial: store.session.id, target: target,
                                    anchor: anchor, selected: state.attachments)
     }
 
@@ -248,7 +255,7 @@ extension AppState {
     /// This path is intentionally local to the user's trial, not a room_post
     /// broadcast to every member. Normal sends, replies and mentions are intact.
     func prepareMediaIfRequested(text: String, selected: [PendingAttachment]) -> Bool {
-        if mediaTrialSession != nil && CharacterChat.claims(text) {
+        if mediaTrialSession != nil && CharacterChat.claims(text, active: chatMedia?.character.adopted != nil) {
             // No fallback to group chat, including invalid references, replies,
             // or mentions. This path is exclusively local until Ark approval.
             do {
@@ -260,7 +267,7 @@ extension AppState {
                 attachmentNoticeByRoom[currentRoom] = id == nil ? "本次角色参考已清除。" : nil
                 mediaFocus = id
             } catch CharacterContinuity.Problem.locked {
-                attachmentNoticeByRoom[currentRoom] = "这项已锁定，未发送。如需替换，请附图重新采用。"
+                attachmentNoticeByRoom[currentRoom] = "这项已锁定，未发送。如需替换，请附图重新采用。" + CharacterChat.draftNote
             } catch {
                 attachmentNoticeByRoom[currentRoom] = CharacterChat.help
             }
@@ -359,10 +366,10 @@ private struct CharacterAdoptionBubble: View {
                 Image(nsImage: image).resizable().scaledToFit().frame(width: 84, height: 84)
             }
             VStack(alignment: .leading, spacing: 5) {
-                Text("角色参考已采用 · 仅在本机，尚未发送").font(.headline)
+                Text("已采用角色参考 · 采用本身不会发送图片").font(.headline)
                 Text(verbatim: adopted.summary).textSelection(.enabled)
                 Text("试试“只把服装改成蓝西装，其他不变”或“忘记角色参考”。")
-                Text("只在本次对话中有效，换房或退出即清除。参考图不能保证精确还原同一张脸。")
+                Text("角色参考只在本次对话中有效，换房或退出即清除。不保证精确还原同一张脸。" + CharacterChat.draftNote)
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -437,7 +444,7 @@ private struct ChatMediaBubble: View {
             if let edit = conversation.currentEdit, edit.card == card {
                 Text(verbatim: edit.change).font(.headline)
                 Text(verbatim: edit.kept)
-                Text("仅本次预览，换房或退出后失效。确认后，本次请求、使用的参考图和回执会保留在本机。")
+                Text("未确认的卡片换房或退出后失效。确认后，本次请求、使用的参考图和回执会保留在本机。" + CharacterChat.draftNote)
                     .font(.caption).foregroundStyle(.secondary)
             }
             source

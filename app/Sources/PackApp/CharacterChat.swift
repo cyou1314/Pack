@@ -40,14 +40,28 @@ struct CharacterChat {
         (.expression, "表情"), (.pose, "姿势"), (.framing, "构图")
     ]
 
-    static let help = "没发送。请附一张图说“采用这张图作为角色参考，锁定发型：黑短发，服装：白衬衫”。之后可说“只把服装改成蓝西装，其他不变”，或“只参考风格：暖色电影感，生成一张图”。"
+    static let draftNote = "输入框文字按普通草稿保存，启用工作区备份后可能同步。"
+    static let help = "没发送。请附一张图说“采用这张图作为角色参考，锁定发型：黑短发，服装：白衬衫”。之后可说“只把服装改成蓝西装，其他不变”，或“只参考风格：暖色电影感，生成一张图”。" + draftNote
 
     // Wider than the supported grammar: unclear role edits must not fall
     // through to a normal text broadcast or a generic attached-image plan.
-    static func claims(_ text: String) -> Bool {
+    static func claims(_ text: String, active: Bool = false) -> Bool {
         let s = text.filter { !$0.isWhitespace }
-        let pattern = #"角色参考|人物参考|参考角色|角色设定|采用这(张|版)|(只|仅)(用|要|参考|保留|借鉴).{0,8}风格|风格参考|其他不变|其余不变|锁定(发型|服装|配饰|表情|姿势|构图)|(只|仅)(把|将)?(换|改|调整|修改|更换).{0,6}(发型|服装|衣服|配饰|表情|姿势|构图)|(发型|服装|衣服|配饰|表情|姿势|构图)(改成|改为|换成|换为)"#
-        return s.range(of: pattern, options: .regularExpression) != nil
+        func matches(_ pattern: String) -> Bool { s.range(of: pattern, options: .regularExpression) != nil }
+        if matches(#"角色参考|人物参考|参考角色|角色设定|采用这(张|版)|(只|仅)(用|要|参考|保留|借鉴).{0,8}风格|风格参考|其他不变|其余不变"#) {
+            return true
+        }
+        // Reserve the field itself, not just fully formed "改成 + value".
+        // "只把服装改一下" is a local clarification even without an attachment.
+        let field = #"(发型|服装|衣服|配饰|表情|姿势|构图)"#
+        if matches(#"(锁定|(只|仅)(把|将)?(换|改|调|修改|更换|调整)?)"# + field)
+            || matches(field + #"(改|换|调|变|修改|更换|调整)"#) {
+            return true
+        }
+        // Elliptical corrections to an adopted role have no safe group fallback.
+        guard active else { return false }
+        return matches(#"^(请|请你|帮我|麻烦|再|只|仅|把|将|就|继续)*(改|换|调|变|修|替换|保留|保持|重画|重绘|更换|调整)"#)
+            || matches(#"(改|换|调|变|修|替换|保留|保持).{0,12}"# + field)
     }
 
     static func parse(_ text: String) throws -> Request {
@@ -98,7 +112,7 @@ struct CharacterChat {
     private static func value(_ word: String) throws -> String {
         let s = word.trimmingCharacters(in: .whitespaces)
         guard s.range(of: #"^[\p{Han}A-Za-z0-9 ]{1,48}$"#, options: .regularExpression) != nil,
-              s.range(of: #"还是|或|不确定|随便|改成|改为|换成|换为|再改|去掉|不要|保留|视频|生成|发群|上传|参考|这张|图片|同一张脸"#, options: .regularExpression) == nil
+              s.range(of: #"还是|或|不确定|随便|改成|改为|换成|换为|再改|去掉|不要|保留|视频|生成|发群|上传|参考|这张|图片|同一张脸|发型|服装|配饰|表情|姿势|构图|另加|同时|并且"#, options: .regularExpression) == nil
         else { throw Book.Problem.clarify }
         return s
     }
