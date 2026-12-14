@@ -937,9 +937,26 @@ final class AppState: ObservableObject {
         return response
     }
 
+    func moveTeam(room: Int, task: Int, recipient: String, confirm: String = "") async throws -> GoogleRoomReceipt {
+        guard let client, rooms.contains(where: { $0.id == room && $0.name == currentRoom }) else {
+            throw GoogleConnectionError.unavailable
+        }
+        let scope = collaborationScope
+        let result = try await client.roomWorkerCall("room_team_move", [
+            "room_id": room, "task_id": task, "recipient": recipient, "confirm": confirm
+        ])
+        guard scope == collaborationScope else { throw GoogleConnectionError.unavailable }
+        let receipt = try JSONDecoder().decode(GoogleRoomReceipt.self, from: JSONSerialization.data(withJSONObject: result))
+        try receipt.snapshot.validate()
+        guard receipt.digest.count == 64, receipt.digest.hasPrefix(receipt.snapshot.id) else {
+            throw GoogleConnectionError.invalid
+        }
+        return receipt
+    }
+
     func launchRoomTeam(roomID: Int, title: String, brief: String, work: [PackRoomWorkItem],
                         reviewer: PackRoomWorkItem?, delegate: Bool, operation: UUID,
-                        workers: [RoomAPIWorker], budget: Int64) async throws -> [Int] {
+                        workers: [RoomAPIWorker], budget: Int64, transfer: RoomTransfer?) async throws -> [Int] {
         guard let client, rooms.contains(where: { $0.id == roomID && $0.name == currentRoom }) else {
             throw HubError.badResponse("Room changed")
         }
@@ -949,6 +966,13 @@ final class AppState: ObservableObject {
             "delegate": delegate, "operation_id": operation.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         ]
         if let reviewer { arguments["reviewer"] = reviewer.arguments }
+        if let transfer {
+            try transfer.validate()
+            guard operation == transfer.operation, work.count + (reviewer == nil ? 0 : 1) == transfer.items.count else {
+                throw GoogleConnectionError.invalid
+            }
+            arguments["resume"] = ["memory": transfer.memory, "checkpoints": transfer.items.map(\.checkpoint)] as [String: Any]
+        }
         let generation = clientGeneration
         if !workers.isEmpty {
             arguments["api_members"] = workers.map { $0.target.binding.memberName }

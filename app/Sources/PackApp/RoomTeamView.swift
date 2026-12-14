@@ -87,6 +87,10 @@ private struct RoomTeamComposer: View {
     @ObservedObject private var agents = AgentManagementModel.shared
     @State private var budget: Int64 = 1_000_000
     @State private var approved = false
+    @ObservedObject private var google = PackGoogleAccount.shared
+    @State private var showTransfer = false
+    @State private var transfer: RoomTransfer?
+    @State private var subject = ""
     @State private var title = ""
     @State private var brief = ""
     @State private var lanes = [PackRoomWorkItem()]
@@ -136,7 +140,8 @@ private struct RoomTeamComposer: View {
     }
 
     private var ready: Bool {
-        !busy && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !busy && (transfer == nil || (google.drive?.identity.subject == subject
+            && (transfer?.items.last?.review != true || !reviewer.isEmpty))) && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !brief.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && (selectedAPIs.isEmpty || approved)
             && Set(names).isSubset(of: Set(eligible.map(\.name)))
@@ -156,12 +161,28 @@ private struct RoomTeamComposer: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("群内分工").font(.headline)
+                Button("跨 Mac 交接…") { showTransfer = true }
+                    .disabled(busy || uncertain || transfer != nil || !title.isEmpty || !brief.isEmpty
+                              || !names.isEmpty || lanes.contains { !$0.work.isEmpty })
                 Spacer()
                 Button("关闭") { dismiss() }.disabled(busy)
             }
             if !error.isEmpty { Text(error).foregroundStyle(.red).textSelection(.enabled) }
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    if let transfer {
+                        Text("正在接手 · 请在本群重新选择成员，并核对共享范围和本次预算。")
+                        if google.drive?.identity.subject != subject {
+                            Text("请重新登录接收任务的 Google 账号。").foregroundStyle(.orange)
+                            GoogleAccountPanel()
+                        }
+                        DisclosureGroup("将一并发送的原群资料") {
+                            Text(transfer.memory).textSelection(.enabled)
+                            ForEach(transfer.items, id: \.source) { item in
+                                Text("#\(item.source) · \(item.work)\n\(item.checkpoint)").textSelection(.enabled)
+                            }
+                        }
+                    }
                     Text("群成员").font(.subheadline)
                     Text(team.members.map { label($0) }.joined(separator: "、"))
                         .foregroundStyle(.secondary).textSelection(.enabled)
@@ -189,6 +210,20 @@ private struct RoomTeamComposer: View {
         .padding(18)
         .frame(minWidth: 580, minHeight: 510)
         .interactiveDismissDisabled(busy)
+        .sheet(isPresented: $showTransfer) {
+            GoogleRoomView(state: state, roomID: team.id) { batch, account in
+                guard let id = batch.operation else { return }
+                subject = account
+                transfer = batch
+                operation = id
+                title = batch.title
+                brief = batch.brief
+                lanes = batch.items.filter { !$0.review }.map { PackRoomWorkItem(work: $0.work) }
+                reviewer = ""
+                approved = false
+                delegate = false
+            }
+        }
         .task { if team.members.contains(where: \.localAPI) { await agents.refresh() } }
         .onChange(of: selectedAPIs) { _, _ in approved = false }
         .onChange(of: budget) { _, _ in approved = false }
@@ -212,9 +247,9 @@ private struct RoomTeamComposer: View {
 
     private var editor: some View {
         VStack(alignment: .leading, spacing: 12) {
-            TextField("任务标题", text: $title)
+            TextField("任务标题", text: $title).disabled(transfer != nil)
             Text("共同目标").font(.caption)
-            TextEditor(text: $brief).frame(height: 70).border(.quaternary).accessibilityLabel("共同目标")
+            TextEditor(text: $brief).frame(height: 70).border(.quaternary).accessibilityLabel("共同目标").disabled(transfer != nil)
             ForEach($lanes) { $lane in
                 GroupBox {
                     VStack(alignment: .leading, spacing: 8) {
@@ -226,7 +261,7 @@ private struct RoomTeamComposer: View {
                             if lane.backups.isEmpty && !backupChoices(for: lane).isEmpty {
                                 Button("添加额度接力 AI") { lane.backups.append("") }
                             }
-                            if lanes.count > 1 {
+                            if lanes.count > 1 && transfer == nil {
                                 Button("移除分工") {
                                     let id = lane.id
                                     lanes.removeAll { $0.id == id }
@@ -253,23 +288,23 @@ private struct RoomTeamComposer: View {
                                 Text("按顺序尝试。确认发送前额度用尽或 API 明确拒绝额度请求后，下一位沿用房间摘要与已保存进度。API 接力会尝试调用，实际余量由服务商确认。").font(.caption).foregroundStyle(.secondary)
                             }
                         }
-                        TextField("这位成员的具体分工", text: $lane.work, axis: .vertical).lineLimit(2...4)
+                        TextField("这位成员的具体分工", text: $lane.work, axis: .vertical).lineLimit(2...4).disabled(transfer != nil)
                     }
                 }
                 .onChange(of: lane.member) { _, _ in lane.backups = [] }
             }
             Button("添加并行分工") { lanes.append(.init()) }
-                    .disabled(lanes.count + (reviewer.isEmpty ? 0 : 1) >= min(eligible.count, 6))
-            if lanes.count < 6 {
+                    .disabled(transfer != nil || lanes.count + (reviewer.isEmpty ? 0 : 1) >= min(eligible.count, 6))
+            if lanes.count < 6 && (transfer == nil || transfer?.items.last?.review == true) {
                 Picker("完成后汇总复核", selection: $reviewer) {
-                    Text("不另设复核").tag("")
+                    Text(transfer == nil ? "不另设复核" : "请选择复核成员").tag("")
                     ForEach(eligible) { Text(label($0)).tag($0.name) }
                 }
                 if !reviewer.isEmpty {
                     Text("收齐本批成果后，将结果摘录交给该 AI 复核。").font(.caption)
                 }
             }
-            if delegationAvailable {
+            if delegationAvailable && transfer == nil {
                 Toggle("允许第一位执行成员从本群名单建立一个任务子群", isOn: $delegate)
             }
         }
@@ -303,7 +338,7 @@ private struct RoomTeamComposer: View {
             defer { busy = false }
             do {
                 let review = reviewer.isEmpty ? nil : PackRoomWorkItem(member: reviewer,
-                    work: "汇总本批已提交的结果。核对一致性、证据与缺项，给出复核结论。")
+                    work: transfer?.items.last?.work ?? "汇总本批已提交的结果。核对一致性、证据与缺项，给出复核结论。")
                 var workers: [RoomAPIWorker] = []
                 do {
                     for target in targets {
@@ -313,13 +348,15 @@ private struct RoomTeamComposer: View {
                     self.error = "请核对本机 API 绑定、计价和钥匙串后再派发。"
                     return
                 }
-                guard state.collaborationScope == scope, selectedAPIs == targets else {
+                guard state.collaborationScope == scope, selectedAPIs == targets,
+                      transfer == nil || google.drive?.identity.subject == subject else {
                     error = "连接或账号已变化，请重新打开群内分工。"
                     return
                 }
                 _ = try await state.launchRoomTeam(roomID: team.id, title: title, brief: brief, work: lanes,
                     reviewer: review, delegate: delegate && delegationAvailable, operation: operation,
-                    workers: workers, budget: budget)
+                    workers: workers, budget: budget, transfer: transfer)
+                if let transfer, google.drive?.identity.subject == subject { google.received(transfer.id) }
                 uncertain = false
                 dismiss()
             } catch HubError.toolError(let detail) {
@@ -327,7 +364,7 @@ private struct RoomTeamComposer: View {
                     error = "上一次派发仍待核对。请返回原连接后用这个提交编号重试。"
                 } else {
                     error = detail
-                    operation = UUID()
+                    if transfer == nil { operation = UUID() }
                 }
             } catch {
                 uncertain = true

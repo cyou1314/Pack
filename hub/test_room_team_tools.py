@@ -255,6 +255,59 @@ async def scenario(port, dispatcher):
         assert db.execute("SELECT status FROM tasks WHERE id=?", (review_id,)).fetchone()[0] == "blocked"
     print("PASS scoped API primary, review, Muse to OpenAI to Gemini checkpoint transfer and dispatch fence")
 
+    move_plan = confirmed(await send("dispatcher", "room_team_launch", room_id=room_id,
+                                     title="Across Macs", brief="Keep this goal", operation_id=op(),
+                                     lanes=[{"member": "muse-a", "work": "A"},
+                                            {"member": "muse-b", "work": "B"}],
+                                     reviewer={"member": "muse-c", "work": "Review"}))
+    finished, remaining, waiting = move_plan["task_ids"]
+    move = dict(room_id=room_id, task_id=remaining, recipient="a" * 64)
+    denied(await send("outsider", "room_team_move", **move))
+    denied(await send("owner", "room_team_move", **move))
+    before = confirmed(await send("dispatcher", "room_team_move", **move))
+    assert not before["moved"] and len(before["snapshot"]["items"]) == 3
+    akey = confirmed(await send("muse-a", "task_claim", task_id=finished))["claim_token"]
+    denied(await send("dispatcher", "room_team_move", **move, confirm=before["digest"]))
+    confirmed(await send("muse-a", "task_complete", task_id=finished, claim_token=akey, result="Accepted evidence"))
+    denied(await send("dispatcher", "room_team_move", **move))
+    confirmed(await send("dispatcher", "task_review", task_id=finished, approve=True))
+    bkey = confirmed(await send("muse-b", "task_claim", task_id=remaining))["claim_token"]
+    confirmed(await send("muse-b", "task_team_checkpoint", task_id=remaining, claim_token=bkey,
+                         expected_revision=0, body="Resume at section 4"))
+    await quota("muse-b", 100)
+    confirmed(await send("muse-b", "task_block", task_id=remaining, claim_token=bkey, reason="quota",
+                         fail_class="quota", verified_not_sent=True))
+    denied(await send("dispatcher", "room_team_move", **move, confirm=before["digest"]))
+    preview = confirmed(await send("dispatcher", "room_team_move", **move))
+    batch = preview["snapshot"]
+    assert len(batch["items"]) == 2 and batch["items"][1]["review"]
+    assert batch["items"][0]["checkpoint"] == "Resume at section 4"
+    assert "Accepted evidence" in batch["memory"] and "Room-only decision" in batch["memory"]
+    assert "Global legacy" not in str(batch) and bkey not in str(batch)
+    committed = confirmed(await send("dispatcher", "room_team_move", **move, confirm=preview["digest"]))
+    assert committed["moved"] and committed["snapshot"] == batch
+    assert confirmed(await send("dispatcher", "room_team_move", **move)) == committed
+    denied(await send("dispatcher", "room_team_move", **{**move, "recipient": "b" * 64}))
+    denied(await send("dispatcher", "task_release", task_id=remaining))
+    denied(await send("muse-c", "task_claim", task_id=waiting))
+    target_room = confirmed(await send("dispatcher", "room_team_create", name="destination",
+                                       member_names=["other-ai", "muse-c"], operation_id=op()))
+    resume = {"room_id": target_room["room_id"], "title": batch["title"], "brief": batch["brief"],
+              "operation_id": batch["id"], "lanes": [{"member": "other-ai", "work": batch["items"][0]["work"]}],
+              "reviewer": {"member": "muse-c", "work": "Review"},
+              "resume": {"memory": batch["memory"], "checkpoints": [i["checkpoint"] for i in batch["items"]]}}
+    denied(await send("dispatcher", "room_team_launch", **{**resume, "resume": {"memory": "x", "checkpoints": []}}))
+    new_plan = confirmed(await send("dispatcher", "room_team_launch", **resume))
+    assert confirmed(await send("dispatcher", "room_team_launch", **resume))["replayed"]
+    denied(await send("dispatcher", "room_team_launch", **{**resume, "title": "different"}))
+    moved_task = new_plan["task_ids"][0]
+    new_key = confirmed(await send("other-ai", "task_claim", task_id=moved_task))["claim_token"]
+    context = confirmed(await send("other-ai", "task_team_context", task_id=moved_task, claim_token=new_key))
+    assert context["checkpoint"]["body"] == "Resume at section 4"
+    assert "Accepted evidence" in context["transferred_memory"]
+    assert "Room-only decision" in context["transferred_memory"] and context["summary"]["decided"] == []
+    print("PASS Mac handoff preview, atomic stop, same-device recovery, replay and scoped task history")
+
     # The same room admits a multi-provider official API plan through the
     # existing signed, budgeted client path.
     registration = {"room": root["name"], "source_message_id": source["message_id"], "mode": "compare",
