@@ -285,6 +285,9 @@ struct ContentView: View {
         .sheet(item: $collaborationTarget, onDismiss: { Task { await state.refresh() } }) { captured in
             AgentCollaborationSheet(state: state, target: captured.target, entry: captured.entry)
         }
+        .sheet(item: $state.attachmentPostReview) { review in
+            RoomAttachmentConfirmation(state: state, review: review)
+        }
         .sheet(isPresented: $state.showSearch) { SearchPanel(state: state) }
         .sheet(isPresented: $state.showCreateTask) { CreateTaskView(state: state) }
         .sheet(isPresented: $state.showRoomDialog) { RoomNameDialog(state: state) }
@@ -816,6 +819,42 @@ private struct ReplyQuoteView: View {
         }.fixedSize(horizontal: false, vertical: true)
             .padding(DesignTokens.replyPadding)
             .background(DesignTokens.blue.opacity(DesignTokens.replyBackgroundOpacity), in: RoundedRectangle(cornerRadius: DesignTokens.radiusSmall))
+    }
+}
+
+private struct RoomAttachmentConfirmation: View {
+    @ObservedObject var state: AppState
+    let review: AttachmentPostReview
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("发送给「\(review.target.room)」的所有群成员？").font(.headline)
+            Text("这是公开到当前群的消息，不是本机生成卡。附件和文字可被群成员查看，也可能进入备份或触发群内任务。")
+                .foregroundStyle(.secondary)
+            if review.retry { Text("这是重新发送。若上次已送达，可能会出现重复消息。").foregroundStyle(.orange) }
+            if let reply = review.message.reply { Text("回复 \(reply.author)：\(reply.text)").lineLimit(3) }
+            if !review.message.body.isEmpty {
+                ScrollView { Text(verbatim: review.message.body).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                    .frame(maxHeight: 150)
+            }
+            HStack {
+                ForEach(review.message.attachments) { attachment in
+                    if let bytes = attachment.preparedBytes, let preview = NSImage(data: bytes) {
+                        Image(nsImage: preview).resizable().scaledToFit().frame(width: 95, height: 95)
+                    } else {
+                        Text("预览不可用")
+                    }
+                }
+            }
+            HStack {
+                Button("取消，保留原消息") {
+                    if state.attachmentPostReview?.id == review.id { state.attachmentPostReview = nil }
+                }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("确认发到该群") { state.approveAttachmentPost(review.id) }
+                    .disabled(review.message.attachments.contains { $0.preview == nil })
+            }
+        }.padding(24).frame(width: 500)
     }
 }
 

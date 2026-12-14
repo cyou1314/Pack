@@ -415,6 +415,121 @@ final class ChatMediaTests: XCTestCase {
         XCTAssertEqual(wire.reference.map(mediaDigest), initial.reference)
     }
 
+    /// Invoked explicitly by test-mac-trial-zero-cost.py while the dedicated
+    /// packaged trial Hub is up. Never read the user's config or Keychain.
+    @MainActor
+    func testPackagedAttachmentDestination() async throws {
+        guard let folder = ProcessInfo.processInfo.environment["PACK_TEST_CHAT_ROUTING"] else {
+            throw XCTSkip("requires temporary packaged trial Hub")
+        }
+        let root = URL(fileURLWithPath: folder, isDirectory: true)
+        guard root.lastPathComponent == "chat-destination",
+              root.deletingLastPathComponent().lastPathComponent.hasPrefix("pack-trial-zero-cost-") else {
+            throw ChatMediaError.invalid
+        }
+        let config = try Data(contentsOf: root.appendingPathComponent("config.json"))
+        guard let settings = try JSONSerialization.jsonObject(with: config) as? [String: Any],
+              settings["hubUrl"] as? String == PackTrialLaunch.hubURL,
+              let token = settings["token"] as? String, let owner = settings["ownerToken"] as? String else {
+            throw ChatMediaError.invalid
+        }
+        let wire = Wire()
+        let (state, session) = try fixture(wire)
+        state.attachmentsByRoom.removeAll()
+        state.rooms = []
+        state.connected = false
+        state.roomLoading = true
+        XCTAssertTrue(state.installInitialClients(PackConfig(hubUrl: PackTrialLaunch.hubURL, token: token, ownerToken: owner)))
+        await state.refresh()
+        let target = try XCTUnwrap(state.agentReplyTarget())
+        let media = try XCTUnwrap(state.chatMedia)
+        let photo = session.workspace.appendingPathComponent("landscape.jpg")
+        try wire.jpg.write(to: photo)
+
+        func uploaded() async throws -> PendingAttachment {
+            let deadline = Date().addingTimeInterval(10)
+            while state.attachments.first?.uploading == true && Date() < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let item = try XCTUnwrap(state.attachments.first)
+            XCTAssertNotNil(item.preview)
+            XCTAssertNotNil(item.preparedBytes)
+            XCTAssertNotNil(item.uploadedID)
+            return item
+        }
+        state.addAttachments([photo])
+        let source = try await uploaded()
+        state.draftMessage = "@参考图 生成5秒视频"
+        state.submitComposer()
+        XCTAssertNil(state.attachmentPostReview)
+        XCTAssertNil(state.sendingMessage)
+        XCTAssertEqual(state.attachments.first?.id, source.id)
+        state.draftMessage = "用这张图生成一版"
+        state.submitComposer()
+        let review = try XCTUnwrap(media.cards.first)
+        XCTAssertEqual(review.room, target.roomID)
+        XCTAssertNil(state.attachmentPostReview)
+        XCTAssertEqual(wire.posts, 0)
+        await media.confirm(review, room: target.roomID, key: key)
+        let image = try XCTUnwrap(media.cards.first)
+        XCTAssertEqual(image.status, .completed)
+        try state.attachMediaImage(image, from: media)
+        let shared = try await uploaded()
+        XCTAssertNotEqual(shared.uploadedID, source.uploadedID)
+        XCTAssertEqual(shared.preparedBytes, wire.jpg)
+        state.draftMessage = "暂不公开"
+        state.submitComposer()
+        let stale = try XCTUnwrap(state.attachmentPostReview)
+        state.draftMessage = "测试正文已改变"
+        state.approveAttachmentPost(stale.id)
+        XCTAssertNil(state.sendingMessage)
+        XCTAssertEqual(state.attachments.first?.id, shared.id)
+        state.submitComposer()
+        let changed = try XCTUnwrap(state.attachmentPostReview)
+        state.attachmentsByRoom[state.currentRoom] = [source]
+        state.approveAttachmentPost(changed.id)
+        XCTAssertNil(state.sendingMessage)
+        XCTAssertEqual(state.attachments.first?.id, source.id)
+        state.attachmentsByRoom[state.currentRoom] = [shared]
+        state.submitComposer()
+        let switched = try XCTUnwrap(state.attachmentPostReview)
+        state.currentRoom = "unrelated-room"
+        state.approveAttachmentPost(switched.id)
+        XCTAssertNil(state.sendingMessage)
+        state.currentRoom = target.room
+        state.draftMessage = "share-proof"
+        state.submitComposer()
+        let cancelled = try XCTUnwrap(state.attachmentPostReview)
+        state.attachmentPostReview = nil
+        state.approveAttachmentPost(cancelled.id)
+        XCTAssertNil(state.sendingMessage)
+        XCTAssertEqual(state.attachments.first?.id, shared.id)
+        state.submitComposer()
+        let accepted = try XCTUnwrap(state.attachmentPostReview)
+        XCTAssertEqual(accepted.target, target)
+        XCTAssertEqual(accepted.message.attachments.first?.uploadedID, shared.uploadedID)
+        state.approveAttachmentPost(accepted.id)
+        state.approveAttachmentPost(accepted.id)
+        let deadline = Date().addingTimeInterval(15)
+        while state.sendingMessage != nil && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        await state.refresh()
+        XCTAssertEqual(state.messages.filter { $0.body == "share-proof" }.count, 1)
+        XCTAssertTrue(state.attachments.isEmpty)
+        XCTAssertTrue(state.failedMessagesByRoom[target.room, default: []].isEmpty)
+        // An earlier unsuccessful share must not silently inherit approval.
+        let failed = FailedChatMessage(id: UUID(), room: target.room, body: "retry-should-not-publish",
+                                       wireBody: "retry-should-not-publish", reply: nil, attachments: [source])
+        state.failedMessagesByRoom[target.room] = [failed]
+        state.retryFailedMessage(failed)
+        XCTAssertTrue(state.attachmentPostReview?.retry == true)
+        XCTAssertNil(state.sendingMessage)
+        XCTAssertEqual(wire.posts, 1)
+        let witness = "\(try XCTUnwrap(source.uploadedID)),\(try XCTUnwrap(shared.uploadedID))"
+        try Data(witness.utf8).write(to: root.appendingPathComponent("attachment-proof"))
+    }
+
     func testComposerPlansDoNotTreatOrdinaryMessagesAsApprovals() throws {
         let image = try XCTUnwrap(MediaPlan.parse("用这张参考图生成一版", references: 1))
         XCTAssertEqual(image.kind, .image)

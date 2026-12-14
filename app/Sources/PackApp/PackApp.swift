@@ -10,6 +10,28 @@ struct RoomItem: Identifiable {
     let lastMessageId: Int
 }
 
+/// In-memory only. An attachment picked in chat is not consent to publish it
+/// to a room. Bind the destination and all staged bytes before asking approval.
+struct AttachmentPostReview: Identifiable {
+    let id = UUID()
+    let target: AgentRoomReplyTarget
+    let session: PackTrialLaunch.Session
+    let message: FailedChatMessage
+    let retry: Bool
+
+    func matches(_ current: FailedChatMessage) -> Bool {
+        guard message.id == current.id, message.room == current.room, message.body == current.body,
+              message.wireBody == current.wireBody, message.reply == current.reply,
+              message.attachments.count == current.attachments.count, !current.attachments.isEmpty else { return false }
+        return zip(message.attachments, current.attachments).allSatisfy { pair in
+            let (first, second) = pair
+            return !second.uploading && second.error == nil && (second.uploadedID ?? 0) > 0
+                && first.id == second.id && first.uploadedID == second.uploadedID
+                && first.preparedBytes != nil && first.preparedBytes == second.preparedBytes
+        }
+    }
+}
+
 enum AgentHubBindingOperationError: LocalizedError {
     case hubUnavailable
     case memberNameAlreadyExists(String)
@@ -144,6 +166,7 @@ final class AppState: ObservableObject {
     @Published var catalogArgument = ""
     @Published var chatMedia: ChatMediaConversation?
     @Published var mediaFocus: UUID?
+    @Published var attachmentPostReview: AttachmentPostReview?
     @Published var attachmentsByRoom: [String: [PendingAttachment]] = [:]
     @Published var attachmentNoticeByRoom: [String: String] = [:]
     @Published var attachmentImages: [Int: NSImage] = [:]
@@ -282,14 +305,7 @@ final class AppState: ObservableObject {
             showOnboarding = true
             return
         }
-        settingsHubURL = cfg.hubUrl
-        storedHubURL = cfg.hubUrl
-        client = HubClient(cfg: cfg)
-        if let ownerToken = cfg.ownerToken, !ownerToken.isEmpty {
-            var ownerCfg = cfg
-            ownerCfg.token = ownerToken
-            ownerClient = HubClient(cfg: ownerCfg)
-        }
+        guard installInitialClients(cfg) else { return }
         pollTask = Task { [weak self] in
             _ = await self?.followPublishedHubURL()
             while !Task.isCancelled {
@@ -298,6 +314,22 @@ final class AppState: ObservableObject {
                 try? await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000)
             }
         }
+    }
+
+    /// Connection setup is separate from Keychain, notifications and polling.
+    func installInitialClients(_ cfg: PackConfig) -> Bool {
+        guard client == nil, ownerClient == nil, PackHubURLPolicy.isAllowed(cfg.hubUrl),
+              (draftPreferences.launch.session == nil && !PackTrialLaunch.current.isCandidate)
+                || cfg.hubUrl == PackTrialLaunch.hubURL else { return false }
+        settingsHubURL = cfg.hubUrl
+        storedHubURL = cfg.hubUrl
+        client = HubClient(cfg: cfg)
+        if let ownerToken = cfg.ownerToken, !ownerToken.isEmpty {
+            var ownerCfg = cfg
+            ownerCfg.token = ownerToken
+            ownerClient = HubClient(cfg: ownerCfg)
+        }
+        return true
     }
 
     func refresh() async {
@@ -1619,7 +1651,7 @@ final class AppState: ObservableObject {
     func sendDraft() {
         let room = currentRoom
         let selected = attachmentsByRoom[room] ?? []
-        guard sendingMessage == nil else { return }
+        guard sendingMessage == nil, attachmentPostReview == nil else { return }
         guard selected.allSatisfy({ !$0.uploading && $0.uploadedID != nil }) else {
             attachmentNoticeByRoom[room] = "请等待图片上传，或移除／重试上传失败的图片。"; return
         }
@@ -1627,14 +1659,10 @@ final class AppState: ObservableObject {
         guard !body.isEmpty || !selected.isEmpty else { return }
         if prepareMediaIfRequested(text: body, selected: selected) { return }
         guard let ownerClient else { lastActionNote = "操作失败：缺少 owner 凭证"; return }
-        let reply = replyByRoom.removeValue(forKey: room)
+        let reply = replyByRoom[room]
         let outgoing = FailedChatMessage(id: UUID(), room: room, body: body,
                                          wireBody: ReplyCodec.encode(body, reply: reply),
                                          reply: reply, attachments: selected)
-        let selectedIDs = Set(selected.map(\.id))
-        attachmentsByRoom[room]?.removeAll { selectedIDs.contains($0.id) }
-        attachmentNoticeByRoom[room] = nil
-        draftMessage = ""
         sendChat(outgoing, client: ownerClient, retry: false)
     }
 
@@ -1645,7 +1673,58 @@ final class AppState: ObservableObject {
         sendChat(message, client: ownerClient, retry: true)
     }
 
-    private func sendChat(_ message: FailedChatMessage, client: HubClient, retry: Bool) {
+    func approveAttachmentPost(_ id: UUID) {
+        guard let review = attachmentPostReview, review.id == id else { return }
+        // Consume once even if the sheet is stale or a double click races it.
+        attachmentPostReview = nil
+        let original = review.message
+        let current: FailedChatMessage?
+        if review.retry {
+            current = failedMessagesByRoom[original.room]?.first { $0.id == original.id }
+        } else {
+            let body = draftMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+            let reply = replyByRoom[currentRoom]
+            current = FailedChatMessage(id: original.id, room: currentRoom, body: body,
+                wireBody: ReplyCodec.encode(body, reply: reply), reply: reply, attachments: attachments)
+        }
+        guard let ownerClient, sendingMessage == nil, let current, review.matches(current),
+              review.retry || !showInlineTask, review.target == agentReplyTarget(),
+              draftPreferences.launch.session == review.session else {
+            attachmentNoticeByRoom[original.room] = "群聊或草稿已变化，未发送。请重新核对。"
+            return
+        }
+        sendChat(original, client: ownerClient, retry: review.retry, approved: review)
+    }
+
+    private func sendChat(_ message: FailedChatMessage, client: HubClient, retry: Bool,
+                          approved: AttachmentPostReview? = nil) {
+        if !message.attachments.isEmpty && (draftPreferences.launch.session != nil || PackTrialLaunch.current.isCandidate) {
+            guard let session = draftPreferences.launch.session, let target = agentReplyTarget(),
+                  target.room == message.room, target.hubURL == PackTrialLaunch.hubURL else {
+                attachmentNoticeByRoom[message.room] = "无法确认附件的接收群，未发送。"
+                return
+            }
+            if let approved {
+                guard approved.target == target, approved.session == session,
+                      approved.retry == retry, approved.matches(message) else { return }
+            } else {
+                guard attachmentPostReview == nil else { return }
+                let review = AttachmentPostReview(target: target, session: session, message: message, retry: retry)
+                guard review.matches(message) else {
+                    attachmentNoticeByRoom[message.room] = "附件无法核对，请重新选择。"
+                    return
+                }
+                attachmentPostReview = review
+                return
+            }
+        }
+        if !retry {
+            replyByRoom[message.room] = nil
+            let selectedIDs = Set(message.attachments.map(\.id))
+            attachmentsByRoom[message.room]?.removeAll { selectedIDs.contains($0.id) }
+            attachmentNoticeByRoom[message.room] = nil
+            draftMessage = ""
+        }
         sendingRoom = message.room
         sendingMessage = message.body
         sendingReply = message.reply
@@ -1658,6 +1737,10 @@ final class AppState: ObservableObject {
                 if !ids.isEmpty {
                     let json = try JSONSerialization.data(withJSONObject: ids)
                     args["attachment_ids"] = String(decoding: json, as: UTF8.self)
+                }
+                if let approved {
+                    guard approved.target == agentReplyTarget(), approved.session == draftPreferences.launch.session,
+                          approved.matches(message), ownerClient === client else { throw ChatMediaError.stale }
                 }
                 _ = try await client.call(name: "room_post", args: args)
                 failedMessagesByRoom[message.room]?.removeAll { $0.id == message.id }
