@@ -63,7 +63,7 @@ struct AgentLongTaskView: View {
     @ObservedObject private var service = AgentLongTaskService.shared
     @State private var jobs: [AgentLongTaskSnapshot] = []
     @State private var selection: UUID?
-    @State private var costs: [AgentCostReservation] = []
+    @State private var delivery: AgentLongTaskDelivery?
     @State private var showCreate = false
     @State private var error = ""
     @State private var newBudget = ""
@@ -85,8 +85,8 @@ struct AgentLongTaskView: View {
         }
         var detail: String {
             switch self {
-            case .skip: return "请先核对服务商结果和账单。这个请求仍占用原预算，后续只处理剩余资料。"
-            case .finish: return "已保存的成果会进入报告。其余资料会列在缺项清单里。"
+            case .skip: return "跳过不会重发这一项，也不会释放已有预留。继续处理剩余资料需另行操作，可能产生费用。"
+            case .finish: return "结束后不会续跑。交付单会保留已有结果、待核对记录和未发送项。"
             case .increase: return "之前的费用和未核对的预留都计入新上限。"
             case .renew: return "沿用原 Agent、费率、资料和任务编号。"
             }
@@ -104,7 +104,7 @@ struct AgentLongTaskView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                if let selected { Text("\(selected.completed) / \(selected.items.count) 项已完成") }
+                if selected != nil { Label("任务交付单", systemImage: "doc.text").font(.headline) }
                 Spacer()
                 Button("新建长任务…") { showCreate = true }
                     .disabled(service.queue == nil)
@@ -143,19 +143,21 @@ struct AgentLongTaskView: View {
                 guard !Task.isCancelled else { break }
                 jobs = await queue.snapshots()
                 if selection == nil { selection = jobs.first?.id }
-                if let id = selection {
-                    let values = await queue.costs(jobID: id)
-                    if selection == id { costs = values }
-                }
             }
         }
-        .onChange(of: selection) { _, id in
+        .onChange(of: selection) { _, _ in
             newBudget = ""
-            costs = []
-            guard let id, let queue = service.queue else { return }
-            Task {
-                let values = await queue.costs(jobID: id)
-                if selection == id { costs = values }
+            confirmation = nil
+            error = ""
+        }
+        .task(id: selected) {
+            delivery = nil
+            guard let job = selected, let queue = service.queue else { return }
+            do {
+                let sheet = try await queue.delivery(job.id)
+                if !Task.isCancelled, sheet.snapshot == selected { delivery = sheet }
+            } catch {
+                if !Task.isCancelled, job == selected { self.error = Self.describe(error) }
             }
         }
         .sheet(isPresented: $showCreate) {
@@ -179,49 +181,58 @@ struct AgentLongTaskView: View {
             .frame(minWidth: 620, minHeight: 420)
         }
         .fileExporter(isPresented: $showExport, document: report,
-                      contentType: AgentLongTaskReportDocument.type, defaultFilename: "Pack-长任务报告.md") { result in
-            if case .failure = result { error = "报告导出失败。请检查保存位置后重试。" }
+                      contentType: AgentLongTaskReportDocument.type, defaultFilename: "Pack-任务交付单.md") { result in
+            if case .failure = result { error = "交付单导出失败。请检查保存位置后重试。" }
         }
     }
 
     private func detail(_ job: AgentLongTaskSnapshot, queue: AgentLongTaskQueue) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(job.title).font(.title2)
+        let sheet = delivery?.snapshot == job ? delivery : nil
+        return VStack(alignment: .leading, spacing: 10) {
+            Text(job.title).font(.title2).lineLimit(2)
             Text(job.profileName + " · " + status(job)).foregroundStyle(.secondary)
-            ProgressView(value: Double(job.completed + job.omitted), total: Double(job.items.count))
-                .accessibilityLabel("已处理 \(job.completed + job.omitted) 项，共 \(job.items.count) 项")
-            Text("已完成 \(job.completed) / \(job.items.count) · 已跳过 \(job.omitted) · 截止 \(job.deadline.formatted(date: .abbreviated, time: .shortened))")
-                .font(.caption)
-            let estimated = sum(costs.compactMap(\.actualMicrosUSD))
-            let reserved = sum(costs.filter { $0.state != .settled }.map(\.reservedMicrosUSD))
-            Text("本机回执估算 \(Self.dollars(estimated)) · 未结算占用 \(Self.dollars(reserved)) · 上限 \(Self.dollars(job.budgetMicrosUSD))")
-                .font(.caption).foregroundStyle(.secondary)
-            Text(job.id.uuidString).font(.caption2).textSelection(.enabled).foregroundStyle(.secondary)
+            ProgressView(value: Double(job.completed), total: Double(job.items.count))
+                .accessibilityLabel("已完成 \(job.completed) 项，共 \(job.items.count) 项")
+            if let sheet {
+                Text(sheet.summary).font(.headline)
+                Text(sheet.next)
+                Text(sheet.budget).font(.caption).foregroundStyle(.secondary)
+            } else {
+                Text("正在核对任务记录…").foregroundStyle(.secondary)
+            }
+            Text("截止 \(job.deadline.formatted(date: .abbreviated, time: .shortened)) · \(job.id.uuidString)")
+                .font(.caption2).textSelection(.enabled).foregroundStyle(.secondary)
             controls(job, queue: queue)
-            List {
-                ForEach(job.items) { item in
-                    HStack {
-                        Text(item.source).lineLimit(2)
-                        Spacer()
-                        if item.state == .completed {
-                            Button("查看结果") {
-                                run {
-                                    let result = try await queue.result(jobID: job.id, stepID: item.id)
-                                    preview = .init(id: item.id, source: item.source, text: result.text)
-                                }
-                            }
-                        } else if item.state == .omitted {
-                            Text("待人工核对").foregroundStyle(.secondary)
-                        } else if job.inFlight == item.id {
-                            ProgressView().controlSize(.small).accessibilityLabel("处理中")
-                        } else {
-                            Text(job.phase == .finished ? "缺项" : "待处理").foregroundStyle(.secondary)
-                        }
-                    }
+            if let sheet {
+                List(sheet.items) { item in
+                    deliveryRow(item, jobID: job.id, queue: queue)
                 }
             }
         }
         .padding(.leading, 12)
+    }
+
+    private func deliveryRow(_ item: AgentLongTaskDelivery.Item, jobID: UUID,
+                             queue: AgentLongTaskQueue) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("\(item.number). \(item.source)").lineLimit(2)
+                Text((item.state == .omitted ? "已跳过 · " : "") + item.detail)
+                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+            Spacer()
+            if item.state == .completed {
+                Button("查看结果") {
+                    run {
+                        let result = try await queue.result(jobID: jobID, stepID: item.id)
+                        guard selection == jobID else { return }
+                        preview = .init(id: item.id, source: item.source, text: result.text)
+                    }
+                }
+            } else if item.evidence == .active {
+                ProgressView().controlSize(.small).accessibilityLabel("处理中")
+            }
+        }
     }
 
     private func controls(_ job: AgentLongTaskSnapshot, queue: AgentLongTaskQueue) -> some View {
@@ -243,7 +254,7 @@ struct AgentLongTaskView: View {
                     Button("续批预算…") { confirmation = .increase }
                         .disabled(Self.parseBudget(newBudget).map { $0 <= job.budgetMicrosUSD } ?? true)
                 case .needsReview:
-                    Button("处理待核对项…") { confirmation = .skip }
+                    Button("处理当前项…") { confirmation = .skip }
                 case .finished:
                     EmptyView()
                 }
@@ -252,19 +263,18 @@ struct AgentLongTaskView: View {
                         .disabled(job.inFlight != nil)
                 }
                 Spacer()
-                Button(job.phase == .finished ? "导出报告…" : "导出当前成果…") {
+                Button("导出交付单…") {
                     run {
-                        report = .init(text: try await queue.report(job.id))
+                        let text = try await queue.report(job.id)
+                        guard selection == job.id else { return }
+                        report = .init(text: text)
                         showExport = true
                     }
                 }
-                .disabled(job.completed == 0 && job.phase != .finished)
             }
             if job.phase == .blocked {
                 Text("请核对 Agent 仍使用原模型，凭证有效，工作区可写。恢复存储后可重开 Pack。")
                     .font(.caption)
-            } else if job.phase == .needsReview {
-                Text("有一项的服务商结果待核对。已保存结果可以查看或导出。").font(.caption)
             } else if job.phase == .paused && job.inFlight != nil {
                 Text("正在保存当前项，随后保持暂停。").font(.caption)
             }
@@ -310,17 +320,10 @@ struct AgentLongTaskView: View {
         case .queued: return job.inFlight == nil ? "排队中" : "处理中"
         case .paused: return "已暂停"
         case .budget: return "预算待续批"
-        case .needsReview: return "待核对服务商结果"
+        case .needsReview: return "等待手动处理"
         case .blocked: return "等待配置或存储恢复"
         case .expired: return "等待重新授权时间"
         case .finished: return job.completed == job.items.count ? "已完成" : "已结束 · 有缺项"
-        }
-    }
-
-    private func sum(_ values: [Int64]) -> Int64 {
-        values.reduce(0) { total, value in
-            let next = total.addingReportingOverflow(value)
-            return next.overflow ? .max : next.partialValue
         }
     }
 

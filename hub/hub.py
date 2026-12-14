@@ -1912,19 +1912,38 @@ def _read_cursor(conn, member_id, room_id, floor):
     return max(row["cursor_id"], floor)
 
 
+# Publication belongs to a message, not a deduplicated file. Keep each
+# attachment's binding intact after a soft delete so it cannot be rebound.
+_LIVE_ATTACHMENT = (
+    "EXISTS (SELECT 1 FROM messages m WHERE m.id=a.message_id "
+    "AND m.room_id=a.room_id AND m.deleted_at IS NULL)"
+)
+_VISIBLE_ATTACHMENT = (
+    "((a.message_id IS NULL AND a.uploader_id=?) OR " + _LIVE_ATTACHMENT + ")"
+)
+
+
+def _message_attachments(conn, rows):
+    """Both room and inbox previews expose only live message attachments."""
+    mids = [row["id"] for row in rows if row["deleted_at"] is None]
+    if not mids:
+        return {}
+    placeholders = ",".join("?" * len(mids))
+    query = ("SELECT a.id, a.message_id, a.mime, a.size, a.original_name FROM attachments a "
+             f"WHERE a.message_id IN ({placeholders}) AND {_LIVE_ATTACHMENT} ORDER BY a.id")
+    result = {}
+    for item in conn.execute(query, mids):
+        result.setdefault(item["message_id"], []).append({
+            "id": item["id"], "mime": item["mime"], "size": item["size"],
+            "filename": item["original_name"]})
+    return result
+
+
 def _inbox_items(conn, rows, me, all_names):
     """收件箱条目格式化（inbox_pull 与 inbox_send 防盲回附回共用）：
     每条带 author 的 role/kind 服务端标签（件三身份硬标签）、@ 本人
     标记、所在任务卡的当前状态摘要；已删消息只回占位（同 room_read_new）。"""
-    amap = {}
-    if rows:
-        mids = [x["id"] for x in rows]
-        q = ("SELECT id, message_id, mime, size, original_name FROM attachments "
-             "WHERE message_id IN (%s) ORDER BY id" % ",".join("?" * len(mids)))
-        for a in conn.execute(q, mids).fetchall():
-            amap.setdefault(a["message_id"], []).append(
-                {"id": a["id"], "mime": a["mime"], "size": a["size"],
-                 "filename": a["original_name"]})
+    amap = _message_attachments(conn, rows)
     tmap = {}
     tids = [x["task_id"] for x in rows if x["task_id"]]
     if tids:
@@ -4013,15 +4032,7 @@ def build_server():
                    FROM messages m JOIN members mb ON mb.id=m.author_id
                    WHERE m.room_id=? AND m.id>? ORDER BY m.id ASC LIMIT ?""",
                 (r["id"], since_id, limit)).fetchall()
-        amap = {}
-        if rows:
-            mids = [x["id"] for x in rows]
-            q = ("SELECT id, message_id, mime, size, original_name FROM attachments "
-                 "WHERE message_id IN (%s) ORDER BY id" % ",".join("?" * len(mids)))
-            for a in conn.execute(q, mids).fetchall():
-                amap.setdefault(a["message_id"], []).append(
-                    {"id": a["id"], "mime": a["mime"], "size": a["size"],
-                     "filename": a["original_name"]})
+        amap = _message_attachments(conn, rows)
         conn.close()
         out = []
         for x in rows:
@@ -4309,11 +4320,10 @@ def build_server():
         require(me)
         conn = db()
         try:
-            row = conn.execute("SELECT * FROM attachments WHERE id=?",
-                               (attachment_id,)).fetchone()
-            # A staged upload is not a room publication. The same predicate
-            # protects both metadata and content, including interrupted sends.
-            if not row or (row["message_id"] is None and row["uploader_id"] != me["id"]):
+            row = conn.execute(
+                "SELECT a.* FROM attachments a WHERE a.id=? AND " + _VISIBLE_ATTACHMENT,
+                (attachment_id, me["id"])).fetchone()
+            if not row:
                 raise ValueError(f"no such attachment: {attachment_id}")
             if not _is_external(me):
                 room_team.require_room(conn, me, row["room_id"])
@@ -4363,7 +4373,7 @@ def build_server():
         q = ("SELECT a.id, a.message_id, a.mime, a.size, a.original_name, "
              "a.created_at, mb.name AS uploader FROM attachments a "
              "JOIN members mb ON mb.id=a.uploader_id WHERE a.room_id=? "
-             "AND (a.message_id IS NOT NULL OR a.uploader_id=?)")
+             "AND " + _VISIBLE_ATTACHMENT)
         args = [r["id"], me["id"]]
         if _is_external(me):
             # 水位截断：入群时刻之前的附件不出现在 external 的列表里。
@@ -4385,7 +4395,9 @@ def build_server():
     def message_delete(message_id: int) -> dict:
         """删除自己发的一条消息（软删）：仅作者本人、仅 kind='chat'。
         删除即把正文替换为占位文本并记 deleted_at，原正文不留存；审计只记
-        message_id、不记正文。task_card/report/approval_request/system 等
+        message_id、不记正文。关联附件不再通过中枢展示或读取；不清除磁盘文件，
+        不影响其他有效消息引用的同一文件，也不能撤回已保存的副本或旧备份。
+        task_card/report/approval_request/system 等
         结构性消息不可删（它们是任务与批准的账面）。已删除的不可重复删。"""
         me = authenticate()
         require(me)

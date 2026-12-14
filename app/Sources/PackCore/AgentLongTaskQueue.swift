@@ -111,8 +111,8 @@ package struct AgentLongTaskReview: Sendable {
     }
 }
 
-package struct AgentLongTaskSnapshot: Identifiable, Sendable {
-    package struct Item: Identifiable, Sendable {
+package struct AgentLongTaskSnapshot: Identifiable, Equatable, Sendable {
+    package struct Item: Identifiable, Equatable, Sendable {
         package let id: UUID
         package let source: String
         package let state: AgentLongTaskItemState
@@ -221,15 +221,17 @@ package actor AgentLongTaskQueue {
     }
 
     package func snapshots() -> [AgentLongTaskSnapshot] {
-        orderedJobs.reversed().map { job in
-            let inFlight = active?.job == job.id ? active?.step : nil
-            let phase = storageFailed && job.state != .finished ? .blocked : job.state
-            return .init(id: job.id, title: job.title, profileName: job.profileName, phase: phase,
-                inFlight: inFlight, waitingForNetwork: phase == .queued && !online && inFlight == nil,
-                retryAfter: phase == .queued && online && inFlight == nil ? job.retry?.notBefore : nil,
-                deadline: job.deadline, budgetMicrosUSD: job.budgetMicrosUSD,
-                items: job.steps.map { .init(id: $0.id, source: $0.source, state: $0.state) })
-        }
+        orderedJobs.reversed().map { snapshot($0) }
+    }
+
+    private func snapshot(_ job: AgentLongTaskJob) -> AgentLongTaskSnapshot {
+        let inFlight = active?.job == job.id ? active?.step : nil
+        let phase = storageFailed && job.state != .finished ? .blocked : job.state
+        return .init(id: job.id, title: job.title, profileName: job.profileName, phase: phase,
+            inFlight: inFlight, waitingForNetwork: phase == .queued && !online && inFlight == nil,
+            retryAfter: phase == .queued && online && inFlight == nil ? job.retry?.notBefore : nil,
+            deadline: job.deadline, budgetMicrosUSD: job.budgetMicrosUSD,
+            items: job.steps.map { .init(id: $0.id, source: $0.source, state: $0.state) })
     }
 
     package func costs(jobID: UUID) async -> [AgentCostReservation] {
@@ -362,19 +364,41 @@ package actor AgentLongTaskQueue {
         return response
     }
 
+    /// A read-only projection. Reading or exporting never recovers, releases
+    /// a hold, changes the job, or asks the provider for a second response.
+    package func delivery(_ id: UUID) async throws -> AgentLongTaskDelivery {
+        let task = try job(id)
+        let state = snapshot(task)
+        let records = await journal.deliveryMetadata(task.steps.map(\.id))
+        let rows = await costs(jobID: id)
+        guard state == snapshot(try job(id)) else { throw AgentLongTaskError.stateChanged }
+
+        let firstPending = task.steps.first { $0.state == .pending }?.id
+        let items = task.steps.enumerated().map { index, step -> AgentLongTaskDelivery.Item in
+            let record = records[step.id]
+            let charge = rows.first { $0.executionID == step.id }
+            let validRecord = record.map { matches($0, jobID: id, step: step) } ?? true
+            let validCharge = charge.map {
+                $0.scopeID == task.id && $0.profileID == task.profileID && $0.isLongTask == true
+                    && $0.pricingVersion == task.pricing.pricingVersion && $0.reservedMicrosUSD == step.reservedMicrosUSD
+            } ?? true
+            return .init(number: index + 1, step: step, record: record, charge: charge,
+                         compatible: validRecord && validCharge, active: state.inFlight == step.id,
+                         needsReview: state.phase == .needsReview && step.id == firstPending)
+        }
+        return .init(snapshot: state, items: items, model: task.pricing.modelID, pricing: task.pricing.pricingVersion)
+    }
+
     package func report(_ id: UUID) async throws -> String {
-        let job = try job(id)
-        var sections = ["# " + job.title, "任务编号：" + id.uuidString]
-        let complete = job.steps.filter { $0.state == .completed }
-        sections.append("已完成 \(complete.count) / \(job.steps.count) · \(job.pricing.modelID) · 计价 \(job.pricing.pricingVersion)")
-        for (index, step) in job.steps.enumerated() where step.state == .completed {
-            let response = try await result(jobID: id, stepID: step.id)
-            sections.append("## \(index + 1). \(step.source)\n\n" + response.text)
+        let sheet = try await delivery(id)
+        var sections = sheet.header
+        for item in sheet.items where item.state == .completed {
+            // Keep the existing strict result read: missing, unreadable or
+            // mismatched output must not be presented as a successful export.
+            let response = try await result(jobID: id, stepID: item.id)
+            sections.append("## \(item.number). \(item.source)\n\n" + response.text)
         }
-        let missing = job.steps.enumerated().filter { $0.element.state != .completed }.map { index, step in
-            "- \(index + 1). \(step.source)（\(step.state == .omitted ? "需人工核对，已跳过" : "尚无交付")）"
-        }
-        if !missing.isEmpty { sections.append("## 缺项\n\n" + missing.joined(separator: "\n")) }
+        guard sheet.snapshot == snapshot(try job(id)) else { throw AgentLongTaskError.stateChanged }
         return sections.joined(separator: "\n\n") + "\n"
     }
 
