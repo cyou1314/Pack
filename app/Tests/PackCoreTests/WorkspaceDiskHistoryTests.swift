@@ -113,6 +113,10 @@ final class WorkspaceDiskHistoryTests: XCTestCase {
             state.showCurrentDraft()
             XCTAssertTrue(state.roomDrafts.isEmpty)
             XCTAssertEqual(prefs.dictionary(forKey: "pack.roomDrafts") as? [String: String], [:])
+            state.draftMessage = " "
+            XCTAssertEqual(state.roomDrafts["another-room"], " ")
+            state.draftMessage = ""
+            XCTAssertNil(state.roomDrafts["another-room"])
         }
     }
 
@@ -246,7 +250,12 @@ final class WorkspaceDiskHistoryTests: XCTestCase {
             } catch DiskDrive.Fault.offline { }
             XCTAssertEqual(state.currentRoom, "trial-team")
             state.draftMessage = "offline-a"
-            b.prefs.set([String: String](), forKey: "pack.roomDrafts")
+            let editor = b.reopen()
+            XCTAssertEqual(editor.currentRoom, "trial-team")
+            XCTAssertEqual(editor.draftMessage, "shared-original")
+            editor.draftMessage = ""
+            XCTAssertNil(editor.roomDrafts["trial-team"])
+            XCTAssertTrue(b.reopen().roomDrafts.isEmpty)
             let edited = try await a.pack(a.reopen())
             XCTAssertThrowsError(try preview.validate(graph: graph, current: edited, cursor: prior))
         case "interrupt", "lost-ack":

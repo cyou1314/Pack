@@ -29,6 +29,7 @@ struct WorkspaceHeader: Codable {
         store.set(header.drafts, forKey: "pack.roomDrafts")
         store.set(header.seen, forKey: "pack.lastSeen")
         store.set(header.repository, forKey: "workspace.repository")
+        store.set(header.room, forKey: "workspace.currentRoom")
         store.set(header.id, forKey: "workspace.applied")
         return header
     }

@@ -165,10 +165,19 @@ final class AppState: ObservableObject {
     @Published var draftMessage: String = "" {
         didSet {
             guard !loadingWorkspaceDraft else { return }
-            roomDrafts[currentRoom] = draftMessage
-            draftPreferences.set(roomDrafts, forKey: "pack.roomDrafts")
+            persistDraft(draftMessage, in: currentRoom)
         }
     }
+
+    private func persistDraft(_ text: String, in room: String) {
+        if text.isEmpty && draftPreferences.launch.session != nil {
+            roomDrafts.removeValue(forKey: room)
+        } else {
+            roomDrafts[room] = text
+        }
+        draftPreferences.set(roomDrafts, forKey: "pack.roomDrafts")
+    }
+
     @Published var replyByRoom: [String: ReplySnapshot] = [:]
     @Published var sendingReply: ReplySnapshot?
     @Published var sendingMessage: String?
@@ -940,7 +949,7 @@ final class AppState: ObservableObject {
             do {
                 if let old {
                     _ = try await client.call(name: "room_rename", args: ["room": old, "new_name": name])
-                    if let draft = roomDrafts.removeValue(forKey: old) { roomDrafts[name] = draft; PackPreferences.current.set(roomDrafts, forKey: "pack.roomDrafts") }
+                    if let draft = roomDrafts.removeValue(forKey: old) { persistDraft(draft, in: name) }
                     if currentRoom == old { currentRoom = name }
                 } else if selected.isEmpty {
                     _ = try await client.call(name: "room_create", args: ["name": name])
@@ -1649,7 +1658,7 @@ final class AppState: ObservableObject {
         let existingText = message.room == currentRoom ? draftMessage : (roomDrafts[message.room] ?? "")
         let restored = [existingText, message.body].filter { !$0.isEmpty }.joined(separator: "\n")
         if message.room == currentRoom { draftMessage = restored }
-        else { roomDrafts[message.room] = restored; PackPreferences.current.set(roomDrafts, forKey: "pack.roomDrafts") }
+        else { persistDraft(restored, in: message.room) }
         if let reply = message.reply, existingReply == nil { replyByRoom[message.room] = reply }
         attachmentsByRoom[message.room] = existingAttachments + message.attachments
         failedMessagesByRoom[message.room]?.removeAll { $0.id == message.id }
@@ -1741,8 +1750,7 @@ final class AppState: ObservableObject {
                     showInlineTask = false
                     newNeedsApproval = approvalDefault
                 } else if currentRoom != room && roomDrafts[room] == original {
-                    roomDrafts[room] = ""
-                    PackPreferences.current.set(roomDrafts, forKey: "pack.roomDrafts")
+                    persistDraft("", in: room)
                 }
                 lastActionNote = "已派活"
                 await refresh()
