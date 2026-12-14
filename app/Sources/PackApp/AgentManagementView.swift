@@ -914,6 +914,9 @@ struct AgentManagementView: View {
                 .font(.system(size: 11)).foregroundStyle(.secondary)
 
             GoogleAccountPanel()
+            if let session = PackTrialLaunch.current.session {
+                WorkspacePanel(state: state, session: session)
+            }
             addProfileSection
             AgentPricingCatalogView(model: model)
             addNativeProfileSection
@@ -1130,7 +1133,7 @@ struct AgentManagementView: View {
                                   isUnbindingAgent || !state.connected)
                     }
                 } else {
-                    Text("将此官方 API Agent 登记为当前 Hub 的独立成员。此操作只建立本机身份映射，不会把 API Key、Prompt、聊天记录或 Pack 记忆发送到 Hub。")
+                    Text("登记为当前 Hub 成员。恢复工作区后，匹配的 API Agent 会以工作区权限重新加入原群并保留技能与记忆。API Key 仅留在本机。")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                     HStack {

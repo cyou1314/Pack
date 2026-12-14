@@ -132,7 +132,11 @@ async def serve(listener, path, revision, bootstrap_only=False):
     import uvicorn
 
     hub = initialize_hub(path)
-    app = hub.build_server().http_app(path="/mcp", transport="streamable-http")
+    server_tools = hub.build_server()
+    if not bootstrap_only:
+        import workspace_snapshot
+        workspace_snapshot.register(server_tools, hub, path, write_new)
+    app = server_tools.http_app(path="/mcp", transport="streamable-http")
     server = uvicorn.Server(uvicorn.Config(app, log_level="warning", access_log=False,
                                           timeout_graceful_shutdown=2))
     task = asyncio.create_task(server.serve(sockets=[listener]))
@@ -244,6 +248,8 @@ def main():
                 raise ValueError("port 8794 is already in use; test Hub not started") from error
             listener.listen()
             resolve_workspace(listener, path, revision)
+            import workspace_snapshot
+            workspace_snapshot.restore(path, revision, globals())
             asyncio.run(serve(listener, path, revision))
     except KeyboardInterrupt:
         return 0

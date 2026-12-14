@@ -1,4 +1,5 @@
 import SwiftUI
+import CryptoKit
 import AppKit
 import Security
 import PackCore
@@ -222,6 +223,11 @@ final class AppState: ObservableObject {
 
     func start() {
         guard pollTask == nil else { return }
+        if let receipt = WorkspaceHeader.takeReceipt() {
+            roomDrafts = receipt.drafts
+            lastSeenByRoom = receipt.seen
+            currentRoom = receipt.room
+        }
         PackNotifications.shared.start(state: self)
         draftMessage = roomDrafts[currentRoom] ?? ""
         newNeedsApproval = approvalDefault
@@ -926,6 +932,24 @@ final class AppState: ObservableObject {
         }
     }
 
+    func exportWorkspace(_ session: PackTrialLaunch.Session) async throws -> Data {
+        guard let client, session == PackTrialLaunch.current.session, storedHubURL == PackTrialLaunch.hubURL else {
+            throw WorkspaceIssue.unavailable
+        }
+        let ticket = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+        let file = session.workspace.appendingPathComponent(".pack-export-" + ticket)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let report = try await client.roomWorkerCall("workspace_export", ["ticket": ticket])
+        guard report["ticket"] as? String == ticket, let size = report["bytes"] as? Int,
+              size > 0, size <= WorkspaceArchive.limit, storedHubURL == PackTrialLaunch.hubURL else {
+            throw WorkspaceIssue.invalid
+        }
+        let prefs = WorkspaceHeader(id: ticket, drafts: roomDrafts, seen: lastSeenByRoom,
+            room: currentRoom, repository: privateExtensionCatalog?.privateRepositoryName
+                ?? PackPreferences.current.string(forKey: "workspace.repository"))
+        return try await WorkspaceArchive.pack(file: file, bytes: size, prefs: prefs)
+    }
+
     func roomTeam() async throws -> PackRoomTeam {
         guard let client else { throw HubError.badResponse("Hub unavailable") }
         let scope = collaborationScope
@@ -1266,6 +1290,36 @@ final class AppState: ObservableObject {
         let legacyMemberName = "pack-agent-\(profile.providerID)-\(profileSuffix.prefix(8))"
         if let existingName = existingMembers.compactMap({ $0["name"] as? String })
             .first(where: { $0.hasPrefix(memberPrefix) || $0 == legacyMemberName }) {
+            if PackTrialLaunch.current.session != nil, storedHubURL == PackTrialLaunch.hubURL,
+               existingName.hasPrefix(memberPrefix),
+               PackPreferences.current.string(forKey: "workspace.applied") != nil,
+               let row = existingMembers.first(where: { $0["name"] as? String == existingName }),
+               let id = optIntVal(row["id"]), id > 0 {
+                // Save first. A lost response can be retried with the same digest, without
+                // rotating a live member's token or removing their history and assignments.
+                let binding = AgentHubMemberBinding(profileID: profile.id, hubURL: targetHubURL,
+                    memberID: id, memberName: existingName)
+                let local: String
+                do {
+                    local = try await tokenVault.read(for: binding)
+                } catch AgentVaultError.missing {
+                    let secret = SymmetricKey(size: .bits256)
+                    let value = "pk-mem-" + secret.withUnsafeBytes { GoogleOAuth.base64URL(Data($0)) }
+                    try await tokenVault.insert(value, for: binding)
+                    local = value
+                }
+                let hash = SHA256.hash(data: Data(local.utf8)).map { String(format: "%02x", $0) }.joined()
+                let response = try await targetClient.roomWorkerCall("workspace_reconnect",
+                    ["member_id": id, "name": existingName, "digest": hash])
+                if response["bound"] as? Bool == true {
+                    guard targetGeneration == clientGeneration, storedHubURL == PackTrialLaunch.hubURL else {
+                        throw AgentHubBindingOperationError.differentHub
+                    }
+                    try await bindingStore.insert(binding, profile: profile)
+                    await refresh()
+                    return binding
+                }
+            }
             let orphan = AgentHubPendingRegistration(
                 profileID: profile.id, hubURL: targetHubURL, memberName: existingName)
             try await bindingStore.beginRegistration(orphan, profile: profile)
