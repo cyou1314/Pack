@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import XCTest
 @testable import PackApp
+@testable import PackCore
 
 /// Synthetic appData transport. No URLSession, OAuth, Keychain or provider.
 /// A fresh XCTest process opens this directory on every packaged trial step.
@@ -108,6 +109,9 @@ final class WorkspaceDiskHistoryTests: XCTestCase {
             state.loadWorkspaceDrafts(from: prefs)
             XCTAssertTrue(state.draftMessage.isEmpty)
             XCTAssertTrue(state.roomDrafts.isEmpty)
+            state.currentRoom = "another-room"
+            state.showCurrentDraft()
+            XCTAssertTrue(state.roomDrafts.isEmpty)
             XCTAssertEqual(prefs.dictionary(forKey: "pack.roomDrafts") as? [String: String], [:])
         }
     }
@@ -164,9 +168,13 @@ final class WorkspaceDiskHistoryTests: XCTestCase {
         switch phase {
         case "publish-a":
             XCTAssertTrue(graph.versions.isEmpty)
-            a.prefs.set(["pack-main": "shared-original"], forKey: "pack.roomDrafts")
-            a.prefs.set(["pack-main": 1], forKey: "pack.lastSeen")
-            let content = try await a.pack(a.reopen())
+            a.prefs.set(["trial-team": 1], forKey: "pack.lastSeen")
+            let state = a.reopen()
+            state.currentRoom = "trial-team"
+            state.showCurrentDraft()
+            XCTAssertTrue(state.roomDrafts.isEmpty)
+            state.draftMessage = "shared-original"
+            let content = try await a.pack(state)
             let first = try await journal.backup(content, cursor: nil, graph: graph)
             a.coordinator.save(first, journal)
             let files = try FileManager.default.contentsOfDirectory(at: drive.folder, includingPropertiesForKeys: nil)
@@ -188,8 +196,16 @@ final class WorkspaceDiskHistoryTests: XCTestCase {
         case "adopt-b", "restart-b", "verify-c":
             let device = phase == "verify-c" ? c : b
             let state = device.reopen()
+            XCTAssertEqual(state.currentRoom, "trial-team")
             XCTAssertEqual(state.draftMessage, "shared-original")
-            XCTAssertEqual(state.lastSeenByRoom["pack-main"], 1)
+            XCTAssertEqual(state.lastSeenByRoom["trial-team"], 1)
+            let files = try AgentLongTaskStore(root: device.session.workspace.appendingPathComponent("Agents"))
+            let jobs = try files.load()
+            XCTAssertEqual(jobs.count, 1)
+            let job = try XCTUnwrap(jobs.values.first)
+            XCTAssertEqual(job.state, .paused)
+            XCTAssertNil(job.retry)
+            XCTAssertTrue(try job.isValid())
             let current = try await device.pack(state)
             let adopted = try device.cursor(journal)
             XCTAssertTrue(adopted.imported)
@@ -228,7 +244,8 @@ final class WorkspaceDiskHistoryTests: XCTestCase {
                 _ = try await disconnected.list()
                 XCTFail("Expected offline listing")
             } catch DiskDrive.Fault.offline { }
-            a.prefs.set(["pack-main": "offline-a"], forKey: "pack.roomDrafts")
+            XCTAssertEqual(state.currentRoom, "trial-team")
+            state.draftMessage = "offline-a"
             b.prefs.set([String: String](), forKey: "pack.roomDrafts")
             let edited = try await a.pack(a.reopen())
             XCTAssertThrowsError(try preview.validate(graph: graph, current: edited, cursor: prior))
@@ -236,7 +253,7 @@ final class WorkspaceDiskHistoryTests: XCTestCase {
             XCTAssertEqual(graph.byID.count, 1)
             let prior = try a.cursor(journal)
             let edited = try await a.pack(a.reopen())
-            XCTAssertEqual(edited.header.drafts["pack-main"], "offline-a")
+            XCTAssertEqual(edited.header.drafts["trial-team"], "offline-a")
             do {
                 _ = try await journal.backup(edited, cursor: prior, graph: graph)
                 XCTFail("Fault injection did not interrupt the publication")
@@ -266,7 +283,7 @@ final class WorkspaceDiskHistoryTests: XCTestCase {
             let deletion = try await journal.review(right.id, graph: graph, local: current, cursor: retried)
             XCTAssertFalse(deletion.draftOnly)
             XCTAssertTrue(deletion.content.header.drafts.isEmpty)
-            XCTAssertEqual(current.header.drafts["pack-main"], "offline-a")
+            XCTAssertEqual(current.header.drafts["trial-team"], "offline-a")
         case "rollback":
             let left = try a.cursor(journal)
             let right = try b.cursor(journal)
@@ -283,7 +300,7 @@ final class WorkspaceDiskHistoryTests: XCTestCase {
             XCTAssertThrowsError(try review.validate(graph: resolved, current: current, cursor: left))
             let old = try await journal.content(XCTUnwrap(resolved.byID[left.id]))
             let other = try await journal.content(XCTUnwrap(resolved.byID[right.id]))
-            XCTAssertEqual(old.header.drafts["pack-main"], "offline-a")
+            XCTAssertEqual(old.header.drafts["trial-team"], "offline-a")
             XCTAssertTrue(other.header.drafts.isEmpty)
             let unchanged = try await journal.backup(b.pack(b.reopen()), cursor: right, graph: resolved)
             XCTAssertEqual(unchanged, right)

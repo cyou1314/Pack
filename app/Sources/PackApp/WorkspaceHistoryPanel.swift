@@ -240,7 +240,7 @@ final class HistoryCoordinator: ObservableObject {
             let current = try await HistoryContent(export: state.exportWorkspace(session))
             try check(drive, session)
             try preview.validate(graph: latest, current: current, cursor: cursor)
-            let stored = PackPreferences.current.dictionary(forKey: "pack.roomDrafts")
+            let stored = prefs.dictionary(forKey: "pack.roomDrafts")
             guard (stored as? [String: String]) == current.header.drafts,
                   state.roomDrafts == current.header.drafts, state.currentRoom == current.header.room,
                   state.lastSeenByRoom == current.header.seen else { throw HistoryIssue.changed }
@@ -264,10 +264,8 @@ final class HistoryCoordinator: ObservableObject {
                       state.replyByRoom.isEmpty, state.attachmentsByRoom.values.allSatisfy({ $0.isEmpty }) else { throw HistoryIssue.changed }
                 let baseline = try preview.content.baseline()
                 state.roomDrafts = preview.content.header.drafts
-                state.draftMessage = state.roomDrafts[state.currentRoom] ?? ""
-                // didSet on the active composer can add a missing empty draft.
-                state.roomDrafts = preview.content.header.drafts
-                PackPreferences.current.set(state.roomDrafts, forKey: "pack.roomDrafts")
+                state.showCurrentDraft()
+                prefs.set(state.roomDrafts, forKey: "pack.roomDrafts")
                 save(HistoryCursor(id: preview.version.id, baseline: baseline), history)
                 graph = latest
                 status = "已同步核对过的草稿，原版本保留。"

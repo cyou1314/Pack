@@ -73,7 +73,14 @@ final class AppState: ObservableObject {
     @Published var hoveredMessageId: Int?
     @Published var editingMessageId: Int?
     @Published var editingMessageText = ""
-    @Published var currentRoom = "pack-main"
+    private var draftPreferences = PackPreferences.current
+    @Published var currentRoom = "pack-main" {
+        didSet {
+            if draftPreferences.launch.session != nil {
+                draftPreferences.set(currentRoom, forKey: "workspace.currentRoom")
+            }
+        }
+    }
     @Published var rooms: [RoomItem] = []
     @Published var privateExtensionCatalog: AgentWorkflowCatalog?
     @Published var roomDrafts: [String: String] = PackPreferences.current.dictionary(forKey: "pack.roomDrafts") as? [String: String] ?? [:]
@@ -159,7 +166,7 @@ final class AppState: ObservableObject {
         didSet {
             guard !loadingWorkspaceDraft else { return }
             roomDrafts[currentRoom] = draftMessage
-            PackPreferences.current.set(roomDrafts, forKey: "pack.roomDrafts")
+            draftPreferences.set(roomDrafts, forKey: "pack.roomDrafts")
         }
     }
     @Published var replyByRoom: [String: ReplySnapshot] = [:]
@@ -226,17 +233,25 @@ final class AppState: ObservableObject {
     /// Displaying a missing draft is not an edit. In particular, do not turn a
     /// synced deletion into an empty string on receipt or the next app launch.
     func loadWorkspaceDrafts(from preferences: PackPreferences = .current) {
+        draftPreferences = preferences
         if let receipt = WorkspaceHeader.takeReceipt(from: preferences) {
             currentRoom = receipt.room
+        } else if preferences.launch.session != nil,
+                  let room = preferences.string(forKey: "workspace.currentRoom"), !room.isEmpty {
+            currentRoom = room
         }
         roomDrafts = preferences.dictionary(forKey: "pack.roomDrafts") as? [String: String] ?? [:]
         lastSeenByRoom = preferences.dictionary(forKey: "pack.lastSeen") as? [String: Int] ?? [:]
-        loadingWorkspaceDraft = true
-        draftMessage = roomDrafts[currentRoom] ?? ""
-        loadingWorkspaceDraft = false
+        showCurrentDraft()
         if preferences.launch.session != nil {
             preferences.set(roomDrafts, forKey: "pack.roomDrafts")
         }
+    }
+
+    func showCurrentDraft() {
+        loadingWorkspaceDraft = true
+        draftMessage = roomDrafts[currentRoom] ?? ""
+        loadingWorkspaceDraft = false
     }
 
     func start() {
@@ -896,7 +911,7 @@ final class AppState: ObservableObject {
         roomLoading = true
         roomSummary = nil
         unreadBoundary = lastSeenByRoom[room]
-        draftMessage = roomDrafts[room] ?? ""
+        showCurrentDraft()
         messages = []; tasks = []; selectedTaskId = nil; highlightedMessageId = nil
         expandedChatTaskId = nil; mentionDismissedText = nil; selection = "room"
         Task { await refresh() }

@@ -212,6 +212,16 @@ async def change_local_name(work):
         assert result["display_name"] == "Keep local name"
 
 
+async def change_local_avatar(work):
+    with sqlite3.connect(work / "pack.db") as db:
+        used = {json.loads(row[0]).get("combo") for row in db.execute("SELECT avatar FROM members")}
+    species = next(item for item in ("fox", "owl", "wolf") if f"{item}|ocean|none|mint" not in used)
+    combo = dict(species=species, palette="ocean", accessory="none", bg="mint")
+    async with client(settings(work)["token"]) as dispatcher:
+        result = await call(dispatcher, "member_avatar_set", {"name": "owner", "avatar_combo": json.dumps(combo)})
+        return result["avatar"]["combo"]
+
+
 def journal_round_trip(root, hub, log, run_hub, work, raw, digest):
     b, c = root / "journal", root / "rollback"
     with run_hub(sys.executable, hub, b, log):
@@ -224,7 +234,8 @@ def journal_round_trip(root, hub, log, run_hub, work, raw, digest):
     def restored(target, original):
         assert settings(target) == original
         receipt = json.loads((target / ".pack-restore-receipt").read_text())
-        assert receipt["drafts"] == {ROOM: "shared-original"} and "journal" not in receipt
+        assert receipt["room"] == "trial-team" and "journal" not in receipt
+        assert receipt["drafts"] == {"trial-team": "shared-original"}
         exported = asyncio.run(export(target))
         assert hashlib.sha256(exported).hexdigest() == receipt["journalBody"]
         attachment = target / "attachments" / digest[:2] / (digest + ".png")
@@ -270,7 +281,17 @@ def journal_round_trip(root, hub, log, run_hub, work, raw, digest):
         assert not (custom / ".pack-restore-receipt").exists()
         with sqlite3.connect(custom / "pack.db") as db:
             assert db.execute("SELECT display_name FROM members WHERE name='owner'").fetchone() == ("Keep local name",)
-    print("PASS restore guard: a changed owner name alone makes the destination occupied")
+    avatar = root / "customized-avatar"
+    with run_hub(sys.executable, hub, avatar, log):
+        expected = asyncio.run(change_local_avatar(avatar))
+    stage(avatar, raw, journal=True)
+    with run_hub(sys.executable, hub, avatar, log):
+        assert (avatar / ".pack-restore-error").read_text() == "occupied"
+        assert not (avatar / ".pack-restore-receipt").exists()
+        with sqlite3.connect(avatar / "pack.db") as db:
+            saved, = db.execute("SELECT avatar FROM members WHERE name='owner'").fetchone()
+            assert json.loads(saved)["combo"] == expected
+    print("PASS restore guard: changing only the owner name or only the avatar prevents replacement")
 
 
 def main():
