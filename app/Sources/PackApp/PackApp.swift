@@ -1216,6 +1216,23 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// Use the validated bytes, including on retry. Never follow a file path
+    /// that could have changed after the user previewed this result.
+    func attachMediaImage(_ card: MediaCard, from conversation: ChatMediaConversation) throws {
+        guard chatMedia === conversation, conversation.authorized(room: card.room),
+              card.plan.kind == .image, card.status == .completed, let ownerClient,
+              let target = agentReplyTarget(), target.roomID == card.room,
+              attachments.count < AttachmentLimits.maxCount else { throw ChatMediaError.stale }
+        let data = try conversation.store.bytes(card)
+        guard data.count <= AttachmentLimits.maxBytes else { throw ChatMediaError.limit }
+        _ = try ChatMediaFile.decode(data, expected: card.plan)
+        var item = PendingAttachment(id: UUID(), url: conversation.store.url(card))
+        item.generatedJPEG = data
+        attachmentsByRoom[currentRoom, default: []].append(item)
+        attachmentNoticeByRoom[currentRoom] = nil
+        uploadAttachment(item.id, room: currentRoom, client: ownerClient)
+    }
+
     func removeAttachment(_ id: UUID) {
         attachmentsByRoom[currentRoom]?.removeAll { $0.id == id }
     }
@@ -1230,10 +1247,17 @@ final class AppState: ObservableObject {
     }
 
     private func uploadAttachment(_ id: UUID, room: String, client: HubClient) {
-        guard let url = attachmentsByRoom[room]?.first(where: { $0.id == id })?.url else { return }
+        guard let attachment = attachmentsByRoom[room]?.first(where: { $0.id == id }) else { return }
+        let url = attachment.url
         Task {
             do {
-                let prepared = try await Task.detached { try AttachmentImage.prepare(url) }.value
+                let prepared: (filename: String, mime: String, data: Data)
+                if let bytes = attachment.generatedJPEG {
+                    prepared = ("Pack.jpg", "image/jpeg", bytes)
+                } else {
+                    let original = try await Task.detached { try AttachmentImage.prepare(url) }.value
+                    prepared = (original.filename, original.mime, original.data)
+                }
                 guard let previewIndex = attachmentsByRoom[room]?.firstIndex(where: { $0.id == id }) else { return }
                 attachmentsByRoom[room]?[previewIndex].preview = NSImage(data: prepared.data)
                 let result = try await client.call(name: "attachment_put", args: ["room": room, "filename": prepared.filename,

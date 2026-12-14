@@ -13,6 +13,7 @@ struct PendingAttachment: Identifiable {
     let url: URL
     var uploadedID: Int?
     var preparedBytes: Data?
+    var generatedJPEG: Data?
     var preview: NSImage?
     var error: String?
     var uploading = true

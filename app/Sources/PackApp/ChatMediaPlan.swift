@@ -22,16 +22,18 @@ struct MediaPlan: Equatable, Codable {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let compact = text.replacingOccurrences(of: "：", with: ":").filter { !$0.isWhitespace }.lowercased()
         func matches(_ pattern: String) -> Bool { compact.range(of: pattern, options: .regularExpression) != nil }
-        guard !matches(#"(@|提示词|如何|怎么|为什么|教程|费用|多少钱|举例|假如|是否|能否|能不能|可不可以|^(请|请你|先|暂时|这次|帮我)?(别|不要|不用|不需要|不想|禁止|停止))"#)
+        guard !matches(#"^[@＠]|^(请|请你|请问|先|暂时|这次|帮我|我想知道|你)?(别|不要|不用|不需要|不想|禁止|停止|如何|怎么|为什么|假如|是否|能否|能不能|可不可以)"#),
+              !matches(#"^(帮我|给我|请|请你|麻烦)?((写|编写|设计|修改|优化|整理|分析|解释|提供|给出).{0,32}|生成(一份|一段|[^,，。:]{1,24}的)?)提示词([，。、？：:]|$)"#),
+              !matches(#"^(图片|视频|图像)?生成.{0,12}(教程|费用|多少钱|怎么|如何)|生成的(图|视频).{0,8}(怎么样|好看吗|了吗)"#)
         else { return nil }
-        let imperative = matches(#"^(请|帮|给|麻烦|再|直接|用|按|参考|把|根据|将|让|画|绘制|生成|制作|做|生图|图生|来一|我想|我要|以这|这张)"#)
+        let imperative = matches(#"^(请|帮|给|麻烦|再|重新|直接|用|按|参考|把|根据|将|让|画|绘制|生成|制作|做|生图|图生|来一|我想|我要|以这|这张)"#)
         let cover = matches(#"视频(的)?(封面|海报)"#)
         let video = !cover && matches(#"(生成|做成|制作|做|转为|转成|变成|出|来一).{0,24}(视频|短片|动画)|图生视频|动起来"#)
         let image = matches(#"(生成|做成|绘制|画|制作|做|出|来一).{0,20}(图|照片|海报|插画|剧照|画面|封面)|生图|画一张|(参考图|这张|这幅|照片|这幅画).{0,12}(生成|做|出)一(版|张)"#)
         guard imperative && (image || video) else {
             // Never turn an ambiguous instruction with a selected private source
             // into a broadcast just because we cannot build a plan.
-            if references > 0 && imperative && matches(#"生成|重画|重绘|做成|图生|转成|动起来|制作|变成"#) {
+            if references > 0 && matches(#"生成|重画|重绘|做成|图生|转成|动起来|制作|变成"#) {
                 throw ChatMediaError.invalid
             }
             return nil
@@ -40,8 +42,9 @@ struct MediaPlan: Equatable, Codable {
         let landscape = matches(#"横屏|横版|16:9"#)
         guard text.utf8.count <= 4000, references <= 1,
               references > 0 || !matches(#"这张|参考图|这幅|上传的图|图生图|图生视频|动起来"#),
-              !matches(#"--[a-z]|[一二三四五六七八九十几两多半]+秒|分钟|[二三四五六七八九十几两多2-9](条|段|个|版|张)|[0-9]{2,}(条|段|个|版|张)"#),
-              !matches(#"[0-9]+[～~–—至到-][0-9]+(秒|s)|[0-9]+(秒|s).*[0-9]+(秒|s)|[0-9]k|1080p|有声|配音"#),
+              !matches(#"--[a-z]|[一二三四五六七八九十几两多半]+秒|分钟|([二三四五六七八九十几两多2-9]|[0-9]{2,})(条|段|版|张|个(?=(视频|短片|动画|图|海报|版本)))"#),
+              !matches(#"[0-9]+[～~–—至到-][0-9]+(秒|s)|[0-9]+(秒|s).*[0-9]+(秒|s)|[0-9]k|1080p"#),
+              !(video && matches(#"(?<!不要)(?<!不用)(?<!不需)(?<!无)(?<!不)(有声|配音)"#)),
               !matches(#"(?<![0-9])(?!(16:9|9:16)(?![0-9]))[0-9]+:[0-9]+"#),
               !(portrait && landscape), !(video && matches(#"(生图|一张图|一张照片).*(视频|动画)|视频.*生成一张"#))
         else { throw ChatMediaError.invalid }

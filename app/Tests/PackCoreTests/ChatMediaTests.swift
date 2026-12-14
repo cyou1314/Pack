@@ -311,6 +311,35 @@ final class ChatMediaTests: XCTestCase {
         XCTAssertEqual(wire.posts, 4)
     }
 
+    @MainActor
+    func testTrialHoldSpansKeysAndSurvivesManualCloseWithinDay() async throws {
+        let wire = Wire()
+        let (state, session) = try fixture(wire)
+        let media = try XCTUnwrap(state.chatMedia)
+        let plan = try XCTUnwrap(MediaPlan.parse("生成 5 秒视频", references: 0))
+        func makeReview() throws -> MediaCard {
+            let id = try media.prepare(plan: plan, room: 7, anchor: nil, attachment: nil)
+            return try XCTUnwrap(media.cards.first(where: { $0.id == id }))
+        }
+        wire.denied = true
+        await media.confirm(try makeReview(), room: 7, key: key)
+        wire.denied = false
+        wire.fail = true
+        for n in 0..<4 {
+            let review = try makeReview()
+            await media.confirm(review, room: 7, key: key + String(n))
+            let held = try XCTUnwrap(media.cards.first(where: { $0.id == review.id }))
+            XCTAssertEqual(held.status, .uncertain)
+            if n == 0 { media.reconcile(held, room: 7) }
+        }
+        let last = try makeReview()
+        let reopened = ChatMediaConversation(session: session, wire: wire)
+        await reopened.confirm(last, room: 7, key: key + "-another")
+        XCTAssertEqual(reopened.cards.first(where: { $0.id == last.id })?.status, .review)
+        XCTAssertNotNil(reopened.notices[last.id])
+        XCTAssertEqual(wire.posts, 5)  // 1 denial + 4 holds; sixth POST never starts
+    }
+
     func testComposerPlansDoNotTreatOrdinaryMessagesAsApprovals() throws {
         let image = try XCTUnwrap(MediaPlan.parse("用这张参考图生成一版", references: 1))
         XCTAssertEqual(image.kind, .image)
@@ -319,13 +348,16 @@ final class ChatMediaTests: XCTestCase {
         XCTAssertEqual(movie.kind, .video)
         XCTAssertEqual(movie.seconds, 5)
         XCTAssertEqual(movie.estimateFen, 497)
-        for text in ["帮我把这张照片转成5秒视频，不要生成字幕", "让这张图动起来", "用这张图做成视频？"] {
+        for text in ["帮我把这张照片转成5秒视频，不要生成字幕", "让这张图动起来", "用这张图做成视频？",
+                     "根据@参考图生成5秒视频", "把这张图做成5秒视频，不要配音"] {
             XCTAssertEqual(try MediaPlan.parse(text, references: 1)?.kind, .video)
         }
-        for text in ["用这张图生成一版", "生成一张视频封面图"] {
+        for text in ["用这张图生成一版", "生成一张视频封面图", "按下面的提示词生成一张图片：晴天",
+                     "生成一张图片，两个人在雨中散步", "重新生成一张图", "生成一张图片，提示词：天空"] {
             XCTAssertEqual(try MediaPlan.parse(text, references: 1)?.kind, .image)
         }
-        for text in ["生成十秒视频", "生成 3–4 秒视频", "生成三条视频", "生成 1：1 的视频", "生成视频 --dur 5", "生成5.5秒视频"] {
+        for text in ["生成十秒视频", "生成 3–4 秒视频", "生成三条视频", "生成 1：1 的视频", "生成视频 --dur 5",
+                     "生成5.5秒视频", "麻烦生成两个视频", "这次要重新生成一版"] {
             XCTAssertThrowsError(try MediaPlan.parse(text, references: 1), text)
         }
         for text in ["怎么生成视频？", "帮我写生成图片的提示词", "不要生成图片", "明天见", "@张三 生成图片"] {

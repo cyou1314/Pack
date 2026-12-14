@@ -188,6 +188,12 @@ extension AppState {
     /// broadcast to every member. Normal sends, replies and mentions are intact.
     func prepareMediaIfRequested(text: String, selected: [PendingAttachment]) -> Bool {
         guard let media = chatMedia, replyByRoom[currentRoom] == nil else { return false }
+        // Mentions inserted by the existing picker are complete, whitespace-
+        // separated member tokens. Inline asset labels are not member mentions.
+        let mentions = text.split(whereSeparator: { $0.isWhitespace }).filter { $0.first == "@" || $0.first == "＠" }
+        if mentions.contains(where: { token in members.contains { $0.name == String(token.dropFirst()) } }) {
+            return false
+        }
         do {
             guard let plan = try MediaPlan.parse(text, references: selected.count) else { return false }
             guard connected, !roomLoading, let room = rooms.first(where: { $0.name == currentRoom }),
@@ -363,8 +369,8 @@ private struct ChatMediaBubble: View {
         if let picture {
             Image(nsImage: picture).resizable().scaledToFit().frame(maxHeight: 360)
             Button("附到当前对话的下一条消息") {
-                guard room == card.room, (try? conversation.store.bytes(card)) != nil else { return }
-                state.addAttachments([conversation.store.url(card)])
+                do { try state.attachMediaImage(card, from: conversation); fileError = "" }
+                catch { fileError = "未附图，请检查当前会话、附件数量和图片大小。" }
             }
         }
         if let player { VideoPlayer(player: player).frame(height: 300) }
