@@ -1,8 +1,138 @@
 import Foundation
+import AppKit
 import XCTest
 @testable import PackApp
 
 final class ChatMediaTests: XCTestCase {
+    private final class Wire: MediaWire {
+        var posts = 0
+        var queries = 0
+        var downloads = 0
+        var fail = false
+        var movie: Data?
+        var jpg = Data()
+        var staleLink = false
+        var wrongReceipt = false
+        var reference: Data?
+        var prompt = ""
+        func request(_ url: URL, key: String?, body: Data?, limit: Int) async throws -> Data {
+            let job = "cgt-20261214-abcde"
+            if let body {
+                posts += 1
+                XCTAssertEqual(url.host, "ark.cn-beijing.volces.com")
+                XCTAssertNotNil(key)
+                let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+                if fail { throw URLError(.timedOut) }
+                if let content = fields["content"] as? [[String: Any]] {
+                    XCTAssertEqual(fields["duration"] as? Int, 5)
+                    XCTAssertEqual(content.last?["role"] as? String, "first_frame")
+                    return try JSONSerialization.data(withJSONObject: ["id": job])
+                }
+                XCTAssertEqual(fields["response_format"] as? String, "b64_json")
+                prompt = fields["prompt"] as? String ?? ""
+                if let encoded = fields["image"] as? String {
+                    reference = Data(base64Encoded: String(encoded.dropFirst("data:image/jpeg;base64,".count)))
+                }
+                return try JSONSerialization.data(withJSONObject: [
+                    "model": "doubao-seedream-5-0-flash-260915", "error": NSNull(),
+                    "usage": ["generated_images": 1], "data": [["b64_json": jpg.base64EncodedString(), "size": "1280x720"]]
+                ])
+            }
+            if key != nil {
+                queries += 1
+                XCTAssertEqual(url.lastPathComponent, job)
+                let host = staleLink ? "forbidden.invalid" : "ark-content-generation-cn-beijing.tos-cn-beijing.volces.com"
+                return try JSONSerialization.data(withJSONObject: [
+                    "id": wrongReceipt ? "cgt-other-123" : job, "model": "doubao-seedance-2-0-260128",
+                    "status": "succeeded", "usage": ["completion_tokens": 108000, "total_tokens": 108000],
+                    "content": ["video_url": "https://\(host)/fixture.mp4?sig=private-link-marker"]
+                ])
+            }
+            downloads += 1
+            return try XCTUnwrap(movie)
+        }
+    }
+
+    private let key = "synthetic-noncredential-1234"
+
+    @MainActor
+    private func fixture(_ wire: Wire) throws -> (AppState, PackTrialLaunch.Session) {
+        let name = "pack-chat-media-" + UUID().uuidString
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: path, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        let session = PackTrialLaunch.Session(workspace: path, id: name)
+        let suite = try XCTUnwrap(UserDefaults(suiteName: name))
+        addTeardownBlock {
+            UserDefaults(suiteName: name)?.removePersistentDomain(forName: name)
+            try FileManager.default.removeItem(at: path)
+        }
+        let state = AppState()
+        state.loadWorkspaceDrafts(from: PackPreferences(launch: .trial(session), store: suite))
+        state.connected = true
+        state.roomLoading = false
+        state.rooms = [RoomItem(id: 7, name: "pack-main", lastMessageId: 10)]
+        state.chatMedia = ChatMediaConversation(session: session, wire: wire)
+        let space = CGColorSpaceCreateDeviceRGB()
+        let bitmap = try XCTUnwrap(CGContext(data: nil, width: 1280, height: 720, bitsPerComponent: 8,
+            bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        bitmap.setFillColor(NSColor.systemBlue.cgColor)
+        bitmap.fill(CGRect(x: 0, y: 0, width: 1280, height: 720))
+        let frame = NSBitmapImageRep(cgImage: try XCTUnwrap(bitmap.makeImage()))
+        wire.jpg = try XCTUnwrap(frame.representation(using: .jpeg, properties: [:]))
+        var attachment = PendingAttachment(id: UUID(), url: path.appendingPathComponent("never-read.jpg"))
+        attachment.uploading = false
+        attachment.uploadedID = 10
+        attachment.preparedBytes = wire.jpg
+        state.attachmentsByRoom[state.currentRoom] = [attachment]
+        return (state, session)
+    }
+
+    @MainActor
+    func testReferenceFromOrdinaryComposerReviewThenAtomicImageAndReopen() async throws {
+        let wire = Wire()
+        let (state, session) = try fixture(wire)
+        let prompt = "用这张参考图生成一版"
+        state.draftMessage = prompt
+        state.submitComposer()
+        let media = try XCTUnwrap(state.chatMedia)
+        let review = try XCTUnwrap(media.cards.first)
+        XCTAssertEqual(review.status, .review)
+        XCTAssertEqual(review.room, 7)
+        XCTAssertTrue(state.attachments.isEmpty)
+        await media.confirm(review, room: 42, key: key)
+        XCTAssertEqual(wire.posts, 0)
+        await media.confirm(review, room: 7, key: key)
+        XCTAssertEqual(wire.posts, 1)
+        XCTAssertEqual(wire.prompt, prompt)
+        XCTAssertEqual(wire.reference.map(mediaDigest), review.reference)
+        let reopened = ChatMediaConversation(session: session, wire: wire)
+        let result = try XCTUnwrap(reopened.cards.first)
+        XCTAssertEqual(result.status, .completed)
+        XCTAssertEqual(try reopened.store.bytes(result), wire.jpg)
+        XCTAssertNotNil(NSImage(data: try reopened.store.bytes(result)))
+        await reopened.confirm(review, room: 7, key: key)
+        XCTAssertEqual(wire.posts, 1)
+        try Data("bad".utf8).write(to: reopened.store.url(result))
+        XCTAssertThrowsError(try reopened.store.bytes(result))
+    }
+
+    @MainActor
+    func testLostResponseCannotResubmitAfterRestart() async throws {
+        let wire = Wire()
+        wire.fail = true
+        let (state, session) = try fixture(wire)
+        state.draftMessage = "生成一张图片"
+        state.submitComposer()
+        let media = try XCTUnwrap(state.chatMedia)
+        let card = try XCTUnwrap(media.cards.first)
+        await media.confirm(card, room: 7, key: key)
+        let reopened = ChatMediaConversation(session: session, wire: wire)
+        XCTAssertEqual(reopened.cards.first?.status, .uncertain)
+        await reopened.confirm(card, room: 7, key: key)
+        XCTAssertEqual(wire.posts, 1)
+    }
+
     func testComposerPlansDoNotTreatOrdinaryMessagesAsApprovals() throws {
         let image = try XCTUnwrap(MediaPlan.parse("用这张参考图生成一版", references: 1))
         XCTAssertEqual(image.kind, .image)

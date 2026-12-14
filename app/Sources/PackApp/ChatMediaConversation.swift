@@ -224,33 +224,51 @@ private struct ChatMediaBubble: View {
         }
     }
 
+    private var detail: String {
+        let format: String
+        if card.plan.kind == .image {
+            format = "1 张 JPEG · \(card.plan.size)"
+        } else {
+            format = "720p · \(card.plan.seconds) 秒 · 无声"
+        }
+        return "\(card.plan.model) · \(card.plan.ratio) · \(format)"
+    }
+
+    @ViewBuilder private var source: some View {
+        if let digest = card.reference {
+            if let reference { Image(nsImage: reference).resizable().scaledToFit().frame(maxHeight: 130) }
+            Text(verbatim: "本条参考图 · JPEG · \(digest.prefix(12))").font(.caption).textSelection(.enabled)
+        }
+    }
+
+    @ViewBuilder private var receipt: some View {
+        if let id = card.receipt { Text(verbatim: "任务 \(id)").font(.caption).textSelection(.enabled) }
+        if let account = card.account { Text(verbatim: "密钥指纹 \(account.prefix(12))").font(.caption) }
+        if let count = card.tokens {
+            let value = String(format: "%.2f", Double(count) * 46.0 / 1_000_000.0)
+            Text(verbatim: "方舟用量 \(count) tokens · 按标准单价约 ¥\(value)")
+        }
+    }
+
+    private var contents: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(verbatim: "Pack · 本机对话 · \(status)").font(.headline)
+            Text(verbatim: detail)
+            source
+            receipt
+            if [.review, .polling, .downloading].contains(card.status) { controls }
+            if card.status == .completed { result }
+            if let notice = conversation.notices[card.id] { Text(notice).foregroundStyle(.orange) }
+            if !fileError.isEmpty { Text(fileError).foregroundStyle(.orange) }
+        }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(verbatim: card.plan.prompt).textSelection(.enabled)
                 .padding(10).background(Color.accentColor.opacity(0.11), in: RoundedRectangle(cornerRadius: 10))
                 .frame(maxWidth: .infinity, alignment: .trailing)
-            GroupBox {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Pack · 本机对话  ·  " + status).font(.headline)
-                    Text(card.plan.model + "  ·  " + card.plan.ratio + "  ·  " +
-                         (card.plan.kind == .image ? "1 张 JPEG · " + card.plan.size : "720p · \(card.plan.seconds) 秒 · 无声"))
-                    if let digest = card.reference {
-                        if let reference { Image(nsImage: reference).resizable().scaledToFit().frame(maxHeight: 130) }
-                        Text("本条参考图 · JPEG · " + String(digest.prefix(12))).font(.caption).textSelection(.enabled)
-                    }
-                    if let id = card.receipt { Text("任务 " + id).font(.caption).textSelection(.enabled) }
-                    if let account = card.account { Text("密钥指纹 " + String(account.prefix(12))).font(.caption) }
-                    if let count = card.tokens {
-                        Text("方舟用量 \(count) tokens · 按标准单价约 ¥" + String(format: "%.2f", Double(count) * 46 / 1_000_000))
-                    }
-                    if card.status == .review || card.status == .polling || card.status == .downloading {
-                        controls
-                    }
-                    if card.status == .completed { result }
-                    if let notice = conversation.notices[card.id] { Text(notice).foregroundStyle(.orange) }
-                    if !fileError.isEmpty { Text(fileError).foregroundStyle(.orange) }
-                }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
-            }
+            GroupBox { contents }
         }
         .task(id: card.output) { await loadFiles() }
         .onDisappear { key = ""; player?.pause(); player = nil; picture = nil; reference = nil }
