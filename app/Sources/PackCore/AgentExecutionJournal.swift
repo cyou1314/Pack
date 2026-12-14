@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 public enum AgentExecutionState: String, Codable, Sendable {
     case prepared
@@ -490,6 +491,65 @@ public actor AgentExecutionJournal {
         } catch {
             throw AgentExecutionJournalError.unsafeStorage
         }
+    }
+
+    /// Decode a portable trial snapshot without opening the live registry or contacting a provider.
+    package static func validateWorkspace(_ files: [String: String]) throws {
+        var jobIDs = Set<UUID>()
+        var steps = Set<UUID>()
+        var results = [UUID: Data]()
+        var journal: Snapshot?
+        for (name, value) in files {
+            guard let bytes = Data(base64Encoded: value) else { throw AgentExecutionJournalError.corruptJournal }
+            switch name {
+            case "agent-registry.json":
+                _ = try AgentRegistry.decode(bytes)
+            case "agent-execution-journal.json":
+                guard bytes.count <= maximumJournalBytes else { throw AgentExecutionJournalError.corruptJournal }
+                journal = try JSONDecoder().decode(Snapshot.self, from: bytes)
+            case "agent-cost-ledger.json":
+                struct Ledger: Decodable { let schemaVersion: Int; let reservations: [AgentCostReservation] }
+                let ledger = try JSONDecoder().decode(Ledger.self, from: bytes)
+                guard ledger.schemaVersion == 1, Set(ledger.reservations.map(\.executionID)).count == ledger.reservations.count,
+                      ledger.reservations.allSatisfy({ $0.reservedMicrosUSD > 0 &&
+                          ($0.actualMicrosUSD ?? 0) >= 0 && ($0.scopeLimitMicrosUSD ?? 1) > 0 &&
+                          ($0.state == .settled) == ($0.actualMicrosUSD != nil) }) else {
+                    throw AgentCostLedgerError.corruptLedger
+                }
+            default:
+                let parts = name.components(separatedBy: "/")
+                guard parts.count == 2, let id = UUID(uuidString: String(parts[1].dropLast(5))),
+                      parts[1] == id.uuidString.lowercased() + ".json" else { throw AgentExecutionJournalError.unsafeStorage }
+                if parts[0] == "LongTasks" {
+                    let job = try JSONDecoder().decode(AgentLongTaskJob.self, from: bytes)
+                    guard job.id == id, jobIDs.insert(id).inserted, jobIDs.count <= 64,
+                          bytes.count <= 4 * 1024 * 1024, job.state != .queued, try job.isValid(),
+                          job.steps.allSatisfy({ steps.insert($0.id).inserted }) else { throw AgentLongTaskError.storage }
+                } else {
+                    guard parts[0] == "ExecutionResults", bytes.count <= AgentExecutionResultStore.maximumFileBytes,
+                          results.count < AgentExecutionResultStore.maximumFiles else { throw AgentExecutionJournalError.unsafeStorage }
+                    results[id] = bytes
+                }
+            }
+        }
+        guard let journal else { return }
+        let inline = journal.schemaVersion == 1
+        guard [1, 2].contains(journal.schemaVersion), inline == (journal.resultDigests == nil),
+              Set(journal.records.map(\.executionID)).count == journal.records.count else {
+            throw AgentExecutionJournalError.corruptJournal
+        }
+        var verified = 0
+        for record in journal.records {
+            guard valid(record, inlineResponse: inline) else { throw AgentExecutionJournalError.invalidRecord }
+            if !inline && record.state == .completed {
+                guard let digest = journal.resultDigests?[record.executionID], let bytes = results[record.executionID],
+                      SHA256.hash(data: bytes).map({ String(format: "%02x", $0) }).joined() == digest,
+                      try JSONDecoder().decode(AgentExecutionStoredResponse.self, from: bytes).providerID == record.providerID
+                else { throw AgentExecutionJournalError.corruptJournal }
+                verified += 1
+            }
+        }
+        guard verified == (journal.resultDigests?.count ?? 0) else { throw AgentExecutionJournalError.corruptJournal }
     }
 
     private static func valid(_ record: AgentExecutionRecord, inlineResponse: Bool) -> Bool {

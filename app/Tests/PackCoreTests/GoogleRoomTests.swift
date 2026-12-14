@@ -1,8 +1,19 @@
 import CryptoKit
+import PackCore
 import XCTest
 @testable import PackApp
 
 final class GoogleRoomTests: XCTestCase {
+    func testWorkspaceRejectsUnrecognizedFilesAndMalformedJobs() throws {
+        let empty = Data("{}".utf8).base64EncodedString()
+        XCTAssertThrowsError(try AgentExecutionJournal.validateWorkspace(["../config.json": empty]))
+        XCTAssertThrowsError(try AgentExecutionJournal.validateWorkspace(["agent-provisioning.json": empty]))
+        XCTAssertThrowsError(try AgentExecutionJournal.validateWorkspace(["LongTasks/11111111-2222-3333-4444-555555555555.json": empty]))
+        XCTAssertNoThrow(try AgentExecutionJournal.validateWorkspace([
+            "agent-registry.json": Data(#"{"schemaVersion":1,"profiles":[]}"#.utf8).base64EncodedString()
+        ]))
+    }
+
     func testWorkspaceAccountAndBackupBinding() throws {
         let id = String(repeating: "a", count: 32)
         let data = Data("room memory and results".utf8)

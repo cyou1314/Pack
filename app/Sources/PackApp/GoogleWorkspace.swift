@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import PackCore
 
 enum WorkspaceIssue: LocalizedError {
     case invalid, occupied, unavailable, size
@@ -61,6 +62,7 @@ struct WorkspaceArchive {
               let data = try JSONSerialization.jsonObject(with: contents.suffix(from: offset + 1)) as? [String: Any],
               data["schema"] as? Int == 1, let tables = data["tables"] as? [String: [Any]],
               let agents = data["agents"] as? [String: String] else { throw WorkspaceIssue.invalid }
+        try AgentExecutionJournal.validateWorkspace(agents)
         let labels = [("rooms", "群聊"), ("messages", "消息"), ("tasks", "任务卡"),
                       ("skills", "技能"), ("collaboration_room_extensions", "扩展配置"),
                       ("member_memory", "记忆"), ("attachments", "附件")]
@@ -146,6 +148,7 @@ extension PackDrive {
     }
 
     func saveWorkspace(_ contents: Data, id: String) async throws {
+        _ = try WorkspaceArchive.summary(contents, id: id)
         let key = SymmetricKey(size: .bits256)
         let data = try WorkspaceArchive.seal(contents, key: key, subject: identity.subject, id: id)
         var parts = [String]()

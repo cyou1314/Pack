@@ -175,6 +175,11 @@ def snapshot(path, hub):
 
 
 def register(server, hub, path, write_new):
+    # A crash or cancellation after a late MCP reply must not leave export copies forever.
+    for prior in path.glob(".pack-export-*"):
+        if re.fullmatch(r"\.pack-export-[0-9a-f]{32}", prior.name) and prior.is_file():
+            prior.unlink(missing_ok=True)
+
     @server.tool
     def workspace_export(ticket: str) -> dict:
         """Prepare a private one-use snapshot for the local trial App."""
@@ -187,6 +192,43 @@ def register(server, hub, path, write_new):
         return {"ticket": ticket, "bytes": len(data.encode())}
 
 
+    @server.tool
+    def workspace_reconnect(member_id: int, name: str, digest: str) -> dict:
+        """Bind only a restored API profile to a fresh device credential."""
+        hub.require(hub.authenticate(), "dispatcher")
+        check((path / RECEIPT).is_file() and re.fullmatch("[0-9a-f]{64}", digest))
+        check(re.fullmatch(r"pack-agent-(openai|gemini-api)-[0-9a-f]{32}-[0-9a-f]{8}", name))
+        with hub._lock, closing(hub.db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT token_hash FROM members WHERE id=? AND name=? AND role='member' "
+                             "AND removed_at IS NULL AND COALESCE(kind,'internal') != 'external'",
+                             (member_id, name)).fetchone()
+            if not row or not row[0].startswith("restore:"):
+                return {"bound": bool(row and secrets.compare_digest(row[0], digest))}
+            db.execute("UPDATE members SET token_hash=?,access_mode='workspace' WHERE id=?", (digest, member_id))
+            hub.audit(db, "dispatcher", "workspace_reconnect", name)
+            return {"bound": True}
+
+
+def mark_profiles(db, agents):
+    if "agent-registry.json" not in agents:
+        return
+    data = base64.b64decode(agents["agent-registry.json"], validate=True)
+    profiles = json.loads(agent_content("agent-registry.json", data))["profiles"]
+    for profile in profiles:
+        provider = profile["providerID"]
+        if profile["mode"] != "officialAPI" or provider not in ("openai", "gemini-api"):
+            continue
+        prefix = f"pack-agent-{provider}-{uuid.UUID(profile['id']).hex}-"
+        matches = db.execute("SELECT id FROM members WHERE name GLOB ? AND profile=? "
+                             "AND removed_at IS NULL AND COALESCE(kind,'internal') != 'external'",
+                             (prefix + "[a-f0-9]" * 8, "Pack API Agent · " + provider)).fetchall()
+        if len(matches) == 1:
+            # This is not a valid token hash. Only the local dispatcher can complete the binding.
+            db.execute("UPDATE members SET token_hash=? WHERE id=?",
+                       ("restore:" + secrets.token_hex(16), matches[0][0]))
+
+
 def empty_workspace(db, path):
     if os.path.lexists(path / RECEIPT):
         return False
@@ -195,11 +237,13 @@ def empty_workspace(db, path):
         for file in private_dir(root).iterdir():
             if file.name == ".agent-workspace.lock":
                 continue
-            if file.name in FOLDERS and not any(private_dir(file).iterdir()):
+            if file.name in (FOLDERS | {"ApprovedRequests"}) and not any(private_dir(file).iterdir()):
                 continue
             if file.name in FIXED:
                 doc = json.loads(read(file))
-                if any(doc.get(key) == [] for key in ("profiles", "records", "reservations")):
+                key = {"agent-registry.json": "profiles", "agent-execution-journal.json": "records",
+                       "agent-cost-ledger.json": "reservations"}[file.name]
+                if doc.get(key) == [] and not doc.get("resultDigests"):
                     continue
             return False
     if (path / "attachments").exists() and any((path / "attachments").iterdir()):
@@ -262,11 +306,9 @@ def import_tables(db, tables):
                        tuple(row[key] for key in keys))
     db.executemany("UPDATE collaboration_steps SET status=? WHERE run_id=? AND step_key=?", terminal_steps)
     db.executemany("UPDATE collaboration_runs SET status=? WHERE id=?", terminal_runs)
-    for task in links:
-        db.execute("INSERT INTO collaboration_task_mutations SELECT task_id,run_id,step_key,'cancel' "
-                   "FROM collaboration_task_links WHERE task_id=?", (task,))
-        db.execute("UPDATE tasks SET status='cancelled',fail_class='collaboration_cancelled' WHERE id=?", (task,))
-        db.execute("DELETE FROM collaboration_task_mutations WHERE task_id=?", (task,))
+    import collaboration_task_adapter
+    for run in tables["collaboration_runs"]:
+        collaboration_task_adapter.sync_terminal_tasks(db, run["id"], now=run["updated_at"])
     for table, column, parent in (("messages", "room_id", "rooms"), ("messages", "author_id", "members"),
                                   ("tasks", "room_id", "rooms"), ("tasks", "created_by", "members"),
                                   ("member_skills", "member_id", "members"), ("member_skills", "skill_id", "skills"),
@@ -293,9 +335,11 @@ def restore(path, revision, trial):
             if not empty_workspace(source, path):
                 raise FileExistsError()
             source.backup(db)
+            db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
             with db:
                 import_tables(db, doc["tables"])
+                mark_profiles(db, doc["agents"])
         for name in ("config.json", ".dispatcher_token", ".pack-trial-id", ".pack-trial-layout", ".pack-trial-revision"):
             trial["write_new"](stage / name, trial["private_file"](path / name).read_text())
         for name, value in doc["agents"].items():

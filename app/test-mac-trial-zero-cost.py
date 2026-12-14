@@ -117,6 +117,23 @@ async def export(work):
     return raw
 
 
+PROFILE = "11111111-2222-3333-4444-555555555555"
+MEMBER = "pack-agent-openai-" + PROFILE.replace("-", "") + "-abcdef12"
+
+
+async def reconnect(work):
+    config = settings(work)
+    params = {"member_id": 5, "name": MEMBER, "digest": hashlib.sha256(b"trial-only").hexdigest()}
+    async with client(config["token"]) as dispatcher:
+        for _ in range(2):
+            assert (await call(dispatcher, "workspace_reconnect", params))["bound"]
+        assert not (await call(dispatcher, "workspace_reconnect", dict(params, digest="d"*64)))["bound"]
+    async with client("trial-only") as member:
+        listing = await call(member, "member_list", {})
+        restored = next(m for m in listing["members"] if m["name"] == MEMBER)
+        assert restored["id"] == 5 and restored["access_mode"] == "workspace"
+
+
 def seed(work):
     content = b"test document"
     digest = hashlib.sha256(content).hexdigest()
@@ -125,6 +142,8 @@ def seed(work):
     (files / (digest + ".png")).write_bytes(content)
     with sqlite3.connect(work / "pack.db") as db:
         db.execute("INSERT INTO attachments VALUES(1,?,'image/png',?,'demo.png',2,1,1,1)", (digest, len(content)))
+        db.execute("INSERT INTO members(id,name,role,token_hash,profile,created_at) "
+                   "VALUES(5,?,'member','test-private-value','Pack API Agent · openai',1)", (MEMBER,))
         db.execute("INSERT INTO skills VALUES(1,'assistant','test',1,1)")
         db.execute("INSERT INTO skill_versions VALUES(1,1,1,'skill body','owner',1)")
         db.execute("INSERT INTO member_skills VALUES(3,1,1)")
@@ -133,6 +152,10 @@ def seed(work):
         db.execute("INSERT INTO collaboration_room_extensions VALUES(1,?,?,NULL)", ("a"*32, "a"*32 + ":1@" + "b"*40))
     root = work / "Agents"
     root.mkdir(mode=0o700)
+    profile = dict(id=PROFILE, providerID="openai", displayName="API", mode="officialAPI", modelID="demo",
+                   contextBoundary="packWorkspace", memoryBoundary="packManaged", enabledCapabilities=["chat"],
+                   credentialReference=dict(kind="apiKey", vaultKey=PROFILE))
+    (root / "agent-registry.json").write_text(json.dumps(dict(schemaVersion=1, profiles=[profile])))
     (root / "agent-provisioning.json").write_text("test-private-value")
     jobs = root / "LongTasks"
     jobs.mkdir(mode=0o700)
@@ -180,6 +203,7 @@ def main():
         stage(target, raw)
         with run_hub(sys.executable, hub, target, log):
             assert (target / ".pack-restore-receipt").exists(), log.read_text()
+            asyncio.run(reconnect(target))
             assert settings(target) == own and own != settings(work)
             assert (target / "attachments" / digest[:2] / (digest + ".png")).read_bytes() == b"test document"
             job = json.loads(next((target / "Agents/LongTasks").glob("*.json")).read_text())
