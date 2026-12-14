@@ -124,6 +124,8 @@ struct PackDrive {
 
     func list(namespace: String = "pack-room-v1") async throws -> [File] {
         guard Self.validDriveID(namespace) else { throw WorkspaceIssue.invalid }
+        // Keep read-only headroom for concurrently appended journal entries.
+        let pageLimit = namespace.hasPrefix("pack-versions-") ? HistoryGraph.readLimit : 5000
         struct Page: Decodable { let files: [File]; let nextPageToken: String? }
         var files = [File]()
         var token: String?
@@ -136,7 +138,7 @@ struct PackDrive {
             let page = try JSONDecoder().decode(Page.self, from: data)
             files.append(contentsOf: page.files)
             token = page.nextPageToken
-            guard files.count <= 5000, token == nil || token != query["pageToken"] else {
+            guard files.count <= pageLimit, token == nil || token != query["pageToken"] else {
                 throw GoogleConnectionError.drive
             }
         } while token != nil

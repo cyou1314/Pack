@@ -160,6 +160,54 @@ final class WorkspaceHistoryTests: XCTestCase {
         XCTAssertThrowsError(try HistoryGraph([cycle]))
     }
 
+    func testDuplicateAndConcurrentPublicationHeadroomStaysReadableAtCap() async throws {
+        let drive = JournalDrive()
+        let history = try await WorkspaceHistory(drive: drive, root: drive.root)
+        let value = try sample("existing")
+        let first = try await history.backup(value, cursor: nil, graph: history.list())
+        let original = try await history.list()
+        let entry = try XCTUnwrap(original.byID[first.id])
+        let full = try HistoryGraph(Array(repeating: entry, count: HistoryGraph.writeLimit + 1))
+        let retry = try await history.backup(value, cursor: nil, graph: full)
+        XCTAssertEqual(first, retry)
+        let recovered = try await history.content(entry)
+        XCTAssertEqual(recovered.header.drafts["main"], "existing")
+        await fails { try await history.backup(self.sample("new"), cursor: first, graph: full) }
+        XCTAssertThrowsError(try HistoryGraph(Array(repeating: entry, count: HistoryGraph.readLimit + 1)))
+    }
+
+    func testHealthyNewDraftCannotReplaceOnlySurvivingLocalDraft() async throws {
+        let drive = JournalDrive()
+        let history = try await WorkspaceHistory(drive: drive, root: drive.root)
+        let local = try sample("old")
+        let first = try await history.backup(local, cursor: nil, graph: history.list())
+        let second = try await history.backup(sample("new"), cursor: first, graph: history.list())
+        let graph = try await history.list()
+        let preview = try await history.review(second.id, graph: graph, local: local, cursor: first)
+        XCTAssertTrue(preview.draftOnly)
+        let rollback = try await history.review(first.id, graph: graph, local: local, cursor: first)
+        let base = try XCTUnwrap(graph.byID[first.id])
+        let parts = try await history.manifest(base)
+        let header = try XCTUnwrap(parts.parts.first)
+        drive.storage[header.file] = nil
+        let view = try await history.review(second.id, graph: graph, local: local, cursor: first)
+        XCTAssertEqual(view.content.header.drafts["main"], "new")
+        XCTAssertFalse(view.protected)
+        XCTAssertFalse(view.draftOnly)
+        await fails { try await history.verifySafety(first, local: local, graph: graph) }
+        await fails { try await history.resolve(rollback, graph: graph, current: local, cursor: first) }
+        XCTAssertEqual(drive.catalog.count, 5)
+    }
+
+    func testPublishedBytesAlwaysLeaveRoomForTheJournalMarker() throws {
+        let local = try sample("boundary")
+        let staged = try local.stageData(ticket: String(repeating: "0", count: 32))
+        let extra = staged.count - (try local.encode()).count
+        XCTAssertEqual(HistoryContent.portableLimit + extra, WorkspaceArchive.limit)
+        XCTAssertNoThrow(try HistoryContent.checkPortableSize(WorkspaceArchive.limit - extra))
+        XCTAssertThrowsError(try HistoryContent.checkPortableSize(WorkspaceArchive.limit - extra + 1))
+    }
+
     func testRestoredBaselineUsesSanitizedBodyAndMatchingOperationOnly() async throws {
         let drive = JournalDrive()
         let history = try await WorkspaceHistory(drive: drive, root: drive.root)
@@ -175,6 +223,10 @@ final class WorkspaceHistoryTests: XCTestCase {
         let pending = ["ticket": ticket, "version": base.id]
         XCTAssertThrowsError(try HistoryCursor.restored(receipt: data, applied: "older", pending: pending))
         let restored = try HistoryCursor.restored(receipt: data, applied: ticket, pending: pending)
+        try await history.verifySafety(restored, local: sanitized, graph: history.list())
+        let wrongDraft = try sample("different", message: "paused")
+        let forged = HistoryCursor(id: restored.id, baseline: try wrongDraft.baseline(), imported: true)
+        await fails { try await history.verifySafety(forged, local: wrongDraft, graph: history.list()) }
         let same = try await history.backup(sanitized, cursor: restored, graph: history.list())
         XCTAssertEqual(same.id, base.id)
         XCTAssertEqual(drive.catalog.count, 3)

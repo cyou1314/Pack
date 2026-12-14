@@ -16,9 +16,11 @@ final class HistoryCoordinator: ObservableObject {
     private var operation: Task<Void, Never>?
     private var timer: Task<Void, Never>?
     private var generation = UUID()
+    private var reviewGeneration = UUID()
 
     func stop() {
         generation = UUID()
+        reviewGeneration = UUID()
         timer?.cancel()
         operation?.cancel()
         timer = nil
@@ -78,12 +80,13 @@ final class HistoryCoordinator: ObservableObject {
         guard let id = record["version"] as? String, let hash = record["baseline"] as? String else {
             throw HistoryIssue.invalid
         }
-        return HistoryCursor(id: id, baseline: hash)
+        return HistoryCursor(id: id, baseline: hash, imported: record["imported"] as? Bool ?? false)
     }
 
     private func save(_ value: HistoryCursor, _ history: WorkspaceHistory) {
         let key = history.checkpointKey()
-        PackPreferences.current.set(["version": value.id, "baseline": value.baseline], forKey: key)
+        PackPreferences.current.set(["version": value.id, "baseline": value.baseline,
+                                     "imported": value.imported] as [String: Any], forKey: key)
         PackPreferences.current.removeObject(forKey: key + ".restore")
         cursor = value
     }
@@ -168,6 +171,7 @@ final class HistoryCoordinator: ObservableObject {
     }
 
     func inspect(_ id: String, drive: PackDrive, state: AppState, session: PackTrialLaunch.Session) {
+        let request = reviewGeneration
         perform { [self] in
             guard let history else { throw HistoryIssue.missing }
             try check(drive, session)
@@ -177,24 +181,40 @@ final class HistoryCoordinator: ObservableObject {
             let result = try await history.review(id, graph: latest, local: current, cursor: cursor)
             try check(drive, session)
             graph = latest
+            guard reviewGeneration == request else { status = ""; return }
             review = result
-            status = result.protected ? "已核对。所有历史版本都将保留。" : "本机尚未备份。设为云端最新前请先备份本机。"
+            status = result.protected ? "已核对。所有历史版本都将保留。" : "本机安全副本未通过核对或尚未保存。请先检查原版本并备份本机，暂不可替换。"
         }
     }
 
     func dismissReview() {
+        reviewGeneration = UUID()
+        if review != nil { status = "" }
         review = nil
-        status = ""
     }
 
     enum Application { case recover, resolve, drafts }
 
-    func apply(_ action: Application, drive: PackDrive, state: AppState, session: PackTrialLaunch.Session) {
-        guard let preview = review else { return }
+    struct Confirmation {
+        let action: Application
+        let operation: UUID
+    }
+
+    func apply(_ confirmation: Confirmation, drive: PackDrive, state: AppState, session: PackTrialLaunch.Session) {
+        guard let preview = review, preview.operation == confirmation.operation else { return }
+        let action = confirmation.action
         perform { [self] in
             guard let history else { throw HistoryIssue.missing }
             try check(drive, session)
             status = "正在复查本机和云端…"
+            if action != .recover {
+                guard preview.protected, let graph else { throw HistoryIssue.changed }
+                let prior = try await HistoryContent(export: state.exportWorkspace(session))
+                try await history.verifySafety(cursor, local: prior, graph: graph)
+                try check(drive, session)
+            }
+            // Re-snapshot after the network read. No suspension from the last
+            // composer/state check to the actual local write.
             let latest = try await history.list()
             let current = try await HistoryContent(export: state.exportWorkspace(session))
             try check(drive, session)
@@ -257,7 +277,7 @@ struct WorkspaceHistoryPanel: View {
     @State private var version = ""
     @State private var newSpace = false
     @State private var authorize = false
-    @State private var confirm: HistoryCoordinator.Application?
+    @State private var confirm: HistoryCoordinator.Confirmation?
 
     private var chosen: PackDrive.File? { spaces.first { $0.id == selected } ?? spaces.first }
     private func label(_ file: PackDrive.File) -> String { "同步空间 " + String(file.name.suffix(8)) }
@@ -275,6 +295,10 @@ struct WorkspaceHistoryPanel: View {
                 if graph.tips.count > 1 {
                     Text("冲突：\(graph.tips.count) 个分支。不会自动合并、覆盖本机或执行任务。")
                         .foregroundStyle(.orange)
+                }
+                if graph.tips.count > 16 || graph.recordCount >= HistoryGraph.writeLimit {
+                    Text("已超过分支或写入上限。可分别在空白目录恢复所需版本，再新建空间，不会覆盖历史。")
+                        .font(.caption)
                 }
                 if coordinator.review == nil {
                     HStack {
@@ -314,8 +338,8 @@ struct WorkspaceHistoryPanel: View {
             get: { confirm != nil }, set: { if !$0 { confirm = nil } }
         ), presenting: confirm) { action in
             Button("确认") { coordinator.apply(action, drive: drive, state: state, session: session) }
-        } message: { action in
-            switch action {
+        } message: { confirmation in
+            switch confirmation.action {
             case .resolve: Text("所选内容将成为云端最新版本，所有原分支保留。本机不会被替换。")
             case .drafts: Text("仅将本机草稿替换为所选版本，包括删除的草稿。本机原稿已有备份，任务和消息不变。")
             case .recover: Text("Pack 将退出并重新打开。启动器将再次检查目录为空，运行中的任务不会自动执行，登录需要重新授权。")
@@ -324,7 +348,7 @@ struct WorkspaceHistoryPanel: View {
         .onChange(of: drive.identity.token) { _, _ in
             selected = ""; version = ""; confirm = nil; authorize = false
         }
-        .onDisappear { coordinator.dismissReview() }
+        .onDisappear { confirm = nil; authorize = false; coordinator.dismissReview() }
     }
 
     @ViewBuilder private func versions(_ graph: HistoryGraph) -> some View {
@@ -345,12 +369,12 @@ struct WorkspaceHistoryPanel: View {
                 }
             }
             HStack {
-                if review.draftOnly { Button("接收草稿…") { confirm = .drafts } }
+                if review.draftOnly { Button("接收草稿…") { confirm = .init(action: .drafts, operation: review.operation) } }
                 if graph.tips != [review.version.id] {
-                    Button("将此版设为云端最新…") { confirm = .resolve }.disabled(!review.protected)
+                    Button("将此版设为云端最新…") { confirm = .init(action: .resolve, operation: review.operation) }.disabled(!review.protected || graph.tips.count > 16 || graph.recordCount >= HistoryGraph.writeLimit)
                 }
                 if !occupied {
-                    Button("恢复到空白工作区…") { confirm = .recover }
+                    Button("恢复到空白工作区…") { confirm = .init(action: .recover, operation: review.operation) }
                 }
                 Button("返回") { coordinator.dismissReview() }
             }

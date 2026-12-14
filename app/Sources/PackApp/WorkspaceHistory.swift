@@ -76,9 +76,16 @@ struct HistoryContent {
         try Self.baseline(header, bodyHash: WorkspaceHistory.hexDigest(body))
     }
 
+    private static let framing = Data(#"{"journal":true,"#.utf8)
+    static let portableLimit = WorkspaceArchive.limit - (framing.count - 1)
+
+    static func checkPortableSize(_ bytes: Int) throws {
+        guard (1...portableLimit).contains(bytes) else { throw WorkspaceIssue.size }
+    }
+
     func stageData(ticket: String) throws -> Data {
         let data = try encode(ticket: ticket)
-        let prefix = Data(#"{"journal":true,"#.utf8)
+        let prefix = Self.framing
         guard data.first == 123, data.count + prefix.count - 1 <= WorkspaceArchive.limit
         else { throw WorkspaceIssue.size }
         return prefix + data.dropFirst()
@@ -93,7 +100,7 @@ struct HistoryContent {
         var data = try encoder.encode(prefs)
         data.append(10)
         data.append(body)
-        guard data.count <= WorkspaceArchive.limit else { throw WorkspaceIssue.size }
+        try Self.checkPortableSize(data.count)
         return data
     }
 
@@ -135,12 +142,16 @@ struct HistoryVersion: Identifiable {
 }
 
 struct HistoryGraph {
+    static let writeLimit = 5000
+    static let readLimit = 10000
+    let recordCount: Int
     let versions: [HistoryVersion]
     let byID: [String: HistoryVersion]
     let tips: Set<String>
 
     init(_ versions: [HistoryVersion]) throws {
-        guard versions.count <= 5000 else { throw HistoryIssue.limit }
+        guard versions.count <= Self.readLimit else { throw HistoryIssue.limit }
+        recordCount = versions.count
         var index = [String: HistoryVersion]()
         var links = Set<String>()
         for item in versions {
@@ -278,7 +289,7 @@ struct WorkspaceHistory {
                   (1...WorkspaceArchive.chunkSize).contains(p.count) else { throw HistoryIssue.invalid }
             bytes += p.count
         }
-        guard bytes <= WorkspaceArchive.limit else { throw WorkspaceIssue.size }
+        try HistoryContent.checkPortableSize(bytes)
         return m
     }
 
@@ -302,7 +313,7 @@ struct WorkspaceHistory {
     /// A pre-existing tip that appeared during upload survives as a sibling.
     func publish(_ content: HistoryContent, parents: Set<String>, graph: HistoryGraph,
                  reuse: HistoryVersion? = nil) async throws -> String {
-        guard parents.count <= 16, graph.byID.count < 5000 else { throw HistoryIssue.limit }
+        guard parents.count <= 16 else { throw HistoryIssue.limit }
         guard parents.isSubset(of: Set(graph.byID.keys)) else { throw HistoryIssue.missing }
         let ordered = parents.sorted()
         let digest = Self.hexDigest(try content.encode())
@@ -311,6 +322,7 @@ struct WorkspaceHistory {
             _ = try await self.content(existing)
             return id
         }
+        guard graph.recordCount < HistoryGraph.writeLimit else { throw HistoryIssue.limit }
         var pool = [String: Part]()
         if let base = reuse ?? ordered.first.flatMap({ graph.byID[$0] }) {
             let prior = try await manifest(base)
@@ -361,17 +373,26 @@ struct HistoryCursor: Equatable {
     let id: String
     let baseline: String
 
+    let imported: Bool
+
+    init(id: String, baseline: String, imported: Bool = false) {
+        self.id = id
+        self.baseline = baseline
+        self.imported = imported
+    }
+
     static func restored(receipt: Data, applied: String, pending: [String: String]) throws -> Self {
         struct Receipt: Decodable { let journalBody: String }
         let prefs = try JSONDecoder().decode(WorkspaceHeader.self, from: receipt)
         let hash = try JSONDecoder().decode(Receipt.self, from: receipt).journalBody
         guard applied == prefs.id, pending["ticket"] == applied, let id = pending["version"],
               hash.utf8.count == 64 else { throw HistoryIssue.invalid }
-        return Self(id: id, baseline: try HistoryContent.baseline(prefs, bodyHash: hash))
+        return Self(id: id, baseline: try HistoryContent.baseline(prefs, bodyHash: hash), imported: true)
     }
 }
 
 struct HistoryReview {
+    let operation = UUID()
     let version: HistoryVersion
     let content: HistoryContent
     let local: String
@@ -380,7 +401,8 @@ struct HistoryReview {
     let summary: String
     let draftOnly: Bool
 
-    var protected: Bool { cursor?.baseline == local }
+    let safetyVerified: Bool
+    var protected: Bool { safetyVerified && cursor?.baseline == local }
 
     func validate(graph: HistoryGraph, current: HistoryContent, cursor: HistoryCursor?) throws {
         guard self.cursor == cursor, tips == graph.tips, graph.byID[version.id] != nil,
@@ -403,16 +425,39 @@ extension WorkspaceHistory {
         return HistoryCursor(id: id, baseline: fingerprint)
     }
 
+    /// An authenticated catalog entry is not a usable safety copy. Check the
+    /// recipe AND each block before allowing any replacement. Imported DB bodies
+    /// were sanitized by the launcher; their full header must still match.
+    func verifySafety(_ cursor: HistoryCursor?, local: HistoryContent, graph: HistoryGraph) async throws {
+        guard let cursor, let saved = graph.byID[cursor.id], try local.baseline() == cursor.baseline
+        else { throw HistoryIssue.changed }
+        let original = try await content(saved)
+        guard try HistoryContent.baseline(original.header, bodyHash: "") ==
+            HistoryContent.baseline(local.header, bodyHash: ""),
+            cursor.imported || original.body == local.body else { throw HistoryIssue.invalid }
+    }
+
     func review(_ id: String, graph: HistoryGraph, local: HistoryContent, cursor: HistoryCursor?) async throws -> HistoryReview {
         guard let version = graph.byID[id] else { throw HistoryIssue.missing }
         let remote = try await content(version)
         let baseline = try local.baseline()
+        var verified = false
+        if cursor?.baseline == baseline {
+            // Permit viewing an intact branch even when the old version is gone.
+            do {
+                try await verifySafety(cursor, local: local, graph: graph)
+                verified = true
+            } catch { try Task.checkCancellation() }
+        }
+        let changed = remote.header.drafts.filter { local.header.drafts[$0.key] != $0.value }.count
+        let removed = local.header.drafts.keys.filter { remote.header.drafts[$0] == nil }.count
         let summary = try WorkspaceArchive.summary(remote.encode(), id: remote.header.id)
-        let draftOnly = graph.tips == [id] && cursor?.baseline == baseline
+            + " · 相对本机草稿新增或更改 \(changed)，删除 \(removed)"
+        let draftOnly = verified && graph.tips == [id] && cursor?.baseline == baseline
             && cursor.map { graph.includes($0.id, in: id) } == true
             && local.canPullDrafts(from: remote) && local.header.drafts != remote.header.drafts
         return HistoryReview(version: version, content: remote, local: baseline, tips: graph.tips,
-                             cursor: cursor, summary: summary, draftOnly: draftOnly)
+                             cursor: cursor, summary: summary, draftOnly: draftOnly, safetyVerified: verified)
     }
 
     func resolve(_ review: HistoryReview, graph: HistoryGraph, current: HistoryContent,
@@ -420,6 +465,7 @@ extension WorkspaceHistory {
         try review.validate(graph: graph, current: current, cursor: cursor)
         guard review.protected, let cursor, graph.byID[cursor.id] != nil,
               let selected = graph.byID[review.version.id] else { throw HistoryIssue.changed }
+        try await verifySafety(cursor, local: current, graph: graph)
         if graph.tips == [selected.id] { return selected.id }
         if graph.tips.count == 1, let tip = graph.tips.first, let existing = graph.byID[tip],
            try await manifest(existing).fingerprint == Self.hexDigest(review.content.encode()) {
