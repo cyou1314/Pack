@@ -381,3 +381,5 @@ assert not loaded, loaded
 
 if __name__ == "__main__":
     main()
+    # Keep the downloaded-archive check in the existing offline installer CI gate.
+    subprocess.run([sys.executable, "-I", str(HERE / "test_trial_artifact.py")], check=True)
