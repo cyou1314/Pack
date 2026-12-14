@@ -91,7 +91,7 @@ final class ChatMediaTests: XCTestCase {
         wire.jpg = try XCTUnwrap(frame.representation(using: .jpeg, properties: [:]))
         var attachment = PendingAttachment(id: UUID(), url: path.appendingPathComponent("never-read.jpg"))
         attachment.uploading = false
-        attachment.uploadedID = 10
+        attachment.preparedMIME = "image/jpeg"
         attachment.preparedBytes = wire.jpg
         state.attachmentsByRoom[state.currentRoom] = [attachment]
         return (state, session)
@@ -446,7 +446,7 @@ final class ChatMediaTests: XCTestCase {
         let photo = session.workspace.appendingPathComponent("landscape.jpg")
         try wire.jpg.write(to: photo)
 
-        func uploaded() async throws -> PendingAttachment {
+        func prepared() async throws -> PendingAttachment {
             let deadline = Date().addingTimeInterval(10)
             while state.attachments.first?.uploading == true && Date() < deadline {
                 try await Task.sleep(for: .milliseconds(20))
@@ -454,11 +454,12 @@ final class ChatMediaTests: XCTestCase {
             let item = try XCTUnwrap(state.attachments.first)
             XCTAssertNotNil(item.preview)
             XCTAssertNotNil(item.preparedBytes)
-            XCTAssertNotNil(item.uploadedID)
+            XCTAssertNil(item.uploadedID)
+            XCTAssertNotNil(item.preparedMIME)
             return item
         }
         state.addAttachments([photo])
-        let source = try await uploaded()
+        let source = try await prepared()
         state.draftMessage = "@参考图 生成5秒视频"
         state.submitComposer()
         XCTAssertNil(state.attachmentPostReview)
@@ -474,8 +475,8 @@ final class ChatMediaTests: XCTestCase {
         let image = try XCTUnwrap(media.cards.first)
         XCTAssertEqual(image.status, .completed)
         try state.attachMediaImage(image, from: media)
-        let shared = try await uploaded()
-        XCTAssertNotEqual(shared.uploadedID, source.uploadedID)
+        let shared = try await prepared()
+        XCTAssertNotEqual(shared.id, source.id)
         XCTAssertEqual(shared.preparedBytes, wire.jpg)
         state.draftMessage = "暂不公开"
         state.submitComposer()
@@ -507,7 +508,7 @@ final class ChatMediaTests: XCTestCase {
         state.submitComposer()
         let accepted = try XCTUnwrap(state.attachmentPostReview)
         XCTAssertEqual(accepted.target, target)
-        XCTAssertEqual(accepted.message.attachments.first?.uploadedID, shared.uploadedID)
+        XCTAssertEqual(accepted.message.attachments.first?.id, shared.id)
         state.approveAttachmentPost(accepted.id)
         state.approveAttachmentPost(accepted.id)
         let deadline = Date().addingTimeInterval(15)
@@ -526,7 +527,8 @@ final class ChatMediaTests: XCTestCase {
         XCTAssertTrue(state.attachmentPostReview?.retry == true)
         XCTAssertNil(state.sendingMessage)
         XCTAssertEqual(wire.posts, 1)
-        let witness = "\(try XCTUnwrap(source.uploadedID)),\(try XCTUnwrap(shared.uploadedID))"
+        let published = try XCTUnwrap(state.messages.first(where: { $0.body == "share-proof" }))
+        let witness = String(try XCTUnwrap(published.attachments.first?.id))
         try Data(witness.utf8).write(to: root.appendingPathComponent("attachment-proof"))
     }
 

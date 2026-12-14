@@ -4311,7 +4311,9 @@ def build_server():
         try:
             row = conn.execute("SELECT * FROM attachments WHERE id=?",
                                (attachment_id,)).fetchone()
-            if not row:
+            # A staged upload is not a room publication. The same predicate
+            # protects both metadata and content, including interrupted sends.
+            if not row or (row["message_id"] is None and row["uploader_id"] != me["id"]):
                 raise ValueError(f"no such attachment: {attachment_id}")
             if not _is_external(me):
                 room_team.require_room(conn, me, row["room_id"])
@@ -4360,8 +4362,9 @@ def build_server():
             raise ValueError("forbidden: attachment room is outside this member's scope")
         q = ("SELECT a.id, a.message_id, a.mime, a.size, a.original_name, "
              "a.created_at, mb.name AS uploader FROM attachments a "
-             "JOIN members mb ON mb.id=a.uploader_id WHERE a.room_id=?")
-        args = [r["id"]]
+             "JOIN members mb ON mb.id=a.uploader_id WHERE a.room_id=? "
+             "AND (a.message_id IS NOT NULL OR a.uploader_id=?)")
+        args = [r["id"], me["id"]]
         if _is_external(me):
             # 水位截断：入群时刻之前的附件不出现在 external 的列表里。
             q += " AND a.created_at>=?"

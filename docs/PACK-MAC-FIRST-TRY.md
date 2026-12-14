@@ -53,11 +53,11 @@ GitHub Actions 会在解压后的同版测试 Hub 上，用两个合成成员验
 - **经单独授权才可实调**：卡片中输入火山方舟（北京）API Key 并核对指纹；只按一次「确认授权并付费生成」。密钥仅用于这次操作，未复用任何聊天 Agent 凭证。卡片显示的原文和本条参考图的去元数据 JPEG 将发至方舟。按平台规定使用有权处理的图片。视频只支持合规、无人脸的首帧（每边至少 300 像素，宽高比 0.4–2.5），本地检测到人脸会拒绝，检测不能保证识别所有人脸。
 - **固定规格**：Seedream 5.0 Flash 输出 1 张 JPEG（1280×720 或 720×1280，标准价 ¥0.12）；Seedance 2.0 输出 720p 无声 MP4（4–15 整秒，默认 5 秒，标准价按每百万输出 token ¥46 估算）。只支持 16:9 或 9:16，保留官方水印。任务回执、用量与实际账单请在方舟核对。每个试用目录的所有媒体密钥合用独立的滚动 24 小时 ¥24 本机预留，不合并美元聊天预算、其他目录或其他设备，不是服务端扣费上限。
 - **中断与重启**：提交前先落本地预留。未收到明确回执时不自动补发；图片虽已计量但无法验证时会单独提示。已拿到视频任务号后只查询原任务，最多连续查询 90 次（间隔 8 秒）。暂停、离开房间、关机或退出不代表取消或退款；重开同一试用目录，在原卡输入同一密钥继续查询下载。请尽快领取（通常任务可查 7 天，返回链接有效 24 小时）。未知、未完成及未领取记录持续占用预留；手动结束前先查方舟，结束后此卡不可恢复，提交起 24 小时内仍计入预留。
-- **本机保存**：选择附件沿用本机 Hub 暂存，只有明确发群聊的附件会进入普通消息和工作区备份。对话媒体卡和生成文件另存于本机私有试用目录（最多 500 条、共 512 MiB，图片上限 10 MiB、视频 64 MiB），不随工作区备份，不是跨设备共享消息。输入框普通草稿可能按原设置备份，不要在正文粘贴密钥。成品可预览、另存；图片可附到下一条消息，仍需手动发送，视频不作为 Hub 群聊附件。
+- **本机保存**：试用版选择附件只在本机内存准备，确认群发后才向本机 Hub 上传并绑定群消息。若上传后中断，未发布附件在 Hub 列表和读取接口中仅对上传者可见。只有明确发群聊的附件会进入普通消息和工作区备份。对话媒体卡和生成文件另存于本机私有试用目录（最多 500 条、共 512 MiB，图片上限 10 MiB、视频 64 MiB），不随工作区备份，不是跨设备共享消息。输入框普通草稿可能按原设置备份，不要在正文粘贴密钥。成品可预览、另存；图片可附到下一条消息，仍需手动发送，视频不作为 Hub 群聊附件。
 
 **两条图片对照用例（先只看确认卡）**：无附图时输入「生成一张竖版图片，原创成年角色，清晰有辨识度的五官、自然肤质」，这是文字审美要求，不是指定身份。再附一张自己有权使用的虚构成年角色图，输入「用这张图生成一版竖版角色定妆照，保留五官特点」，核对仅这一张参考图，授权后才发给方舟；不能保证精确同脸。这两项只针对静帧，不支持 3:4 海报、人物脸首帧视频、保留对白与环境声但去掉配乐等有声工作流。
 
-自动化回归：在 macOS 的 `app` 目录执行 `swift test --filter ChatMediaTests`。用合成 JPEG、竖横版静帧、确认按钮的调度方法和实际编解码的 MP4、注入的模拟传输与已暂存附件走 `AppState.submitComposer`，不调用方舟。打包零费用回归另启临时本机 Hub，核验真实暂存、旧确认失效、成品重附和明确授权后仅发布一次；未测试文件选择器、鼠标交互或真实扣费。另见方舟 [图片 API](https://console.volcengine.com/ark/region:cn-beijing/docs/image-generation-api)、[创建视频](https://console.volcengine.com/ark/region:cn-beijing/docs/create-video-generation-task-api)、[查询回执](https://console.volcengine.com/ark/region:cn-beijing/docs/get-video-generation-task-api)、[价格表](https://console.volcengine.com/ark/region:cn-beijing/docs/model-pricing)。
+自动化回归：在 macOS 的 `app` 目录执行 `swift test --filter ChatMediaTests`。用合成 JPEG、竖横版静帧、确认按钮的调度方法和实际编解码的 MP4、注入的模拟传输与已暂存附件走 `AppState.submitComposer`，不调用方舟。打包零费用回归另启临时本机 Hub，核验源图不入 Hub、旧确认失效、成品重附和明确授权后仅发布一次，再用另一位合成成员验证未发布附件不可列、不可读；未测试文件选择器、鼠标交互或真实扣费。另见方舟 [图片 API](https://console.volcengine.com/ark/region:cn-beijing/docs/image-generation-api)、[创建视频](https://console.volcengine.com/ark/region:cn-beijing/docs/create-video-generation-task-api)、[查询回执](https://console.volcengine.com/ark/region:cn-beijing/docs/get-video-generation-task-api)、[价格表](https://console.volcengine.com/ark/region:cn-beijing/docs/model-pricing)。
 
 ## 验收长任务
 

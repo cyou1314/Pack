@@ -903,7 +903,7 @@ private struct Composer: View {
                                         .buttonStyle(.plain).frame(width: DesignTokens.attachmentChipButtonSize, height: DesignTokens.attachmentChipButtonSize)
                                         .disabled(state.sendingMessage != nil).help("移除图片")
                                 }
-                                if item.uploading { Text("上传中…").font(DesignTokens.fontSmall) }
+                                if item.uploading { Text("准备中…").font(DesignTokens.fontSmall) }
                                 else if item.error != nil { Button("上传失败 · 重试") { state.retryAttachment(item.id) }.font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.danger) }
                             }.help(item.error ?? item.url.lastPathComponent)
                         }

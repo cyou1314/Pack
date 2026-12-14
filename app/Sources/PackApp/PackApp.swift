@@ -25,7 +25,9 @@ struct AttachmentPostReview: Identifiable {
               message.attachments.count == current.attachments.count, !current.attachments.isEmpty else { return false }
         return zip(message.attachments, current.attachments).allSatisfy { pair in
             let (first, second) = pair
-            return !second.uploading && second.error == nil && (second.uploadedID ?? 0) > 0
+            return !second.uploading && second.error == nil && (second.uploadedID ?? 1) > 0
+                && first.preparedMIME != nil && first.preparedMIME == second.preparedMIME
+                && first.preview != nil && second.preview != nil
                 && first.id == second.id && first.uploadedID == second.uploadedID
                 && first.preparedBytes != nil && first.preparedBytes == second.preparedBytes
         }
@@ -481,7 +483,7 @@ final class AppState: ObservableObject {
         let changes = notificationDiff.changes(room: room, approvals: Set(approvals.map(\.id)), reviews: Set(reviews.map(\.id)), heartbeats: heartbeats,
                                                now: Date().timeIntervalSince1970, onlineSeconds: DesignTokens.memberOnlineSeconds, offlineSeconds: DesignTokens.offlineAlertSeconds)
         let badge = approvals.count + reviews.count
-        NSApp.dockTile.badgeLabel = badge > 0 ? String(badge) : nil
+        NSApp?.dockTile.badgeLabel = badge > 0 ? String(badge) : nil
         for message in approvals where changes.approvals.contains(message.id) {
             let task = tasks.first { $0.id == message.taskId }
             PackNotifications.shared.send(kind: "approval", room: room, id: message.id, title: "待批准", body: "\(message.author) · \(task?.title ?? message.body)")
@@ -1278,9 +1280,14 @@ final class AppState: ObservableObject {
         uploadAttachment(id, room: room, client: ownerClient)
     }
 
+    private var localAttachmentReviewRequired: Bool {
+        chatMedia != nil || draftPreferences.launch.session != nil || PackTrialLaunch.current.isCandidate
+    }
+
     private func uploadAttachment(_ id: UUID, room: String, client: HubClient) {
         guard let attachment = attachmentsByRoom[room]?.first(where: { $0.id == id }) else { return }
         let url = attachment.url
+        let keepLocal = localAttachmentReviewRequired
         Task {
             do {
                 let prepared: (filename: String, mime: String, data: Data)
@@ -1292,12 +1299,20 @@ final class AppState: ObservableObject {
                 }
                 guard let previewIndex = attachmentsByRoom[room]?.firstIndex(where: { $0.id == id }) else { return }
                 attachmentsByRoom[room]?[previewIndex].preview = NSImage(data: prepared.data)
+                if keepLocal || localAttachmentReviewRequired {
+                    // Trial media uses the exact in-memory bytes. No attachment ID
+                    // or Hub-visible row exists before a destination approval.
+                    attachmentsByRoom[room]?[previewIndex].preparedBytes = prepared.data
+                    attachmentsByRoom[room]?[previewIndex].preparedMIME = prepared.mime
+                    attachmentsByRoom[room]?[previewIndex].uploadedID = nil
+                    attachmentsByRoom[room]?[previewIndex].uploading = false
+                    return
+                }
                 let result = try await client.call(name: "attachment_put", args: ["room": room, "filename": prepared.filename,
                     "mime": prepared.mime, "data_base64": prepared.data.base64EncodedString()])
                 guard let attachmentID = optIntVal(result["attachment_id"]), attachmentID > 0 else { throw HubError.badResponse("上传结果缺少附件编号") }
                 guard let index = attachmentsByRoom[room]?.firstIndex(where: { $0.id == id }) else { return }
                 attachmentsByRoom[room]?[index].uploadedID = attachmentID
-                if chatMedia != nil { attachmentsByRoom[room]?[index].preparedBytes = prepared.data }
                 attachmentsByRoom[room]?[index].preview = NSImage(data: prepared.data)
                 attachmentsByRoom[room]?[index].uploading = false
             } catch {
@@ -1652,8 +1667,8 @@ final class AppState: ObservableObject {
         let room = currentRoom
         let selected = attachmentsByRoom[room] ?? []
         guard sendingMessage == nil, attachmentPostReview == nil else { return }
-        guard selected.allSatisfy({ !$0.uploading && $0.uploadedID != nil }) else {
-            attachmentNoticeByRoom[room] = "请等待图片上传，或移除／重试上传失败的图片。"; return
+        guard selected.allSatisfy({ !$0.uploading && $0.error == nil && (localAttachmentReviewRequired ? $0.preparedBytes != nil : $0.uploadedID != nil) }) else {
+            attachmentNoticeByRoom[room] = "请等待图片就绪，或移除／重试处理失败的图片。"; return
         }
         let body = draftMessage.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !body.isEmpty || !selected.isEmpty else { return }
@@ -1696,9 +1711,31 @@ final class AppState: ObservableObject {
         sendChat(original, client: ownerClient, retry: review.retry, approved: review)
     }
 
+    private func checkPublication(_ review: AttachmentPostReview, client: HubClient) throws {
+        guard review.target == agentReplyTarget(), review.session == draftPreferences.launch.session,
+              ownerClient === client else { throw ChatMediaError.stale }
+    }
+
+    private func stageApprovedImage(_ item: PendingAttachment, approval: AttachmentPostReview,
+                                    client: HubClient) async throws -> Int {
+        try checkPublication(approval, client: client)
+        if let id = item.uploadedID { return id }
+        guard let bytes = item.preparedBytes, let mime = item.preparedMIME,
+              let ext = ["image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif"][mime]
+        else { throw ChatMediaError.badFile }
+        let result = try await client.call(name: "attachment_put", args: [
+            "room": approval.target.room, "filename": "Pack." + ext,
+            "mime": mime, "data_base64": bytes.base64EncodedString()
+        ])
+        guard let id = optIntVal(result["attachment_id"]), id > 0, result["mime"] as? String == mime,
+              optIntVal(result["size"]) == bytes.count, result["sha256"] as? String == mediaDigest(bytes)
+        else { throw ChatMediaError.badFile }
+        return id
+    }
+
     private func sendChat(_ message: FailedChatMessage, client: HubClient, retry: Bool,
                           approved: AttachmentPostReview? = nil) {
-        if !message.attachments.isEmpty && (draftPreferences.launch.session != nil || PackTrialLaunch.current.isCandidate) {
+        if !message.attachments.isEmpty && localAttachmentReviewRequired {
             guard let session = draftPreferences.launch.session, let target = agentReplyTarget(),
                   target.room == message.room, target.hubURL == PackTrialLaunch.hubURL else {
                 attachmentNoticeByRoom[message.room] = "无法确认附件的接收群，未发送。"
@@ -1730,17 +1767,25 @@ final class AppState: ObservableObject {
         sendingReply = message.reply
         sendingFailedID = retry ? message.id : nil
         Task {
+            var staged = message.attachments
             do {
                 await client.discoverBeforeSending()
                 var args: [String: Any] = ["room": message.room, "body": message.wireBody, "kind": "chat"]
-                let ids = message.attachments.compactMap(\.uploadedID)
+                if let approved {
+                    for index in staged.indices {
+                        let id = try await stageApprovedImage(staged[index], approval: approved, client: client)
+                        staged[index].uploadedID = id
+                    }
+                }
+                let ids = staged.compactMap(\.uploadedID)
+                guard ids.count == staged.count else { throw ChatMediaError.badFile }
                 if !ids.isEmpty {
                     let json = try JSONSerialization.data(withJSONObject: ids)
                     args["attachment_ids"] = String(decoding: json, as: UTF8.self)
                 }
                 if let approved {
-                    guard approved.target == agentReplyTarget(), approved.session == draftPreferences.launch.session,
-                          approved.matches(message), ownerClient === client else { throw ChatMediaError.stale }
+                    try checkPublication(approved, client: client)
+                    guard approved.matches(message) else { throw ChatMediaError.stale }
                 }
                 _ = try await client.call(name: "room_post", args: args)
                 failedMessagesByRoom[message.room]?.removeAll { $0.id == message.id }
@@ -1749,9 +1794,10 @@ final class AppState: ObservableObject {
                 lastActionNote = "已发送"
                 await refresh()
             } catch {
-                if failedMessagesByRoom[message.room]?.contains(where: { $0.id == message.id }) != true {
-                    failedMessagesByRoom[message.room, default: []].append(message)
-                }
+                let failed = FailedChatMessage(id: message.id, room: message.room, body: message.body,
+                    wireBody: message.wireBody, reply: message.reply, attachments: staged)
+                failedMessagesByRoom[message.room]?.removeAll { $0.id == message.id }
+                failedMessagesByRoom[message.room, default: []].append(failed)
                 sendingReply = nil; sendingMessage = nil; sendingRoom = nil; sendingFailedID = nil
                 lastActionNote = "操作未完成，请检查连接后重试"
             }

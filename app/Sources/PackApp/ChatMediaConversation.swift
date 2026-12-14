@@ -219,7 +219,7 @@ extension AppState {
             }
             guard connected, !roomLoading, let room = rooms.first(where: { $0.name == currentRoom }),
                   room.id > 0, selected.map(\.id) == attachments.map(\.id),
-                  selected.allSatisfy({ $0.uploadedID != nil && $0.preparedBytes != nil }) else {
+                  selected.allSatisfy({ !$0.uploading && $0.error == nil && $0.preparedBytes != nil }) else {
                 throw ChatMediaError.stale
             }
             let anchor = messages.last(where: { !["task_card", "report", "question_answer"].contains($0.kind) })?.id
