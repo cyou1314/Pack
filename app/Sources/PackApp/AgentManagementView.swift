@@ -175,6 +175,18 @@ final class AgentManagementModel: ObservableObject {
         return client
     }
 
+    func prepareRoomWorker(_ target: RoomAPITarget) async throws -> RoomAPIWorker {
+        let binding = target.binding
+        guard try await bindingServices().binding(profileID: binding.profileID, hubURL: binding.hubURL) == binding,
+              pendingRecoveryState == nil, !pricingStorageUnavailable,
+              let profile = profiles.first(where: { $0.id == binding.profileID }),
+              modelPrice(for: profile) == target.pricing,
+              credentialAvailability[profile.id] == .available else { throw AgentHubBindingError.unsupportedProfile }
+        let token = try await hubTokenVault.read(for: binding)
+        let hub = HubClient(cfg: PackConfig(hubUrl: binding.hubURL, token: token, ownerToken: nil))
+        return RoomAPIWorker(target: target, hub: hub, provider: try budgetedProviderServices())
+    }
+
     func longTaskServices() throws -> AgentLongTaskQueue {
         if let longTaskQueue { return longTaskQueue }
         let client = try budgetedProviderServices()
@@ -237,7 +249,7 @@ final class AgentManagementModel: ObservableObject {
                 profile: profile, bindingStore: store, tokenVault: hubTokenVault)
             hubBindings = await store.list()
             pendingHubRegistrations = (try? await store.pendingRegistrations()) ?? []
-            statusMessage = "\(profile.displayName) 已绑定到 Hub 成员 \(binding.memberName)。当前只完成身份绑定，自动执行仍关闭。"
+            statusMessage = "\(profile.displayName) 已绑定到 Hub 成员 \(binding.memberName)。可在「群内分工」中逐批授权执行。"
             return true
         } catch {
             let message = Self.describe(error)
@@ -825,6 +837,7 @@ final class AgentManagementModel: ObservableObject {
             case .unsupportedProvider(let provider): return "\(provider) 尚未实现 API Adapter"
             case .missingModel: return "请填写有效的模型 ID"
             case .authenticationRejected: return "服务商拒绝 API Key（401/403），请检查密钥和项目权限"
+            case .quotaRejected: return "服务商明确返回额度不足，请核对账号用量。"
             case .rateLimited(_, let retryAfter):
                 return retryAfter.map { "服务商限流，请在 \($0) 后重试" } ?? "服务商限流，请稍后重试"
             case .redirectRejected: return "服务商请求发生重定向，已出于凭证安全拒绝"

@@ -1,4 +1,5 @@
 import SwiftUI
+import PackCore
 
 struct PackRoomTeam: Codable, Identifiable {
     struct Member: Codable, Identifiable {
@@ -83,6 +84,9 @@ private struct RoomTeamComposer: View {
     @ObservedObject var state: AppState
     let team: PackRoomTeam
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var agents = AgentManagementModel.shared
+    @State private var budget: Int64 = 1_000_000
+    @State private var approved = false
     @State private var title = ""
     @State private var brief = ""
     @State private var lanes = [PackRoomWorkItem()]
@@ -93,8 +97,31 @@ private struct RoomTeamComposer: View {
     @State private var operation = UUID()
     @State private var error = ""
 
+    private func target(_ member: PackRoomTeam.Member) -> RoomAPITarget? {
+        guard member.localAPI, member.accessMode != "readonly", !agents.pricingStorageUnavailable,
+              let url = try? AgentHubMemberBindingStore.canonicalHubURL(state.agentBindingHubURL),
+              let binding = agents.hubBindings.first(where: {
+                  $0.memberID == member.id && $0.memberName == member.name && $0.hubURL == url
+              }),
+              let profile = agents.profiles.first(where: { $0.id == binding.profileID }),
+              profile.mode == .officialAPI, profile.providerID == member.provider,
+              profile.enabledCapabilities.contains(.chat), agents.credentialAvailability[profile.id] == .available,
+              let price = agents.modelPrice(for: profile) else { return nil }
+        return RoomAPITarget(binding: binding, pricing: price, displayName: profile.displayName)
+    }
+
     private var eligible: [PackRoomTeam.Member] {
-        team.members.filter { !$0.localAPI && $0.accessMode != "readonly" }
+        team.members.filter { $0.accessMode != "readonly" && (!$0.localAPI || target($0) != nil) }
+    }
+
+    private func label(_ member: PackRoomTeam.Member) -> String {
+        guard let api = target(member) else { return member.title }
+        let platform = api.pricing.providerID == "openai" ? "OpenAI" : "Gemini"
+        return "\(api.displayName) · \(platform) · \(api.pricing.modelID)"
+    }
+
+    private var selectedAPIs: [RoomAPITarget] {
+        team.members.filter { names.contains($0.name) }.compactMap { target($0) }
     }
 
     private var names: [String] {
@@ -103,13 +130,16 @@ private struct RoomTeamComposer: View {
 
     private var delegationAvailable: Bool {
         guard let first = lanes.first, let selected = eligible.first(where: { $0.name == first.member }),
-              selected.kind != "external" else { return false }
-        return eligible.contains { $0.name != selected.name && $0.kind != "external" }
+              selected.kind != "external", !selected.localAPI,
+              !team.members.contains(where: { $0.localAPI && first.backups.contains($0.name) }) else { return false }
+        return eligible.contains { $0.name != selected.name && $0.kind != "external" && !$0.localAPI }
     }
 
     private var ready: Bool {
         !busy && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !brief.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && (selectedAPIs.isEmpty || approved)
+            && Set(names).isSubset(of: Set(eligible.map(\.name)))
             && Set(names).count == names.count && lanes.allSatisfy { lane in
                 let validBackups = lane.backups.count <= 3 && lane.backups.indices.allSatisfy { index in
                     let name = lane.backups[index]
@@ -133,10 +163,10 @@ private struct RoomTeamComposer: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("群成员").font(.subheadline)
-                    Text(team.members.map(\.title).joined(separator: "、"))
+                    Text(team.members.map { label($0) }.joined(separator: "、"))
                         .foregroundStyle(.secondary).textSelection(.enabled)
                     if team.members.contains(where: \.localAPI) {
-                        Text("通过本机 API 接入的成员可在本群的「本机协作」里审阅和执行。")
+                        Text("在「Agent 管理」完成绑定并配置有效密钥和计价后，可选择 OpenAI 或 Gemini 官方 API。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     if eligible.isEmpty {
@@ -144,6 +174,7 @@ private struct RoomTeamComposer: View {
                             .font(.caption)
                     } else {
                         editor
+                        if !selectedAPIs.isEmpty { apiApproval }
                     }
                 }
             }
@@ -158,6 +189,25 @@ private struct RoomTeamComposer: View {
         .padding(18)
         .frame(minWidth: 580, minHeight: 510)
         .interactiveDismissDisabled(busy)
+        .task { if team.members.contains(where: \.localAPI) { await agents.refresh() } }
+        .onChange(of: selectedAPIs) { _, _ in approved = false }
+        .onChange(of: budget) { _, _ in approved = false }
+    }
+
+    private var apiApproval: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Picker("本批 API 共享预算（美元）", selection: $budget) {
+                Text("$0.50").tag(Int64(500_000))
+                Text("$1").tag(Int64(1_000_000))
+                Text("$2").tag(Int64(2_000_000))
+                Text("$5").tag(Int64(5_000_000))
+            }
+            Text("执行及接力账号各最多调用一次。按配置费率预留费用，仍受每个账号的预算限制。保持 Pack 打开并连接原 Hub，授权持续 2 小时。")
+            Text("所选 API 会收到任务标题、目标、本人分工、房间摘要和已保存进度。复核者还会收到本批结果摘录。回复将发回本群。")
+            Toggle("授权本批所选 API 执行及按顺序接力", isOn: $approved)
+        }
+        .font(.callout)
+        .disabled(busy || uncertain)
     }
 
     private var editor: some View {
@@ -171,7 +221,7 @@ private struct RoomTeamComposer: View {
                         HStack {
                             Picker("执行成员", selection: $lane.member) {
                                 Text("选择 AI").tag("")
-                                ForEach(eligible) { Text($0.title).tag($0.name) }
+                                ForEach(eligible) { Text(label($0)).tag($0.name) }
                             }
                             if lane.backups.isEmpty && !backupChoices(for: lane).isEmpty {
                                 Button("添加额度接力 AI") { lane.backups.append("") }
@@ -191,7 +241,7 @@ private struct RoomTeamComposer: View {
                                                selection: $lane.backups[index]) {
                                             Text("选择 AI").tag("")
                                             ForEach(backupChoices(for: lane, excludingBackupAt: index)) {
-                                                Text($0.title).tag($0.name)
+                                                Text(label($0)).tag($0.name)
                                             }
                                         }
                                         Button("移除") { lane.backups.remove(at: index) }
@@ -200,7 +250,7 @@ private struct RoomTeamComposer: View {
                                 if lane.backups.count < 3 && !backupChoices(for: lane).isEmpty {
                                     Button("添加下一位接力 AI") { lane.backups.append("") }
                                 }
-                                Text("按顺序尝试。仅在发送前确认额度耗尽且接收 AI 在线、额度有余量时接力，并继续同一任务的房间摘要与已保存进度。").font(.caption).foregroundStyle(.secondary)
+                                Text("按顺序尝试。确认发送前额度用尽或 API 明确拒绝额度请求后，下一位沿用房间摘要与已保存进度。API 接力会尝试调用，实际余量由服务商确认。").font(.caption).foregroundStyle(.secondary)
                             }
                         }
                         TextField("这位成员的具体分工", text: $lane.work, axis: .vertical).lineLimit(2...4)
@@ -213,7 +263,7 @@ private struct RoomTeamComposer: View {
             if lanes.count < 6 {
                 Picker("完成后汇总复核", selection: $reviewer) {
                     Text("不另设复核").tag("")
-                    ForEach(eligible) { Text($0.title).tag($0.name) }
+                    ForEach(eligible) { Text(label($0)).tag($0.name) }
                 }
                 if !reviewer.isEmpty {
                     Text("收齐本批成果后，将结果摘录交给该 AI 复核。").font(.caption)
@@ -245,6 +295,8 @@ private struct RoomTeamComposer: View {
 
     private func submit() {
         guard ready else { return }
+        let targets = selectedAPIs
+        let scope = state.collaborationScope
         busy = true
         error = ""
         Task {
@@ -252,8 +304,22 @@ private struct RoomTeamComposer: View {
             do {
                 let review = reviewer.isEmpty ? nil : PackRoomWorkItem(member: reviewer,
                     work: "汇总本批已提交的结果。核对一致性、证据与缺项，给出复核结论。")
+                var workers: [RoomAPIWorker] = []
+                do {
+                    for target in targets {
+                        workers.append(try await agents.prepareRoomWorker(target))
+                    }
+                } catch {
+                    self.error = "请核对本机 API 绑定、计价和钥匙串后再派发。"
+                    return
+                }
+                guard state.collaborationScope == scope, selectedAPIs == targets else {
+                    error = "连接或账号已变化，请重新打开群内分工。"
+                    return
+                }
                 _ = try await state.launchRoomTeam(roomID: team.id, title: title, brief: brief, work: lanes,
-                    reviewer: review, delegate: delegate && delegationAvailable, operation: operation)
+                    reviewer: review, delegate: delegate && delegationAvailable, operation: operation,
+                    workers: workers, budget: budget)
                 uncertain = false
                 dismiss()
             } catch HubError.toolError(let detail) {

@@ -89,6 +89,7 @@ public enum AgentProviderError: Error, Equatable, Sendable {
     case missingModel
     case authenticationRejected(String)
     case rateLimited(String, retryAfter: String?)
+    case quotaRejected(String)
     case redirectRejected(String)
     case remoteFailure(String, statusCode: Int, requestID: String?)
     case transportFailure(String)
@@ -418,6 +419,19 @@ public struct AgentProviderClient: Sendable {
                             approvedTarget: nil, beforeDispatch: nil, onTextDelta: onTextDelta)
     }
 
+    package func sendRoomWork(_ request: AgentChatRequest, profileID: UUID, pricing: AgentModelPricing,
+                              executionID: UUID, operation: UUID, budget: Int64,
+                              beforeDispatch: @escaping @Sendable () async throws -> Void) async throws -> AgentChatResponse {
+        guard costLedger != nil, budget > 0 else { throw AgentProviderError.invalidRequest }
+        var pinned = request
+        pinned.approvedPricing = pricing
+        let target = try AgentCollaborationRequestApproval(profileID: profileID, providerID: pricing.providerID,
+                                                           modelID: pricing.modelID, request: pinned)
+        return try await sendApproved(pinned, profileID: profileID, executionID: executionID,
+                                      budgetScopeID: operation, runBudgetLimitMicrosUSD: budget,
+                                      approvedTarget: target, beforeDispatch: beforeDispatch)
+    }
+
     // Internal collaboration entry point. A target is pinned to the reviewed
     // provider/model; the gate runs after budget reservation and before the
     // durable dispatch boundary. Cached replies never invoke the gate.
@@ -680,12 +694,35 @@ enum AgentProviderHTTP {
         case 401, 403:
             throw AgentProviderError.authenticationRejected(providerID)
         case 429:
+            if let code = quotaRejection(response.body, providerID: providerID) {
+                throw AgentProviderError.quotaRejected(code)
+            }
             throw AgentProviderError.rateLimited(
                 providerID, retryAfter: safeHeader(response.headers["retry-after"]))
         default:
             throw AgentProviderError.remoteFailure(
                 providerID, statusCode: response.statusCode, requestID: requestID)
         }
+    }
+
+    // HTTP 429 also covers minute-level throttling. Never infer a depleted
+    // account from prose, a transport error, or RESOURCE_EXHAUSTED alone.
+    private static func quotaRejection(_ data: Data, providerID: String) -> String? {
+        guard data.count <= 65_536,
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let error = object["error"] as? [String: Any] else { return nil }
+        if providerID == "openai", error["code"] as? String == "insufficient_quota" {
+            return "insufficient_quota"
+        }
+        guard providerID == "gemini-api", error["status"] as? String == "RESOURCE_EXHAUSTED",
+              let details = error["details"] as? [[String: Any]] else { return nil }
+        for detail in details where detail["@type"] as? String == "type.googleapis.com/google.rpc.QuotaFailure" {
+            let violations = detail["violations"] as? [[String: Any]] ?? []
+            for violation in violations {
+                if let id = violation["quotaId"] as? String, id.contains("PerDay") { return "daily_quota" }
+            }
+        }
+        return nil
     }
 
     static func safeHeader(_ value: String?) -> String? {

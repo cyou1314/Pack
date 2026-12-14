@@ -178,6 +178,53 @@ final class AgentProviderAdapterTests: XCTestCase {
         return (directory, providerProfile.id, client, transport, journal)
     }
 
+    func testRoomQuotaRequiresStructuredRefusal() throws {
+        let cases: [(String, String, AgentProviderError)] = [
+            ("openai", #"{"error":{"code":"insufficient_quota"}}"#, .quotaRejected("insufficient_quota")),
+            ("openai", #"{"error":{"code":"rate_limit_exceeded"}}"#, .rateLimited("openai", retryAfter: nil)),
+            ("gemini-api", #"{"error":{"status":"RESOURCE_EXHAUSTED"}}"#, .rateLimited("gemini-api", retryAfter: nil)),
+            ("gemini-api", #"{"error":{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"RequestsPerDayPerProject"}]}]}}"#, .quotaRejected("daily_quota"))
+        ]
+        for (provider, body, expected) in cases {
+            let response = AgentHTTPResponse(statusCode: 429, headers: [:], body: Data(body.utf8))
+            XCTAssertThrowsError(try AgentProviderHTTP.checked(response, providerID: provider)) {
+                XCTAssertEqual($0 as? AgentProviderError, expected)
+            }
+        }
+    }
+
+    func testRoomDispatchNeedsFenceAndPreservesBudgetAcrossHandoff() async throws {
+        let response = AgentHTTPResponse(statusCode: 429, headers: [:],
+            body: Data(#"{"error":{"code":"insufficient_quota"}}"#.utf8))
+        let (root, account, registry, vault, transport, _) = try await fixture(
+            providerID: "openai", modelID: "gpt-6.2-sol", response: response)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let client = AgentProviderClient(registry: registry, vault: vault,
+            journal: try AgentExecutionJournal(directory: root), costLedger: try AgentCostLedger(directory: root),
+            transport: transport)
+        let rate = try XCTUnwrap(AgentModelPricingCatalog.lookup(providerID: "openai", modelID: "gpt-6.2-sol"))
+        let request = AgentChatRequest(messages: [.init(role: .user, text: "Continue at B")])
+        let operation = UUID()
+        do {
+            _ = try await client.sendRoomWork(request, profileID: account.id, pricing: rate,
+                executionID: UUID(), operation: operation, budget: 1_000_000) { throw CancellationError() }
+            XCTFail("missing fence")
+        } catch is CancellationError {}
+        let initialCalls = await transport.callCount()
+        XCTAssertEqual(initialCalls, 0)
+        do {
+            _ = try await client.sendRoomWork(request, profileID: account.id, pricing: rate,
+                executionID: UUID(), operation: operation, budget: 1_000_000) {}
+            XCTFail("missing quota rejection")
+        } catch {
+            XCTAssertEqual(error as? AgentProviderError, .quotaRejected("insufficient_quota"))
+        }
+        let calls = await transport.callCount()
+        XCTAssertEqual(calls, 1)
+        let holds = await client.collaborationCostReservations(scopeID: operation)
+        XCTAssertTrue(holds.contains { $0.state == .unknown })
+    }
+
     func testVolcengineNonStreamingMapping() async throws {
         let body = #"{"id":"ark_request","model":"fixture-model","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"你好","reasoning_content":"not visible"}}],"usage":{"prompt_tokens":12,"completion_tokens":7,"total_tokens":19},"service_tier":"default"}"#
         let (directory, p, _, _, transport, client) = try await fixture(providerID: "volcengine",
