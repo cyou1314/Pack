@@ -73,6 +73,13 @@ bash installer/build-dmg.sh "/path/to/output/Pack-local-installer.dmg"
 
 在这三项完成前，Hub / Swift App 的 CI 通过不等于完整 DMG 可以从干净克隆复现。
 
+## 离线检查 Hub 安装清单
 
-The Hub payload includes the internal collaboration modules `collaboration_policy.py`, `collaboration_store.py` and
-`collaboration_task_adapter.py` alongside `hub.py`. Keep all three in the DMG staging copy, install copy list, reinstall validation list and uninstall ownership list; the Hub imports them at startup.
+`installer/manager.py` 的 `HUB_PROGRAM_FILES` 是 DMG 暂存、安装、重装检查、卸载及源码本地安装脚本共用的程序白名单。Hub 启动依赖 `room_team.py` 以及三个 `collaboration_*.py` 模块。不要将数据库、凭证或其他用户文件加入白名单。
+
+```bash
+PACK_PYTHON=python3.12 bash installer/build-dmg.sh --check-hub
+python3.12 installer/test_manager_paths.py
+```
+
+第一条命令仅在临时目录按 DMG 正式复制逻辑执行 `hub.py init`，不启动服务，退出时清理测试数据库和令牌。第二条在 CI 中另验证漏掉 `room_team.py` 时初始化确实失败，以及安装中断、卸载和重装后的文件归属与数据保留。这些检查不需要 Engine、签名或真实账号，不代表完整 DMG 已构建或通过真机验收。
