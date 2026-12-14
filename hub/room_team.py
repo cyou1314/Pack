@@ -269,6 +269,26 @@ def api_poll(conn, me, room_id, task_id, operation_id, now):
     return {"task_id": task_id, "room_id": room_id, "member_id": me["id"], "action": action}
 
 
+def ready_api_slot(conn, task_id, member_id, now):
+    return conn.execute("""
+        SELECT 1 FROM room_team_api_slots WHERE task_id=? AND member_id=?
+          AND dispatched_at IS NULL AND ready_until>? AND expires_at>?
+    """, (task_id, member_id, now, now)).fetchone() is not None
+
+
+def expire_api_work(conn, now):
+    # A reviewer still waiting for dependencies is released by its sources.
+    # Once open, an expired slot must become visible for manual reconciliation.
+    return conn.execute("""
+        UPDATE tasks SET status='blocked', fail_class='unknown', updated_at=?,
+                         result='本批 API 授权已到期，请核对任务进度后重新安排。'
+        WHERE status='open' AND EXISTS (
+            SELECT 1 FROM room_team_api_slots a
+            WHERE a.task_id=tasks.id AND a.member_id=tasks.assignee AND a.expires_at<=?
+        )
+    """, (now, now)).rowcount
+
+
 def consume_api_slot(conn, task, me, now):
     if not api_provider(me):
         raise ValueError("unsupported API member")
@@ -352,10 +372,7 @@ def standby(conn, task, now, heartbeat_fresh, quota_fresh, threshold):
             # API providers need not expose account balance. Use explicit, task-scoped
             # readiness and a local cost reservation. Never fabricate a quota reading.
             if (api_provider(dict(member)) and not quota_exhausted(member, now, quota_fresh)
-                    and conn.execute("""
-                        SELECT 1 FROM room_team_api_slots WHERE task_id=? AND member_id=?
-                          AND dispatched_at IS NULL AND ready_until>? AND expires_at>?
-                    """, (task["id"], member_id, now, now)).fetchone()):
+                    and ready_api_slot(conn, task["id"], member_id, now)):
                 return member
             continue
         if (not member["provider"] or member["last_heartbeat"] is None or not 0 <= now - member["last_heartbeat"] <= heartbeat_fresh

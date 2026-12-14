@@ -246,6 +246,13 @@ async def scenario(port, dispatcher):
     confirmed(await send(openai, "run_start", task_id=direct_id, claim_token=key))
     confirmed(await send(openai, "task_complete", task_id=direct_id, claim_token=key, result="Checked"))
     assert await action(gemini, review_id) == "claim"
+    with sqlite3.connect(hub.DB_PATH) as db:
+        db.execute("UPDATE room_team_api_slots SET expires_at=? WHERE task_id=?", (time.time() - 1, review_id))
+    denied(await send(gemini, "task_claim", task_id=review_id))
+    hub.sweep_once()
+    assert await action(gemini, review_id) == "stop"
+    with sqlite3.connect(hub.DB_PATH) as db:
+        assert db.execute("SELECT status FROM tasks WHERE id=?", (review_id,)).fetchone()[0] == "blocked"
     print("PASS scoped API primary, review, Muse to OpenAI to Gemini checkpoint transfer and dispatch fence")
 
     # The same room admits a multi-provider official API plan through the

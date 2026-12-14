@@ -117,7 +117,7 @@ private struct RoomTeamComposer: View {
     private func label(_ member: PackRoomTeam.Member) -> String {
         guard let api = target(member) else { return member.title }
         let platform = api.pricing.providerID == "openai" ? "OpenAI" : "Gemini"
-        return "\(api.displayName) · \(platform) · \(api.pricing.modelID)"
+        return "\(api.displayName) · \(platform) · \(api.pricing.modelID) · \(member.name.suffix(6))"
     }
 
     private var selectedAPIs: [RoomAPITarget] {

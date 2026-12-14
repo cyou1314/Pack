@@ -68,9 +68,15 @@ private struct RoomAPIContext: Decodable {
     }
 }
 
+protocol RoomWorkerHub: Actor {
+    func roomWorkerCall(_ name: String, _ args: [String: Any]) async throws -> [String: Any]
+}
+
+extension HubClient: RoomWorkerHub {}
+
 struct RoomAPIWorker {
     let target: RoomAPITarget
-    let hub: HubClient
+    let hub: any RoomWorkerHub
     let provider: AgentProviderClient
 
     // This worker only watches its own slot from one approved launch receipt.

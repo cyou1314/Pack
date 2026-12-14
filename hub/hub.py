@@ -1501,8 +1501,9 @@ def sweep_once():
             conn.execute("BEGIN IMMEDIATE")
         from collaboration_task_adapter import expire_due_with_tasks
         expired_runs = expire_due_with_tasks(conn, now=now)
+        expired_api = room_team.expire_api_work(conn, now)
         conn.commit()
-        return len(rows) + n_expired + expired_runs
+        return len(rows) + n_expired + expired_runs + expired_api
     finally:
         conn.close()
 def sweeper():
@@ -4702,6 +4703,10 @@ def build_server():
         now = _now()
         with _lock:
             t0 = conn.execute("SELECT room_id,assignee FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if t0 and room_team.local_api(me) and room_team.lane(conn, task_id):
+                if not room_team.ready_api_slot(conn, task_id, me["id"], now):
+                    conn.close()
+                    raise ValueError("API assignment expired or consumed")
             if t0 and room_team.waiting_on_review_inputs(conn, task_id):
                 conn.close()
                 raise ValueError("review awaits the assigned work items")
@@ -5498,6 +5503,9 @@ def build_server():
                     (task_id,)).fetchone()
                 if not x:
                     raise ValueError(f"task {task_id} has no transfer to accept")
+                if room_team.local_api(me) and room_team.lane(conn, task_id):
+                    if not room_team.ready_api_slot(conn, task_id, me["id"], _now()):
+                        raise ValueError("API transfer expired or consumed")
                 if x["to_member"] != me["name"]:
                     raise ValueError(
                         f"task {task_id} latest transfer is addressed to "

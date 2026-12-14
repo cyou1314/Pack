@@ -1,6 +1,40 @@
 import Foundation
 import XCTest
 @testable import PackCore
+@testable import PackApp
+
+private actor RoomWorkerFixture: RoomWorkerHub {
+    private(set) var calls: [String] = []
+    private(set) var refusal: String?
+    private(set) var delivered: String?
+
+    func roomWorkerCall(_ name: String, _ args: [String: Any]) async throws -> [String: Any] {
+        calls.append(name)
+        XCTAssertEqual(args["task_id"] as? Int, 19)
+        if name != "task_team_api_poll" && name != "task_accept_transfer" {
+            XCTAssertEqual(args["claim_token"] as? String, "fixture-lease")
+        }
+        switch name {
+        case "task_team_api_poll":
+            return ["room_id": 17, "member_id": 11, "task_id": 19, "action": "accept"]
+        case "task_accept_transfer":
+            return ["task_id": 19, "claim_token": "fixture-lease"]
+        case "task_team_context":
+            return ["room_id": 17, "checkpoint": ["revision": 2, "body": "Continue at B"],
+                    "summary": ["decided": ["Room decision"], "in_progress": [], "pending": []],
+                    "review_inputs": [], "quota_exhausted": false, "other_memory": "Never forward"]
+        case "run_start":
+            return ["task_id": 19, "status": "running"]
+        case "task_block":
+            refusal = args["api_quota_rejection"] as? String
+        case "task_complete":
+            delivered = args["result"] as? String
+        default:
+            XCTFail("unexpected Hub request")
+        }
+        return [:]
+    }
+}
 
 private actor ProviderTestSecretBackend: AgentSecretBackend {
     private var values: [String: Data] = [:]
@@ -176,6 +210,43 @@ final class AgentProviderAdapterTests: XCTestCase {
         let journal = try AgentExecutionJournal(directory: directory)
         let client = AgentProviderClient(registry: registry, vault: vault, journal: journal, transport: transport)
         return (directory, providerProfile.id, client, transport, journal)
+    }
+
+    @MainActor
+    func testRoomWorkerAcceptsTransferAndForwardsOnlyScopedContext() async throws {
+        let ok = #"{"id":"fixture","status":"completed","model":"gpt-6.2-sol","service_tier":"default","usage":{"input_tokens":10,"output_tokens":8},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Finished B"}]}]}"#
+        for (status, body) in [(200, ok), (429, #"{"error":{"code":"insufficient_quota"}}"#),
+                               (429, #"{"error":{"code":"rate_limit_exceeded"}}"#)] {
+            let response = AgentHTTPResponse(statusCode: status, headers: [:], body: Data(body.utf8))
+            let (root, account, registry, vault, transport, _) = try await fixture(
+                providerID: "openai", modelID: "gpt-6.2-sol", response: response)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let client = AgentProviderClient(registry: registry, vault: vault,
+                journal: try AgentExecutionJournal(directory: root), costLedger: try AgentCostLedger(directory: root),
+                transport: transport)
+            let pricing = try XCTUnwrap(AgentModelPricingCatalog.lookup(providerID: "openai", modelID: "gpt-6.2-sol"))
+            let target = RoomAPITarget(binding: .init(profileID: account.id, hubURL: "http://127.0.0.1:8877/mcp",
+                memberID: 11, memberName: "pack-agent-openai-fixture"), pricing: pricing, displayName: "API")
+            let hub = RoomWorkerFixture()
+            let batch = RoomAPIBatch(operation: UUID(), roomID: 17, title: "Current task", brief: "Shared objective",
+                                     budget: 1_000_000, deadline: Date().addingTimeInterval(120))
+            let worker = RoomAPIWorker(target: target, hub: hub, provider: client)
+            await worker.watch(batch: batch, taskID: 19, work: "Finish the report", review: false) { true }
+            let calls = await hub.calls
+            XCTAssertEqual(calls, ["task_team_api_poll", "task_accept_transfer", "task_team_context", "run_start",
+                                   status == 200 ? "task_complete" : "task_block"])
+            let last = await transport.lastRequest()
+            let sent = String(decoding: try XCTUnwrap(last).body, as: UTF8.self)
+            for expected in ["Continue at B", "Room decision", "Shared objective", "Finish the report"] {
+                XCTAssertTrue(sent.contains(expected))
+            }
+            XCTAssertFalse(sent.contains("Never forward"))
+            XCTAssertFalse(sent.contains("fixture-lease"))
+            let refusal = await hub.refusal
+            let delivered = await hub.delivered
+            XCTAssertEqual(refusal, body.contains("insufficient_quota") ? "insufficient_quota" : nil)
+            XCTAssertEqual(delivered, status == 200 ? "Finished B" : nil)
+        }
     }
 
     func testRoomQuotaRequiresStructuredRefusal() throws {
