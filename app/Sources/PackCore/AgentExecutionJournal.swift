@@ -335,6 +335,18 @@ public actor AgentExecutionJournal {
         return record
     }
 
+    /// Read just one job's dispatch evidence in one actor turn. Refreshing a
+    /// delivery card must not open dozens of potentially multi-MiB result files.
+    func deliveryMetadata(_ ids: [UUID]) -> [UUID: AgentExecutionRecord] {
+        var subset: [UUID: AgentExecutionRecord] = [:]
+        for id in ids {
+            guard var record = records[id] else { continue }
+            record.response = nil
+            subset[id] = record
+        }
+        return subset
+    }
+
     /// Local-only, bounded metadata listing. Never loads every result into memory.
     public func completedRecords(limit: Int = 100) -> [AgentExecutionRecord] {
         Array(records.values.filter { $0.state == .completed }.sorted {

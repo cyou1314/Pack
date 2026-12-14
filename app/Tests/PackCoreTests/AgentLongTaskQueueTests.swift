@@ -37,14 +37,17 @@ private actor LongTaskProvider: AgentHTTPTransport {
     let simulatedDuration: TimeInterval
     let heldCall: Int?
     let uncertainCall: Int?
+    let rejectedCall: Int?
     private(set) var calls: [String] = []
     private var released = false
 
-    init(clock: LongTaskClock, simulatedDuration: TimeInterval = 0, heldCall: Int? = nil, uncertainCall: Int? = nil) {
+    init(clock: LongTaskClock, simulatedDuration: TimeInterval = 0, heldCall: Int? = nil,
+         uncertainCall: Int? = nil, rejectedCall: Int? = nil) {
         self.clock = clock
         self.simulatedDuration = simulatedDuration
         self.heldCall = heldCall
         self.uncertainCall = uncertainCall
+        self.rejectedCall = rejectedCall
     }
 
     func release() { released = true }
@@ -61,6 +64,7 @@ private actor LongTaskProvider: AgentHTTPTransport {
         }
         clock.advance(simulatedDuration)
         if call == uncertainCall { throw AgentProviderError.requestTimedOut }
+        if call == rejectedCall { return .init(statusCode: 401, headers: [:], body: Data("{}".utf8)) }
         let json = """
         {"id":"fixture-\(call)","status":"completed","model":"gpt-6.2-sol","service_tier":"default",
          "usage":{"input_tokens":10,"output_tokens":8},
@@ -101,7 +105,7 @@ final class AgentLongTaskQueueTests: XCTestCase {
     }
 
     private func fixture(simulatedDuration: TimeInterval = 0, heldCall: Int? = nil,
-                         uncertainCall: Int? = nil, id: UUID = UUID()) async throws -> Fixture {
+                         uncertainCall: Int? = nil, rejectedCall: Int? = nil, id: UUID = UUID()) async throws -> Fixture {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("PackLongTask-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
@@ -116,7 +120,7 @@ final class AgentLongTaskQueueTests: XCTestCase {
         try await registry.provisionAPIProfile(profile, apiKey: "synthetic-long-task-key", vault: vault)
         let clock = LongTaskClock()
         let provider = LongTaskProvider(clock: clock, simulatedDuration: simulatedDuration,
-                                        heldCall: heldCall, uncertainCall: uncertainCall)
+                                        heldCall: heldCall, uncertainCall: uncertainCall, rejectedCall: rejectedCall)
         return .init(root: root, profile: profile, registry: registry, vault: vault, secrets: secrets,
                      provider: provider, clock: clock)
     }
@@ -181,6 +185,7 @@ final class AgentLongTaskQueueTests: XCTestCase {
         let partial = try await original.report(id)
         XCTAssertTrue(partial.contains("Result 20"))
         XCTAssertTrue(partial.contains("## 缺项"))
+        XCTAssertTrue(partial.contains("第 21 项等待联网"))
 
         // Simulate a restart with the same private journal, ledger and queue.
         let reopened = try fixture.workspace().queue
@@ -226,6 +231,9 @@ final class AgentLongTaskQueueTests: XCTestCase {
         let paused = try await snapshot(queue)
         XCTAssertEqual(paused.phase, .budget)
         XCTAssertEqual(paused.completed, 1)
+        let waiting = try await queue.delivery(id)
+        XCTAssertEqual(waiting.items.map(\.evidence), [.saved, .notSent, .notSent])
+        XCTAssertTrue(waiting.next.contains("第 2 项等待重新批准预算"))
         let firstCosts = await queue.costs(jobID: id)
         XCTAssertEqual(firstCosts.count, 1)
         XCTAssertEqual(firstCosts.first?.state, .settled)
@@ -254,6 +262,109 @@ final class AgentLongTaskQueueTests: XCTestCase {
         XCTAssertEqual(finalCalls.count, 3)
     }
 
+    func testDeliveryFinishesWithoutSkippingAndRetainsUnconfirmedHoldAcrossReopen() async throws {
+        let fixture = try await fixture(uncertainCall: 2)
+        let queue = try fixture.workspace().queue
+        await queue.restore()
+        let id = try await queue.approve(fixture.review(queue))
+        await queue.setOnline(true)
+        await queue.waitForWorker()
+
+        let sheet = try await queue.delivery(id)
+        XCTAssertEqual(sheet.snapshot.phase, .needsReview)
+        XCTAssertEqual(sheet.items.map(\.evidence), [.saved, .uncertain, .notSent])
+        XCTAssertEqual(sheet.summary, "已保存 1 / 3 · 待核对 1 · 尚未发送 1")
+        XCTAssertTrue(sheet.next.contains("第 2 项待核对"))
+        let costs = await queue.costs(jobID: id)
+        let hold = try XCTUnwrap(costs.first { $0.executionID == sheet.items[1].id })
+        XCTAssertEqual(hold.state, .unknown)
+        XCTAssertGreaterThan(hold.reservedMicrosUSD, 0)
+        XCTAssertEqual(sheet.items[1].heldMicrosUSD, hold.reservedMicrosUSD)
+        XCTAssertNil(sheet.items[2].heldMicrosUSD)
+
+        // End directly from "needs review" without disguising a timeout as an omission.
+        try await queue.finishPartial(id)
+        let before = try await queue.report(id)
+        let reopened = try fixture.workspace().queue
+        await reopened.restore()
+        await reopened.setOnline(true)
+        await reopened.waitForWorker()
+        let final = try await reopened.delivery(id)
+        XCTAssertEqual(final.snapshot.phase, .finished)
+        XCTAssertEqual(final.snapshot.omitted, 0)
+        XCTAssertEqual(final.items.map(\.evidence), [.saved, .uncertain, .notSent])
+        XCTAssertEqual(final.summary, sheet.summary)
+        XCTAssertTrue(final.next.contains("任务已结束，不会续跑"))
+        let report = try await reopened.report(id)
+        XCTAssertEqual(before, report)
+        XCTAssertTrue(report.hasPrefix("# 任务交付单 · Fixture document review"))
+        XCTAssertTrue(report.contains(final.summary) && report.contains(final.next) && report.contains(final.budget))
+        XCTAssertTrue(report.contains("## 1. Source-01.md\n\nResult 1"))
+        XCTAssertTrue(report.contains("2. Source-02.md（尚无交付） · 可能已提交，费用待核；不会重发 · 本机预留 $"))
+        XCTAssertTrue(report.contains("3. Source-03.md（尚无交付） · 尚未发送\n"))
+        XCTAssertTrue(report.contains("不代表扣款"))
+        for token in ["Result 2", "Result 3", "SYNTHETIC-ITEM", "synthetic-long-task-key",
+                      "Summarize the source.", "fixture-1", hold.executionID.uuidString] {
+            XCTAssertFalse(report.contains(token))
+        }
+        let remaining = await reopened.costs(jobID: id)
+        XCTAssertEqual(remaining.first { $0.executionID == hold.executionID }, hold)
+        let calls = await fixture.provider.calls
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertTrue(calls.first?.contains("SYNTHETIC-ITEM-01") == true)
+        XCTAssertTrue(calls.last?.contains("SYNTHETIC-ITEM-02") == true)
+        XCTAssertFalse(calls.contains { $0.contains("SYNTHETIC-ITEM-03") })
+    }
+
+    func testDeliveryWithNoResultsDoesNotTreatRejectionAsPaymentOrSuccess() async throws {
+        let fixture = try await fixture(rejectedCall: 1)
+        let queue = try fixture.workspace().queue
+        await queue.restore()
+        let id = try await queue.approve(fixture.review(queue, count: 2))
+        await queue.setOnline(true)
+        await queue.waitForWorker()
+        let sheet = try await queue.delivery(id)
+        XCTAssertEqual(sheet.snapshot.phase, .needsReview)
+        XCTAssertEqual(sheet.items.map(\.evidence), [.rejected, .notSent])
+        XCTAssertNotNil(sheet.items[0].heldMicrosUSD)
+        let report = try await queue.report(id)
+        XCTAssertTrue(report.contains("请求或响应被拒绝；不会重发，请核对账单"))
+        XCTAssertTrue(report.contains("暂无回执估算") && report.contains("不代表扣款"))
+        XCTAssertFalse(report.contains("已扣费") || report.contains("Result "))
+        let calls = await fixture.provider.calls
+        XCTAssertEqual(calls.count, 1)
+    }
+
+    func testDeliverySeparatesCancellationFromForeignCheckpointWithoutDispatch() async throws {
+        let fixture = try await fixture()
+        let workspace = try fixture.workspace()
+        await workspace.queue.restore()
+        let review = try await fixture.review(workspace.queue)
+        let id = try await workspace.queue.approve(review)
+        for (index, step) in review.job.steps.prefix(2).enumerated() {
+            _ = try await workspace.journal.prepare(executionID: step.id, profileID: fixture.profile.id,
+                providerID: step.approval.providerID, modelID: step.approval.modelID,
+                requestFingerprint: step.approval.fingerprint, budgetScopeID: index == 0 ? id : UUID())
+            try await workspace.journal.cancelBeforeDispatch(step.id)
+        }
+        let reopened = try fixture.workspace().queue
+        await reopened.restore()
+        let sheet = try await reopened.delivery(id)
+        XCTAssertEqual(sheet.items.map(\.evidence), [.cancelled, .unverified, .notSent])
+        XCTAssertTrue(sheet.summary.contains("发送前取消 1"))
+        XCTAssertEqual(sheet.next, "第 1 项发送前已取消。可跳过这一项或结束任务。")
+        let report = try await reopened.report(id)
+        XCTAssertTrue(report.contains("1. Source-01.md（尚无交付） · 发送前已取消"))
+        XCTAssertTrue(report.contains("2. Source-02.md（尚无交付） · 记录缺失或不符，请人工核对"))
+        XCTAssertFalse(report.contains("未结算预留") || report.contains("可能已提交"))
+        XCTAssertFalse(report.contains("账单"))
+        try await reopened.skipUncertain(id)
+        let skipped = try await reopened.report(id)
+        XCTAssertTrue(skipped.contains("1. Source-01.md（已跳过） · 发送前已取消"))
+        let calls = await fixture.provider.calls
+        XCTAssertTrue(calls.isEmpty)
+    }
+
     func testUncertainDispatchIsNeverRepeatedAndCanBeListedAsMissing() async throws {
         let fixture = try await fixture(uncertainCall: 2)
         let queue = try fixture.workspace().queue
@@ -273,6 +384,10 @@ final class AgentLongTaskQueueTests: XCTestCase {
         let reserved = await reopened.costs(jobID: id)
         XCTAssertEqual(reserved.filter { $0.state == .unknown }.count, 1)
         try await reopened.skipUncertain(id)
+        let skipped = try await reopened.delivery(id)
+        XCTAssertEqual(skipped.snapshot.phase, .paused)
+        XCTAssertTrue(skipped.next.contains("从第 3 项继续") && skipped.next.contains("可能产生费用"))
+        XCTAssertEqual(skipped.items.map(\.evidence), [.saved, .uncertain, .notSent])
         try await reopened.resume(id)
         await reopened.waitForWorker()
         let final = try await snapshot(reopened)
@@ -280,7 +395,9 @@ final class AgentLongTaskQueueTests: XCTestCase {
         XCTAssertEqual(final.completed, 2)
         XCTAssertEqual(final.omitted, 1)
         let report = try await reopened.report(id)
-        XCTAssertTrue(report.contains("Source-02.md（需人工核对，已跳过）"))
+        XCTAssertTrue(report.contains("Source-02.md（需人工核对，已跳过） · 可能已提交，费用待核；不会重发"))
+        let completedSheet = try await reopened.delivery(id)
+        XCTAssertEqual(completedSheet.items.map(\.evidence), [.saved, .uncertain, .saved])
         let calls = await fixture.provider.calls
         XCTAssertEqual(calls.count, 3)
         XCTAssertEqual(calls.filter { $0.contains("SYNTHETIC-ITEM-02") }.count, 1)
@@ -294,6 +411,9 @@ final class AgentLongTaskQueueTests: XCTestCase {
         await queue.setOnline(true)
         try await waitForCall(fixture.provider, 1)
         try await queue.pause(id)
+        let inflight = try await queue.delivery(id)
+        XCTAssertEqual(inflight.items.map(\.evidence), [.active, .notSent, .notSent])
+        XCTAssertTrue(inflight.next.contains("第 1 项正在处理"))
         await fixture.provider.release()
         await queue.waitForWorker()
         let paused = try await snapshot(queue)
