@@ -33,6 +33,14 @@ STATE_PATH = base/'.pack-install-state.json'
 LOCK_PATH = base/'.pack-install.lock'
 uid = os.getuid()
 
+# One program-only allowlist for DMG staging, both installers and cleanup.
+# Never derive this from a data directory or include databases or credentials.
+HUB_PROGRAM_FILES = (
+    'hub.py', 'room_watch.py', 'backup-db.sh', 'verify-backup.sh',
+    'collaboration_policy.py', 'collaboration_store.py', 'collaboration_task_adapter.py',
+    'room_team.py',
+)
+
 def ctl(*args, check=True):
     return subprocess.run(['/bin/launchctl', *args], check=check, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -208,9 +216,7 @@ def validate_reinstall_data():
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         raise SystemExit('Preserved Pack credentials/config are invalid; refusing reinstall.')
     program_paths = (
-        hub/'python', hub/'hub.py', hub/'room_watch.py',
-        hub/'backup-db.sh', hub/'verify-backup.sh',
-        hub/'collaboration_policy.py', hub/'collaboration_store.py', hub/'collaboration_task_adapter.py',
+        hub/'python', *(hub/name for name in HUB_PROGRAM_FILES),
         engine/'app', engine/'Electron.app',
     )
     if any(path_exists(path) for path in program_paths):
@@ -361,8 +367,7 @@ def install():
                 os.chmod(engine, 0o700)
 
             shutil.copytree(BUNDLE/'python', hub/'python', symlinks=True)
-            for name in ('hub.py', 'room_watch.py', 'backup-db.sh', 'verify-backup.sh',
-                         'collaboration_policy.py', 'collaboration_store.py', 'collaboration_task_adapter.py'):
+            for name in HUB_PROGRAM_FILES:
                 shutil.copy2(BUNDLE/'hub'/name, hub/name)
             shutil.copytree(BUNDLE/'engine'/'app', engine/'app', symlinks=True)
             subprocess.run(['/usr/bin/ditto', str(BUNDLE/'engine'/'Electron.app'),
@@ -495,9 +500,7 @@ def uninstall():
             engine_owned = False
 
         if hub_owned:
-            remove_program_files(hub, ('python', 'hub.py', 'room_watch.py',
-                                       'backup-db.sh', 'verify-backup.sh',
-                                       'collaboration_policy.py', 'collaboration_store.py', 'collaboration_task_adapter.py'))
+            remove_program_files(hub, ('python', *HUB_PROGRAM_FILES))
         if engine_owned:
             remove_program_files(engine, ('app', 'Electron.app'))
         if ('engine' not in blocked_agents
@@ -531,6 +534,9 @@ def uninstall():
         release_install_lock(lock_fd)
 
 if __name__ == '__main__':
+    if sys.argv[1:] == ['--list-hub-files']:
+        print(*HUB_PROGRAM_FILES, sep='\n')
+        raise SystemExit(0)
     if len(sys.argv)!=2 or sys.argv[1] not in ('install','uninstall'): raise SystemExit('Use install or uninstall')
     try: install() if sys.argv[1]=='install' else uninstall()
     except Exception as exc: raise SystemExit(f'Operation failed: {type(exc).__name__}: {exc}')

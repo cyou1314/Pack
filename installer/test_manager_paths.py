@@ -3,6 +3,7 @@
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -36,16 +37,55 @@ def inspect(env):
     return json.loads(result.stdout)
 
 
+def check_hub_payload(home):
+    # Compare to an independent allowlist: adding a file must be deliberate
+    # because uninstall also owns these names. Never glob a live Hub directory.
+    files = subprocess.check_output(
+        [sys.executable, "-ISB", str(HERE / "manager.py"), "--list-hub-files"],
+        text=True,
+    ).splitlines()
+    expected = {
+        "hub.py", "room_watch.py", "backup-db.sh", "verify-backup.sh", "room_team.py",
+        "collaboration_policy.py", "collaboration_store.py", "collaboration_task_adapter.py",
+    }
+    assert len(files) == len(expected) and set(files) == expected, files
+    for name in ("install-local.sh", "uninstall-local.sh"):
+        script = HERE.parent / "local" / name
+        subprocess.run(["bash", "-n", str(script)], check=True)
+        assert 'manager.py" --list-hub-files' in script.read_text(encoding="utf-8")
+
+    scratch = home / "temporary staging"
+    scratch.mkdir()
+    env = dict(os.environ, HOME=str(home), TMPDIR=str(scratch), PACK_PYTHON=sys.executable)
+    staged = subprocess.run(
+        ["bash", str(HERE / "build-dmg.sh"), "--check-hub"],
+        cwd=home, env=env, text=True, capture_output=True, timeout=30,
+    )
+    assert staged.returncode == 0 and "init ok" in staged.stdout, staged.stderr
+    assert not list(scratch.iterdir()), "probe must not retain a DB or dispatcher token"
+
+    # Reproduce the old seven-file package. A checkout on PYTHONPATH must
+    # not rescue a broken payload, nor should the probe start any service.
+    missing = home / "incomplete hub"
+    missing.mkdir()
+    for name in files:
+        if name != "room_team.py":
+            shutil.copy2(HERE.parent / "hub" / name, missing / name)
+    env["PYTHONPATH"] = str(HERE.parent / "hub")
+    negative = subprocess.run(
+        [sys.executable, "-ESB", str(missing / "hub.py"), "init"],
+        cwd=home, env=env, text=True, capture_output=True, timeout=30,
+    )
+    assert negative.returncode != 0 and "No module named 'room_team'" in negative.stderr, negative
+    assert not (missing / "pack.db").exists()
+    print("PASS isolated DMG Hub init; missing room_team.py rejected")
+    return files
+
+
 def main():
-    build_script = (HERE / "build-dmg.sh").read_text(encoding="utf-8")
-    local_install = (HERE.parent / "local" / "install-local.sh").read_text(encoding="utf-8")
-    local_uninstall = (HERE.parent / "local" / "uninstall-local.sh").read_text(encoding="utf-8")
-    for module in ("collaboration_policy.py", "collaboration_store.py", "collaboration_task_adapter.py"):
-        assert module in build_script, f"DMG payload omits {module}"
-        assert module in local_install, f"local installer omits {module}"
-        assert module in local_uninstall, f"local uninstaller omits {module}"
     with tempfile.TemporaryDirectory(prefix="pack-installer-path-test-") as tmp:
         home = pathlib.Path(tmp)
+        files = check_hub_payload(home)
         test_root = home / "commander-work" / "isolated-installer-check"
         env = os.environ.copy()
         env["HOME"] = str(home)
@@ -157,9 +197,8 @@ def main():
         (bundle / "python" / "bin").mkdir(parents=True)
         (bundle / "python" / "bin" / "python3").write_text("#!/bin/sh\n")
         (bundle / "hub").mkdir()
-        for name in ("hub.py", "room_watch.py", "backup-db.sh", "verify-backup.sh",
-                     "collaboration_policy.py", "collaboration_store.py", "collaboration_task_adapter.py"):
-            (bundle / "hub" / name).write_text("# fixture\n")
+        for name in files:
+            shutil.copy2(HERE.parent / "hub" / name, bundle / "hub" / name)
         (bundle / "engine" / "app").mkdir(parents=True)
         (bundle / "engine" / "app" / "headless.cjs").write_text("// fixture\n")
         (bundle / "engine" / "Electron.app" / "Contents" / "MacOS").mkdir(parents=True)
@@ -216,9 +255,8 @@ assert state["phase"] == "failed", state
 assert manager.is_managed_root(manager.hub, "hub")
 assert manager.is_managed_root(manager.engine, "engine")
 assert manager.is_managed_root(manager.socket_dir, "socket")
-assert (manager.hub / "collaboration_policy.py").is_file()
-assert (manager.hub / "collaboration_store.py").is_file()
-assert (manager.hub / "collaboration_task_adapter.py").is_file()
+for name in manager.HUB_PROGRAM_FILES:
+    assert (manager.hub / name).read_bytes() == (manager.BUNDLE / "hub" / name).read_bytes()
 assert not loaded, loaded
 assert not (manager.agents / (manager.labels["hub"] + ".plist")).exists()
 assert not (manager.agents / (manager.labels["watch"] + ".plist")).exists()
@@ -237,10 +275,7 @@ manager.uninstall()
 state = manager.load_install_state()
 assert state["phase"] == "uninstalled", state
 assert not (manager.hub / "python").exists()
-assert not (manager.hub / "hub.py").exists()
-assert not (manager.hub / "collaboration_policy.py").exists()
-assert not (manager.hub / "collaboration_store.py").exists()
-assert not (manager.hub / "collaboration_task_adapter.py").exists()
+assert not any((manager.hub / name).exists() for name in manager.HUB_PROGRAM_FILES)
 assert not (manager.engine / "app").exists()
 assert not (manager.engine / "Electron.app").exists()
 assert (manager.hub / "attachments").is_dir()
@@ -300,6 +335,18 @@ attachments_path.unlink()
 saved_attachments.rename(attachments_path)
 assert list(external_attachments.iterdir()) == []
 
+# Leftover program files must not be overwritten, even for the new module.
+leftover = manager.hub / "room_team.py"
+leftover.write_text("preserve until explicit cleanup")
+try:
+    manager.validate_reinstall_data()
+except SystemExit as exc:
+    assert "program files still exist" in str(exc)
+else:
+    raise AssertionError("reinstall ignored a leftover room_team.py")
+assert leftover.read_text() == "preserve until explicit cleanup"
+leftover.unlink()
+
 manager.install()
 assert manager.base.stat().st_mode & 0o777 == 0o700
 state = manager.load_install_state()
@@ -309,6 +356,7 @@ assert (manager.hub / ".dispatcher_token").read_text() == "dispatch-token"
 assert (manager.hub / ".owner_token").read_text() == "owner-token"
 assert (manager.hub / "pack.db").read_text() == "database-fixture"
 assert (manager.hub / "python").is_dir()
+assert all((manager.hub / name).is_file() for name in manager.HUB_PROGRAM_FILES)
 assert (manager.engine / "app").is_dir()
 assert manager.socket_dir.is_dir()
 assert len(loaded) == 4, loaded
@@ -316,6 +364,7 @@ manager.uninstall()
 state = manager.load_install_state()
 assert state["phase"] == "uninstalled", state
 assert not (manager.hub / "python").exists()
+assert not any((manager.hub / name).exists() for name in manager.HUB_PROGRAM_FILES)
 assert not (manager.engine / "app").exists()
 assert (manager.hub / "pack.db").read_text() == "database-fixture"
 assert manager.config.read_text() == saved_config
