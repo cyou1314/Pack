@@ -68,8 +68,14 @@ final class HistoryCoordinator: ObservableObject {
         }
     }
 
-    private func checkpoint(_ history: WorkspaceHistory, session: PackTrialLaunch.Session) throws -> HistoryCursor? {
-        let prefs = PackPreferences.current
+    private let prefs: PackPreferences
+
+    init(preferences: PackPreferences = .current) {
+        prefs = preferences
+    }
+
+    func checkpoint(_ history: WorkspaceHistory, session: PackTrialLaunch.Session) throws -> HistoryCursor? {
+        guard prefs.launch.session == session else { throw HistoryIssue.invalid }
         let key = history.checkpointKey()
         if let pending = prefs.dictionary(forKey: key + ".restore") as? [String: String],
            let applied = prefs.string(forKey: "workspace.applied"), pending["ticket"] == applied {
@@ -85,12 +91,21 @@ final class HistoryCoordinator: ObservableObject {
         return HistoryCursor(id: id, baseline: hash, imported: record["imported"] as? Bool ?? false)
     }
 
-    private func save(_ value: HistoryCursor, _ history: WorkspaceHistory) {
+    func save(_ value: HistoryCursor, _ history: WorkspaceHistory) {
         let key = history.checkpointKey()
-        PackPreferences.current.set(["version": value.id, "baseline": value.baseline,
+        prefs.set(["version": value.id, "baseline": value.baseline,
                                      "imported": value.imported] as [String: Any], forKey: key)
-        PackPreferences.current.removeObject(forKey: key + ".restore")
+        prefs.removeObject(forKey: key + ".restore")
         cursor = value
+    }
+
+    /// The launcher, not the active database, consumes the staged request.
+    func stageRestore(_ content: HistoryContent, version: String, history: WorkspaceHistory,
+                      session: PackTrialLaunch.Session) throws {
+        guard prefs.launch.session == session else { throw HistoryIssue.invalid }
+        let ticket = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+        try WorkspaceArchive.stage(content.stageData(ticket: ticket), in: session.workspace)
+        prefs.set(["ticket": ticket, "version": version], forKey: history.checkpointKey() + ".restore")
     }
 
     func open(_ file: PackDrive.File?, drive: PackDrive, state: AppState, session: PackTrialLaunch.Session) {
@@ -262,11 +277,7 @@ final class HistoryCoordinator: ObservableObject {
                       state.draftMessage.isEmpty, state.sendingMessage == nil, !state.inlineTaskSending,
                       state.replyByRoom.isEmpty, state.attachmentsByRoom.values.allSatisfy({ $0.isEmpty })
                 else { throw WorkspaceIssue.occupied }
-                let ticket = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
-                let bytes = try preview.content.stageData(ticket: ticket)
-                try WorkspaceArchive.stage(bytes, in: session.workspace)
-                PackPreferences.current.set(["ticket": ticket, "version": preview.version.id],
-                                            forKey: history.checkpointKey() + ".restore")
+                try stageRestore(preview.content, version: preview.version.id, history: history, session: session)
                 stop()
                 status = "已准备恢复，请退出 Pack，让启动器检查空白工作区并重启。"
                 NSApplication.shared.terminate(nil)

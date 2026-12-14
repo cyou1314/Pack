@@ -154,8 +154,10 @@ final class AppState: ObservableObject {
     @Published var memberRemovalReport = PackPreferences.current.string(forKey: "pack.memberRemovalReport") ?? ""
     @Published var showRemoveMember = false
     @Published var pendingMembers: [String] = PackPreferences.current.stringArray(forKey: "pack.pendingMembers") ?? []
+    private var loadingWorkspaceDraft = false
     @Published var draftMessage: String = "" {
         didSet {
+            guard !loadingWorkspaceDraft else { return }
             roomDrafts[currentRoom] = draftMessage
             PackPreferences.current.set(roomDrafts, forKey: "pack.roomDrafts")
         }
@@ -221,15 +223,26 @@ final class AppState: ObservableObject {
     private var decisionRooms: [Int: String] = [:]
     private var pendingNotification: (kind: String, room: String, id: Int?, member: String?)?
 
-    func start() {
-        guard pollTask == nil else { return }
-        if let receipt = WorkspaceHeader.takeReceipt() {
-            roomDrafts = receipt.drafts
-            lastSeenByRoom = receipt.seen
+    /// Displaying a missing draft is not an edit. In particular, do not turn a
+    /// synced deletion into an empty string on receipt or the next app launch.
+    func loadWorkspaceDrafts(from preferences: PackPreferences = .current) {
+        if let receipt = WorkspaceHeader.takeReceipt(from: preferences) {
             currentRoom = receipt.room
         }
-        PackNotifications.shared.start(state: self)
+        roomDrafts = preferences.dictionary(forKey: "pack.roomDrafts") as? [String: String] ?? [:]
+        lastSeenByRoom = preferences.dictionary(forKey: "pack.lastSeen") as? [String: Int] ?? [:]
+        loadingWorkspaceDraft = true
         draftMessage = roomDrafts[currentRoom] ?? ""
+        loadingWorkspaceDraft = false
+        if preferences.launch.session != nil {
+            preferences.set(roomDrafts, forKey: "pack.roomDrafts")
+        }
+    }
+
+    func start() {
+        guard pollTask == nil else { return }
+        loadWorkspaceDrafts()
+        PackNotifications.shared.start(state: self)
         newNeedsApproval = approvalDefault
         refreshAddrTokenStatus()
         let loaded = PackConfig.load()

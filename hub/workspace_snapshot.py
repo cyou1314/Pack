@@ -253,7 +253,14 @@ def empty_workspace(db, path):
     for table in COLUMNS.keys() - {"rooms", "members", "messages"}:
         if db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
             return False
-    return (db.execute("SELECT id,name FROM rooms").fetchall() == [(1, "pack-main")]
+    # The two built-in identities can have user content even with no new
+    # rooms or posts. import_tables would overwrite these customizations.
+    if db.execute("SELECT 1 FROM members WHERE COALESCE(display_name,'') <> '' "
+                  "OR COALESCE(profile,'') <> '' LIMIT 1").fetchone():
+        return False
+    if db.execute("SELECT 1 FROM audit WHERE action IN ('member_avatar_set','member_rename') LIMIT 1").fetchone():
+        return False
+    return (db.execute("SELECT id,name,archived_at FROM rooms").fetchall() == [(1, "pack-main", None)]
             and db.execute("SELECT id,name FROM members ORDER BY id").fetchall() == [(1, "dispatcher"), (2, "owner")]
             and db.execute("SELECT id,room_id,author_id,kind,body,edited_at,deleted_at FROM messages").fetchall()
             == [(1, 1, 2, "chat", WELCOME, None, None)])

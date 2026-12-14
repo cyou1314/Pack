@@ -101,7 +101,7 @@ final class AgentLongTaskQueueTests: XCTestCase {
     }
 
     private func fixture(simulatedDuration: TimeInterval = 0, heldCall: Int? = nil,
-                         uncertainCall: Int? = nil) async throws -> Fixture {
+                         uncertainCall: Int? = nil, id: UUID = UUID()) async throws -> Fixture {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("PackLongTask-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
@@ -109,7 +109,6 @@ final class AgentLongTaskQueueTests: XCTestCase {
         let registry = try AgentRegistryStore(directory: root)
         let secrets = LongTaskSecrets()
         let vault = AgentCredentialVault(backend: secrets)
-        let id = UUID()
         let profile = AgentProfile(id: id, providerID: "openai", displayName: "Long-task fixture",
             mode: .officialAPI, modelID: "gpt-6.2-sol",
             credentialReference: .forProfile(id: id, mode: .officialAPI),
@@ -133,6 +132,31 @@ final class AgentLongTaskQueueTests: XCTestCase {
         while await provider.calls.count < count {
             guard ContinuousClock.now < deadline else { throw AgentProviderError.requestTimedOut }
             try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    /// Supply the packaged trial with a real, validated queue record instead
+    /// of a Python imitation. The in-memory provider is never set online.
+    func testPortableJournalJob() async throws {
+        let profile = try XCTUnwrap(UUID(uuidString: "11111111-2222-3333-4444-555555555555"))
+        let fixture = try await fixture(id: profile)
+        let queue = try fixture.workspace().queue
+        await queue.restore()
+        let review = try await fixture.review(queue, count: 1)
+        _ = try await queue.approve(review)
+        let records = try AgentLongTaskStore(root: fixture.root).load()
+        var saved = try XCTUnwrap(records[review.job.id])
+        saved.retry = .init(stepID: saved.steps[0].id, attempt: 1, notBefore: saved.createdAt)
+        XCTAssertTrue(try saved.isValid())
+        let calls = await fixture.provider.calls
+        XCTAssertTrue(calls.isEmpty)
+        if let path = ProcessInfo.processInfo.environment["PACK_TEST_JOURNAL_OUTPUT"] {
+            let destination = URL(fileURLWithPath: path, isDirectory: true)
+            guard destination.lastPathComponent.hasPrefix("pack-trial-zero-cost-") else {
+                throw AgentLongTaskError.storage
+            }
+            try JSONEncoder().encode(saved).write(to: destination.appendingPathComponent("queued.json"),
+                                                  options: .withoutOverwriting)
         }
     }
 
