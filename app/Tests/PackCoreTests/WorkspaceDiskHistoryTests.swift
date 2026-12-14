@@ -1,0 +1,319 @@
+import CryptoKit
+import Foundation
+import XCTest
+@testable import PackApp
+@testable import PackCore
+
+/// Synthetic appData transport. No URLSession, OAuth, Keychain or provider.
+/// A fresh XCTest process opens this directory on every packaged trial step.
+private struct DiskDrive: HistoryTransport {
+    enum Fault: Error, Equatable { case lostAck, interrupted, offline }
+    let historySubject: String
+    let folder: URL
+    var staleListing = false
+    var fault: Fault?
+
+    init(_ root: URL, subject: String = "fixture-account") throws {
+        historySubject = subject
+        folder = root.appendingPathComponent("appData-" + WorkspaceHistory.hexDigest(Data(subject.utf8)))
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+    }
+
+    func versions(in namespace: String) async throws -> [PackDrive.File] {
+        if fault == .offline { throw Fault.offline }
+        let entries = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        return try entries.filter { $0.pathExtension == "metadata" }.map {
+            try JSONDecoder().decode(PackDrive.File.self, from: Data(contentsOf: $0))
+        }.filter {
+            $0.appProperties?["app"] == namespace && (!staleListing || $0.appProperties?["count"] != "1")
+        }
+    }
+
+    func readHistory(_ id: String, limit: Int) async throws -> Data {
+        guard PackDrive.validDriveID(id) else { throw HistoryIssue.invalid }
+        let bytes = try Data(contentsOf: folder.appendingPathComponent(id))
+        guard bytes.count <= limit else { throw HistoryIssue.invalid }
+        return bytes
+    }
+
+    func appendHistory(name: String, tags: [String: String], bytes: Data, in namespace: String) async throws -> String {
+        let revision = tags["kind"] == "revision-v2"
+        if revision && fault == .interrupted { throw Fault.interrupted }
+        let id = UUID().uuidString
+        var properties = tags
+        properties["app"] = namespace
+        let file = PackDrive.File(id: id, name: name, appProperties: properties, createdTime: nil)
+        try bytes.write(to: folder.appendingPathComponent(id), options: .withoutOverwriting)
+        try JSONEncoder().encode(file).write(to: folder.appendingPathComponent(id + ".metadata"),
+                                             options: .withoutOverwriting)
+        if revision && fault == .lostAck { throw Fault.lostAck }
+        return id
+    }
+
+    func fileCount() throws -> Int {
+        try FileManager.default.contentsOfDirectory(atPath: folder.path).count
+    }
+}
+
+@MainActor
+private struct TrialDevice {
+    let session: PackTrialLaunch.Session
+    let prefs: PackPreferences
+    let coordinator: HistoryCoordinator
+
+    init(_ url: URL, defaults: UserDefaults) throws {
+        let id = try String(contentsOf: url.appendingPathComponent(".pack-trial-id"), encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard id.utf8.count == 32 else { throw HistoryIssue.invalid }
+        session = .init(workspace: url, id: id)
+        prefs = PackPreferences(launch: .trial(session), store: defaults)
+        coordinator = HistoryCoordinator(preferences: prefs)
+    }
+
+    func reopen() -> AppState {
+        let state = AppState()
+        state.loadWorkspaceDrafts(from: prefs)
+        return state
+    }
+
+    func pack(_ state: AppState) async throws -> HistoryContent {
+        let files = try FileManager.default.contentsOfDirectory(at: session.workspace,
+                                                               includingPropertiesForKeys: [.fileSizeKey])
+            .filter { $0.lastPathComponent.hasPrefix(".pack-export-") }
+        guard files.count == 1, let file = files.first,
+              let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize else { throw HistoryIssue.missing }
+        let ticket = String(file.lastPathComponent.dropFirst(".pack-export-".count))
+        let header = WorkspaceHeader(id: ticket, drafts: state.roomDrafts, seen: state.lastSeenByRoom,
+                                     room: state.currentRoom, repository: nil)
+        let raw = try await WorkspaceArchive.pack(file: file, bytes: size, prefs: header)
+        return try HistoryContent(export: raw)
+    }
+
+    func cursor(_ journal: WorkspaceHistory) throws -> HistoryCursor {
+        try XCTUnwrap(coordinator.checkpoint(journal, session: session))
+    }
+}
+
+final class WorkspaceDiskHistoryTests: XCTestCase {
+    @MainActor
+    func testOpeningEmptyComposerDoesNotCreateADraft() async throws {
+        let suite = "com.cyou.pack.empty-draft-test." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let session = PackTrialLaunch.Session(workspace: FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString), id: "fixture")
+        let prefs = PackPreferences(launch: .trial(session), store: defaults)
+        for _ in 0..<2 {
+            let state = AppState()
+            state.loadWorkspaceDrafts(from: prefs)
+            XCTAssertTrue(state.draftMessage.isEmpty)
+            XCTAssertTrue(state.roomDrafts.isEmpty)
+            state.currentRoom = "another-room"
+            state.showCurrentDraft()
+            XCTAssertTrue(state.roomDrafts.isEmpty)
+            XCTAssertEqual(prefs.dictionary(forKey: "pack.roomDrafts") as? [String: String], [:])
+            state.draftMessage = " "
+            XCTAssertEqual(state.roomDrafts["another-room"], " ")
+            state.draftMessage = ""
+            XCTAssertNil(state.roomDrafts["another-room"])
+        }
+    }
+
+    /// Standalone swift test exercises the disk/account boundary. The packaged
+    /// trial runner additionally drives the phases below; its per-process witness
+    /// makes a skipped, filtered-out or unexecuted phase fail the Python test.
+    @MainActor
+    func testPackagedHistory() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let directory = env["PACK_TEST_JOURNAL_ROOT"], let phase = env["PACK_TEST_JOURNAL_PHASE"] else {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let drive = try DiskDrive(root)
+            let first = try await drive.createHistory()
+            let reopened = try DiskDrive(root)
+            let records = try await reopened.versions(in: "pack-room-v1")
+            XCTAssertEqual(records.map(\.id), [first.id])
+            let other = try DiskDrive(root, subject: "unrelated")
+            let foreign = try await other.versions(in: "pack-room-v1")
+            XCTAssertTrue(foreign.isEmpty)
+            do {
+                _ = try await WorkspaceHistory(drive: other, root: first)
+                XCTFail("The wrong account must not open the root")
+            } catch { }
+            return
+        }
+        let root = URL(fileURLWithPath: directory, isDirectory: true)
+        guard root.lastPathComponent.hasPrefix("pack-trial-zero-cost-") else { throw HistoryIssue.invalid }
+        let suite = "com.cyou.pack.integration." + root.lastPathComponent
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let a = try TrialDevice(root.appendingPathComponent("trial workspace"), defaults: store)
+        let b = try TrialDevice(root.appendingPathComponent("journal"), defaults: store)
+        let c = try TrialDevice(root.appendingPathComponent("rollback"), defaults: store)
+        XCTAssertEqual(Set([a.session.id, b.session.id, c.session.id]).count, 3)
+        try await exercise(phase, root: root, a: a, b: b, c: c)
+        if phase == "verify-c" { store.removePersistentDomain(forName: suite) }
+        _ = store.synchronize()
+        try Data(phase.utf8).write(to: root.appendingPathComponent("phase-ok"), options: .withoutOverwriting)
+    }
+
+    @MainActor
+    private func exercise(_ phase: String, root: URL, a: TrialDevice, b: TrialDevice, c: TrialDevice) async throws {
+        var drive = try DiskDrive(root)
+        if phase == "publish-a" { _ = try await drive.createHistory() }
+        let spaces = try await drive.versions(in: "pack-room-v1")
+        XCTAssertEqual(spaces.count, 1)
+        let space = try XCTUnwrap(spaces.first)
+        if phase == "lost-ack" { drive.fault = .lostAck }
+        if phase == "interrupt" { drive.fault = .interrupted }
+        if phase == "reconnect-b" { drive.staleListing = true }
+        let journal = try await WorkspaceHistory(drive: drive, root: space)
+        let graph = try await journal.list()
+        switch phase {
+        case "publish-a":
+            XCTAssertTrue(graph.versions.isEmpty)
+            a.prefs.set(["trial-team": 1], forKey: "pack.lastSeen")
+            let state = a.reopen()
+            state.currentRoom = "trial-team"
+            state.showCurrentDraft()
+            XCTAssertTrue(state.roomDrafts.isEmpty)
+            state.draftMessage = "shared-original"
+            let content = try await a.pack(state)
+            let first = try await journal.backup(content, cursor: nil, graph: graph)
+            a.coordinator.save(first, journal)
+            let files = try FileManager.default.contentsOfDirectory(at: drive.folder, includingPropertiesForKeys: nil)
+            for file in files {
+                let data = try Data(contentsOf: file)
+                for value in ["shared-original", "test document", "synthetic-long-task-key"] {
+                    XCTAssertNil(data.range(of: Data(value.utf8)))
+                }
+            }
+        case "stage-b", "stage-c":
+            let device = phase == "stage-b" ? b : c
+            XCTAssertEqual(graph.byID.count, phase == "stage-b" ? 1 : 4)
+            XCTAssertEqual(graph.tips.count, 1)
+            let selected = try XCTUnwrap(graph.versions.first { graph.tips.contains($0.id) })
+            let remote = try await journal.content(selected)
+            XCTAssertNil(try device.coordinator.checkpoint(journal, session: device.session))
+            XCTAssertTrue(device.reopen().roomDrafts.isEmpty)
+            try device.coordinator.stageRestore(remote, version: selected.id, history: journal, session: device.session)
+        case "adopt-b", "restart-b", "verify-c":
+            let device = phase == "verify-c" ? c : b
+            let state = device.reopen()
+            XCTAssertEqual(state.currentRoom, "trial-team")
+            XCTAssertEqual(state.draftMessage, "shared-original")
+            XCTAssertEqual(state.lastSeenByRoom["trial-team"], 1)
+            let files = try AgentLongTaskStore(root: device.session.workspace.appendingPathComponent("Agents"))
+            let jobs = try files.load()
+            XCTAssertEqual(jobs.count, 1)
+            let job = try XCTUnwrap(jobs.values.first)
+            XCTAssertEqual(job.state, .paused)
+            XCTAssertNil(job.retry)
+            XCTAssertTrue(try job.isValid())
+            let current = try await device.pack(state)
+            let adopted = try device.cursor(journal)
+            XCTAssertTrue(adopted.imported)
+            XCTAssertEqual(graph.tips, [adopted.id])
+            let count = try drive.fileCount()
+            let same = try await journal.backup(current, cursor: adopted, graph: graph)
+            XCTAssertEqual(same, adopted)
+            XCTAssertEqual(try drive.fileCount(), count)
+            XCTAssertNil(WorkspaceHeader.takeReceipt(from: device.prefs))
+            if phase == "verify-c" {
+                XCTAssertEqual(a.reopen().draftMessage, "offline-a")
+                XCTAssertTrue(b.reopen().roomDrafts.isEmpty)
+                XCTAssertNotEqual(try a.cursor(journal).id, adopted.id)
+                XCTAssertNotEqual(try b.cursor(journal).id, adopted.id)
+                let other = try await drive.createHistory()
+                let isolated = try await WorkspaceHistory(drive: drive, root: other)
+                let isolatedGraph = try await isolated.list()
+                XCTAssertTrue(isolatedGraph.versions.isEmpty)
+                XCTAssertNil(try a.coordinator.checkpoint(isolated, session: a.session))
+                let selected = try XCTUnwrap(graph.byID[adopted.id])
+                do {
+                    _ = try await isolated.content(selected)
+                    XCTFail("Another stream must not decrypt this version")
+                } catch { }
+            }
+        case "offline":
+            XCTAssertEqual(try a.cursor(journal).id, try b.cursor(journal).id)
+            let state = a.reopen()
+            let original = try await a.pack(state)
+            let prior = try a.cursor(journal)
+            let preview = try await journal.review(prior.id, graph: graph, local: original, cursor: prior)
+            var offline = drive
+            offline.fault = .offline
+            let disconnected = try await WorkspaceHistory(drive: offline, root: space)
+            do {
+                _ = try await disconnected.list()
+                XCTFail("Expected offline listing")
+            } catch DiskDrive.Fault.offline { }
+            XCTAssertEqual(state.currentRoom, "trial-team")
+            state.draftMessage = "offline-a"
+            let editor = b.reopen()
+            XCTAssertEqual(editor.currentRoom, "trial-team")
+            XCTAssertEqual(editor.draftMessage, "shared-original")
+            editor.draftMessage = ""
+            XCTAssertNil(editor.roomDrafts["trial-team"])
+            XCTAssertTrue(b.reopen().roomDrafts.isEmpty)
+            let edited = try await a.pack(a.reopen())
+            XCTAssertThrowsError(try preview.validate(graph: graph, current: edited, cursor: prior))
+        case "interrupt", "lost-ack":
+            XCTAssertEqual(graph.byID.count, 1)
+            let prior = try a.cursor(journal)
+            let edited = try await a.pack(a.reopen())
+            XCTAssertEqual(edited.header.drafts["trial-team"], "offline-a")
+            do {
+                _ = try await journal.backup(edited, cursor: prior, graph: graph)
+                XCTFail("Fault injection did not interrupt the publication")
+            } catch let error as DiskDrive.Fault {
+                XCTAssertEqual(error, drive.fault)
+            }
+            let after = try await journal.list()
+            XCTAssertEqual(after.byID.count, phase == "interrupt" ? 1 : 2)
+            XCTAssertEqual(try a.cursor(journal), prior)
+        case "reconnect-b":
+            XCTAssertEqual(graph.byID.count, 1) // old listing, A's commit already landed
+            let current = try await b.pack(b.reopen())
+            XCTAssertTrue(current.header.drafts.isEmpty)
+            let prior = try b.cursor(journal)
+            let edited = try await journal.backup(current, cursor: prior, graph: graph)
+            XCTAssertNotEqual(prior.id, edited.id)
+            b.coordinator.save(edited, journal)
+        case "retry-a":
+            let count = try drive.fileCount()
+            let current = try await a.pack(a.reopen())
+            let retried = try await journal.backup(current, cursor: a.cursor(journal), graph: graph)
+            a.coordinator.save(retried, journal)
+            XCTAssertEqual(try drive.fileCount(), count)
+            let right = try b.cursor(journal)
+            XCTAssertEqual(graph.byID.count, 3)
+            XCTAssertEqual(graph.tips, [retried.id, right.id])
+            let deletion = try await journal.review(right.id, graph: graph, local: current, cursor: retried)
+            XCTAssertFalse(deletion.draftOnly)
+            XCTAssertTrue(deletion.content.header.drafts.isEmpty)
+            XCTAssertEqual(current.header.drafts["trial-team"], "offline-a")
+        case "rollback":
+            let left = try a.cursor(journal)
+            let right = try b.cursor(journal)
+            XCTAssertEqual(graph.tips, [left.id, right.id])
+            let origin = try XCTUnwrap(graph.versions.first { $0.parents.isEmpty })
+            let current = try await a.pack(a.reopen())
+            let review = try await journal.review(origin.id, graph: graph, local: current, cursor: left)
+            let chosen = try await journal.resolve(review, graph: graph, current: current, cursor: left)
+            let resolved = try await journal.list()
+            XCTAssertNotEqual(chosen, origin.id)
+            XCTAssertEqual(resolved.tips, [chosen])
+            XCTAssertEqual(resolved.byID.count, 4)
+            XCTAssertTrue(resolved.includes(left.id, in: chosen) && resolved.includes(right.id, in: chosen))
+            XCTAssertThrowsError(try review.validate(graph: resolved, current: current, cursor: left))
+            let old = try await journal.content(XCTUnwrap(resolved.byID[left.id]))
+            let other = try await journal.content(XCTUnwrap(resolved.byID[right.id]))
+            XCTAssertEqual(old.header.drafts["trial-team"], "offline-a")
+            XCTAssertTrue(other.header.drafts.isEmpty)
+            let unchanged = try await journal.backup(b.pack(b.reopen()), cursor: right, graph: resolved)
+            XCTAssertEqual(unchanged, right)
+        default: throw HistoryIssue.invalid
+        }
+    }
+}

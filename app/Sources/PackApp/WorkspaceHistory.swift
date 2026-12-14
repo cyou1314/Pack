@@ -26,13 +26,17 @@ extension PackDrive: HistoryTransport {
         return try await upload(name: name, properties: tags, data: bytes, namespace: namespace)
     }
 
-    func createHistory() async throws -> File {
+}
+
+extension HistoryTransport {
+    func createHistory() async throws -> PackDrive.File {
         let id = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
         let name = "journal-" + id
         let tags = ["kind": "journal-v2"]
         let key = SymmetricKey(size: .bits256)
-        let file = try await upload(name: name, properties: tags, data: key.withUnsafeBytes { Data($0) })
-        return File(id: file, name: name, appProperties: tags, createdTime: nil)
+        let file = try await appendHistory(name: name, tags: tags, bytes: key.withUnsafeBytes { Data($0) },
+                                           in: "pack-room-v1")
+        return PackDrive.File(id: file, name: name, appProperties: tags, createdTime: nil)
     }
 }
 

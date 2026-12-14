@@ -22,14 +22,14 @@ struct WorkspaceHeader: Codable {
     let room: String
     let repository: String?
 
-    static func takeReceipt() -> Self? {
-        let store = PackPreferences.current
-        guard let url = PackTrialLaunch.current.session?.workspace.appendingPathComponent(".pack-restore-receipt"),
+    static func takeReceipt(from store: PackPreferences = .current) -> Self? {
+        guard let url = store.launch.session?.workspace.appendingPathComponent(".pack-restore-receipt"),
               let data = try? Data(contentsOf: url), let header = try? JSONDecoder().decode(Self.self, from: data),
               header.id != store.string(forKey: "workspace.applied") else { return nil }
         store.set(header.drafts, forKey: "pack.roomDrafts")
         store.set(header.seen, forKey: "pack.lastSeen")
         store.set(header.repository, forKey: "workspace.repository")
+        store.set(header.room, forKey: "workspace.currentRoom")
         store.set(header.id, forKey: "workspace.applied")
         return header
     }

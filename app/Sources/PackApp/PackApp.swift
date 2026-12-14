@@ -73,7 +73,14 @@ final class AppState: ObservableObject {
     @Published var hoveredMessageId: Int?
     @Published var editingMessageId: Int?
     @Published var editingMessageText = ""
-    @Published var currentRoom = "pack-main"
+    private var draftPreferences = PackPreferences.current
+    @Published var currentRoom = "pack-main" {
+        didSet {
+            if draftPreferences.launch.session != nil {
+                draftPreferences.set(currentRoom, forKey: "workspace.currentRoom")
+            }
+        }
+    }
     @Published var rooms: [RoomItem] = []
     @Published var privateExtensionCatalog: AgentWorkflowCatalog?
     @Published var roomDrafts: [String: String] = PackPreferences.current.dictionary(forKey: "pack.roomDrafts") as? [String: String] ?? [:]
@@ -154,12 +161,23 @@ final class AppState: ObservableObject {
     @Published var memberRemovalReport = PackPreferences.current.string(forKey: "pack.memberRemovalReport") ?? ""
     @Published var showRemoveMember = false
     @Published var pendingMembers: [String] = PackPreferences.current.stringArray(forKey: "pack.pendingMembers") ?? []
+    private var loadingWorkspaceDraft = false
     @Published var draftMessage: String = "" {
         didSet {
-            roomDrafts[currentRoom] = draftMessage
-            PackPreferences.current.set(roomDrafts, forKey: "pack.roomDrafts")
+            guard !loadingWorkspaceDraft else { return }
+            persistDraft(draftMessage, in: currentRoom)
         }
     }
+
+    private func persistDraft(_ text: String, in room: String) {
+        if text.isEmpty && draftPreferences.launch.session != nil {
+            roomDrafts.removeValue(forKey: room)
+        } else {
+            roomDrafts[room] = text
+        }
+        draftPreferences.set(roomDrafts, forKey: "pack.roomDrafts")
+    }
+
     @Published var replyByRoom: [String: ReplySnapshot] = [:]
     @Published var sendingReply: ReplySnapshot?
     @Published var sendingMessage: String?
@@ -221,15 +239,34 @@ final class AppState: ObservableObject {
     private var decisionRooms: [Int: String] = [:]
     private var pendingNotification: (kind: String, room: String, id: Int?, member: String?)?
 
+    /// Displaying a missing draft is not an edit. In particular, do not turn a
+    /// synced deletion into an empty string on receipt or the next app launch.
+    func loadWorkspaceDrafts(from preferences: PackPreferences = .current) {
+        draftPreferences = preferences
+        if let receipt = WorkspaceHeader.takeReceipt(from: preferences) {
+            currentRoom = receipt.room
+        } else if preferences.launch.session != nil,
+                  let room = preferences.string(forKey: "workspace.currentRoom"), !room.isEmpty {
+            currentRoom = room
+        }
+        roomDrafts = preferences.dictionary(forKey: "pack.roomDrafts") as? [String: String] ?? [:]
+        lastSeenByRoom = preferences.dictionary(forKey: "pack.lastSeen") as? [String: Int] ?? [:]
+        showCurrentDraft()
+        if preferences.launch.session != nil {
+            preferences.set(roomDrafts, forKey: "pack.roomDrafts")
+        }
+    }
+
+    func showCurrentDraft() {
+        loadingWorkspaceDraft = true
+        draftMessage = roomDrafts[currentRoom] ?? ""
+        loadingWorkspaceDraft = false
+    }
+
     func start() {
         guard pollTask == nil else { return }
-        if let receipt = WorkspaceHeader.takeReceipt() {
-            roomDrafts = receipt.drafts
-            lastSeenByRoom = receipt.seen
-            currentRoom = receipt.room
-        }
+        loadWorkspaceDrafts()
         PackNotifications.shared.start(state: self)
-        draftMessage = roomDrafts[currentRoom] ?? ""
         newNeedsApproval = approvalDefault
         refreshAddrTokenStatus()
         let loaded = PackConfig.load()
@@ -883,7 +920,7 @@ final class AppState: ObservableObject {
         roomLoading = true
         roomSummary = nil
         unreadBoundary = lastSeenByRoom[room]
-        draftMessage = roomDrafts[room] ?? ""
+        showCurrentDraft()
         messages = []; tasks = []; selectedTaskId = nil; highlightedMessageId = nil
         expandedChatTaskId = nil; mentionDismissedText = nil; selection = "room"
         Task { await refresh() }
@@ -912,7 +949,7 @@ final class AppState: ObservableObject {
             do {
                 if let old {
                     _ = try await client.call(name: "room_rename", args: ["room": old, "new_name": name])
-                    if let draft = roomDrafts.removeValue(forKey: old) { roomDrafts[name] = draft; PackPreferences.current.set(roomDrafts, forKey: "pack.roomDrafts") }
+                    if let draft = roomDrafts.removeValue(forKey: old) { persistDraft(draft, in: name) }
                     if currentRoom == old { currentRoom = name }
                 } else if selected.isEmpty {
                     _ = try await client.call(name: "room_create", args: ["name": name])
@@ -1621,7 +1658,7 @@ final class AppState: ObservableObject {
         let existingText = message.room == currentRoom ? draftMessage : (roomDrafts[message.room] ?? "")
         let restored = [existingText, message.body].filter { !$0.isEmpty }.joined(separator: "\n")
         if message.room == currentRoom { draftMessage = restored }
-        else { roomDrafts[message.room] = restored; PackPreferences.current.set(roomDrafts, forKey: "pack.roomDrafts") }
+        else { persistDraft(restored, in: message.room) }
         if let reply = message.reply, existingReply == nil { replyByRoom[message.room] = reply }
         attachmentsByRoom[message.room] = existingAttachments + message.attachments
         failedMessagesByRoom[message.room]?.removeAll { $0.id == message.id }
@@ -1713,8 +1750,7 @@ final class AppState: ObservableObject {
                     showInlineTask = false
                     newNeedsApproval = approvalDefault
                 } else if currentRoom != room && roomDrafts[room] == original {
-                    roomDrafts[room] = ""
-                    PackPreferences.current.set(roomDrafts, forKey: "pack.roomDrafts")
+                    persistDraft("", in: room)
                 }
                 lastActionNote = "已派活"
                 await refresh()

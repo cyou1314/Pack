@@ -4,6 +4,9 @@ import asyncio
 import base64
 import hashlib
 import json
+import os
+import subprocess
+import uuid
 import sqlite3
 import runpy
 import sys
@@ -105,7 +108,7 @@ async def verify_selected_room(workspace, team=None):
 
 async def export(work):
     config = settings(work)
-    ticket = "b" * 32
+    ticket = uuid.uuid4().hex
     async with client(config["ownerToken"]) as owner:
         result = await owner.call_tool("workspace_export", {"ticket": ticket}, raise_on_error=False)
         assert result.is_error
@@ -113,6 +116,12 @@ async def export(work):
         result = await call(dispatcher, "workspace_export", {"ticket": ticket})
     raw = (work / (".pack-export-" + ticket)).read_bytes()
     assert result["bytes"] == len(raw) and config["token"].encode() not in raw
+    assert config["ownerToken"].encode() not in raw
+    agents = json.loads(raw)["agents"]
+    assert "agent-provisioning.json" not in agents
+    for blob in agents.values():
+        content = base64.b64decode(blob, validate=True)
+        assert not any(secret in content for secret in (b"test-private-value", b"synthetic-long-task-key"))
     assert not any(key in raw for key in (b"token_hash", b"claim_token", b"test-private-value"))
     return raw
 
@@ -134,13 +143,15 @@ async def reconnect(work):
         assert restored["id"] == 5 and restored["access_mode"] == "workspace"
 
 
-def seed(work):
+def seed(work, job):
     content = b"test document"
     digest = hashlib.sha256(content).hexdigest()
     files = work / "attachments" / digest[:2]
     files.mkdir(parents=True, exist_ok=True)
     (files / (digest + ".png")).write_bytes(content)
     with sqlite3.connect(work / "pack.db") as db:
+        db.execute("INSERT INTO messages(room_id,author_id,kind,body,created_at) "
+                   "VALUES(1,2,'approval_request','journal-approval',1)")
         db.execute("INSERT INTO attachments VALUES(1,?,'image/png',?,'demo.png',2,1,1,1)", (digest, len(content)))
         db.execute("INSERT INTO members(id,name,role,token_hash,profile,created_at) "
                    "VALUES(5,?,'member','test-private-value','Pack API Agent · openai',1)", (MEMBER,))
@@ -152,15 +163,15 @@ def seed(work):
         db.execute("INSERT INTO collaboration_room_extensions VALUES(1,?,?,NULL)", ("a"*32, "a"*32 + ":1@" + "b"*40))
     root = work / "Agents"
     root.mkdir(mode=0o700)
-    profile = dict(id=PROFILE, providerID="openai", displayName="API", mode="officialAPI", modelID="demo",
+    profile = dict(id=PROFILE, providerID="openai", displayName="API", mode="officialAPI", modelID="gpt-6.2-sol",
                    contextBoundary="packWorkspace", memoryBoundary="packManaged", enabledCapabilities=["chat"],
                    credentialReference=dict(kind="apiKey", vaultKey=PROFILE))
     (root / "agent-registry.json").write_text(json.dumps(dict(schemaVersion=1, profiles=[profile])))
     (root / "agent-provisioning.json").write_text("test-private-value")
     jobs = root / "LongTasks"
     jobs.mkdir(mode=0o700)
-    ident = "11111111-2222-3333-4444-555555555555"
-    (jobs / (ident + ".json")).write_text(json.dumps(dict(schemaVersion=1, id=ident, state="queued", retry={})))
+    assert job["profileID"].lower() == PROFILE
+    (jobs / (str(uuid.UUID(job["id"])) + ".json")).write_text(json.dumps(job))
     return digest
 
 
@@ -171,6 +182,116 @@ def stage(work, raw, *, journal=False):
         prefs["journal"] = True
     request.write_bytes(json.dumps(prefs).encode() + b"\n" + raw)
     request.chmod(0o600)
+
+
+def swift_fixture(root, phase):
+    """Each invocation is a fresh process. A missing test/filter must not silently pass."""
+    env = os.environ.copy()
+    if phase == "seed":
+        env["PACK_TEST_JOURNAL_OUTPUT"] = str(root)
+        name = "AgentLongTaskQueueTests.testPortableJournalJob"
+    else:
+        env.update(PACK_TEST_JOURNAL_ROOT=str(root), PACK_TEST_JOURNAL_PHASE=phase)
+        name = "WorkspaceDiskHistoryTests.testPackagedHistory"
+    subprocess.run(["swift", "test", "--package-path", str(Path(__file__).resolve().parent),
+                    "--skip-build", "--filter", name], env=env, check=True, timeout=120)
+    if phase == "seed":
+        job = json.loads((root / "queued.json").read_bytes())
+        assert job["state"] == "queued" and job["steps"] and job["retry"]["attempt"] == 1
+        return job
+    witness = root / "phase-ok"
+    if witness.read_text() != phase:
+        raise RuntimeError("packaged Swift journal phase was not executed")
+    witness.unlink()
+    print("PASS journal phase:", phase, flush=True)
+
+
+async def change_local_name(work):
+    async with client(settings(work)["token"]) as dispatcher:
+        result = await call(dispatcher, "member_rename", {"name": "owner", "display_name": "Keep local name"})
+        assert result["display_name"] == "Keep local name"
+
+
+async def change_local_avatar(work):
+    with sqlite3.connect(work / "pack.db") as db:
+        used = {json.loads(row[0]).get("combo") for row in db.execute("SELECT avatar FROM members")}
+    species = next(item for item in ("fox", "owl", "wolf") if f"{item}|ocean|none|mint" not in used)
+    combo = dict(species=species, palette="ocean", accessory="none", bg="mint")
+    async with client(settings(work)["token"]) as dispatcher:
+        result = await call(dispatcher, "member_avatar_set", {"name": "owner", "avatar_combo": json.dumps(combo)})
+        return result["avatar"]["combo"]
+
+
+def journal_round_trip(root, hub, log, run_hub, work, raw, digest):
+    b, c = root / "journal", root / "rollback"
+    with run_hub(sys.executable, hub, b, log):
+        original_b = settings(b)
+    with run_hub(sys.executable, hub, c, log):
+        original_c = settings(c)
+    accounts = [settings(work), original_b, original_c]
+    assert all(len({item[key] for item in accounts}) == 3 for key in ("token", "ownerToken"))
+
+    def restored(target, original):
+        assert settings(target) == original
+        receipt = json.loads((target / ".pack-restore-receipt").read_text())
+        assert receipt["room"] == "trial-team" and "journal" not in receipt
+        assert receipt["drafts"] == {"trial-team": "shared-original"}
+        exported = asyncio.run(export(target))
+        assert hashlib.sha256(exported).hexdigest() == receipt["journalBody"]
+        attachment = target / "attachments" / digest[:2] / (digest + ".png")
+        assert hashlib.sha256(attachment.read_bytes()).hexdigest() == digest
+        job = json.loads(next((target / "Agents/LongTasks").glob("*.json")).read_text())
+        assert job["steps"] and job["state"] == "paused" and "retry" not in job
+        assert not (target / "Agents/agent-provisioning.json").exists()
+        with sqlite3.connect(target / "pack.db") as db:
+            assert db.execute("SELECT kind FROM messages WHERE body='journal-approval'").fetchall() == [("chat",)]
+            assert db.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == len(json.loads(raw)["tables"]["messages"])
+            assert db.execute("SELECT text FROM member_memory").fetchone() == ("memory",)
+            assert db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] > 0
+            assert not db.execute("SELECT 1 FROM tasks WHERE status NOT IN ('cancelled','blocked')").fetchone()
+            assert not db.execute("SELECT 1 FROM collaboration_runs WHERE calls_used != 0 OR status='active'").fetchone()
+            assert not db.execute("SELECT 1 FROM members WHERE token_hash='test-private-value'").fetchone()
+            assert not db.execute("PRAGMA foreign_key_check").fetchone()
+        return receipt["id"]
+
+    # A -> encrypted disk journal -> blank B, using the actual packaged launcher.
+    swift_fixture(root, "publish-a")
+    swift_fixture(root, "stage-b")
+    with run_hub(sys.executable, hub, b, log):
+        ticket_b = restored(b, original_b)
+    swift_fixture(root, "adopt-b")
+    with run_hub(sys.executable, hub, b, log):
+        assert restored(b, original_b) == ticket_b
+    for phase in ("restart-b", "offline", "interrupt", "lost-ack", "reconnect-b", "retry-a",
+                  "rollback", "stage-c"):
+        swift_fixture(root, phase)
+    with run_hub(sys.executable, hub, c, log):
+        assert restored(c, original_c) != ticket_b
+    swift_fixture(root, "verify-c")
+    print("PASS journal: 3 isolated trials, durable encrypted fixture, edit/delete, 4 versions, "
+          "interruption and lost ACK, append-only rollback, paused queue and zero provider calls")
+
+    # No new room/message is required for the destination to contain user work.
+    custom = root / "customized"
+    with run_hub(sys.executable, hub, custom, log):
+        asyncio.run(change_local_name(custom))
+    stage(custom, raw, journal=True)
+    with run_hub(sys.executable, hub, custom, log):
+        assert (custom / ".pack-restore-error").read_text() == "occupied"
+        assert not (custom / ".pack-restore-receipt").exists()
+        with sqlite3.connect(custom / "pack.db") as db:
+            assert db.execute("SELECT display_name FROM members WHERE name='owner'").fetchone() == ("Keep local name",)
+    avatar = root / "customized-avatar"
+    with run_hub(sys.executable, hub, avatar, log):
+        expected = asyncio.run(change_local_avatar(avatar))
+    stage(avatar, raw, journal=True)
+    with run_hub(sys.executable, hub, avatar, log):
+        assert (avatar / ".pack-restore-error").read_text() == "occupied"
+        assert not (avatar / ".pack-restore-receipt").exists()
+        with sqlite3.connect(avatar / "pack.db") as db:
+            saved, = db.execute("SELECT avatar FROM members WHERE name='owner'").fetchone()
+            assert json.loads(saved)["combo"] == expected
+    print("PASS restore guard: changing only the owner name or only the avatar prevents replacement")
 
 
 def main():
@@ -190,21 +311,10 @@ def main():
         with run_hub(sys.executable, hub, work, log):
             asyncio.run(after_restart(work, original))
             asyncio.run(verify_selected_room(work, team))
-        digest = seed(work)
+        digest = seed(work, swift_fixture(root, "seed"))
         with run_hub(sys.executable, hub, work, log):
             raw = asyncio.run(export(work))
-        # The v2 journal reuses the blank-only importer. Its receipt must describe
-        # the actual sanitized export, not the pre-import task execution state.
-        journal = root / "journal"
-        with run_hub(sys.executable, hub, journal, log):
-            pass
-        stage(journal, raw, journal=True)
-        with run_hub(sys.executable, hub, journal, log):
-            receipt = json.loads((journal / ".pack-restore-receipt").read_text())
-            after = asyncio.run(export(journal))
-            assert hashlib.sha256(after).hexdigest() == receipt["journalBody"]
-            assert "journal" not in receipt
-            assert all(t["status"] in {"cancelled", "blocked"} for t in json.loads(after)["tables"]["tasks"])
+        journal_round_trip(root, hub, log, run_hub, work, raw, digest)
         target = root / "clean"
         with run_hub(sys.executable, hub, target, log):
             own = settings(target)
