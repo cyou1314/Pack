@@ -252,10 +252,19 @@ final class ChatMediaConversation: ObservableObject {
 }
 
 extension AppState {
-    /// This path is intentionally local to the user's trial, not a room_post
-    /// broadcast to every member. Normal sends, replies and mentions are intact.
+    var characterModeActive: Bool { chatMedia?.character.adopted != nil }
+
+    /// The parser can offer a local media review, never permission to post
+    /// ordinary messages. In role mode even unknown text/replies stay put.
     func prepareMediaIfRequested(text: String, selected: [PendingAttachment]) -> Bool {
-        if mediaTrialSession != nil && CharacterChat.claims(text, active: chatMedia?.character.adopted != nil) {
+        if routeLocalMedia(text: text, selected: selected) { return true }
+        guard characterModeActive else { return false }
+        attachmentNoticeByRoom[currentRoom] = "未发群。请明确角色改动，或先退出角色草稿模式。" + CharacterChat.draftNote
+        return true
+    }
+
+    private func routeLocalMedia(text: String, selected: [PendingAttachment]) -> Bool {
+        if mediaTrialSession != nil && CharacterChat.claims(text) {
             // No fallback to group chat, including invalid references, replies,
             // or mentions. This path is exclusively local until Ark approval.
             do {
@@ -264,7 +273,7 @@ extension AppState {
                 let id = try media.prepareCharacter(text, owner: self, selected: selected, anchor: anchor)
                 attachmentsByRoom[currentRoom] = []
                 draftMessage = ""
-                attachmentNoticeByRoom[currentRoom] = id == nil ? "本次角色参考已清除。" : nil
+                attachmentNoticeByRoom[currentRoom] = id == nil ? "本次角色参考已清除，已恢复普通群聊。" : nil
                 mediaFocus = id
             } catch CharacterContinuity.Problem.locked {
                 attachmentNoticeByRoom[currentRoom] = "这项已锁定，未发送。如需替换，请附图重新采用。" + CharacterChat.draftNote
@@ -352,6 +361,18 @@ struct ChatMediaTimeline: View {
                     ChatMediaBubble(state: state, conversation: conversation, card: edit.card).id(edit.card.id)
                 }
             }
+        }
+    }
+}
+
+@MainActor
+struct CharacterComposerNotice: View {
+    @ObservedObject var conversation: ChatMediaConversation
+
+    var body: some View {
+        if conversation.character.adopted != nil {
+            Text(CharacterChat.modeNotice + CharacterChat.draftNote)
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
 }

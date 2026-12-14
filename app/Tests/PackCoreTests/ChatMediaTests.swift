@@ -124,8 +124,7 @@ final class ChatMediaTests: XCTestCase {
         XCTAssertThrowsError(try CharacterChat.parse("只把服装改成灰色或蓝色"))
         XCTAssertThrowsError(try CharacterChat.parse("只把服装改成灰色，发型改成卷发"))
         XCTAssertThrowsError(try CharacterChat.parse("只参考风格，生成一张图"))
-        XCTAssertTrue(CharacterChat.claims("换一下", active: true))
-        XCTAssertFalse(CharacterChat.claims("明天见", active: true))
+        XCTAssertFalse(CharacterChat.claims("明天见"))
         XCTAssertThrowsError(try CharacterChat.parse("只把服装改成黑裙同时发型变长"))
         XCTAssertFalse(CharacterChat.claims("生成一张图片，两个人在雨中散步"))
         XCTAssertNil(media.currentEdit)
@@ -652,7 +651,9 @@ final class ChatMediaTests: XCTestCase {
         XCTAssertEqual(state.draftMessage, edit)
         XCTAssertNil(media.currentEdit)
         try await adoptSource()
-        for text in ["只把服装改一下", "只把发型换一下", "换一下", "再改改",
+        XCTAssertTrue(state.characterModeActive)
+        for text in ["请把蓝西装换个颜色", "不喜欢这个，换一下", "明天见", "@小林 明天见",
+                     "只把服装改一下", "只把发型换一下", "换一下", "再改改",
                      "只换服装", "只把发型改成长发", "只把服装改成红色或蓝色", "只参考风格"] {
             say(text)
             XCTAssertNil(media.currentEdit)
@@ -660,6 +661,22 @@ final class ChatMediaTests: XCTestCase {
             XCTAssertEqual(state.roomDrafts[target.room], text)
             XCTAssertTrue(state.attachmentNoticeByRoom[target.room]?.contains(CharacterChat.draftNote) == true)
         }
+        state.replyByRoom[target.room] = ReplySnapshot(author: "owner", text: "share-proof")
+        say("这句也别发")
+        XCTAssertEqual(state.draftMessage, "这句也别发")
+        state.replyByRoom[target.room] = nil
+        state.showInlineTask = true
+        say("不喜欢这个，换一下")
+        XCTAssertFalse(state.inlineTaskSending)
+        XCTAssertFalse(state.inlineTaskError.isEmpty)
+        state.showInlineTask = false
+        let retry = FailedChatMessage(id: UUID(), room: target.room, body: "prior", wireBody: "prior",
+                                      reply: nil, attachments: [])
+        state.failedMessagesByRoom[target.room] = [retry]
+        state.retryFailedMessage(retry)
+        XCTAssertNil(state.sendingMessage)
+        XCTAssertEqual(state.failedMessageNotices[retry.id], CharacterChat.modeNotice)
+        state.failedMessagesByRoom[target.room] = []
         say(edit)
         let dismissed = try XCTUnwrap(media.currentEdit?.card)
         media.discard(dismissed, room: target.roomID)
@@ -671,6 +688,8 @@ final class ChatMediaTests: XCTestCase {
         XCTAssertNil(media.character.adopted)
         state.connected = true
         XCTAssertNil(media.currentCharacter)
+        XCTAssertFalse(state.characterModeActive)
+        XCTAssertFalse(state.prepareMediaIfRequested(text: "明天见", selected: []))
         await media.confirm(forgotten, room: target.roomID, key: key)
         try await adoptSource()
         say(edit)
@@ -714,6 +733,13 @@ final class ChatMediaTests: XCTestCase {
         XCTAssertFalse(wire.prompt.contains("白衬衫"))
         XCTAssertEqual(media.cards.first(where: { $0.id == draft.card.id })?.status, .completed)
         await media.confirm(draft.card, room: target.roomID, key: key)
+        // A separate, clearly specified media request still needs one
+        // ordinary approval and never inherits the adopted image.
+        say("生成一张图片，蓝色海边")
+        let independent = try XCTUnwrap(media.cards.first(where: { $0.status == .review }))
+        XCTAssertNil(independent.reference)
+        XCTAssertEqual(wire.posts, initial + 1)
+        media.discard(independent, room: target.roomID)
         try await attach()
         say(style)
         let pure = try XCTUnwrap(media.currentEdit)
@@ -733,6 +759,7 @@ final class ChatMediaTests: XCTestCase {
         XCTAssertEqual(wire.posts, initial + 2)
         XCTAssertTrue(state.failedMessagesByRoom[target.room, default: []].isEmpty)
         print("PASS character chat: owner composer, local adoption, stale approvals blocked, one edit image, text-only style 0 images")
+        print("PASS role draft gate: unknown text, replies, retry and task held; offline forget restores normal routing")
     }
 
     func testComposerPlansDoNotTreatOrdinaryMessagesAsApprovals() throws {

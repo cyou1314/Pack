@@ -1743,6 +1743,13 @@ final class AppState: ObservableObject {
 
     private func sendChat(_ message: FailedChatMessage, client: HubClient, retry: Bool,
                           approved: AttachmentPostReview? = nil) {
+        // Also guard the retry and pre-existing approval paths, which bypass
+        // the current composer's parser. Adoption is never a room permission.
+        guard !characterModeActive else {
+            attachmentNoticeByRoom[currentRoom] = CharacterChat.modeNotice
+            if retry { failedMessageNotices[message.id] = CharacterChat.modeNotice }
+            return
+        }
         if !message.attachments.isEmpty && localAttachmentReviewRequired {
             guard let session = draftPreferences.launch.session, let target = agentReplyTarget(),
                   target.room == message.room, target.hubURL == PackTrialLaunch.hubURL else {
@@ -1886,7 +1893,7 @@ final class AppState: ObservableObject {
 
     func submitComposer() {
         if showInlineTask {
-            if mediaTrialSession != nil && CharacterChat.claims(draftMessage, active: chatMedia?.character.adopted != nil) {
+            if characterModeActive || (mediaTrialSession != nil && CharacterChat.claims(draftMessage)) {
                 inlineTaskError = "请关闭派活。角色参考仅在本机对话处理。" + CharacterChat.draftNote
                 return
             }
