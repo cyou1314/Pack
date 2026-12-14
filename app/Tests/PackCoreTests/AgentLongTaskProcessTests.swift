@@ -16,7 +16,8 @@ private actor RestartSecrets: AgentSecretBackend {
 }
 
 private enum RestartCase: String, CaseIterable {
-    case committed, stale, rejected, interrupted
+    // Keep the in-flight SIGKILL case last so all other seed states reach disk.
+    case committed, stale, rejected, failedCheckpoint, interrupted
 }
 
 private struct RestartTransport: AgentHTTPTransport {
@@ -33,6 +34,13 @@ private struct RestartTransport: AgentHTTPTransport {
         guard item != 0 else { throw AgentProviderError.invalidHTTPResponse }
         if scenario == .rejected {
             return .init(statusCode: 401, headers: [:], body: Data("{}".utf8))
+        }
+        if seed && scenario == .failedCheckpoint && item == 1 {
+            // The first real queue request reached the mock. Make only its checkpoint
+            // directory unavailable: the journal, result store and ledger remain writable.
+            let queue = directory.appendingPathComponent("LongTasks")
+            try FileManager.default.moveItem(at: queue, to: directory.appendingPathComponent("saved-queue"))
+            try Data("offline".utf8).write(to: queue, options: .withoutOverwriting)
         }
         if seed && scenario == .interrupted && item == 2 {
             // The journal and hold have been persisted. No response will reach Pack.
@@ -160,7 +168,10 @@ final class AgentLongTaskProcessTests: XCTestCase {
         try Data(id.uuidString.utf8).write(to: root.appendingPathComponent("nonce"))
         for phase in ["seed", "recover", "verify"] {
             try await child(id, phase: phase)
+            let checkpoint = root.appendingPathComponent(RestartCase.failedCheckpoint.rawValue)
+            XCTAssertEqual(try calls(checkpoint), phase == "seed" ? [1] : [1, 2, 3])
             print("PASS long-task process: \(phase)")
+            print("PASS checkpoint-recovery: \(phase) · calls \(try calls(checkpoint))")
         }
     }
 
@@ -189,6 +200,19 @@ final class AgentLongTaskProcessTests: XCTestCase {
         let client = AgentProviderClient(registry: registry, vault: vault, journal: journal,
             costLedger: try AgentCostLedger(directory: root),
             transport: RestartTransport(directory: root, scenario: scenario, seed: seed))
+        if scenario == .failedCheckpoint && phase == "recover" {
+            let path = root.appendingPathComponent("LongTasks")
+            XCTAssertEqual(try Data(contentsOf: path), Data("offline".utf8))
+            // A new process must not silently start an empty queue over the obstruction.
+            XCTAssertThrowsError(try AgentLongTaskQueue(directory: root, registry: registry,
+                                                       journal: journal, client: client))
+            try fm.moveItem(at: path, to: root.appendingPathComponent("offline-witness"))
+            try fm.moveItem(at: root.appendingPathComponent("saved-queue"), to: path)
+            let files = try fm.contentsOfDirectory(at: path, includingPropertiesForKeys: nil)
+            XCTAssertEqual(files.count, 1)
+            let original = try XCTUnwrap(files.first)
+            XCTAssertEqual(try Data(contentsOf: original), try Data(contentsOf: root.appendingPathComponent("before")))
+        }
         let queue = try AgentLongTaskQueue(directory: root, registry: registry, journal: journal, client: client)
         await queue.restore()
         if seed {
@@ -205,6 +229,27 @@ final class AgentLongTaskProcessTests: XCTestCase {
                     budgetScopeID: scenario == .committed ? job : UUID(),
                     runBudgetLimitMicrosUSD: review.budgetMicrosUSD,
                     approvedTarget: first.approval, isLongTask: true, beforeDispatch: {})
+            case .failedCheckpoint:
+                let path = root.appendingPathComponent("LongTasks")
+                    .appendingPathComponent(job.uuidString.lowercased() + ".json")
+                try fm.copyItem(at: path, to: root.appendingPathComponent("before"))
+                await queue.setOnline(true)
+                await queue.waitForWorker()
+                // Seed is intentionally killed later. Throw rather than relying on
+                // the exit code of this worker to propagate any assertion failure.
+                let initial = await queue.snapshots()
+                let record = await journal.record(review.job.steps[0].id)
+                let reservations = await queue.costs(jobID: job)
+                guard initial.first?.phase == .blocked, initial.first?.completed == 0,
+                      record?.state == .completed, record?.response?.text == "Result 1",
+                      reservations.count == 1, reservations.first?.state == .settled,
+                      reservations.first?.executionID == record?.executionID else {
+                    throw AgentLongTaskError.stateChanged
+                }
+                await queue.setOnline(false)
+                await queue.setOnline(true)
+                await queue.waitForWorker()
+                guard try calls(root) == [1] else { throw AgentLongTaskError.stateChanged }
             case .rejected, .interrupted:
                 await queue.setOnline(true)
                 await queue.waitForWorker()
@@ -222,11 +267,16 @@ final class AgentLongTaskProcessTests: XCTestCase {
         let second = job.items[1].id
         if phase == "recover" {
             switch scenario {
-            case .committed:
+            case .committed, .failedCheckpoint:
                 XCTAssertEqual(job.completed, 1)
                 XCTAssertTrue(job.waitingForNetwork)
                 let result = try await queue.result(jobID: id, stepID: first)
                 XCTAssertEqual(result.text, "Result 1")
+                if scenario == .failedCheckpoint {
+                    let onDisk = try AgentLongTaskStore(root: root).load()
+                    XCTAssertEqual(onDisk[id]?.steps.map(\.state), [.completed, .pending, .pending])
+                    XCTAssertEqual(try calls(root), [1]) // repaired while still offline
+                }
             case .stale:
                 XCTAssertEqual(job.phase, .blocked)
                 XCTAssertEqual(job.completed, 0)
@@ -287,10 +337,12 @@ final class AgentLongTaskProcessTests: XCTestCase {
             XCTAssertTrue(report.contains("2. 2.md（需人工核对，已跳过）"))
             XCTAssertFalse(report.contains("Result 2"))
             XCTAssertEqual(try calls(root), [1, 2, 3])
-        case .committed:
+        case .committed, .failedCheckpoint:
             XCTAssertEqual(final.phase, .finished)
             XCTAssertEqual(final.completed, 3)
+            XCTAssertEqual(costs.count, 3)
             XCTAssertEqual(costs.filter { $0.state == .settled }.count, 3)
+            XCTAssertEqual(Set(costs.map(\.executionID)), Set(job.items.map(\.id)))
             XCTAssertFalse(report.contains("## 缺项"))
             XCTAssertEqual(try calls(root), [1, 2, 3])
         }

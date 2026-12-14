@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Exercise selected rooms, parallel work, account handoff and delegated subrooms."""
 import asyncio
+import base64
+import json
 import os
 import sqlite3
 import tempfile
@@ -25,6 +27,57 @@ def denied(value):
     assert "error" in value, value
 
 
+async def check_attachment_lifecycle(send):
+    """Two chat posts share the bytes, but each has its own publication."""
+    room = "pack-main"
+    pixel = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/"
+             "x8AAwMCAO+/lZkAAAAASUVORK5CYII=")
+
+    async def publish(name):
+        upload = confirmed(await send("owner", "attachment_put", room=room, filename=name,
+                                      mime="image/png", data_base64=pixel))
+        aid = upload["attachment_id"]
+        post = confirmed(await send("owner", "room_post", room=room, body=name,
+                                    attachment_ids=json.dumps([aid])))
+        return post["message_id"], aid, upload["sha256"]
+
+    first, old_id, digest = await publish("first.png")
+    second, live_id, same_digest = await publish("second.png")
+    assert first != second and old_id != live_id and digest == same_digest
+    path = Path(hub._attach_path(digest, "image/png"))
+
+    async def check_peer(deleted):
+        for tool in ("room_read_new", "inbox_pull"):
+            response = confirmed(await send("muse-a", tool, room=room, since_id=first - 1))
+            messages = {row["id"]: row for row in response["messages"]}
+            assert messages[first]["deleted"] == deleted
+            assert [a["id"] for a in messages[first]["attachments"]] == ([] if deleted else [old_id])
+            assert [a["id"] for a in messages[second]["attachments"]] == [live_id]
+        visible = confirmed(await send("muse-a", "attachment_list", room=room))
+        assert [a["id"] for a in visible["attachments"]] == ([live_id] if deleted else [old_id, live_id])
+        scoped = confirmed(await send("muse-a", "attachment_list", room=room, message_id=first))
+        assert [a["id"] for a in scoped["attachments"]] == ([] if deleted else [old_id])
+        original = await send("muse-a", "attachment_get", attachment_id=old_id)
+        if deleted:
+            assert "no such attachment" in original.get("error", ""), original
+        else:
+            assert confirmed(original)["data_base64"] == pixel
+        live = confirmed(await send("muse-a", "attachment_get", attachment_id=live_id))
+        assert live["data_base64"] == pixel
+
+    await check_peer(False)
+    confirmed(await send("owner", "message_delete", message_id=first))
+    await check_peer(True)
+    confirmed(await send("owner", "message_delete", message_id=second))
+    assert not confirmed(await send("muse-a", "attachment_list", room=room))["attachments"]
+    assert path.read_bytes() == base64.b64decode(pixel)
+    with sqlite3.connect(hub.DB_PATH) as db:
+        rows = db.execute("SELECT id, message_id FROM attachments WHERE id IN (?, ?) ORDER BY id",
+                          (old_id, live_id)).fetchall()
+        assert rows == [(old_id, first), (live_id, second)]
+    print("PASS chat attachment lifecycle: deleted links hidden, independent live reference and bytes preserved")
+
+
 async def scenario(port, dispatcher):
     async def register(name, provider="", profile=""):
         return confirmed(await call(port, dispatcher, "member_register",
@@ -43,6 +96,8 @@ async def scenario(port, dispatcher):
 
     async def send(actor, tool_name, **args):
         return await call(port, dispatcher if actor == "dispatcher" else tokens[actor], tool_name, args)
+
+    await check_attachment_lifecycle(send)
 
     async def quota(member, percent):
         confirmed(await send(member, "heartbeat"))
