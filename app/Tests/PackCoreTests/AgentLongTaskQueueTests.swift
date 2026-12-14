@@ -351,10 +351,16 @@ final class AgentLongTaskQueueTests: XCTestCase {
         await reopened.restore()
         let sheet = try await reopened.delivery(id)
         XCTAssertEqual(sheet.items.map(\.evidence), [.cancelled, .unverified, .notSent])
+        XCTAssertTrue(sheet.summary.contains("发送前取消 1"))
+        XCTAssertEqual(sheet.next, "第 1 项发送前已取消。可跳过这一项或结束任务。")
         let report = try await reopened.report(id)
         XCTAssertTrue(report.contains("1. Source-01.md（尚无交付） · 发送前已取消"))
         XCTAssertTrue(report.contains("2. Source-02.md（尚无交付） · 记录缺失或不符，请人工核对"))
         XCTAssertFalse(report.contains("未结算预留") || report.contains("可能已提交"))
+        XCTAssertFalse(report.contains("账单"))
+        try await reopened.skipUncertain(id)
+        let skipped = try await reopened.report(id)
+        XCTAssertTrue(skipped.contains("1. Source-01.md（已跳过） · 发送前已取消"))
         let calls = await fixture.provider.calls
         XCTAssertTrue(calls.isEmpty)
     }

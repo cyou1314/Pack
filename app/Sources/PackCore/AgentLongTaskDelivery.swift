@@ -60,7 +60,8 @@ package struct AgentLongTaskDelivery: Sendable {
         }
 
         var missingLine: String {
-            let tag = state == .omitted ? "需人工核对，已跳过" : "尚无交付"
+            let skipped = evidence == .cancelled && heldMicrosUSD == nil ? "已跳过" : "需人工核对，已跳过"
+            let tag = state == .omitted ? skipped : "尚无交付"
             return "- \(number). \(source)（\(tag)） · \(detail)"
         }
     }
@@ -84,11 +85,16 @@ package struct AgentLongTaskDelivery: Sendable {
     package var summary: String {
         let saved = items.filter { $0.evidence == .saved }.count
         let unsent = items.filter { $0.evidence == .notSent }.count
-        let checking = items.filter { [.uncertain, .unverified, .rejected].contains($0.evidence) }.count
+        let cancelled = items.filter { $0.evidence == .cancelled }.count
+        let checking = items.filter {
+            [.uncertain, .unverified, .rejected].contains($0.evidence)
+                || ($0.heldMicrosUSD != nil && $0.evidence != .active)
+        }.count
         var fields = ["已保存 \(saved) / \(items.count)"]
         if checking > 0 { fields.append("待核对 \(checking)") }
         if unsent > 0 { fields.append("尚未发送 \(unsent)") }
-        if snapshot.omitted > 0 { fields.append("已跳过 \(snapshot.omitted)") }
+        if cancelled > 0 { fields.append("发送前取消 \(cancelled)") }
+        if snapshot.omitted > 0 { fields.append("其中已跳过 \(snapshot.omitted)") }
         return fields.joined(separator: " · ")
     }
 
@@ -109,6 +115,12 @@ package struct AgentLongTaskDelivery: Sendable {
             if let check = items.first(where: {
                 $0.heldMicrosUSD != nil || [.uncertain, .rejected, .unverified].contains($0.evidence)
             }) {
+                if check.evidence == .cancelled || check.evidence == .notSent {
+                    return "任务已结束，不会续跑。请核对第 \(check.number) 项的本机预留。"
+                }
+                if check.evidence == .unverified {
+                    return "任务已结束，不会续跑。请核对第 \(check.number) 项的本机记录。"
+                }
                 return "任务已结束，不会续跑。请先核对第 \(check.number) 项的服务商记录与账单。"
             }
             return snapshot.completed == items.count ? "全部结果已记录，可逐项查看或导出。" : "任务已结束，缺项不会补发。"
@@ -116,6 +128,10 @@ package struct AgentLongTaskDelivery: Sendable {
         guard let first else { return "请核对本机任务记录。" }
         let at = "第 \(first.number) 项"
         if snapshot.phase == .needsReview {
+            if first.evidence == .cancelled {
+                let note = first.heldMicrosUSD == nil ? "" : "请核对本机预留。"
+                return at + "发送前已取消。" + note + "可跳过这一项或结束任务。"
+            }
             return at + "待核对。请先查服务商记录和账单，再决定是否跳过或结束。"
         }
         if [.uncertain, .rejected, .unverified].contains(first.evidence) {

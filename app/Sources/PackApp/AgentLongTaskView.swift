@@ -85,7 +85,7 @@ struct AgentLongTaskView: View {
         }
         var detail: String {
             switch self {
-            case .skip: return "请先核对服务商记录与账单。跳过不会释放已有预留，继续处理剩余资料需另行操作。"
+            case .skip: return "跳过不会重发这一项，也不会释放已有预留。继续处理剩余资料需另行操作，可能产生费用。"
             case .finish: return "结束后不会续跑。交付单会保留已有结果、待核对记录和未发送项。"
             case .increase: return "之前的费用和未核对的预留都计入新上限。"
             case .renew: return "沿用原 Agent、费率、资料和任务编号。"
@@ -254,7 +254,7 @@ struct AgentLongTaskView: View {
                     Button("续批预算…") { confirmation = .increase }
                         .disabled(Self.parseBudget(newBudget).map { $0 <= job.budgetMicrosUSD } ?? true)
                 case .needsReview:
-                    Button("处理待核对项…") { confirmation = .skip }
+                    Button("处理当前项…") { confirmation = .skip }
                 case .finished:
                     EmptyView()
                 }
@@ -320,7 +320,7 @@ struct AgentLongTaskView: View {
         case .queued: return job.inFlight == nil ? "排队中" : "处理中"
         case .paused: return "已暂停"
         case .budget: return "预算待续批"
-        case .needsReview: return "待核对服务商结果"
+        case .needsReview: return "等待手动处理"
         case .blocked: return "等待配置或存储恢复"
         case .expired: return "等待重新授权时间"
         case .finished: return job.completed == job.items.count ? "已完成" : "已结束 · 有缺项"
