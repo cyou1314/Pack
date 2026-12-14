@@ -142,6 +142,8 @@ final class AppState: ObservableObject {
     @Published var catalogItems: [[String: Any]] = []
     @Published var catalogNote = ""
     @Published var catalogArgument = ""
+    @Published var chatMedia: ChatMediaConversation?
+    @Published var mediaFocus: UUID?
     @Published var attachmentsByRoom: [String: [PendingAttachment]] = [:]
     @Published var attachmentNoticeByRoom: [String: String] = [:]
     @Published var attachmentImages: [Int: NSImage] = [:]
@@ -243,6 +245,9 @@ final class AppState: ObservableObject {
     /// synced deletion into an empty string on receipt or the next app launch.
     func loadWorkspaceDrafts(from preferences: PackPreferences = .current) {
         draftPreferences = preferences
+        if let session = preferences.launch.session, chatMedia == nil {
+            chatMedia = ChatMediaConversation(session: session)
+        }
         if let receipt = WorkspaceHeader.takeReceipt(from: preferences) {
             currentRoom = receipt.room
         } else if preferences.launch.session != nil,
@@ -1236,6 +1241,7 @@ final class AppState: ObservableObject {
                 guard let attachmentID = optIntVal(result["attachment_id"]), attachmentID > 0 else { throw HubError.badResponse("上传结果缺少附件编号") }
                 guard let index = attachmentsByRoom[room]?.firstIndex(where: { $0.id == id }) else { return }
                 attachmentsByRoom[room]?[index].uploadedID = attachmentID
+                if chatMedia != nil { attachmentsByRoom[room]?[index].preparedBytes = prepared.data }
                 attachmentsByRoom[room]?[index].preview = NSImage(data: prepared.data)
                 attachmentsByRoom[room]?[index].uploading = false
             } catch {
@@ -1595,6 +1601,7 @@ final class AppState: ObservableObject {
         }
         let body = draftMessage.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !body.isEmpty || !selected.isEmpty else { return }
+        if prepareMediaIfRequested(text: body, selected: selected) { return }
         guard let ownerClient else { lastActionNote = "操作失败：缺少 owner 凭证"; return }
         let reply = replyByRoom.removeValue(forKey: room)
         let outgoing = FailedChatMessage(id: UUID(), room: room, body: body,

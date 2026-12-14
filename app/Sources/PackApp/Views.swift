@@ -541,6 +541,11 @@ private struct RoomView: View {
     @ObservedObject var state: AppState
     let startCollaboration: (Int) -> Void
     private var visibleMessages: [RoomMessage] { state.messages.filter { !["task_card", "report", "question_answer"].contains($0.kind) } }
+    @ViewBuilder private func media(after id: Int?, visible: Set<Int>) -> some View {
+        if let conversation = state.chatMedia {
+            ChatMediaTimeline(state: state, conversation: conversation, anchor: id, visible: visible)
+        }
+    }
     var body: some View {
         VStack(spacing: 0) {
         if !state.roomLoading && !state.messages.isEmpty, let summary = state.roomSummary {
@@ -562,6 +567,7 @@ private struct RoomView: View {
                 } else if state.messages.isEmpty {
                     EmptyRoomView(state: state)
                 }
+                let visible = Set(visibleMessages.map(\.id))
                 ForEach(visibleMessages) { message in
                     if let boundary = state.unreadBoundary, visibleMessages.first(where: { $0.id > boundary })?.id == message.id {
                         HStack { Rectangle().fill(DesignTokens.hairline).frame(height: DesignTokens.boardLine); Text("未读消息").font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.subText); Rectangle().fill(DesignTokens.hairline).frame(height: DesignTokens.boardLine) }
@@ -576,7 +582,9 @@ private struct RoomView: View {
                         .transition(.opacity.combined(with: .offset(y: DesignTokens.motionOffset)))
                         .overlay(RoundedRectangle(cornerRadius: DesignTokens.radiusCard).stroke(state.highlightedMessageId == message.id ? DesignTokens.blue : Color.clear, lineWidth: DesignTokens.boardHighlightLine).allowsHitTesting(false))
                         .id(message.id)
+                    media(after: message.id, visible: visible)
                 }
+                media(after: nil, visible: visible)
                 ForEach(state.failedMessagesByRoom[state.currentRoom] ?? []) { failed in
                     if state.sendingFailedID != failed.id {
                         FailedMessageRow(state: state, message: failed)
@@ -595,6 +603,8 @@ private struct RoomView: View {
                 .padding(.horizontal, DesignTokens.chatInset).padding(.vertical, DesignTokens.chatVerticalInset)
         }.onAppear {
             if let id = state.highlightedMessageId { proxy.scrollTo(id, anchor: .center) }
+        }.onChange(of: state.mediaFocus) { _, id in
+            if let id { withAnimation(DesignTokens.animStd) { proxy.scrollTo(id, anchor: .bottom) } }
         }.onChange(of: state.highlightedMessageId) { id in
             if let id { withAnimation(DesignTokens.animStd) { proxy.scrollTo(id, anchor: .center) } }
         }

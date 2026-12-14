@@ -14,20 +14,22 @@ struct MediaPlan: Equatable, Codable {
     var model: String { kind == .image ? "doubao-seedream-5-0-flash-260915" : "doubao-seedance-2-0-260128" }
     var ratio: String { portrait ? "9:16" : "16:9" }
     var size: String { portrait ? "720x1280" : "1280x720" }
-    var estimateFen: Int { kind == .image ? 12 : (497 * seconds + 4) / 5 }
+    var estimateFen: Int { kind == .image ? 12 : (9936 * seconds + 99) / 100 }
     var holdFen: Int { kind == .image ? 12 : seconds * 120 }
 
     // Parse only the owner's composer, never received chat, quoted messages or model output.
     static func parse(_ raw: String, references: Int) throws -> Self? {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let compact = text.filter { !$0.isWhitespace }.lowercased()
+        let compact = text.replacingOccurrences(of: "：", with: ":").filter { !$0.isWhitespace }.lowercased()
         func matches(_ pattern: String) -> Bool { compact.range(of: pattern, options: .regularExpression) != nil }
         guard !matches(#"(@|提示词|如何|怎么|能否|能不能|不要生成|别生成|不用生成|为什么|教程|费用|多少钱|举例|假如|是否|[?？])"#),
               matches(#"^(请|请你|帮我|给我|麻烦|再|直接|用|按|参考|把|根据|将|画|绘制|生成|制作|做|生图|来一)"#) else { return nil }
-        let video = matches(#"(生成|做成|制作|做|转为|转成|出|来一).{0,18}(视频|短片|动画)|图生视频"#)
+        let video = !matches(#"视频封面|视频海报"#) && matches(#"(生成|做成|制作|做|转为|转成|出|来一).{0,18}(视频|短片|动画)|图生视频"#)
         let image = matches(#"(生成|做成|绘制|画|制作|做|出|来一).{0,16}(图|照片|海报|插画|剧照|画面)|生图|参考图.{0,6}生成一版|画一张"#)
         guard image || video else { return nil }
-        guard references <= 1, references > 0 || !matches(#"(这张|参考图|这幅|上传的图|图生图|图生视频)"#),
+        guard !matches(#"--[a-z]|[一二三四五六七八九十几两多]+秒|[二三四五六七八九十两多2-9](条|段|个|版)|[0-9]+[～~–至到-][0-9]+秒"#),
+              !matches(#"视频封面|视频海报"#) || image,
+              references <= 1, references > 0 || !matches(#"(这张|参考图|这幅|上传的图|图生图|图生视频)"#),
               text.utf8.count <= 4000, !matches(#"(21:9|1:1|4:3|3:4|4k|1080p|多张|多版|[二三四五2-9]张)"#)
         else { throw ChatMediaError.invalid }
         var seconds = 0
@@ -49,10 +51,11 @@ func mediaDigest(_ bytes: Data) -> String {
 }
 
 struct MediaCard: Identifiable, Codable, Equatable {
-    enum Status: String, Codable { case review, cancelled, uncertain, polling, failed, completed }
+    enum Status: String, Codable { case review, cancelled, uncertain, polling, downloading, failed, completed }
     let id: UUID
     let trial: String
     let room: Int
+    let anchor: Int?
     let plan: MediaPlan
     let reference: String?
     let created: Date
@@ -112,7 +115,7 @@ struct ArkMedia {
     private let base = "https://ark.cn-beijing.volces.com/api/v3/"
     static let imageMax = 10 * 1024 * 1024
     static let movieMax = 64 * 1024 * 1024
-    enum Response { case image(Data), accepted(String), waiting, failed, video(Data, Int?) }
+    enum Response { case image(Data), accepted(String), waiting, failed, download(URL?, Int?) }
 
     static func validKey(_ value: String) -> Bool {
         (16...256).contains(value.utf8.count) && value.utf8.allSatisfy { (33...126).contains($0) }
@@ -159,12 +162,15 @@ struct ArkMedia {
         guard let json = try JSONSerialization.jsonObject(with: raw) as? [String: Any] else {
             throw ChatMediaError.uncertain
         }
-        if json["error"] != nil { return .failed }
+        if json["error"] is [String: Any] { return .failed }
         if plan.kind == .video {
             guard let id = json["id"] as? String, Self.validID(id) else { throw ChatMediaError.uncertain }
             return .accepted(id)
         }
-        guard let rows = json["data"] as? [[String: Any]], rows.count == 1,
+        guard json["model"] as? String == plan.model,
+              let usage = json["usage"] as? [String: Any], usage["generated_images"] as? Int == 1,
+              let rows = json["data"] as? [[String: Any]], rows.count == 1, !(rows.first?["error"] is [String: Any]),
+              (rows.first?["size"] as? String ?? plan.size) == plan.size,
               let value = rows.first?["b64_json"] as? String, let data = Data(base64Encoded: value),
               data.count <= Self.imageMax else { throw ChatMediaError.uncertain }
         return .image(data)
@@ -181,11 +187,14 @@ struct ArkMedia {
         case "queued", "running": return .waiting
         case "failed", "cancelled", "expired": return .failed
         case "succeeded":
-            guard let content = json["content"] as? [String: Any], let signed = content["video_url"] as? String,
-                  let link = URL(string: signed), Self.permitsDownload(link) else { throw ChatMediaError.invalid }
+            let content = json["content"] as? [String: Any]
             let usage = json["usage"] as? [String: Any]
-            let video = try await wire.request(link, key: nil, body: nil, limit: Self.movieMax)
-            return .video(video, usage?["total_tokens"] as? Int)
+            let total = usage?["total_tokens"] as? Int
+            let completed = usage?["completion_tokens"] as? Int
+            let count = completed ?? total
+            let valid = (total == nil || completed == nil || total == completed) && (count ?? -1) >= 0
+            let url = (content?["video_url"] as? String).flatMap { URL(string: $0) }
+            return .download(url, valid ? count : nil)
         default: throw ChatMediaError.invalid
         }
     }
