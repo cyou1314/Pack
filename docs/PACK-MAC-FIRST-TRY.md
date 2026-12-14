@@ -55,6 +55,8 @@ GitHub Actions 会在解压后的同版测试 Hub 上，用两个合成成员验
 - **中断与重启**：提交前先落本地预留。未收到明确回执时不自动补发；图片虽已计量但无法验证时会单独提示。已拿到视频任务号后只查询原任务，最多连续查询 90 次（间隔 8 秒）。暂停、离开房间、关机或退出不代表取消或退款；重开同一试用目录，在原卡输入同一密钥继续查询下载。请尽快领取（通常任务可查 7 天，返回链接有效 24 小时）。未知、未完成及未领取记录持续占用预留；手动结束前先查方舟，结束后此卡不可恢复，提交起 24 小时内仍计入预留。
 - **本机保存**：选择附件沿用本机 Hub 暂存，只有明确发群聊的附件会进入普通消息和工作区备份。对话媒体卡和生成文件另存于本机私有试用目录（最多 500 条、共 512 MiB，图片上限 10 MiB、视频 64 MiB），不随工作区备份，不是跨设备共享消息。输入框普通草稿可能按原设置备份，不要在正文粘贴密钥。成品可预览、另存；图片可附到下一条消息，仍需手动发送，视频不作为 Hub 群聊附件。
 
+**两条图片对照用例（先只看确认卡）**：无附图时输入「生成一张竖版图片，原创成年角色，清晰有辨识度的五官、自然肤质」，这是文字审美要求，不是指定身份。再附一张自己有权使用的虚构成年角色图，输入「用这张图生成一版竖版角色定妆照，保留五官特点」，核对仅这一张参考图，授权后才发给方舟；不能保证精确同脸。这两项只针对静帧，不支持 3:4 海报、人物脸首帧视频、保留对白与环境声但去掉配乐等有声工作流。
+
 自动化回归：在 macOS 的 `app` 目录执行 `swift test --filter ChatMediaTests`。用合成 JPEG、实际编解码的 MP4、注入的模拟传输与已暂存附件走 `AppState.submitComposer`，不调用方舟，不覆盖文件选择器、真实上传、鼠标交互或真实扣费。另见方舟 [图片 API](https://console.volcengine.com/ark/region:cn-beijing/docs/image-generation-api)、[创建视频](https://console.volcengine.com/ark/region:cn-beijing/docs/create-video-generation-task-api)、[查询回执](https://console.volcengine.com/ark/region:cn-beijing/docs/get-video-generation-task-api)、[价格表](https://console.volcengine.com/ark/region:cn-beijing/docs/model-pricing)。
 
 ## 验收长任务

@@ -13,6 +13,7 @@ final class ChatMediaTests: XCTestCase {
         var denied = false
         var status = "succeeded"
         var tokens = 108000
+        var overriddenTotal: Any?
         var shape: Any = "1280x720"
         var generated: Any = 1
         var movie: Data?
@@ -51,7 +52,7 @@ final class ChatMediaTests: XCTestCase {
                 let host = staleLink ? "forbidden.invalid" : "ark-content-generation-cn-beijing.tos-cn-beijing.volces.com"
                 return try JSONSerialization.data(withJSONObject: [
                     "id": wrongReceipt ? "cgt-other-123" : job, "model": "doubao-seedance-2-0-260128",
-                    "status": status, "usage": ["completion_tokens": tokens, "total_tokens": tokens],
+                    "status": status, "usage": ["completion_tokens": tokens, "total_tokens": overriddenTotal ?? tokens],
                     "content": ["video_url": "https://\(host)/fixture.mp4?sig=private-link-marker"]
                 ])
             }
@@ -199,6 +200,11 @@ final class ChatMediaTests: XCTestCase {
         _ = await reopened.check(card.id, room: 7, key: key)
         XCTAssertEqual(reopened.cards.first?.status, .polling)
         wire.wrongReceipt = false
+        wire.overriddenTotal = true
+        _ = await reopened.check(card.id, room: 7, key: key)
+        XCTAssertEqual(reopened.cards.first?.status, .polling)
+        XCTAssertEqual(wire.downloads, 0)
+        wire.overriddenTotal = nil
         wire.staleLink = true
         _ = await reopened.check(card.id, room: 7, key: key)
         XCTAssertEqual(reopened.cards.first?.status, .downloading)
@@ -210,6 +216,11 @@ final class ChatMediaTests: XCTestCase {
             XCTAssertNil(saved.range(of: Data("private-link-marker".utf8)))
             XCTAssertNil(saved.range(of: Data(key.utf8)))
         }
+        wire.overriddenTotal = 107999
+        _ = await reopened.check(card.id, room: 7, key: key)
+        XCTAssertEqual(reopened.cards.first?.tokens, 108000)
+        XCTAssertTrue(reopened.notices[card.id]?.contains("用量异常") == true)
+        wire.overriddenTotal = nil
         wire.status = "failed"
         _ = await reopened.check(card.id, room: 7, key: key)
         XCTAssertEqual(reopened.cards.first?.status, .downloading)
@@ -227,7 +238,7 @@ final class ChatMediaTests: XCTestCase {
         XCTAssertEqual(try final.store.bytes(result), wire.movie)
         XCTAssertEqual(wire.posts, 1)
         XCTAssertEqual(wire.downloads, 1)
-        XCTAssertEqual(wire.queries, 5)
+        XCTAssertEqual(wire.queries, 7)
     }
 
     @MainActor
@@ -338,6 +349,42 @@ final class ChatMediaTests: XCTestCase {
         XCTAssertEqual(reopened.cards.first(where: { $0.id == last.id })?.status, .review)
         XCTAssertNotNil(reopened.notices[last.id])
         XCTAssertEqual(wire.posts, 5)  // 1 denial + 4 holds; sixth POST never starts
+    }
+
+    @MainActor
+    func testComposerRoutingConsumesPrivateRequestsBeforeAnyRoomPost() throws {
+        let wire = Wire()
+        let (state, _) = try fixture(wire)
+        state.members = [MemberInfo(name: "小林", role: "member", profile: nil, avatar: nil, lastHeartbeat: nil)]
+        let media = try XCTUnwrap(state.chatMedia)
+        let original = state.attachments
+        enum Route { case chat, hold, review }
+        let examples: [(String, Route, Route)] = [
+            ("@小林 生成5秒视频", .chat, .chat), ("@小林2 生成5秒视频", .hold, .hold),
+            ("@参考图 生成5秒视频", .hold, .hold), ("＠参考图 生成5秒视频", .hold, .hold),
+            ("根据@参考图生成5秒视频", .hold, .review), ("生成一张图片，两个人", .review, .review),
+            ("不要生成视频", .chat, .hold), ("不要配音，把这张图做成5秒视频", .hold, .hold),
+            ("别发群，按这张图生成一版", .hold, .hold), ("@小林 不要发群，生成一张图", .hold, .hold),
+            ("帮我写生成图片的提示词", .chat, .chat), ("明天见", .chat, .chat)
+        ]
+        for (text, without, withSource) in examples {
+            for (source, route) in [([PendingAttachment](), without), (original, withSource)] {
+                state.attachmentsByRoom[state.currentRoom] = source
+                state.attachmentNoticeByRoom[state.currentRoom] = nil
+                state.draftMessage = text
+                let before = media.cards.count
+                let consumed = state.prepareMediaIfRequested(text: text, selected: source)
+                XCTAssertEqual(consumed, route != .chat, text)
+                XCTAssertEqual(media.cards.count, before + (route == .review ? 1 : 0), text)
+                if route == .hold {
+                    XCTAssertEqual(state.attachments.map(\.id), source.map(\.id), text)
+                    XCTAssertEqual(state.draftMessage, text)
+                    XCTAssertNotNil(state.attachmentNoticeByRoom[state.currentRoom], text)
+                }
+            }
+        }
+        XCTAssertTrue(media.cards.allSatisfy { $0.status == .review })
+        XCTAssertEqual(wire.posts, 0)
     }
 
     func testComposerPlansDoNotTreatOrdinaryMessagesAsApprovals() throws {

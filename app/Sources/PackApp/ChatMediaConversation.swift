@@ -138,7 +138,7 @@ final class ChatMediaConversation: ObservableObject {
                 failed.status = .failed
                 try store.save(failed, replacing: card)
             case .download(let signed, let usage):
-                if let old = card.tokens, let usage, old != usage { throw ChatMediaError.invalid }
+                if let old = card.tokens, let usage, old != usage { throw ChatMediaError.meter }
                 var next = card
                 next.status = .downloading
                 next.tokens = usage ?? card.tokens
@@ -153,6 +153,8 @@ final class ChatMediaConversation: ObservableObject {
                 try store.save(next, replacing: card, data: data)
             default: throw ChatMediaError.invalid
             }
+        } catch ChatMediaError.meter {
+            notices[id] = "方舟回执的用量异常，已保留原记录。请核对账单或用原密钥重新查询。"
         } catch {
             notices[id] = "查询或下载未完成。请使用原密钥继续查询，不会重新生成。"
         }
@@ -187,15 +189,34 @@ extension AppState {
     /// This path is intentionally local to the user's trial, not a room_post
     /// broadcast to every member. Normal sends, replies and mentions are intact.
     func prepareMediaIfRequested(text: String, selected: [PendingAttachment]) -> Bool {
-        guard let media = chatMedia, replyByRoom[currentRoom] == nil else { return false }
+        guard let media = chatMedia else { return false }
+        let compact = text.filter { !$0.isWhitespace }
+        if compact.range(of: #"(别|不要|不许|不能|不想|禁止|不用)(发到|发给|发进|发|发送到|发送给|发送|转发到)(群|房间|其他人)"#,
+                         options: .regularExpression) != nil {
+            attachmentNoticeByRoom[currentRoom] = "已按要求停在本机，未发群。请去掉发群说明、@ 和回复后再输入生成要求。"
+            return true
+        }
+        guard replyByRoom[currentRoom] == nil else { return false }
         // Mentions inserted by the existing picker are complete, whitespace-
         // separated member tokens. Inline asset labels are not member mentions.
         let mentions = text.split(whereSeparator: { $0.isWhitespace }).filter { $0.first == "@" || $0.first == "＠" }
-        if mentions.contains(where: { token in members.contains { $0.name == String(token.dropFirst()) } }) {
+        if mentions.contains(where: { token in
+            members.contains { $0.role == "member" && $0.name != "owner" && $0.name == String(token.dropFirst()) }
+        }) {
             return false
         }
         do {
-            guard let plan = try MediaPlan.parse(text, references: selected.count) else { return false }
+            guard let plan = try MediaPlan.parse(text, references: selected.count) else {
+                let action = compact.range(of: #"生成|做成|重画|重绘|转成|制作|图生|动起来|变成|画一张"#,
+                                           options: .regularExpression) != nil
+                let leadingLabel = compact.hasPrefix("@") || compact.hasPrefix("＠")
+                let negated = compact.range(of: #"^(请|请你|先|暂时|这次|帮我)?(别|不要|不用|不需要|不想|禁止|停止)"#,
+                                            options: .regularExpression) != nil
+                if action && (leadingLabel || negated && (!selected.isEmpty || compact.contains("这张"))) {
+                    throw ChatMediaError.invalid
+                }
+                return false
+            }
             guard connected, !roomLoading, let room = rooms.first(where: { $0.name == currentRoom }),
                   room.id > 0, selected.map(\.id) == attachments.map(\.id),
                   selected.allSatisfy({ $0.uploadedID != nil && $0.preparedBytes != nil }) else {

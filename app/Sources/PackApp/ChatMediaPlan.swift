@@ -2,7 +2,7 @@ import Foundation
 import CryptoKit
 
 enum ChatMediaError: Error {
-    case invalid, unavailable, uncertain, blocked, stale, limit, badFile, rejected
+    case invalid, unavailable, uncertain, blocked, stale, limit, badFile, rejected, meter
 }
 
 struct MediaPlan: Equatable, Codable {
@@ -280,8 +280,9 @@ struct ArkMedia {
             let valid = (total == nil || completed == nil || total == completed)
                 && (usage?["total_tokens"] == nil || total != nil)
                 && (usage?["completion_tokens"] == nil || completed != nil)
+            guard valid, json["usage"] == nil || usage != nil else { throw ChatMediaError.meter }
             let url = (content?["video_url"] as? String).flatMap { URL(string: $0) }
-            return .download(url, valid ? count : nil)
+            return .download(url, count)
         default: throw ChatMediaError.invalid
         }
     }
