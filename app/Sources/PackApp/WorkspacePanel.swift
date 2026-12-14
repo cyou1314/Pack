@@ -23,7 +23,7 @@ struct WorkspacePanel: View {
     private var backups: [PackDrive.File] { account.backups }
     private var selected: PackDrive.File? { backups.first { $0.id == choice } ?? backups.first }
     private var occupied: Bool {
-        state.rooms.contains { $0.name != "pack-main" } || state.roomDrafts.values.contains { !$0.isEmpty }
+        state.hasCharacterDrafts || state.rooms.contains { $0.name != "pack-main" } || state.roomDrafts.values.contains { !$0.isEmpty }
             || FileManager.default.fileExists(atPath: session.workspace.appendingPathComponent(".pack-restore-receipt").path)
     }
 

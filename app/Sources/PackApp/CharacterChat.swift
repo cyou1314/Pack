@@ -40,8 +40,16 @@ struct CharacterChat {
         (.expression, "表情"), (.pose, "姿势"), (.framing, "构图")
     ]
 
-    static let draftNote = "输入框文字按普通草稿保存，启用工作区备份后可能同步。"
-    static let modeNotice = "角色草稿模式 · 普通消息不发群。输入“忘记角色参考”退出后再发群。"
+    static let draftNote = "角色模式内的草稿单独保存在本机；普通草稿开启备份后可能同步。"
+    static let modeNotice = "角色草稿模式 · 普通消息不发群。先移除附件和回复，说“忘记角色参考”清除本机角色草稿并恢复原群聊草稿。"
+    static let starts = ["采用这张图作为角色参考", "把这张图设为角色参考", "采用这张角色参考图"]
+
+    static func adoptionPrefix(_ text: String) -> (entered: Bool, typing: Bool) {
+        var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return (false, false) }
+        if s.hasPrefix("请") { s.removeFirst(); s = s.trimmingCharacters(in: .whitespacesAndNewlines) }
+        return (starts.contains { s.hasPrefix($0) }, starts.contains { $0.hasPrefix(s) })
+    }
     static let help = "没发送。请附一张图说“采用这张图作为角色参考，锁定发型：黑短发，服装：白衬衫”。之后可说“只把服装改成蓝西装，其他不变”，或“只参考风格：暖色电影感，生成一张图”。" + draftNote
 
     // Wider than the supported grammar: unclear role edits must not fall
@@ -69,7 +77,7 @@ struct CharacterChat {
             .map { $0.trimmingCharacters(in: .whitespaces) }
         guard let first = parts.first else { throw Book.Problem.clarify }
 
-        if ["采用这张图作为角色参考", "把这张图设为角色参考", "采用这张角色参考图"].contains(first) {
+        if starts.contains(first) {
             guard (2...7).contains(parts.count) else { throw Book.Problem.clarify }
             var fields = [Field: Book.Edit]()
             var locked = Set<Field>()

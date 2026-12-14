@@ -252,8 +252,6 @@ final class ChatMediaConversation: ObservableObject {
 }
 
 extension AppState {
-    var characterModeActive: Bool { chatMedia?.character.adopted != nil }
-
     /// The parser can offer a local media review, never permission to post
     /// ordinary messages. In role mode even unknown text/replies stay put.
     func prepareMediaIfRequested(text: String, selected: [PendingAttachment]) -> Bool {
@@ -272,7 +270,12 @@ extension AppState {
                 let anchor = messages.last(where: { !["task_card", "report", "question_answer"].contains($0.kind) })?.id
                 let id = try media.prepareCharacter(text, owner: self, selected: selected, anchor: anchor)
                 attachmentsByRoom[currentRoom] = []
-                draftMessage = ""
+                if id == nil {
+                    leaveCharacterMode()
+                } else {
+                    if media.character.adopted != nil { protectCharacterDraft() }
+                    draftMessage = ""
+                }
                 attachmentNoticeByRoom[currentRoom] = id == nil ? "本次角色参考已清除，已恢复普通群聊。" : nil
                 mediaFocus = id
             } catch CharacterContinuity.Problem.locked {
@@ -366,18 +369,6 @@ struct ChatMediaTimeline: View {
 }
 
 @MainActor
-struct CharacterComposerNotice: View {
-    @ObservedObject var conversation: ChatMediaConversation
-
-    var body: some View {
-        if conversation.character.adopted != nil {
-            Text(CharacterChat.modeNotice + CharacterChat.draftNote)
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        }
-    }
-}
-
-@MainActor
 private struct CharacterAdoptionBubble: View {
     let adopted: CharacterChat.Adoption
 
@@ -390,7 +381,7 @@ private struct CharacterAdoptionBubble: View {
                 Text("已采用角色参考 · 采用本身不会发送图片").font(.headline)
                 Text(verbatim: adopted.summary).textSelection(.enabled)
                 Text("试试“只把服装改成蓝西装，其他不变”或“忘记角色参考”。")
-                Text("角色参考只在本次对话中有效，换房或退出即清除。不保证精确还原同一张脸。" + CharacterChat.draftNote)
+                Text("参考图换房、重连或退出后清除，文字草稿仍受保护。不保证精确还原同一张脸。" + CharacterChat.draftNote)
                     .font(.caption).foregroundStyle(.secondary)
             }
         }

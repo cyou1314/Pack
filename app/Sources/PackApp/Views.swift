@@ -888,7 +888,10 @@ private struct Composer: View {
                     }.background(Color(nsColor: .controlBackgroundColor))
                         .transition(.opacity.combined(with: .offset(y: DesignTokens.motionOffset)))
                 }
-                if let media = state.chatMedia { CharacterComposerNotice(conversation: media) }
+                if state.characterModeActive {
+                    Text(CharacterChat.modeNotice + CharacterChat.draftNote)
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
                 MentionTextEditor(state: state)
                 if !state.attachments.isEmpty {
                     HStack(spacing: DesignTokens.composerSpacing) {
