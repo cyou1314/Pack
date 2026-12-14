@@ -171,6 +171,43 @@ final class ChatMediaTests: XCTestCase {
     }
 
     @MainActor
+    func testProtectedRoomCannotBeArchivedOrAbsorbFailedOrdinaryText() throws {
+        let wire = Wire()
+        let (state, _) = try fixture(wire)
+        let room = "trial-team"
+        state.currentRoom = room
+        state.draftMessage = "原群聊草稿"
+        state.draftMessage = adopt
+        state.draftMessage = "私有修改"
+        let failed = FailedChatMessage(id: UUID(), room: room, body: "失败文本", wireBody: "失败文本",
+                                       reply: nil, attachments: [])
+        state.failedMessagesByRoom[room] = [failed]
+        for destination in [room, "pack-main"] {
+            state.currentRoom = destination
+            XCTAssertTrue(state.hasCharacterDraft(in: room))
+            state.lastActionNote = ""
+            state.archiveRoom(room)
+            XCTAssertTrue(state.lastActionNote.contains("忘记角色参考"))
+            state.failedMessageNotices[failed.id] = nil
+            state.discardFailedMessage(failed)
+            XCTAssertTrue(state.failedMessageNotices[failed.id]?.contains("已保留") == true)
+            XCTAssertEqual(state.failedMessagesByRoom[room]?.map(\.id), [failed.id])
+            XCTAssertEqual(state.roomDrafts[room], "原群聊草稿")
+        }
+        state.currentRoom = room
+        XCTAssertEqual(state.draftMessage, "私有修改")
+        state.draftMessage = "忘记角色参考"
+        state.submitComposer()
+        XCTAssertFalse(state.hasCharacterDraft(in: room))
+        XCTAssertEqual(state.draftMessage, "原群聊草稿")
+        state.discardFailedMessage(failed)
+        XCTAssertEqual(state.draftMessage, "原群聊草稿\n失败文本")
+        XCTAssertTrue(state.failedMessagesByRoom[room]?.isEmpty == true)
+        XCTAssertNil(state.failedMessageNotices[failed.id])
+        XCTAssertEqual(wire.posts, 0)
+    }
+
+    @MainActor
     func testLocalCharacterEditIsScopedAndStyleHasNoImageOrIdentity() throws {
         let wire = Wire()
         let (state, session) = try fixture(wire)

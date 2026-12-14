@@ -400,7 +400,13 @@ private struct Sidebar: View {
                             }.font(DesignTokens.fontUI).frame(height: DesignTokens.shellRow).contentShape(Rectangle())
                         }.buttonStyle(.plain)
                         if room.name != "pack-main" && state.hoveredRoom == room.name {
-                            Menu { Button("重命名") { state.openRoomDialog(rename: room.name) }; Button("归档") { state.archiveRoom(room.name) } } label: { Image(systemName: "ellipsis") }
+                            Menu {
+                                Button("重命名") { state.openRoomDialog(rename: room.name) }
+                                let protected = state.hasCharacterDraft(in: room.name)
+                                Button(protected ? "归档前请在此房说“忘记角色参考”" : "归档") {
+                                    state.archiveRoom(room.name)
+                                }.disabled(protected)
+                            } label: { Image(systemName: "ellipsis") }
                                 .menuStyle(.borderlessButton).fixedSize().help("房间操作")
                         }
                     }.foregroundStyle(state.currentRoom == room.name ? DesignTokens.blue : DesignTokens.ink)

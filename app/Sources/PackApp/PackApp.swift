@@ -201,7 +201,10 @@ final class AppState: ObservableObject {
     private struct AdoptionPrefix { let previous: String?; let text: String }
     private var adoptionPrefixes: [String: AdoptionPrefix] = [:]
     var hasCharacterDrafts: Bool { !privateDrafts.isEmpty }
-    var characterModeActive: Bool { privateDrafts[currentRoom] != nil || chatMedia?.character.adopted != nil }
+    func hasCharacterDraft(in room: String) -> Bool {
+        privateDrafts[room] != nil || (room == currentRoom && chatMedia?.character.adopted != nil)
+    }
+    var characterModeActive: Bool { hasCharacterDraft(in: currentRoom) }
 
     private func savePrivateDrafts() {
         draftPreferences.set(privateDrafts, forKey: "chat.privateCharacterDrafts")
@@ -1186,8 +1189,14 @@ final class AppState: ObservableObject {
     }
 
     func archiveRoom(_ name: String) {
-        guard name != "pack-main", let client else { return }
+        guard name != "pack-main" else { return }
+        guard !hasCharacterDraft(in: name) else {
+            lastActionNote = "操作未完成：请先进入该房间，说“忘记角色参考”清除本机角色草稿，再归档。"
+            return
+        }
+        guard let client else { return }
         Task {
+            guard !hasCharacterDraft(in: name) else { return }
             do {
                 _ = try await client.call(name: "room_archive", args: ["room": name, "archived": true])
                 if currentRoom == name { selectRoom("pack-main") } else { await refresh() }
@@ -1896,6 +1905,12 @@ final class AppState: ObservableObject {
     func discardFailedMessage(_ message: FailedChatMessage) {
         guard sendingFailedID != message.id,
               failedMessagesByRoom[message.room]?.contains(where: { $0.id == message.id }) == true else { return }
+        // Discard means restore to the ordinary composer. A private slot
+        // must neither absorb that failed message nor lose its own draft.
+        guard !hasCharacterDraft(in: message.room) else {
+            failedMessageNotices[message.id] = "失败消息已保留。请先在原房间退出角色草稿模式，再恢复消息。"
+            return
+        }
         let existingReply = replyByRoom[message.room]
         if let reply = message.reply, let existingReply, existingReply != reply {
             failedMessageNotices[message.id] = "当前草稿已有其他引用，请先处理引用再放弃此消息。"; return
