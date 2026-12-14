@@ -191,7 +191,7 @@ extension AppState {
     func prepareMediaIfRequested(text: String, selected: [PendingAttachment]) -> Bool {
         guard let media = chatMedia else { return false }
         let compact = text.filter { !$0.isWhitespace }
-        if compact.range(of: #"(别|不要|不许|不能|不想|禁止|不用)(发到|发给|发进|发|发送到|发送给|发送|转发到)(群|房间|其他人)"#,
+        if compact.range(of: #"(别|不要|不许|不能|不想|禁止|不用|请勿|切勿|勿|不要再).{0,40}(群发|(发|分享|公开|贴|传).{0,14}(群|房间|其他人|别人|大家))"#,
                          options: .regularExpression) != nil {
             attachmentNoticeByRoom[currentRoom] = "已按要求停在本机，未发群。请去掉发群说明、@ 和回复后再输入生成要求。"
             return true

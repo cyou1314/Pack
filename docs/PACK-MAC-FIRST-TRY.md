@@ -57,7 +57,7 @@ GitHub Actions 会在解压后的同版测试 Hub 上，用两个合成成员验
 
 **两条图片对照用例（先只看确认卡）**：无附图时输入「生成一张竖版图片，原创成年角色，清晰有辨识度的五官、自然肤质」，这是文字审美要求，不是指定身份。再附一张自己有权使用的虚构成年角色图，输入「用这张图生成一版竖版角色定妆照，保留五官特点」，核对仅这一张参考图，授权后才发给方舟；不能保证精确同脸。这两项只针对静帧，不支持 3:4 海报、人物脸首帧视频、保留对白与环境声但去掉配乐等有声工作流。
 
-自动化回归：在 macOS 的 `app` 目录执行 `swift test --filter ChatMediaTests`。用合成 JPEG、实际编解码的 MP4、注入的模拟传输与已暂存附件走 `AppState.submitComposer`，不调用方舟，不覆盖文件选择器、真实上传、鼠标交互或真实扣费。另见方舟 [图片 API](https://console.volcengine.com/ark/region:cn-beijing/docs/image-generation-api)、[创建视频](https://console.volcengine.com/ark/region:cn-beijing/docs/create-video-generation-task-api)、[查询回执](https://console.volcengine.com/ark/region:cn-beijing/docs/get-video-generation-task-api)、[价格表](https://console.volcengine.com/ark/region:cn-beijing/docs/model-pricing)。
+自动化回归：在 macOS 的 `app` 目录执行 `swift test --filter ChatMediaTests`。用合成 JPEG、竖横版静帧、确认按钮的调度方法和实际编解码的 MP4、注入的模拟传输与已暂存附件走 `AppState.submitComposer`，不调用方舟，不覆盖文件选择器、真实上传、鼠标交互或真实扣费。另见方舟 [图片 API](https://console.volcengine.com/ark/region:cn-beijing/docs/image-generation-api)、[创建视频](https://console.volcengine.com/ark/region:cn-beijing/docs/create-video-generation-task-api)、[查询回执](https://console.volcengine.com/ark/region:cn-beijing/docs/get-video-generation-task-api)、[价格表](https://console.volcengine.com/ark/region:cn-beijing/docs/model-pricing)。
 
 ## 验收长任务
 

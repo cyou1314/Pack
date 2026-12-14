@@ -64,7 +64,7 @@ final class ChatMediaTests: XCTestCase {
     private let key = "synthetic-noncredential-1234"
 
     @MainActor
-    private func fixture(_ wire: Wire) throws -> (AppState, PackTrialLaunch.Session) {
+    private func fixture(_ wire: Wire, portrait: Bool = false) throws -> (AppState, PackTrialLaunch.Session) {
         let name = "pack-chat-media-" + UUID().uuidString
         let path = FileManager.default.temporaryDirectory.appendingPathComponent(name)
         try FileManager.default.createDirectory(at: path, withIntermediateDirectories: false,
@@ -82,10 +82,11 @@ final class ChatMediaTests: XCTestCase {
         state.rooms = [RoomItem(id: 7, name: "pack-main", lastMessageId: 10)]
         state.chatMedia = ChatMediaConversation(session: session, wire: wire)
         let space = CGColorSpaceCreateDeviceRGB()
-        let bitmap = try XCTUnwrap(CGContext(data: nil, width: 1280, height: 720, bitsPerComponent: 8,
+        let width = portrait ? 720 : 1280, height = portrait ? 1280 : 720
+        let bitmap = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
             bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
         bitmap.setFillColor(NSColor.systemBlue.cgColor)
-        bitmap.fill(CGRect(x: 0, y: 0, width: 1280, height: 720))
+        bitmap.fill(CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
         let frame = NSBitmapImageRep(cgImage: try XCTUnwrap(bitmap.makeImage()))
         wire.jpg = try XCTUnwrap(frame.representation(using: .jpeg, properties: [:]))
         var attachment = PendingAttachment(id: UUID(), url: path.appendingPathComponent("never-read.jpg"))
@@ -365,6 +366,8 @@ final class ChatMediaTests: XCTestCase {
             ("根据@参考图生成5秒视频", .hold, .review), ("生成一张图片，两个人", .review, .review),
             ("不要生成视频", .chat, .hold), ("不要配音，把这张图做成5秒视频", .hold, .hold),
             ("别发群，按这张图生成一版", .hold, .hold), ("@小林 不要发群，生成一张图", .hold, .hold),
+            ("别把这张图发到群里", .hold, .hold), ("@小林 不要把这张图发群，生成一张图", .hold, .hold),
+            ("不要群发", .hold, .hold), ("请勿将此图分享给其他人", .hold, .hold),
             ("帮我写生成图片的提示词", .chat, .chat), ("明天见", .chat, .chat)
         ]
         for (text, without, withSource) in examples {
@@ -385,6 +388,31 @@ final class ChatMediaTests: XCTestCase {
         }
         XCTAssertTrue(media.cards.allSatisfy { $0.status == .review })
         XCTAssertEqual(wire.posts, 0)
+    }
+
+    @MainActor
+    func testPortraitApprovalUsesButtonActionAndCannotDuplicateAcrossControllers() async throws {
+        let wire = Wire()
+        wire.shape = "720x1280"
+        let (state, session) = try fixture(wire, portrait: true)
+        state.draftMessage = "用这张图生成一版竖版角色定妆照，保留五官特点"
+        state.submitComposer()
+        let media = try XCTUnwrap(state.chatMedia)
+        let stale = ChatMediaConversation(session: session, wire: wire)
+        let initial = try XCTUnwrap(media.cards.first)
+        XCTAssertEqual(initial.plan.ratio, "9:16")
+        XCTAssertEqual(stale.cards.first, initial)
+        media.run(initial, room: 7, key: key)
+        media.run(initial, room: 7, key: key)
+        let until = Date().addingTimeInterval(10)
+        while media.watching(initial.id) && Date() < until {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(media.cards.first?.status, .completed)
+        await stale.confirm(initial, room: 7, key: key)
+        XCTAssertEqual(wire.posts, 1)
+        XCTAssertEqual(stale.cards.first?.status, .completed)
+        XCTAssertEqual(wire.reference.map(mediaDigest), initial.reference)
     }
 
     func testComposerPlansDoNotTreatOrdinaryMessagesAsApprovals() throws {
