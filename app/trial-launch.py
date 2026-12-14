@@ -23,7 +23,7 @@ from pathlib import Path
 BUNDLE_ID = "com.cyou.pack.trial"
 HUB_FILES = (
     "hub.py", "collaboration_policy.py", "collaboration_store.py",
-    "collaboration_task_adapter.py", "room_team.py", "mac-trial.py", "requirements-trial.lock",
+    "collaboration_task_adapter.py", "room_team.py", "workspace_snapshot.py", "mac-trial.py", "requirements-trial.lock",
     "wheelhouse.zip", "SOURCE-REVISION",
 )
 MANIFEST_FILES = {
@@ -263,11 +263,15 @@ def launch(python, hub, workspace, app, runtime, on_ready):
     with tempfile.TemporaryDirectory(prefix="hub-", dir=runtime) as log_dir:
         log = Path(log_dir) / "hub.log"
         try:
-            with running_hub(python, hub, workspace, log):
-                on_ready()
-                print("测试 Hub 已就绪，正在打开 Pack 试用。", flush=True)
-                checked(["/usr/bin/open", "-n", "-W", "-a", app, "--args",
-                         "--pack-trial-workspace", workspace], "无法打开 Pack 试用。")
+            for attempt in range(2):
+                with running_hub(python, hub, workspace, log):
+                    if not attempt:
+                        on_ready()
+                    print("测试 Hub 已就绪，正在打开 Pack 试用。", flush=True)
+                    checked(["/usr/bin/open", "-n", "-W", "-a", app, "--args",
+                             "--pack-trial-workspace", workspace], "无法打开 Pack 试用。")
+                if not (workspace / ".pack-restore-request").is_file():
+                    break
         except RuntimeError:
             output = runtime / "hub-last-error.log"
             if log.is_file() and not output.is_symlink():

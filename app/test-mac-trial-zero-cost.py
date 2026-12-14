@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Verify the packaged trial can reserve, reopen and cancel without a Provider."""
 import asyncio
+import base64
+import hashlib
 import json
+import sqlite3
 import runpy
 import sys
 import tempfile
@@ -100,6 +103,51 @@ async def verify_selected_room(workspace, team=None):
         assert [row["status"] for row in rows["tasks"]] == ["open", "blocked"]
 
 
+async def export(work):
+    config = settings(work)
+    ticket = "b" * 32
+    async with client(config["ownerToken"]) as owner:
+        result = await owner.call_tool("workspace_export", {"ticket": ticket}, raise_on_error=False)
+        assert result.is_error
+    async with client(config["token"]) as dispatcher:
+        result = await call(dispatcher, "workspace_export", {"ticket": ticket})
+    raw = (work / (".pack-export-" + ticket)).read_bytes()
+    assert result["bytes"] == len(raw) and config["token"].encode() not in raw
+    assert not any(key in raw for key in (b"token_hash", b"claim_token", b"test-private-value"))
+    return raw
+
+
+def seed(work):
+    content = b"test document"
+    digest = hashlib.sha256(content).hexdigest()
+    files = work / "attachments" / digest[:2]
+    files.mkdir(parents=True, exist_ok=True)
+    (files / (digest + ".png")).write_bytes(content)
+    with sqlite3.connect(work / "pack.db") as db:
+        db.execute("INSERT INTO attachments VALUES(1,?,'image/png',?,'demo.png',2,1,1,1)", (digest, len(content)))
+        db.execute("INSERT INTO skills VALUES(1,'assistant','test',1,1)")
+        db.execute("INSERT INTO skill_versions VALUES(1,1,1,'skill body','owner',1)")
+        db.execute("INSERT INTO member_skills VALUES(3,1,1)")
+        db.execute("INSERT INTO member_memory_versions VALUES(1,'fixture-coder','global','','memory','owner','test','[]',6,1)")
+        db.execute("INSERT INTO member_memory VALUES('fixture-coder','global','','memory',1,1)")
+        db.execute("INSERT INTO collaboration_room_extensions VALUES(1,?,?,NULL)", ("a"*32, "a"*32 + ":1@" + "b"*40))
+    root = work / "Agents"
+    root.mkdir(mode=0o700)
+    (root / "agent-provisioning.json").write_text("test-private-value")
+    jobs = root / "LongTasks"
+    jobs.mkdir(mode=0o700)
+    ident = "11111111-2222-3333-4444-555555555555"
+    (jobs / (ident + ".json")).write_text(json.dumps(dict(schemaVersion=1, id=ident, state="queued", retry={})))
+    return digest
+
+
+def stage(work, raw):
+    request = work / ".pack-restore-request"
+    request.write_bytes(json.dumps({"id": "c"*32, "drafts": {ROOM: "work"}, "seen": {}, "room": ROOM}).encode()
+                        + b"\n" + raw)
+    request.chmod(0o600)
+
+
 def main():
     kit = Path(sys.argv[1]).resolve(strict=True)
     hub = kit / "Hub"
@@ -117,6 +165,40 @@ def main():
         with run_hub(sys.executable, hub, work, log):
             asyncio.run(after_restart(work, original))
             asyncio.run(verify_selected_room(work, team))
+        digest = seed(work)
+        with run_hub(sys.executable, hub, work, log):
+            raw = asyncio.run(export(work))
+        target = root / "clean"
+        with run_hub(sys.executable, hub, target, log):
+            own = settings(target)
+        damaged = json.loads(raw)
+        damaged["attachments"][digest] = base64.b64encode(b"corrupt").decode()
+        stage(target, json.dumps(damaged).encode())
+        with run_hub(sys.executable, hub, target, log):
+            assert (target / ".pack-restore-error").read_text() == "invalid"
+            assert not (target / ".pack-restore-receipt").exists()
+        stage(target, raw)
+        with run_hub(sys.executable, hub, target, log):
+            assert (target / ".pack-restore-receipt").exists(), log.read_text()
+            assert settings(target) == own and own != settings(work)
+            assert (target / "attachments" / digest[:2] / (digest + ".png")).read_bytes() == b"test document"
+            job = json.loads(next((target / "Agents/LongTasks").glob("*.json")).read_text())
+            assert job["state"] == "paused" and "retry" not in job
+            with sqlite3.connect(target / "pack.db") as db:
+                assert db.execute("SELECT body FROM skill_versions").fetchone() == ("skill body",)
+                assert db.execute("SELECT text FROM member_memory").fetchone() == ("memory",)
+                assert db.execute("SELECT COUNT(*) FROM room_team_members").fetchone()[0] >= 2
+                assert db.execute("SELECT COUNT(*) FROM collaboration_task_links").fetchone() == (3,)
+                assert db.execute("SELECT COUNT(*) FROM collaboration_room_extensions").fetchone() == (1,)
+                assert not db.execute("SELECT 1 FROM tasks WHERE status NOT IN ('cancelled','blocked')").fetchone()
+                assert not db.execute("PRAGMA foreign_key_check").fetchone()
+                db.execute("UPDATE member_memory SET text='newer'")
+        stage(target, raw)
+        with run_hub(sys.executable, hub, target, log):
+            assert (target / ".pack-restore-error").read_text() == "occupied"
+            with sqlite3.connect(target / "pack.db") as db:
+                assert db.execute("SELECT text FROM member_memory").fetchone() == ("newer",)
+        print("PASS workspace restore: fresh credentials, room, task, skill, extension, memory, attachment, no replay")
     print("PASS packaged trial: two synthetic Agents, idempotent reservation, task-card reopen, cancellation, selected roster and review queue, zero model calls")
 
 
