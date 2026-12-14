@@ -13,10 +13,22 @@ final class ChatMediaConversation: ObservableObject {
     let store: ChatMediaStore
     let ark: ArkMedia
 
-    init(session: PackTrialLaunch.Session, wire: any MediaWire = ArkWire()) {
+    private weak var owner: AppState?
+
+    init(session: PackTrialLaunch.Session, owner: AppState? = nil, wire: any MediaWire = ArkWire()) {
+        self.owner = owner
         store = ChatMediaStore(session: session)
         ark = ArkMedia(wire: wire)
         reload()
+    }
+
+    // Synthetic wires have no live permissions. Both UI and service methods
+    // must agree on the active, authenticated trial before any real request.
+    func authorized(room: Int) -> Bool {
+        guard ark.wire is ArkWire else { return true }
+        guard let owner, owner.chatMedia === self, let target = owner.agentReplyTarget() else { return false }
+        return target.roomID == room && target.hubURL == PackTrialLaunch.hubURL
+            && store.session == PackTrialLaunch.current.session
     }
 
     private func reload() {
@@ -25,7 +37,7 @@ final class ChatMediaConversation: ObservableObject {
     }
 
     func prepare(plan: MediaPlan, room: Int, anchor: Int?, attachment: Data?) throws -> UUID {
-        guard room > 0, !unavailable else { throw ChatMediaError.unavailable }
+        guard room > 0, authorized(room: room), !unavailable else { throw ChatMediaError.unavailable }
         let ref = try attachment.map { try ChatMediaFile.reference($0, plan: plan) }
         let card = MediaCard(id: UUID(), trial: store.session.id, room: room, anchor: anchor,
                              plan: plan, reference: ref.map(mediaDigest), created: Date())
@@ -43,15 +55,30 @@ final class ChatMediaConversation: ObservableObject {
         reload()
     }
 
+    func reconcile(_ card: MediaCard, room: Int) {
+        guard authorized(room: room), room == card.room, !watching(card.id), !busy.contains(card.id),
+              [.uncertain, .polling, .downloading].contains(card.status) else { return }
+        var next = card
+        next.status = .reconciled
+        do { try store.save(next, replacing: card); notices[card.id] = nil }
+        catch { notices[card.id] = "请刷新记录并核对当前状态。" }
+        reload()
+    }
+
     /// Only the explicit in-chat approval can cross this boundary. Timeout,
     /// malformed response or process death leaves an unrepeatable local claim.
     func confirm(_ original: MediaCard, room: Int, key: String) async {
-        guard original.status == .review, original.room == room, ArkMedia.validKey(key),
+        guard authorized(room: room), !unavailable, original.status == .review, original.room == room,
+              ArkMedia.validKey(key),
               busy.insert(original.id).inserted else { return }
         defer { busy.remove(original.id); reload() }
         var card = original
         notices[card.id] = nil
         do {
+            guard try MediaPlan.parse(card.plan.prompt, references: card.reference == nil ? 0 : 1) == card.plan else {
+                notices[card.id] = "此旧草稿需要重新确认格式。请取消后在对话中重新输入。"
+                return
+            }
             let image = try card.reference.map { _ in try store.bytes(card, reference: true) }
             card.account = mediaDigest(Data(key.utf8))
             card.status = .uncertain
@@ -66,7 +93,10 @@ final class ChatMediaConversation: ObservableObject {
                 next.receipt = receipt
                 try store.save(next, replacing: card)
             case .image(let data):
-                _ = try ChatMediaFile.decode(data, expected: card.plan)
+                next.status = .invalidOutput
+                try store.save(next, replacing: card)
+                card = next
+                guard let data, (try? ChatMediaFile.decode(data, expected: card.plan)) != nil else { return }
                 next.output = mediaDigest(data)
                 next.status = .completed
                 try store.save(next, replacing: card, data: data)
@@ -75,6 +105,11 @@ final class ChatMediaConversation: ObservableObject {
                 try store.save(next, replacing: card)
             default: throw ChatMediaError.uncertain
             }
+        } catch ChatMediaError.rejected {
+            var denied = card
+            denied.status = .rejected
+            do { try store.save(denied, replacing: card) }
+            catch { notices[card.id] = "服务拒绝提交，未能保存拒绝记录。请核对账单。" }
         } catch ChatMediaError.limit {
             notices[card.id] = "本地 24 小时预留或空间不足，未提交。"
         } catch {
@@ -85,7 +120,7 @@ final class ChatMediaConversation: ObservableObject {
     /// A known job can only use GET. Never persist the signed link, request
     /// headers or a raw error body. Download failure preserves its usage receipt.
     func check(_ id: UUID, room: Int, key: String) async -> Bool {
-        guard busy.insert(id).inserted else { return false }
+        guard authorized(room: room), busy.insert(id).inserted else { return false }
         defer { busy.remove(id); reload() }
         do {
             guard var card = try store.all().first(where: { $0.id == id }), card.room == room,
@@ -94,12 +129,16 @@ final class ChatMediaConversation: ObservableObject {
             notices[id] = nil
             let response = try await ark.poll(receipt, plan: card.plan, key: key)
             switch response {
-            case .waiting: return true
+            case .waiting:
+                guard card.status == .polling else { throw ChatMediaError.invalid }
+                return true
             case .failed:
+                guard card.status == .polling else { throw ChatMediaError.invalid }
                 var failed = card
                 failed.status = .failed
                 try store.save(failed, replacing: card)
             case .download(let signed, let usage):
+                if let old = card.tokens, let usage, old != usage { throw ChatMediaError.invalid }
                 var next = card
                 next.status = .downloading
                 next.tokens = usage ?? card.tokens
@@ -121,16 +160,19 @@ final class ChatMediaConversation: ObservableObject {
     }
 
     func run(_ card: MediaCard, room: Int, key: String) {
-        guard room == card.room, watchers[card.id] == nil else { return }
+        guard authorized(room: room), room == card.room, watchers[card.id] == nil else { return }
+        let approvedTarget = owner?.agentReplyTarget()
         watchers[card.id] = Task { [weak self] in
             guard let self else { return }
             defer { watchers[card.id] = nil; objectWillChange.send() }
+            guard !Task.isCancelled, owner?.agentReplyTarget() == approvedTarget else { return }
             if card.status == .review {
                 await confirm(card, room: room, key: key)
                 guard cards.contains(where: { $0.id == card.id && $0.status == .polling }) else { return }
             }
             for _ in 0..<90 {
-                guard !Task.isCancelled, await check(card.id, room: room, key: key) else { return }
+                guard !Task.isCancelled, owner?.agentReplyTarget() == approvedTarget,
+                      await check(card.id, room: room, key: key) else { return }
                 do { try await Task.sleep(for: .seconds(8)) } catch { return }
             }
         }
@@ -162,7 +204,7 @@ extension AppState {
         } catch ChatMediaError.blocked {
             attachmentNoticeByRoom[currentRoom] = "检测到人脸。此视频通道不接收人脸首帧，未向方舟提交。"
         } catch ChatMediaError.invalid {
-            attachmentNoticeByRoom[currentRoom] = "请明确生成一张图片或一段 4–15 秒的整秒视频，横版或竖版。需要参考时只附一张图。"
+            attachmentNoticeByRoom[currentRoom] = "请明确生成一张图片或一段 4–15 秒的整秒视频，横版或竖版。需要参考时只附一张图。若仅想发群聊，请明确 @ 群成员或使用回复。"
         } catch {
             attachmentNoticeByRoom[currentRoom] = "未生成确认卡，草稿保留。请检查房间、可用空间和参考图；视频首帧每边至少 300 像素。"
         }
@@ -178,7 +220,8 @@ struct ChatMediaTimeline: View {
     let visible: Set<Int>
 
     var body: some View {
-        if let room = state.rooms.first(where: { $0.name == state.currentRoom }), state.connected && !state.roomLoading {
+        if let room = state.rooms.first(where: { $0.name == state.currentRoom }), state.connected && !state.roomLoading,
+           conversation.authorized(room: room.id) {
             if anchor == nil && conversation.unavailable {
                 Text("本机媒体记录无法校验，已停止新提交。").foregroundStyle(.orange)
             }
@@ -204,6 +247,7 @@ private struct ChatMediaBubble: View {
     @State private var picture: NSImage?
     @State private var player: AVPlayer?
     @State private var fileError = ""
+    @State private var confirmClose = false
 
     private var room: Int? {
         guard state.connected && !state.roomLoading else { return nil }
@@ -220,6 +264,9 @@ private struct ChatMediaBubble: View {
         case .polling: return "视频排队或生成中"
         case .downloading: return "视频已生成，待下载验证。请及时领取，链接可能过期。"
         case .failed: return "服务端未完成，未重试。扣费请以方舟账单为准。"
+        case .rejected: return "方舟明确拒绝授权，已解除本次预留。"
+        case .invalidOutput: return "方舟已返回 1 张用量，但未取得可验证的成品。不会重发，请核对账单。"
+        case .reconciled: return "已手动结束，本卡不会再查询或重发。服务端任务和账单不受影响。"
         case .completed: return "已验证并保存在本机"
         }
     }
@@ -257,6 +304,18 @@ private struct ChatMediaBubble: View {
             source
             receipt
             if [.review, .polling, .downloading].contains(card.status) { controls }
+            if [.uncertain, .polling, .downloading].contains(card.status),
+               !conversation.busy.contains(card.id), !conversation.watching(card.id) {
+                Button("已核对方舟账单，结束此记录…") { confirmClose = true }
+                    .alert("结束后本卡不能继续查询或下载", isPresented: $confirmClose) {
+                        Button("取消", role: .cancel) { }
+                        Button("已核对，结束记录", role: .destructive) {
+                            if let room { conversation.reconcile(card, room: room) }
+                        }
+                    } message: {
+                        Text("这不会取消服务端任务或退款。自提交起 24 小时内仍计预留。")
+                    }
+            }
             if card.status == .completed { result }
             if let notice = conversation.notices[card.id] { Text(notice).foregroundStyle(.orange) }
             if !fileError.isEmpty { Text(fileError).foregroundStyle(.orange) }
@@ -276,8 +335,8 @@ private struct ChatMediaBubble: View {
 
     @ViewBuilder private var controls: some View {
         if card.status == .review {
-            Text(String(format: "预计 ¥%.2f · 本机预留 ¥%.2f · 24 小时限额 ¥24", Double(card.plan.estimateFen) / 100, Double(card.plan.holdFen) / 100))
-            Text("确认后仅将上方文字和本条参考图发送至火山方舟（北京）。请确认你有权使用素材。实际费用以方舟为准，本地预留不保证封顶。视频首帧不支持真人脸。此卡片和成品不会自动发给群成员。")
+            Text(String(format: "预计 ¥%.2f · 本机预留 ¥%.2f · 本试用目录 24 小时预留限额 ¥24", Double(card.plan.estimateFen) / 100, Double(card.plan.holdFen) / 100))
+            Text("确认后仅将上方文字和本条参考图发送至火山方舟（北京）。请确认你有权使用素材。实际费用以方舟为准，本地预留不保证封顶。待核、查询和未领取的任务会持续占用预留，直到完成或手动结束。视频首帧不支持真人脸。此卡片和成品不会自动发给群成员。")
                 .font(.caption).foregroundStyle(.secondary)
         }
         if conversation.watching(card.id) {
@@ -292,7 +351,7 @@ private struct ChatMediaBubble: View {
                     guard let room, room == card.room, correctKey else { return }
                     conversation.run(card, room: room, key: key)
                     key = ""
-                }.disabled(!correctKey || conversation.busy.contains(card.id) || (card.reference != nil && reference == nil))
+                }.disabled(!correctKey || conversation.busy.contains(card.id) || (card.status == .review && card.reference != nil && reference == nil))
                 if card.status == .review {
                     Button("取消") { if let room { conversation.discard(card, room: room) }; key = "" }
                 }
@@ -320,7 +379,10 @@ private struct ChatMediaBubble: View {
 
     private func loadFiles() async {
         do {
-            if card.reference != nil { reference = NSImage(data: try conversation.store.bytes(card, reference: true)) }
+            if card.reference != nil {
+                if let data = try? conversation.store.bytes(card, reference: true) { reference = NSImage(data: data) }
+                if reference == nil { fileError = "本机参考图已丢失或损坏。" }
+            }
             guard card.status == .completed else { return }
             let data = try conversation.store.bytes(card)
             if card.plan.kind == .image {

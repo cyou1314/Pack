@@ -246,7 +246,7 @@ final class AppState: ObservableObject {
     func loadWorkspaceDrafts(from preferences: PackPreferences = .current) {
         draftPreferences = preferences
         if let session = preferences.launch.session, chatMedia == nil {
-            chatMedia = ChatMediaConversation(session: session)
+            chatMedia = ChatMediaConversation(session: session, owner: self)
         }
         if let receipt = WorkspaceHeader.takeReceipt(from: preferences) {
             currentRoom = receipt.room

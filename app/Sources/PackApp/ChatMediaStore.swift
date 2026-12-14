@@ -33,8 +33,9 @@ enum ChatMediaFile {
         guard let source = CGImageSourceCreateWithData(raw as CFData, nil),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
         else { throw ChatMediaError.badFile }
+        let ratio = Double(image.width) / Double(image.height)
+        guard min(image.width, image.height) > 14, (0.0625...16.0).contains(ratio) else { throw ChatMediaError.badFile }
         if plan.kind == .video {
-            let ratio = Double(image.width) / Double(image.height)
             guard min(image.width, image.height) >= 300, (0.4...2.5).contains(ratio) else { throw ChatMediaError.badFile }
             let faces = VNDetectFaceRectanglesRequest()
             try VNImageRequestHandler(cgImage: image, options: [:]).perform([faces])
@@ -59,7 +60,8 @@ enum ChatMediaFile {
         let asset = movie(url)
         let seconds = try await asset.load(.duration).seconds
         let tracks = try await asset.loadTracks(withMediaType: .video)
-        guard seconds.isFinite, abs(seconds - Double(plan.seconds)) <= 0.5,
+        let audio = try await asset.loadTracks(withMediaType: .audio)
+        guard audio.isEmpty, seconds.isFinite, abs(seconds - Double(plan.seconds)) <= 0.5,
               tracks.count == 1, let track = tracks.first, try await asset.load(.isPlayable)
         else { throw ChatMediaError.badFile }
         let size = try await track.load(.naturalSize)
@@ -150,8 +152,7 @@ struct ChatMediaStore {
         guard files.count <= 500 else { throw ChatMediaError.limit }
         return try files.map { file in
             let card = try JSONDecoder().decode(MediaCard.self, from: read(file, limit: 32768))
-            guard card.trial == session.id, card.id.uuidString + ".json" == file.lastPathComponent, card.room > 0,
-                  try MediaPlan.parse(card.plan.prompt, references: card.reference == nil ? 0 : 1) == card.plan
+            guard card.trial == session.id, card.id.uuidString + ".json" == file.lastPathComponent, card.valid
             else { throw ChatMediaError.invalid }
             return card
         }.sorted { $0.created < $1.created }
@@ -162,7 +163,9 @@ struct ChatMediaStore {
     func save(_ card: MediaCard, replacing old: MediaCard? = nil, data: Data? = nil) throws {
         try locked {
             let prior = try all()
-            guard card.trial == session.id, prior.first(where: { $0.id == card.id }) == old else {
+            guard card.valid, card.follows(old),
+                  (data != nil) == (old == nil ? card.reference != nil : card.status == .completed),
+                  card.trial == session.id, prior.first(where: { $0.id == card.id }) == old else {
                 throw ChatMediaError.stale
             }
             if old == nil || old?.status == .review && card.status == .uncertain {
@@ -171,7 +174,7 @@ struct ChatMediaStore {
                     let spent = active.reduce(0) { sum, item in
                         let held = item.status == .uncertain || item.status == .polling || item.status == .downloading
                         let recent = item.submitted.map { $0.timeIntervalSinceNow > -86400 } ?? true
-                        return sum + ((held || recent) ? item.plan.holdFen : 0)
+                        return sum + ((held || recent) && item.status != .rejected ? item.plan.holdFen : 0)
                     }
                     guard spent + card.plan.holdFen <= 2400 else { throw ChatMediaError.limit }
                 }
