@@ -294,6 +294,55 @@ def journal_round_trip(root, hub, log, run_hub, work, raw, digest):
     print("PASS restore guard: changing only the owner name or only the avatar prevents replacement")
 
 
+async def verify_staging_visibility(work, shared):
+    """A second synthetic room member sees published media, never a pending upload."""
+    config = settings(work)
+    async with client(config["token"]) as dispatcher:
+        peer = await call(dispatcher, "member_register", {"name": "fixture-viewer"})
+    pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lZkAAAAASUVORK5CYII="
+    async with client(config["ownerToken"]) as owner:
+        staged = await call(owner, "attachment_put", {
+            "room": ROOM, "filename": "orphan.png", "mime": "image/png", "data_base64": pixel,
+        })
+        private_id = staged["attachment_id"]
+        own = await call(owner, "attachment_list", {"room": ROOM})
+        assert {x["id"] for x in own["attachments"]} == {shared, private_id}
+        original = await call(owner, "attachment_get", {"attachment_id": private_id})
+        assert original["data_base64"] == pixel
+    async with client(peer["token"]) as viewer:
+        visible = await call(viewer, "attachment_list", {"room": ROOM})
+        assert [x["id"] for x in visible["attachments"]] == [shared]
+        result = await call(viewer, "attachment_get", {"attachment_id": shared})
+        assert result["mime"] == "image/jpeg" and result["data_base64"]
+        try:
+            await call(viewer, "attachment_get", {"attachment_id": private_id})
+        except Exception as error:
+            assert "no such attachment" in str(error), "unexpected rejection"
+        else:
+            raise AssertionError("peer could download an unbound upload")
+    print("PASS attachment isolation: uploader-only orphan, published JPEG visible to room peer")
+
+
+def verify_chat_destination(work):
+    """Exercise the real local transport and verify what room_post actually published."""
+    env = dict(os.environ, PACK_TEST_CHAT_ROUTING=str(work))
+    with sqlite3.connect(work / "pack.db") as db:
+        before = db.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()[0]
+    subprocess.run(["swift", "test", "--package-path", str(Path(__file__).resolve().parent),
+                    "--skip-build", "--filter", "ChatMediaTests.testPackagedAttachmentDestination"],
+                   env=env, check=True, timeout=120)
+    shared = int((work / "attachment-proof").read_text())
+    with sqlite3.connect(work / "pack.db") as db:
+        rows = db.execute("SELECT m.id, m.body, r.name FROM messages m JOIN rooms r ON r.id=m.room_id "
+                          "WHERE m.id>? AND m.kind='chat' ORDER BY m.id", (before,)).fetchall()
+        assert len(rows) == 1 and rows[0][1:] == ("share-proof", ROOM), "unexpected room broadcast"
+        assert db.execute("SELECT id,message_id FROM attachments ORDER BY id").fetchall() == [
+            (shared, rows[0][0])
+        ], "unapproved source reached Hub, or approved image was not linked"
+    asyncio.run(verify_staging_visibility(work, shared))
+    print("PASS chat destination: local-only source, one confirmed image linked, no duplicate or retry post")
+
+
 def main():
     kit = Path(sys.argv[1]).resolve(strict=True)
     hub = kit / "Hub"
@@ -305,6 +354,9 @@ def main():
         log = root / "trial.log"
         # The CI invokes us using its isolated, same-version Hub Python. We
         # exercise the packaged Hub, not a historical regression fixture.
+        routing = root / "chat-destination"
+        with run_hub(sys.executable, hub, routing, log):
+            verify_chat_destination(routing)
         with run_hub(sys.executable, hub, work, log):
             original = asyncio.run(reserve(work))
             team = asyncio.run(verify_selected_room(work))

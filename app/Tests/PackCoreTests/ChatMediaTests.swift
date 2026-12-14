@@ -1,0 +1,564 @@
+import Foundation
+import AppKit
+import AVFoundation
+import XCTest
+@testable import PackApp
+
+final class ChatMediaTests: XCTestCase {
+    private final class Wire: MediaWire {
+        var posts = 0
+        var queries = 0
+        var downloads = 0
+        var fail = false
+        var denied = false
+        var status = "succeeded"
+        var tokens = 108000
+        var overriddenTotal: Any?
+        var shape: Any = "1280x720"
+        var generated: Any = 1
+        var movie: Data?
+        var jpg = Data()
+        var staleLink = false
+        var wrongReceipt = false
+        var reference: Data?
+        var prompt = ""
+        func request(_ url: URL, key: String?, body: Data?, limit: Int) async throws -> Data {
+            let job = "cgt-20261214-abcde"
+            if let body {
+                posts += 1
+                XCTAssertEqual(url.host, "ark.cn-beijing.volces.com")
+                XCTAssertNotNil(key)
+                let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+                if denied { throw ChatMediaError.rejected }
+                if fail { throw URLError(.timedOut) }
+                if let content = fields["content"] as? [[String: Any]] {
+                    XCTAssertEqual(fields["duration"] as? Int, 5)
+                    XCTAssertEqual(content.last?["role"] as? String, "first_frame")
+                    return try JSONSerialization.data(withJSONObject: ["id": job])
+                }
+                XCTAssertEqual(fields["response_format"] as? String, "b64_json")
+                prompt = fields["prompt"] as? String ?? ""
+                if let encoded = fields["image"] as? String {
+                    reference = Data(base64Encoded: String(encoded.dropFirst("data:image/jpeg;base64,".count)))
+                }
+                return try JSONSerialization.data(withJSONObject: [
+                    "model": "doubao-seedream-5-0-flash-260915", "error": NSNull(),
+                    "usage": ["generated_images": generated], "data": [["b64_json": jpg.base64EncodedString(), "size": shape]]
+                ])
+            }
+            if key != nil {
+                queries += 1
+                XCTAssertEqual(url.lastPathComponent, job)
+                let host = staleLink ? "forbidden.invalid" : "ark-content-generation-cn-beijing.tos-cn-beijing.volces.com"
+                return try JSONSerialization.data(withJSONObject: [
+                    "id": wrongReceipt ? "cgt-other-123" : job, "model": "doubao-seedance-2-0-260128",
+                    "status": status, "usage": ["completion_tokens": tokens, "total_tokens": overriddenTotal ?? tokens],
+                    "content": ["video_url": "https://\(host)/fixture.mp4?sig=private-link-marker"]
+                ])
+            }
+            downloads += 1
+            return try XCTUnwrap(movie)
+        }
+    }
+
+    private let key = "synthetic-noncredential-1234"
+
+    @MainActor
+    private func fixture(_ wire: Wire, portrait: Bool = false) throws -> (AppState, PackTrialLaunch.Session) {
+        let name = "pack-chat-media-" + UUID().uuidString
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: path, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        let session = PackTrialLaunch.Session(workspace: path, id: name)
+        let suite = try XCTUnwrap(UserDefaults(suiteName: name))
+        addTeardownBlock {
+            UserDefaults(suiteName: name)?.removePersistentDomain(forName: name)
+            try FileManager.default.removeItem(at: path)
+        }
+        let state = AppState()
+        state.loadWorkspaceDrafts(from: PackPreferences(launch: .trial(session), store: suite))
+        state.connected = true
+        state.roomLoading = false
+        state.rooms = [RoomItem(id: 7, name: "pack-main", lastMessageId: 10)]
+        state.chatMedia = ChatMediaConversation(session: session, wire: wire)
+        let space = CGColorSpaceCreateDeviceRGB()
+        let width = portrait ? 720 : 1280, height = portrait ? 1280 : 720
+        let bitmap = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        bitmap.setFillColor(NSColor.systemBlue.cgColor)
+        bitmap.fill(CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
+        let frame = NSBitmapImageRep(cgImage: try XCTUnwrap(bitmap.makeImage()))
+        wire.jpg = try XCTUnwrap(frame.representation(using: .jpeg, properties: [:]))
+        var attachment = PendingAttachment(id: UUID(), url: path.appendingPathComponent("never-read.jpg"))
+        attachment.uploading = false
+        attachment.preparedMIME = "image/jpeg"
+        attachment.preparedBytes = wire.jpg
+        state.attachmentsByRoom[state.currentRoom] = [attachment]
+        return (state, session)
+    }
+
+    @MainActor
+    func testReferenceFromOrdinaryComposerReviewThenAtomicImageAndReopen() async throws {
+        let wire = Wire()
+        let (state, session) = try fixture(wire)
+        let prompt = "用这张参考图生成一版"
+        state.draftMessage = prompt
+        state.submitComposer()
+        let media = try XCTUnwrap(state.chatMedia)
+        let review = try XCTUnwrap(media.cards.first)
+        XCTAssertEqual(review.status, .review)
+        XCTAssertEqual(review.room, 7)
+        XCTAssertTrue(state.attachments.isEmpty)
+        await media.confirm(review, room: 42, key: key)
+        XCTAssertEqual(wire.posts, 0)
+        await media.confirm(review, room: 7, key: key)
+        XCTAssertEqual(wire.posts, 1)
+        XCTAssertEqual(wire.prompt, prompt)
+        XCTAssertEqual(wire.reference.map(mediaDigest), review.reference)
+        let reopened = ChatMediaConversation(session: session, wire: wire)
+        let result = try XCTUnwrap(reopened.cards.first)
+        XCTAssertEqual(result.status, .completed)
+        XCTAssertEqual(try reopened.store.bytes(result), wire.jpg)
+        XCTAssertNotNil(NSImage(data: try reopened.store.bytes(result)))
+        await reopened.confirm(review, room: 7, key: key)
+        XCTAssertEqual(wire.posts, 1)
+        try Data("bad".utf8).write(to: reopened.store.url(result))
+        XCTAssertThrowsError(try reopened.store.bytes(result))
+    }
+
+    @MainActor
+    func testLostResponseCannotResubmitAfterRestart() async throws {
+        let wire = Wire()
+        wire.fail = true
+        let (state, session) = try fixture(wire)
+        state.draftMessage = "生成一张图片"
+        state.submitComposer()
+        let media = try XCTUnwrap(state.chatMedia)
+        let card = try XCTUnwrap(media.cards.first)
+        await media.confirm(card, room: 7, key: key)
+        let reopened = ChatMediaConversation(session: session, wire: wire)
+        XCTAssertEqual(reopened.cards.first?.status, .uncertain)
+        await reopened.confirm(card, room: 7, key: key)
+        XCTAssertEqual(wire.posts, 1)
+    }
+
+    private func makeVideo(in folder: URL) async throws -> Data {
+        let url = folder.appendingPathComponent("fixture.mp4")
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        let settings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 1280, AVVideoHeightKey: 720,
+            AVVideoCompressionPropertiesKey: [AVVideoAllowFrameReorderingKey: false]
+        ]
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+        let attrs: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                                    kCVPixelBufferWidthKey as String: 1280, kCVPixelBufferHeightKey as String: 720]
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: attrs)
+        writer.add(input)
+        guard writer.startWriting() else { throw ChatMediaError.badFile }
+        writer.startSession(atSourceTime: .zero)
+        let pool = try XCTUnwrap(adaptor.pixelBufferPool)
+        let until = Date().addingTimeInterval(15)
+        for i in 0..<10 {
+            while !input.isReadyForMoreMediaData {
+                guard Date() < until else { throw ChatMediaError.unavailable }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            var ref: CVPixelBuffer?
+            guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &ref) == kCVReturnSuccess, let buffer = ref else {
+                throw ChatMediaError.unavailable
+            }
+            CVPixelBufferLockBaseAddress(buffer, [])
+            memset(CVPixelBufferGetBaseAddress(buffer)!, Int32(i * 20), CVPixelBufferGetBytesPerRow(buffer) * 720)
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+            guard adaptor.append(buffer, withPresentationTime: CMTime(value: Int64(i), timescale: 2)) else {
+                throw ChatMediaError.badFile
+            }
+        }
+        writer.endSession(atSourceTime: CMTime(value: 5, timescale: 1))
+        input.markAsFinished()
+        await writer.finishWriting()
+        guard writer.status == .completed else { throw ChatMediaError.badFile }
+        return try Data(contentsOf: url)
+    }
+
+    @MainActor
+    func testVideoReceiptReopenOnlyPollThenValidateSilentMovie() async throws {
+        let wire = Wire()
+        let (state, session) = try fixture(wire)
+        wire.movie = try await makeVideo(in: session.workspace)
+        state.draftMessage = "把这张图做成 5 秒视频"
+        state.submitComposer()
+        let media = try XCTUnwrap(state.chatMedia)
+        let card = try XCTUnwrap(media.cards.first)
+        XCTAssertEqual(card.plan.kind, .video)
+        XCTAssertEqual(wire.posts, 0)
+        await media.confirm(card, room: 7, key: key)
+        let reopened = ChatMediaConversation(session: session, wire: wire)
+        XCTAssertEqual(reopened.cards.first?.receipt, "cgt-20261214-abcde")
+        _ = await reopened.check(card.id, room: 7, key: key + "-other")
+        XCTAssertEqual(wire.queries, 0)
+        wire.wrongReceipt = true
+        _ = await reopened.check(card.id, room: 7, key: key)
+        XCTAssertEqual(reopened.cards.first?.status, .polling)
+        wire.wrongReceipt = false
+        wire.overriddenTotal = true
+        _ = await reopened.check(card.id, room: 7, key: key)
+        XCTAssertEqual(reopened.cards.first?.status, .polling)
+        XCTAssertEqual(wire.downloads, 0)
+        wire.overriddenTotal = nil
+        wire.staleLink = true
+        _ = await reopened.check(card.id, room: 7, key: key)
+        XCTAssertEqual(reopened.cards.first?.status, .downloading)
+        XCTAssertEqual(reopened.cards.first?.tokens, 108000)
+        XCTAssertEqual(wire.downloads, 0)
+        let disk = reopened.store.url(card).deletingLastPathComponent()
+        for file in try FileManager.default.contentsOfDirectory(at: disk, includingPropertiesForKeys: nil) {
+            let saved = try Data(contentsOf: file)
+            XCTAssertNil(saved.range(of: Data("private-link-marker".utf8)))
+            XCTAssertNil(saved.range(of: Data(key.utf8)))
+        }
+        wire.overriddenTotal = 107999
+        _ = await reopened.check(card.id, room: 7, key: key)
+        XCTAssertEqual(reopened.cards.first?.tokens, 108000)
+        XCTAssertTrue(reopened.notices[card.id]?.contains("用量异常") == true)
+        wire.overriddenTotal = nil
+        wire.status = "failed"
+        _ = await reopened.check(card.id, room: 7, key: key)
+        XCTAssertEqual(reopened.cards.first?.status, .downloading)
+        wire.status = "succeeded"
+        wire.tokens = 1000
+        _ = await reopened.check(card.id, room: 7, key: key)
+        XCTAssertEqual(reopened.cards.first?.tokens, 108000)
+        XCTAssertEqual(wire.downloads, 0)
+        wire.tokens = 108000
+        wire.staleLink = false
+        let final = ChatMediaConversation(session: session, wire: wire)
+        _ = await final.check(card.id, room: 7, key: key)
+        let result = try XCTUnwrap(final.cards.first)
+        XCTAssertEqual(result.status, .completed)
+        XCTAssertEqual(try final.store.bytes(result), wire.movie)
+        XCTAssertEqual(wire.posts, 1)
+        XCTAssertEqual(wire.downloads, 1)
+        XCTAssertEqual(wire.queries, 7)
+    }
+
+    @MainActor
+    func testUnclearSourceStaysInComposerAndLiveRequiresCurrentOwner() throws {
+        let wire = Wire()
+        let (state, session) = try fixture(wire)
+        state.draftMessage = "帮我把这张图重绘一下"
+        state.submitComposer()
+        XCTAssertEqual(state.draftMessage, "帮我把这张图重绘一下")
+        XCTAssertEqual(state.attachments.count, 1)
+        XCTAssertNotNil(state.attachmentNoticeByRoom["pack-main"])
+        XCTAssertTrue(state.chatMedia?.cards.isEmpty == true)
+        let live = ChatMediaConversation(session: session, owner: state)
+        state.chatMedia = live
+        XCTAssertFalse(live.authorized(room: 7))
+        state.draftMessage = "用这张图生成一版"
+        state.submitComposer()
+        XCTAssertTrue(live.cards.isEmpty)
+        XCTAssertEqual(state.attachments.count, 1)
+        XCTAssertFalse(state.draftMessage.isEmpty)
+    }
+
+    @MainActor
+    func testInvalidRecordsBlockNewSubmissionsAndUnknownCannotGoBackToReview() async throws {
+        let wire = Wire()
+        let (state, session) = try fixture(wire)
+        state.draftMessage = "用这张图生成一版"
+        state.submitComposer()
+        let media = try XCTUnwrap(state.chatMedia)
+        let initial = try XCTUnwrap(media.cards.first)
+        wire.fail = true
+        await media.confirm(initial, room: 7, key: key)
+        let hold = try XCTUnwrap(media.cards.first)
+        XCTAssertEqual(hold.status, .uncertain)
+        XCTAssertThrowsError(try media.store.save(initial, replacing: hold))
+        media.reconcile(hold, room: 7)
+        XCTAssertEqual(media.cards.first?.status, .reconciled)
+        await media.confirm(initial, room: 7, key: key)
+        XCTAssertEqual(wire.posts, 1)
+        var broken = hold
+        broken.account = nil
+        let file = media.store.url(hold).deletingLastPathComponent().appendingPathComponent(hold.id.uuidString + ".json")
+        try JSONEncoder().encode(broken).write(to: file)
+        XCTAssertThrowsError(try media.store.all())
+        let reopened = ChatMediaConversation(session: session, wire: wire)
+        XCTAssertTrue(reopened.unavailable)
+        await reopened.confirm(initial, room: 7, key: key)
+        XCTAssertEqual(wire.posts, 1)
+    }
+
+    @MainActor
+    func testCountedButBadImageIsNotUnknownAndRejectionRequiresMatchingHTTPCode() async throws {
+        let wire = Wire()
+        let (state, _) = try fixture(wire)
+        let media = try XCTUnwrap(state.chatMedia)
+        let plan = try XCTUnwrap(MediaPlan.parse("生成一张图片", references: 0))
+        func submit() async throws -> MediaCard.Status {
+            let id = try media.prepare(plan: plan, room: 7, anchor: nil, attachment: nil)
+            let review = try XCTUnwrap(media.cards.first(where: { $0.id == id }))
+            await media.confirm(review, room: 7, key: key)
+            return try XCTUnwrap(media.cards.first(where: { $0.id == id })).status
+        }
+        wire.shape = 1280
+        let badShape = try await submit()
+        XCTAssertEqual(badShape, .invalidOutput)
+        wire.shape = "1280x720"
+        wire.generated = true
+        let ambiguous = try await submit()
+        XCTAssertEqual(ambiguous, .uncertain)
+        wire.generated = 1
+        wire.jpg = Data("not a jpeg".utf8)
+        let invalid = try await submit()
+        XCTAssertEqual(invalid, .invalidOutput)
+        let body = Data(#"{"error":{"code":"AuthenticationError"}}"#.utf8)
+        XCTAssertTrue(ArkWire.refused(401, body: body))
+        XCTAssertFalse(ArkWire.refused(500, body: body))
+        XCTAssertFalse(ArkWire.refused(403, body: body))
+        wire.denied = true
+        let denied = try await submit()
+        XCTAssertEqual(denied, .rejected)
+        XCTAssertEqual(wire.posts, 4)
+    }
+
+    @MainActor
+    func testTrialHoldSpansKeysAndSurvivesManualCloseWithinDay() async throws {
+        let wire = Wire()
+        let (state, session) = try fixture(wire)
+        let media = try XCTUnwrap(state.chatMedia)
+        let plan = try XCTUnwrap(MediaPlan.parse("生成 5 秒视频", references: 0))
+        func makeReview() throws -> MediaCard {
+            let id = try media.prepare(plan: plan, room: 7, anchor: nil, attachment: nil)
+            return try XCTUnwrap(media.cards.first(where: { $0.id == id }))
+        }
+        wire.denied = true
+        await media.confirm(try makeReview(), room: 7, key: key)
+        wire.denied = false
+        wire.fail = true
+        for n in 0..<4 {
+            let review = try makeReview()
+            await media.confirm(review, room: 7, key: key + String(n))
+            let held = try XCTUnwrap(media.cards.first(where: { $0.id == review.id }))
+            XCTAssertEqual(held.status, .uncertain)
+            if n == 0 { media.reconcile(held, room: 7) }
+        }
+        let last = try makeReview()
+        let reopened = ChatMediaConversation(session: session, wire: wire)
+        await reopened.confirm(last, room: 7, key: key + "-another")
+        XCTAssertEqual(reopened.cards.first(where: { $0.id == last.id })?.status, .review)
+        XCTAssertNotNil(reopened.notices[last.id])
+        XCTAssertEqual(wire.posts, 5)  // 1 denial + 4 holds; sixth POST never starts
+    }
+
+    @MainActor
+    func testComposerRoutingConsumesPrivateRequestsBeforeAnyRoomPost() throws {
+        let wire = Wire()
+        let (state, _) = try fixture(wire)
+        state.members = [MemberInfo(name: "小林", role: "member", profile: nil, avatar: nil, lastHeartbeat: nil)]
+        let media = try XCTUnwrap(state.chatMedia)
+        let original = state.attachments
+        enum Route { case chat, hold, review }
+        let examples: [(String, Route, Route)] = [
+            ("@小林 生成5秒视频", .chat, .chat), ("@小林2 生成5秒视频", .hold, .hold),
+            ("@参考图 生成5秒视频", .hold, .hold), ("＠参考图 生成5秒视频", .hold, .hold),
+            ("根据@参考图生成5秒视频", .hold, .review), ("生成一张图片，两个人", .review, .review),
+            ("不要生成视频", .chat, .hold), ("不要配音，把这张图做成5秒视频", .hold, .hold),
+            ("别发群，按这张图生成一版", .hold, .hold), ("@小林 不要发群，生成一张图", .hold, .hold),
+            ("别把这张图发到群里", .hold, .hold), ("@小林 不要把这张图发群，生成一张图", .hold, .hold),
+            ("不要群发", .hold, .hold), ("请勿将此图分享给其他人", .hold, .hold),
+            ("帮我写生成图片的提示词", .chat, .chat), ("明天见", .chat, .chat)
+        ]
+        for (text, without, withSource) in examples {
+            for (source, route) in [([PendingAttachment](), without), (original, withSource)] {
+                state.attachmentsByRoom[state.currentRoom] = source
+                state.attachmentNoticeByRoom[state.currentRoom] = nil
+                state.draftMessage = text
+                let before = media.cards.count
+                let consumed = state.prepareMediaIfRequested(text: text, selected: source)
+                XCTAssertEqual(consumed, route != .chat, text)
+                XCTAssertEqual(media.cards.count, before + (route == .review ? 1 : 0), text)
+                if route == .hold {
+                    XCTAssertEqual(state.attachments.map(\.id), source.map(\.id), text)
+                    XCTAssertEqual(state.draftMessage, text)
+                    XCTAssertNotNil(state.attachmentNoticeByRoom[state.currentRoom], text)
+                }
+            }
+        }
+        XCTAssertTrue(media.cards.allSatisfy { $0.status == .review })
+        XCTAssertEqual(wire.posts, 0)
+    }
+
+    @MainActor
+    func testPortraitApprovalUsesButtonActionAndCannotDuplicateAcrossControllers() async throws {
+        let wire = Wire()
+        wire.shape = "720x1280"
+        let (state, session) = try fixture(wire, portrait: true)
+        state.draftMessage = "用这张图生成一版竖版角色定妆照，保留五官特点"
+        state.submitComposer()
+        let media = try XCTUnwrap(state.chatMedia)
+        let stale = ChatMediaConversation(session: session, wire: wire)
+        let initial = try XCTUnwrap(media.cards.first)
+        XCTAssertEqual(initial.plan.ratio, "9:16")
+        XCTAssertEqual(stale.cards.first, initial)
+        media.run(initial, room: 7, key: key)
+        media.run(initial, room: 7, key: key)
+        let until = Date().addingTimeInterval(10)
+        while media.watching(initial.id) && Date() < until {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(media.cards.first?.status, .completed)
+        await stale.confirm(initial, room: 7, key: key)
+        XCTAssertEqual(wire.posts, 1)
+        XCTAssertEqual(stale.cards.first?.status, .completed)
+        XCTAssertEqual(wire.reference.map(mediaDigest), initial.reference)
+    }
+
+    /// Invoked explicitly by test-mac-trial-zero-cost.py while the dedicated
+    /// packaged trial Hub is up. Never read the user's config or Keychain.
+    @MainActor
+    func testPackagedAttachmentDestination() async throws {
+        guard let folder = ProcessInfo.processInfo.environment["PACK_TEST_CHAT_ROUTING"] else {
+            throw XCTSkip("requires temporary packaged trial Hub")
+        }
+        let root = URL(fileURLWithPath: folder, isDirectory: true)
+        guard root.lastPathComponent == "chat-destination",
+              root.deletingLastPathComponent().lastPathComponent.hasPrefix("pack-trial-zero-cost-") else {
+            throw ChatMediaError.invalid
+        }
+        let config = try Data(contentsOf: root.appendingPathComponent("config.json"))
+        guard let settings = try JSONSerialization.jsonObject(with: config) as? [String: Any],
+              settings["hubUrl"] as? String == PackTrialLaunch.hubURL,
+              let token = settings["token"] as? String, let owner = settings["ownerToken"] as? String else {
+            throw ChatMediaError.invalid
+        }
+        let wire = Wire()
+        let (state, session) = try fixture(wire)
+        state.attachmentsByRoom.removeAll()
+        state.rooms = []
+        state.connected = false
+        state.roomLoading = true
+        XCTAssertTrue(state.installInitialClients(PackConfig(hubUrl: PackTrialLaunch.hubURL, token: token, ownerToken: owner)))
+        await state.refresh()
+        let target = try XCTUnwrap(state.agentReplyTarget())
+        let media = try XCTUnwrap(state.chatMedia)
+        let photo = session.workspace.appendingPathComponent("landscape.jpg")
+        try wire.jpg.write(to: photo)
+
+        func prepared() async throws -> PendingAttachment {
+            let deadline = Date().addingTimeInterval(10)
+            while state.attachments.first?.uploading == true && Date() < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let item = try XCTUnwrap(state.attachments.first)
+            XCTAssertNotNil(item.preview)
+            XCTAssertNotNil(item.preparedBytes)
+            XCTAssertNil(item.uploadedID)
+            XCTAssertNotNil(item.preparedMIME)
+            return item
+        }
+        state.addAttachments([photo])
+        let source = try await prepared()
+        state.draftMessage = "@参考图 生成5秒视频"
+        state.submitComposer()
+        XCTAssertNil(state.attachmentPostReview)
+        XCTAssertNil(state.sendingMessage)
+        XCTAssertEqual(state.attachments.first?.id, source.id)
+        state.draftMessage = "用这张图生成一版"
+        state.submitComposer()
+        let review = try XCTUnwrap(media.cards.first)
+        XCTAssertEqual(review.room, target.roomID)
+        XCTAssertNil(state.attachmentPostReview)
+        XCTAssertEqual(wire.posts, 0)
+        await media.confirm(review, room: target.roomID, key: key)
+        let image = try XCTUnwrap(media.cards.first)
+        XCTAssertEqual(image.status, .completed)
+        try state.attachMediaImage(image, from: media)
+        let shared = try await prepared()
+        XCTAssertNotEqual(shared.id, source.id)
+        XCTAssertEqual(shared.preparedBytes, wire.jpg)
+        state.draftMessage = "暂不公开"
+        state.submitComposer()
+        let stale = try XCTUnwrap(state.attachmentPostReview)
+        state.draftMessage = "测试正文已改变"
+        state.approveAttachmentPost(stale.id)
+        XCTAssertNil(state.sendingMessage)
+        XCTAssertEqual(state.attachments.first?.id, shared.id)
+        state.submitComposer()
+        let changed = try XCTUnwrap(state.attachmentPostReview)
+        state.attachmentsByRoom[state.currentRoom] = [source]
+        state.approveAttachmentPost(changed.id)
+        XCTAssertNil(state.sendingMessage)
+        XCTAssertEqual(state.attachments.first?.id, source.id)
+        state.attachmentsByRoom[state.currentRoom] = [shared]
+        state.submitComposer()
+        let switched = try XCTUnwrap(state.attachmentPostReview)
+        state.currentRoom = "unrelated-room"
+        state.approveAttachmentPost(switched.id)
+        XCTAssertNil(state.sendingMessage)
+        state.currentRoom = target.room
+        state.draftMessage = "share-proof"
+        state.submitComposer()
+        let cancelled = try XCTUnwrap(state.attachmentPostReview)
+        state.attachmentPostReview = nil
+        state.approveAttachmentPost(cancelled.id)
+        XCTAssertNil(state.sendingMessage)
+        XCTAssertEqual(state.attachments.first?.id, shared.id)
+        state.submitComposer()
+        let accepted = try XCTUnwrap(state.attachmentPostReview)
+        XCTAssertEqual(accepted.target, target)
+        XCTAssertEqual(accepted.message.attachments.first?.id, shared.id)
+        state.approveAttachmentPost(accepted.id)
+        state.approveAttachmentPost(accepted.id)
+        let deadline = Date().addingTimeInterval(15)
+        while state.sendingMessage != nil && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        await state.refresh()
+        XCTAssertEqual(state.messages.filter { $0.body == "share-proof" }.count, 1)
+        XCTAssertTrue(state.attachments.isEmpty)
+        XCTAssertTrue(state.failedMessagesByRoom[target.room, default: []].isEmpty)
+        // An earlier unsuccessful share must not silently inherit approval.
+        let failed = FailedChatMessage(id: UUID(), room: target.room, body: "retry-should-not-publish",
+                                       wireBody: "retry-should-not-publish", reply: nil, attachments: [source])
+        state.failedMessagesByRoom[target.room] = [failed]
+        state.retryFailedMessage(failed)
+        XCTAssertTrue(state.attachmentPostReview?.retry == true)
+        XCTAssertNil(state.sendingMessage)
+        XCTAssertEqual(wire.posts, 1)
+        let published = try XCTUnwrap(state.messages.first(where: { $0.body == "share-proof" }))
+        let witness = String(try XCTUnwrap(published.attachments.first?.id))
+        try Data(witness.utf8).write(to: root.appendingPathComponent("attachment-proof"))
+    }
+
+    func testComposerPlansDoNotTreatOrdinaryMessagesAsApprovals() throws {
+        let image = try XCTUnwrap(MediaPlan.parse("用这张参考图生成一版", references: 1))
+        XCTAssertEqual(image.kind, .image)
+        XCTAssertEqual(image.holdFen, 12)
+        let movie = try XCTUnwrap(MediaPlan.parse("把这张图做成 5 秒视频", references: 1))
+        XCTAssertEqual(movie.kind, .video)
+        XCTAssertEqual(movie.seconds, 5)
+        XCTAssertEqual(movie.estimateFen, 497)
+        for text in ["帮我把这张照片转成5秒视频，不要生成字幕", "让这张图动起来", "用这张图做成视频？",
+                     "根据@参考图生成5秒视频", "把这张图做成5秒视频，不要配音"] {
+            XCTAssertEqual(try MediaPlan.parse(text, references: 1)?.kind, .video)
+        }
+        for text in ["用这张图生成一版", "生成一张视频封面图", "按下面的提示词生成一张图片：晴天",
+                     "生成一张图片，两个人在雨中散步", "重新生成一张图", "生成一张图片，提示词：天空"] {
+            XCTAssertEqual(try MediaPlan.parse(text, references: 1)?.kind, .image)
+        }
+        for text in ["生成十秒视频", "生成 3–4 秒视频", "生成三条视频", "生成 1：1 的视频", "生成视频 --dur 5",
+                     "生成5.5秒视频", "麻烦生成两个视频", "这次要重新生成一版"] {
+            XCTAssertThrowsError(try MediaPlan.parse(text, references: 1), text)
+        }
+        for text in ["怎么生成视频？", "帮我写生成图片的提示词", "不要生成图片", "明天见", "@张三 生成图片"] {
+            XCTAssertNil(try MediaPlan.parse(text, references: 1))
+        }
+        XCTAssertThrowsError(try MediaPlan.parse("把这张图做成 5 秒视频", references: 0))
+        XCTAssertThrowsError(try MediaPlan.parse("用这张参考图生成一版", references: 2))
+        XCTAssertThrowsError(try MediaPlan.parse("生成30秒视频", references: 0))
+        XCTAssertFalse(ArkMedia.permitsDownload(URL(string: "https://example.invalid/out.mp4")!))
+        XCTAssertFalse(ArkMedia.permitsDownload(URL(string: "https://ark-acg-cn-beijing.tos-cn-beijing.volces.com@invalid.test/file")!))
+    }
+}

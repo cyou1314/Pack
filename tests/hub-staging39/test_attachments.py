@@ -35,8 +35,15 @@ async def main():
         files += [f for f in fs if f == sha_png + ".png"]
     check("dedupe single file on disk", len(files) == 1, str(files))
 
-    ok, r = await call(B, "attachment_get", attachment_id=aid1)
-    check("get roundtrip", ok and r["data_base64"] == PNG and r["mime"] == "image/png", str(r)[:80])
+    # The same bytes may be deduplicated across two private uploads, but
+    # metadata and access follow the attachment record, never its shared hash.
+    ok, r = await call(A, "attachment_get", attachment_id=aid1)
+    check("uploader get roundtrip", ok and r["data_base64"] == PNG and r["mime"] == "image/png", str(r)[:80])
+    for viewer, own, hidden in [(A, aid1, aid_dup), (B, aid_dup, aid1)]:
+        ok, rows = await call(viewer, "attachment_list", room="pack-main")
+        check("only own staged metadata", ok and [x["id"] for x in rows["attachments"]] == [own])
+        ok, error = await call(viewer, "attachment_get", attachment_id=hidden)
+        check("other staged body hidden", not ok and "no such attachment" in str(error))
     ok, r = await call(A, "attachment_get", attachment_id=99999)
     check("get missing rejected", not ok)
     ok, r = await call("bad-token", "attachment_get", attachment_id=aid1)
@@ -56,15 +63,24 @@ async def main():
     ok, r = await call(A, "attachment_put", room="no-such-room", filename="x.png", mime="image/png", data_base64=PNG)
     check("put to missing room rejected", not ok)
 
+    alice_uploads = [aid1]
     for nm, b64, mime in (("g.gif", GIF, "image/gif"), ("j.jpg", JPG, "image/jpeg"), ("w.webp", WEBP, "image/webp")):
         ok, r = await call(A, "attachment_put", room="pack-main", filename=nm, mime=mime, data_base64=b64)
         check(f"put {mime}", ok, str(r)[:80])
+        if ok:
+            alice_uploads.append(r["attachment_id"])
 
     ok, r = await call(A, "attachment_put", room="pack-main", filename="pic.png", mime="image/png", data_base64=PNG)
     aid2 = r["attachment_id"]
+    ok, error = await call(B, "attachment_get", attachment_id=aid2)
+    check("peer cannot read before publication", not ok and "no such attachment" in str(error))
     ok, m = await call(A, "room_post", room="pack-main", body="with pic", attachment_ids=json.dumps([aid2]))
     check("post with attachment", ok and "message_id" in m, str(m))
     mid = m["message_id"]
+    ok, published = await call(B, "attachment_get", attachment_id=aid2)
+    check("published peer get roundtrip", ok and published["data_base64"] == PNG and published["mime"] == "image/png")
+    ok, error = await call(B, "attachment_get", attachment_id=aid1)
+    check("same-hash draft stays private after publication", not ok and "no such attachment" in str(error))
     ok, rr = await call(B, "room_read_new", room="pack-main", since_id=mid - 1, limit=5)
     msg = [x for x in rr["messages"] if x["id"] == mid]
     check("read_new carries attachment meta", bool(msg) and msg[0]["attachments"] and msg[0]["attachments"][0]["id"] == aid2, str(rr)[:200])
@@ -92,7 +108,11 @@ async def main():
     ok, lst = await call(B, "attachment_list", room="pack-main", message_id=mid)
     check("list by message", ok and len(lst["attachments"]) == 1 and lst["attachments"][0]["id"] == aid2, str(lst)[:160])
     ok, lst = await call(B, "attachment_list", room="pack-main")
-    check("list room", ok and len(lst["attachments"]) >= 5, str(len(lst.get("attachments", []))))
+    check("peer lists own draft and published item only", ok and
+          [x["id"] for x in lst["attachments"]] == [aid_dup, aid2])
+    ok, lst = await call(A, "attachment_list", room="pack-main")
+    check("uploader lists all five own items and not the peer draft", ok and
+          [x["id"] for x in lst["attachments"]] == alice_uploads + [aid2])
 
     # concurrency: 6 parallel puts of distinct images + parallel bind race on one attachment
     async def put(i):
