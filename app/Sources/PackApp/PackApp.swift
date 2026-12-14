@@ -98,8 +98,13 @@ final class AppState: ObservableObject {
     @Published var editingMessageId: Int?
     @Published var editingMessageText = ""
     private var draftPreferences = PackPreferences.current
+    var mediaTrialSession: PackTrialLaunch.Session? { draftPreferences.launch.session }
     @Published var currentRoom = "pack-main" {
         didSet {
+            if oldValue != currentRoom {
+                chatMedia?.forgetCharacter()
+                if privateDrafts[oldValue] != nil || privateDrafts[currentRoom] != nil { showCurrentDraft() }
+            }
             if draftPreferences.launch.session != nil {
                 draftPreferences.set(currentRoom, forKey: "workspace.currentRoom")
             }
@@ -169,7 +174,9 @@ final class AppState: ObservableObject {
     @Published var chatMedia: ChatMediaConversation?
     @Published var mediaFocus: UUID?
     @Published var attachmentPostReview: AttachmentPostReview?
-    @Published var attachmentsByRoom: [String: [PendingAttachment]] = [:]
+    @Published var attachmentsByRoom: [String: [PendingAttachment]] = [:] {
+        didSet { if !attachments.isEmpty { chatMedia?.expireCharacterDraft() } }
+    }
     @Published var attachmentNoticeByRoom: [String: String] = [:]
     @Published var attachmentImages: [Int: NSImage] = [:]
     @Published var attachmentFailures: Set<Int> = []
@@ -188,15 +195,72 @@ final class AppState: ObservableObject {
     @Published var memberRemovalReport = PackPreferences.current.string(forKey: "pack.memberRemovalReport") ?? ""
     @Published var showRemoveMember = false
     @Published var pendingMembers: [String] = PackPreferences.current.stringArray(forKey: "pack.pendingMembers") ?? []
+    // Empty values are deliberate: the room stays protected even with an
+    // empty composer or after losing the volatile character on reconnect.
+    @Published private var privateDrafts: [String: String] = [:]
+    private struct AdoptionPrefix { let previous: String?; let text: String }
+    private var adoptionPrefixes: [String: AdoptionPrefix] = [:]
+    var hasCharacterDrafts: Bool { !privateDrafts.isEmpty }
+    func hasCharacterDraft(in room: String) -> Bool {
+        privateDrafts[room] != nil || (room == currentRoom && chatMedia?.character.adopted != nil)
+    }
+    var characterModeActive: Bool { hasCharacterDraft(in: currentRoom) }
+
+    private func savePrivateDrafts() {
+        draftPreferences.set(privateDrafts, forKey: "chat.privateCharacterDrafts")
+    }
+
+    func protectCharacterDraft() {
+        guard privateDrafts[currentRoom] == nil, mediaTrialSession != nil else { return }
+        privateDrafts[currentRoom] = ""
+        savePrivateDrafts()
+        if roomDrafts[currentRoom] == draftMessage {
+            roomDrafts.removeValue(forKey: currentRoom)
+            draftPreferences.set(roomDrafts, forKey: "pack.roomDrafts")
+        }
+    }
+
+    func leaveCharacterMode() {
+        guard privateDrafts.removeValue(forKey: currentRoom) != nil else {
+            draftMessage = ""
+            return
+        }
+        savePrivateDrafts()
+        // Never copy a held correction into the ordinary sender or workspace.
+        showCurrentDraft()
+    }
+
     private var loadingWorkspaceDraft = false
     @Published var draftMessage: String = "" {
         didSet {
+            if !draftMessage.isEmpty { chatMedia?.expireCharacterDraft() }
             guard !loadingWorkspaceDraft else { return }
             persistDraft(draftMessage, in: currentRoom)
         }
     }
 
     private func persistDraft(_ text: String, in room: String) {
+        if mediaTrialSession != nil {
+            let start = CharacterChat.adoptionPrefix(text)
+            let candidate = adoptionPrefixes.removeValue(forKey: room)
+            if privateDrafts[room] != nil || start.entered {
+                // Enter before persisting the adoption instruction. Preserve
+                // the pre-existing normal draft even for incremental typing.
+                privateDrafts[room] = text
+                savePrivateDrafts()
+                if let candidate, roomDrafts[room] == candidate.text {
+                    roomDrafts[room] = candidate.previous
+                    draftPreferences.set(roomDrafts, forKey: "pack.roomDrafts")
+                }
+                return
+            }
+            if start.typing {
+                let prior: String?
+                if let candidate, roomDrafts[room] == candidate.text { prior = candidate.previous }
+                else { prior = roomDrafts[room] }
+                adoptionPrefixes[room] = AdoptionPrefix(previous: prior, text: text)
+            }
+        }
         if text.isEmpty && draftPreferences.launch.session != nil {
             roomDrafts.removeValue(forKey: room)
         } else {
@@ -269,7 +333,12 @@ final class AppState: ObservableObject {
     /// Displaying a missing draft is not an edit. In particular, do not turn a
     /// synced deletion into an empty string on receipt or the next app launch.
     func loadWorkspaceDrafts(from preferences: PackPreferences = .current) {
+        chatMedia?.forgetCharacter()
+        if chatMedia?.store.session != preferences.launch.session { chatMedia = nil }
         draftPreferences = preferences
+        adoptionPrefixes = [:]
+        privateDrafts = preferences.launch.session == nil ? [:] :
+            (preferences.dictionary(forKey: "chat.privateCharacterDrafts") as? [String: String] ?? [:])
         if let session = preferences.launch.session, chatMedia == nil {
             chatMedia = ChatMediaConversation(session: session, owner: self)
         }
@@ -289,7 +358,7 @@ final class AppState: ObservableObject {
 
     func showCurrentDraft() {
         loadingWorkspaceDraft = true
-        draftMessage = roomDrafts[currentRoom] ?? ""
+        draftMessage = privateDrafts[currentRoom] ?? roomDrafts[currentRoom] ?? ""
         loadingWorkspaceDraft = false
     }
 
@@ -630,6 +699,7 @@ final class AppState: ObservableObject {
     }
 
     private func installHubClients(_ cfg: PackConfig) {
+        chatMedia?.forgetCharacter()
         clientGeneration += 1
         roomCatalogClientGeneration = nil
         questionResponderName = nil
@@ -979,6 +1049,10 @@ final class AppState: ObservableObject {
             roomDialogError = "名称须为 1–40 字，不能包含空格或斜杠"; return
         }
         let old = roomRenameFrom
+        guard name == old || privateDrafts[name] == nil else {
+            roomDialogError = "目标房间保留了角色草稿，请先核对。"
+            return
+        }
         let selected = selectedRoomAgents.sorted()
         let operation = roomCreationOperation.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         let generation = clientGeneration
@@ -988,7 +1062,15 @@ final class AppState: ObservableObject {
             do {
                 if let old {
                     _ = try await client.call(name: "room_rename", args: ["room": old, "new_name": name])
-                    if let draft = roomDrafts.removeValue(forKey: old) { persistDraft(draft, in: name) }
+                    if let draft = roomDrafts.removeValue(forKey: old) {
+                        roomDrafts[name] = draft
+                        draftPreferences.set(roomDrafts, forKey: "pack.roomDrafts")
+                    }
+                    if let draft = privateDrafts.removeValue(forKey: old) {
+                        privateDrafts[name] = draft
+                        savePrivateDrafts()
+                    }
+                    adoptionPrefixes[old] = nil
                     if currentRoom == old { currentRoom = name }
                 } else if selected.isEmpty {
                     _ = try await client.call(name: "room_create", args: ["name": name])
@@ -1020,10 +1102,13 @@ final class AppState: ObservableObject {
               size > 0, size <= WorkspaceArchive.limit, storedHubURL == PackTrialLaunch.hubURL else {
             throw WorkspaceIssue.invalid
         }
-        let prefs = WorkspaceHeader(id: ticket, drafts: roomDrafts, seen: lastSeenByRoom,
+        return try await WorkspaceArchive.pack(file: file, bytes: size, prefs: workspaceHeader(ticket))
+    }
+
+    func workspaceHeader(_ ticket: String) -> WorkspaceHeader {
+        WorkspaceHeader(id: ticket, drafts: roomDrafts, seen: lastSeenByRoom,
             room: currentRoom, repository: privateExtensionCatalog?.privateRepositoryName
-                ?? PackPreferences.current.string(forKey: "workspace.repository"))
-        return try await WorkspaceArchive.pack(file: file, bytes: size, prefs: prefs)
+                ?? draftPreferences.string(forKey: "workspace.repository"))
     }
 
     func roomTeam() async throws -> PackRoomTeam {
@@ -1104,8 +1189,14 @@ final class AppState: ObservableObject {
     }
 
     func archiveRoom(_ name: String) {
-        guard name != "pack-main", let client else { return }
+        guard name != "pack-main" else { return }
+        guard !hasCharacterDraft(in: name) else {
+            lastActionNote = "操作未完成：请先进入该房间，说“忘记角色参考”清除本机角色草稿，再归档。"
+            return
+        }
+        guard let client else { return }
         Task {
+            guard !hasCharacterDraft(in: name) else { return }
             do {
                 _ = try await client.call(name: "room_archive", args: ["room": name, "archived": true])
                 if currentRoom == name { selectRoom("pack-main") } else { await refresh() }
@@ -1735,6 +1826,13 @@ final class AppState: ObservableObject {
 
     private func sendChat(_ message: FailedChatMessage, client: HubClient, retry: Bool,
                           approved: AttachmentPostReview? = nil) {
+        // Also guard the retry and pre-existing approval paths, which bypass
+        // the current composer's parser. Adoption is never a room permission.
+        guard !characterModeActive, privateDrafts[message.room] == nil else {
+            attachmentNoticeByRoom[currentRoom] = CharacterChat.modeNotice
+            if retry { failedMessageNotices[message.id] = CharacterChat.modeNotice }
+            return
+        }
         if !message.attachments.isEmpty && localAttachmentReviewRequired {
             guard let session = draftPreferences.launch.session, let target = agentReplyTarget(),
                   target.room == message.room, target.hubURL == PackTrialLaunch.hubURL else {
@@ -1807,6 +1905,12 @@ final class AppState: ObservableObject {
     func discardFailedMessage(_ message: FailedChatMessage) {
         guard sendingFailedID != message.id,
               failedMessagesByRoom[message.room]?.contains(where: { $0.id == message.id }) == true else { return }
+        // Discard means restore to the ordinary composer. A private slot
+        // must neither absorb that failed message nor lose its own draft.
+        guard !hasCharacterDraft(in: message.room) else {
+            failedMessageNotices[message.id] = "失败消息已保留。请先在原房间退出角色草稿模式，再恢复消息。"
+            return
+        }
         let existingReply = replyByRoom[message.room]
         if let reply = message.reply, let existingReply, existingReply != reply {
             failedMessageNotices[message.id] = "当前草稿已有其他引用，请先处理引用再放弃此消息。"; return
@@ -1878,6 +1982,10 @@ final class AppState: ObservableObject {
 
     func submitComposer() {
         if showInlineTask {
+            if characterModeActive || (mediaTrialSession != nil && CharacterChat.claims(draftMessage)) {
+                inlineTaskError = "请关闭派活。角色参考仅在本机对话处理。" + CharacterChat.draftNote
+                return
+            }
             guard replyByRoom[currentRoom] == nil else { inlineTaskError = "回复消息请先关闭派活"; return }
             createTaskFromDraft()
         } else { sendDraft() }

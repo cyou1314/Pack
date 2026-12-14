@@ -22,6 +22,7 @@ final class ChatMediaTests: XCTestCase {
         var wrongReceipt = false
         var reference: Data?
         var prompt = ""
+        var imageInputs = [Bool]()
         func request(_ url: URL, key: String?, body: Data?, limit: Int) async throws -> Data {
             let job = "cgt-20261214-abcde"
             if let body {
@@ -38,6 +39,8 @@ final class ChatMediaTests: XCTestCase {
                 }
                 XCTAssertEqual(fields["response_format"] as? String, "b64_json")
                 prompt = fields["prompt"] as? String ?? ""
+                imageInputs.append(fields.keys.contains("image"))
+                reference = nil
                 if let encoded = fields["image"] as? String {
                     reference = Data(base64Encoded: String(encoded.dropFirst("data:image/jpeg;base64,".count)))
                 }
@@ -80,7 +83,7 @@ final class ChatMediaTests: XCTestCase {
         state.connected = true
         state.roomLoading = false
         state.rooms = [RoomItem(id: 7, name: "pack-main", lastMessageId: 10)]
-        state.chatMedia = ChatMediaConversation(session: session, wire: wire)
+        state.chatMedia = ChatMediaConversation(session: session, owner: state, wire: wire)
         let space = CGColorSpaceCreateDeviceRGB()
         let width = portrait ? 720 : 1280, height = portrait ? 1280 : 720
         let bitmap = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
@@ -95,6 +98,158 @@ final class ChatMediaTests: XCTestCase {
         attachment.preparedBytes = wire.jpg
         state.attachmentsByRoom[state.currentRoom] = [attachment]
         return (state, session)
+    }
+
+    private let adopt = "采用这张图作为角色参考，锁定发型：黑短发，服装：白衬衫，配饰：银耳环"
+    private let edit = "只把服装改成蓝西装，其他不变"
+    private let style = "只参考风格：暖色电影感，生成一张图"
+
+    @MainActor
+    func testCharacterRequestIsLocalEvenWithMissingOwnerOrAmbiguity() throws {
+        let wire = Wire()
+        let (state, _) = try fixture(wire)
+        let media = try XCTUnwrap(state.chatMedia)
+        let original = state.attachments.first?.id
+        for text in [adopt, edit, style, "只把服装改一下", "只把发型换一下", "忘记角色参考", "只换服装", "只参考风格", "服装换成黑色或蓝色",
+                     "@小林 只把服装改成黑裙，其他不变", "采用这张图作为角色参考，服装：灰色，服装：红色"] {
+            XCTAssertTrue(CharacterChat.claims(text))
+            state.draftMessage = text
+            XCTAssertTrue(state.prepareMediaIfRequested(text: text, selected: state.attachments))
+            XCTAssertEqual(state.draftMessage, text)
+            XCTAssertEqual(state.attachments.first?.id, original)
+            XCTAssertNotNil(state.attachmentNoticeByRoom[state.currentRoom])
+            XCTAssertNil(state.attachmentPostReview)
+        }
+        XCTAssertThrowsError(try CharacterChat.parse("采用这张图作为角色参考，服装：灰色，服装：红色"))
+        XCTAssertThrowsError(try CharacterChat.parse("只把服装改成灰色或蓝色"))
+        XCTAssertThrowsError(try CharacterChat.parse("只把服装改成灰色，发型改成卷发"))
+        XCTAssertThrowsError(try CharacterChat.parse("只参考风格，生成一张图"))
+        XCTAssertFalse(CharacterChat.claims("明天见"))
+        XCTAssertThrowsError(try CharacterChat.parse("只把服装改成黑裙同时发型变长"))
+        XCTAssertFalse(CharacterChat.claims("生成一张图片，两个人在雨中散步"))
+        XCTAssertNil(media.currentEdit)
+        XCTAssertNil(media.currentCharacter)
+        XCTAssertTrue(try media.store.all().isEmpty)
+        XCTAssertEqual(wire.posts, 0)
+    }
+
+    @MainActor
+    func testCharacterPrivateSlotReopensWithoutReplacingOrSyncingOrdinaryDraft() throws {
+        let wire = Wire()
+        let (state, session) = try fixture(wire)
+        let room = state.currentRoom
+        let ordinary = "普通草稿仅保留原文"
+        let secret = "private-change-\(UUID().uuidString)"
+        state.draftMessage = ordinary
+        for n in 1...adopt.count { state.draftMessage = String(adopt.prefix(n)) }
+        XCTAssertTrue(state.characterModeActive)
+        state.draftMessage = secret
+        let prefs = PackPreferences(launch: .trial(session), store: try XCTUnwrap(UserDefaults(suiteName: session.id)))
+        XCTAssertEqual(prefs.dictionary(forKey: "pack.roomDrafts") as? [String: String], [room: ordinary])
+        XCTAssertTrue(prefs.store.synchronize())
+        let fresh = AppState()
+        fresh.loadWorkspaceDrafts(from: PackPreferences(launch: .trial(session),
+                                                       store: try XCTUnwrap(UserDefaults(suiteName: session.id))))
+        XCTAssertTrue(fresh.characterModeActive)
+        XCTAssertNil(fresh.chatMedia?.currentCharacter)
+        XCTAssertNil(fresh.chatMedia?.currentEdit)
+        XCTAssertEqual(fresh.draftMessage, secret)
+        XCTAssertTrue(fresh.prepareMediaIfRequested(text: secret, selected: []))
+        let header = fresh.workspaceHeader("local")
+        XCTAssertEqual(header.drafts, [room: ordinary])
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(header), as: UTF8.self).contains(secret))
+        fresh.draftMessage = "忘记角色参考"
+        fresh.submitComposer()
+        XCTAssertFalse(fresh.hasCharacterDrafts)
+        XCTAssertEqual(fresh.draftMessage, ordinary)
+        XCTAssertEqual(fresh.workspaceHeader("local").drafts, [room: ordinary])
+        let after = AppState()
+        after.loadWorkspaceDrafts(from: prefs)
+        XCTAssertFalse(after.characterModeActive)
+        XCTAssertEqual(after.draftMessage, ordinary)
+        XCTAssertEqual(wire.posts, 0)
+    }
+
+    @MainActor
+    func testProtectedRoomCannotBeArchivedOrAbsorbFailedOrdinaryText() throws {
+        let wire = Wire()
+        let (state, _) = try fixture(wire)
+        let room = "trial-team"
+        state.currentRoom = room
+        state.draftMessage = "原群聊草稿"
+        state.draftMessage = adopt
+        state.draftMessage = "私有修改"
+        let failed = FailedChatMessage(id: UUID(), room: room, body: "失败文本", wireBody: "失败文本",
+                                       reply: nil, attachments: [])
+        state.failedMessagesByRoom[room] = [failed]
+        for destination in [room, "pack-main"] {
+            state.currentRoom = destination
+            XCTAssertTrue(state.hasCharacterDraft(in: room))
+            state.lastActionNote = ""
+            state.archiveRoom(room)
+            XCTAssertTrue(state.lastActionNote.contains("忘记角色参考"))
+            state.failedMessageNotices[failed.id] = nil
+            state.discardFailedMessage(failed)
+            XCTAssertTrue(state.failedMessageNotices[failed.id]?.contains("已保留") == true)
+            XCTAssertEqual(state.failedMessagesByRoom[room]?.map(\.id), [failed.id])
+            XCTAssertEqual(state.roomDrafts[room], "原群聊草稿")
+        }
+        state.currentRoom = room
+        XCTAssertEqual(state.draftMessage, "私有修改")
+        state.draftMessage = "忘记角色参考"
+        state.submitComposer()
+        XCTAssertFalse(state.hasCharacterDraft(in: room))
+        XCTAssertEqual(state.draftMessage, "原群聊草稿")
+        state.discardFailedMessage(failed)
+        XCTAssertEqual(state.draftMessage, "原群聊草稿\n失败文本")
+        XCTAssertTrue(state.failedMessagesByRoom[room]?.isEmpty == true)
+        XCTAssertNil(state.failedMessageNotices[failed.id])
+        XCTAssertEqual(wire.posts, 0)
+    }
+
+    @MainActor
+    func testLocalCharacterEditIsScopedAndStyleHasNoImageOrIdentity() throws {
+        let wire = Wire()
+        let (state, session) = try fixture(wire)
+        let room = AgentRoomReplyTarget(roomID: 7, room: "pack-main", hubURL: PackTrialLaunch.hubURL,
+                                       clientGeneration: 1, roomGeneration: 1)
+        let nextOwner = AgentRoomReplyTarget(roomID: 7, room: "pack-main", hubURL: PackTrialLaunch.hubURL,
+                                            clientGeneration: 2, roomGeneration: 1)
+        var character = CharacterChat()
+        let source = state.attachments
+        let pick = try CharacterChat.parse(adopt)
+        let change = try CharacterChat.parse(edit)
+        XCTAssertThrowsError(try character.apply(pick, trial: session.id, target: room, anchor: nil, selected: []))
+        XCTAssertThrowsError(try character.apply(pick, trial: session.id, target: room, anchor: nil, selected: source + source))
+        XCTAssertThrowsError(try character.apply(change, trial: session.id, target: room, anchor: nil, selected: []))
+        _ = try character.apply(pick, trial: session.id, target: room, anchor: nil, selected: source)
+        XCTAssertNil(character.draft)
+        XCTAssertThrowsError(try character.apply(change, trial: "other", target: room, anchor: nil, selected: []))
+        XCTAssertThrowsError(try character.apply(change, trial: session.id, target: nextOwner, anchor: nil, selected: []))
+        XCTAssertThrowsError(try character.apply(change, trial: session.id, target: room, anchor: nil, selected: source))
+        let locked = try CharacterChat.parse("只把发型改成长发")
+        XCTAssertThrowsError(try character.apply(locked, trial: session.id, target: room, anchor: nil, selected: []))
+        let id = try character.apply(change, trial: session.id, target: room, anchor: nil, selected: [])
+        let draft = try XCTUnwrap(character.draft)
+        XCTAssertEqual(draft.card.id, id)
+        XCTAssertEqual(draft.jpeg, character.adopted?.jpeg)
+        XCTAssertEqual(draft.card.reference, draft.jpeg.map(mediaDigest))
+        XCTAssertTrue(draft.change.contains("白衬衫 → 蓝西装"))
+        XCTAssertTrue(draft.kept.contains("黑短发（锁定）") && draft.kept.contains("银耳环"))
+        XCTAssertFalse(draft.card.plan.prompt.contains("白衬衫"))
+        XCTAssertTrue(character.adopted?.summary.contains("白衬衫") == true)
+        // Text-only does not even need a decodable source.
+        var unused = try XCTUnwrap(source.first)
+        unused.preparedBytes = Data([0, 1, 2])
+        _ = try character.apply(CharacterChat.parse(style), trial: session.id,
+                                target: room, anchor: nil, selected: [unused])
+        let textOnly = try XCTUnwrap(character.draft)
+        XCTAssertNil(character.adopted)
+        XCTAssertNil(textOnly.card.reference)
+        XCTAssertNil(textOnly.jpeg)
+        XCTAssertEqual(textOnly.card.plan.prompt, "生成一张图片，仅按文字风格创作新角色：暖色电影感。")
+        XCTAssertThrowsError(try character.apply(change, trial: session.id, target: room, anchor: nil, selected: []))
+        XCTAssertEqual(wire.posts, 0)
     }
 
     @MainActor
@@ -474,6 +629,11 @@ final class ChatMediaTests: XCTestCase {
         await media.confirm(review, room: target.roomID, key: key)
         let image = try XCTUnwrap(media.cards.first)
         XCTAssertEqual(image.status, .completed)
+        // "share-proof" below must still post normally after explicitly
+        // leaving protected role mode, using the original generated image.
+        try await exerciseCharacterChat(state, session, photo, media, wire, target)
+        XCTAssertFalse(state.characterModeActive)
+        XCTAssertEqual(state.draftMessage, "share-proof")
         try state.attachMediaImage(image, from: media)
         let shared = try await prepared()
         XCTAssertNotEqual(shared.id, source.id)
@@ -526,10 +686,186 @@ final class ChatMediaTests: XCTestCase {
         state.retryFailedMessage(failed)
         XCTAssertTrue(state.attachmentPostReview?.retry == true)
         XCTAssertNil(state.sendingMessage)
-        XCTAssertEqual(wire.posts, 1)
+        XCTAssertEqual(wire.posts, 3)
         let published = try XCTUnwrap(state.messages.first(where: { $0.body == "share-proof" }))
         let witness = String(try XCTUnwrap(published.attachments.first?.id))
         try Data(witness.utf8).write(to: root.appendingPathComponent("attachment-proof"))
+    }
+
+    /// Use the exact owner, packaged Hub and composer from the positive room
+    /// post control. The independent Python witness permits only "share-proof".
+    @MainActor
+    private func exerciseCharacterChat(_ state: AppState, _ session: PackTrialLaunch.Session,
+                                       _ photo: URL, _ media: ChatMediaConversation, _ wire: Wire,
+                                       _ target: AgentRoomReplyTarget) async throws {
+        let initial = wire.posts
+        let prior = try media.store.all()
+        func attach() async throws {
+            state.addAttachments([photo])
+            let end = Date().addingTimeInterval(10)
+            while state.attachments.first?.uploading == true && Date() < end {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let selected = try XCTUnwrap(state.attachments.first)
+            XCTAssertNotNil(selected.preparedBytes)
+            XCTAssertNil(selected.uploadedID)
+        }
+        func say(_ text: String) {
+            state.draftMessage = text
+            state.submitComposer()
+            XCTAssertNil(state.attachmentPostReview)
+            XCTAssertNil(state.sendingMessage)
+        }
+        func adoptSource() async throws {
+            try await attach()
+            say(adopt)
+            XCTAssertNotNil(media.currentCharacter)
+            XCTAssertNil(media.currentEdit)
+            XCTAssertTrue(state.attachments.isEmpty && state.draftMessage.isEmpty)
+        }
+        say(edit)
+        XCTAssertEqual(state.draftMessage, edit)
+        XCTAssertNil(media.currentEdit)
+        state.draftMessage = "share-proof"
+        try await adoptSource()
+        XCTAssertTrue(state.characterModeActive)
+        for text in ["请把蓝西装换个颜色", "不喜欢这个，换一下", "明天见", "@小林 明天见",
+                     "只把服装改一下", "只把发型换一下", "换一下", "再改改",
+                     "只换服装", "只把发型改成长发", "只把服装改成红色或蓝色", "只参考风格"] {
+            say(text)
+            XCTAssertNil(media.currentEdit)
+            XCTAssertEqual(state.draftMessage, text)
+            XCTAssertEqual(state.roomDrafts[target.room], "share-proof")
+            XCTAssertEqual(state.workspaceHeader("local").drafts[target.room], "share-proof")
+            XCTAssertTrue(state.attachmentNoticeByRoom[target.room]?.contains(CharacterChat.draftNote) == true)
+        }
+        state.replyByRoom[target.room] = ReplySnapshot(author: "owner", text: "share-proof")
+        say("这句也别发")
+        XCTAssertEqual(state.draftMessage, "这句也别发")
+        state.replyByRoom[target.room] = nil
+        state.showInlineTask = true
+        say("不喜欢这个，换一下")
+        XCTAssertFalse(state.inlineTaskSending)
+        XCTAssertFalse(state.inlineTaskError.isEmpty)
+        state.showInlineTask = false
+        let retry = FailedChatMessage(id: UUID(), room: target.room, body: "prior", wireBody: "prior",
+                                      reply: nil, attachments: [])
+        state.failedMessagesByRoom[target.room] = [retry]
+        state.retryFailedMessage(retry)
+        XCTAssertNil(state.sendingMessage)
+        XCTAssertEqual(state.failedMessageNotices[retry.id], CharacterChat.modeNotice)
+        state.failedMessagesByRoom[target.room] = []
+        say(edit)
+        let dismissed = try XCTUnwrap(media.currentEdit?.card)
+        media.discard(dismissed, room: target.roomID)
+        await media.confirm(dismissed, room: target.roomID, key: key)
+        say(edit)
+        let forgotten = try XCTUnwrap(media.currentEdit?.card)
+        state.connected = false
+        say("忘记角色参考")
+        XCTAssertNil(media.character.adopted)
+        state.connected = true
+        XCTAssertNil(media.currentCharacter)
+        XCTAssertFalse(state.characterModeActive)
+        XCTAssertEqual(state.draftMessage, "share-proof")
+        XCTAssertFalse(state.prepareMediaIfRequested(text: "明天见", selected: []))
+        await media.confirm(forgotten, room: target.roomID, key: key)
+        try await adoptSource()
+        say("不喜欢这个，换一下")
+        state.connected = false
+        media.forgetCharacter() // same reference invalidation as installHubClients
+        state.connected = true
+        XCTAssertNil(media.currentCharacter)
+        XCTAssertTrue(state.characterModeActive)
+        state.submitComposer()
+        XCTAssertNil(state.sendingMessage)
+        XCTAssertEqual(state.draftMessage, "不喜欢这个，换一下")
+        XCTAssertEqual(state.roomDrafts[target.room], "share-proof")
+        try await adoptSource()
+        say(edit)
+        let replaced = try XCTUnwrap(media.currentEdit?.card)
+        try await adoptSource()
+        await media.confirm(replaced, room: target.roomID, key: key)
+        say(edit)
+        let acrossRoom = try XCTUnwrap(media.currentEdit?.card)
+        state.currentRoom = "other-room"
+        say(edit)
+        XCTAssertEqual(state.draftMessage, edit)
+        state.currentRoom = target.room
+        XCTAssertNil(media.currentCharacter)
+        await media.confirm(acrossRoom, room: target.roomID, key: key)
+        XCTAssertTrue(state.characterModeActive)
+        say("不喜欢这个，换一下")
+        state.currentRoom = "other-room"
+        XCTAssertFalse(state.characterModeActive)
+        state.currentRoom = target.room
+        XCTAssertTrue(state.characterModeActive)
+        XCTAssertEqual(state.draftMessage, "不喜欢这个，换一下")
+        state.submitComposer()
+        XCTAssertNil(state.sendingMessage)
+        XCTAssertEqual(state.draftMessage, "不喜欢这个，换一下")
+        try await adoptSource()
+        say(edit)
+        let draft = try XCTUnwrap(media.currentEdit)
+        let reopened = ChatMediaConversation(session: session, owner: state, wire: wire)
+        XCTAssertNil(reopened.character.draft)
+        XCTAssertNil(reopened.character.adopted)
+        await reopened.confirm(draft.card, room: target.roomID, key: key)
+        await media.confirm(draft.card, room: target.roomID + 1, key: key)
+        XCTAssertEqual(try media.store.all(), prior)
+        XCTAssertEqual(wire.posts, initial)
+        XCTAssertEqual(draft.jpeg, media.currentCharacter?.jpeg)
+        XCTAssertTrue(draft.change.contains("白衬衫 → 蓝西装"))
+        XCTAssertTrue(draft.kept.contains("黑短发（锁定）") && draft.kept.contains("银耳环"))
+
+        // Same action as the chat approval button. Neither approval nor the
+        // role adoption itself is a room publication.
+        media.run(draft.card, room: target.roomID, key: key)
+        media.run(draft.card, room: target.roomID, key: key)
+        let end = Date().addingTimeInterval(10)
+        while media.watching(draft.card.id) && Date() < end {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(wire.posts, initial + 1)
+        XCTAssertEqual(wire.reference, draft.jpeg)
+        XCTAssertEqual(wire.prompt, draft.card.plan.prompt)
+        XCTAssertTrue(wire.prompt.contains("蓝西装") && wire.prompt.contains("黑短发"))
+        XCTAssertFalse(wire.prompt.contains("白衬衫"))
+        XCTAssertEqual(media.cards.first(where: { $0.id == draft.card.id })?.status, .completed)
+        await media.confirm(draft.card, room: target.roomID, key: key)
+        // A separate, clearly specified media request still needs one
+        // ordinary approval and never inherits the adopted image.
+        say("生成一张图片，蓝色海边")
+        let independent = try XCTUnwrap(media.cards.first(where: { $0.status == .review }))
+        XCTAssertNil(independent.reference)
+        XCTAssertEqual(wire.posts, initial + 1)
+        media.discard(independent, room: target.roomID)
+        try await attach()
+        say(style)
+        let pure = try XCTUnwrap(media.currentEdit)
+        XCTAssertNil(pure.jpeg)
+        XCTAssertNil(pure.card.reference)
+        XCTAssertNil(media.currentCharacter)
+        XCTAssertEqual(wire.posts, initial + 1)
+        await media.confirm(pure.card, room: target.roomID, key: key)
+        XCTAssertEqual(wire.posts, initial + 2)
+        XCTAssertEqual(Array(wire.imageInputs.suffix(2)), [true, false])
+        XCTAssertNil(wire.reference)
+        XCTAssertEqual(wire.prompt, "生成一张图片，仅按文字风格创作新角色：暖色电影感。")
+        XCTAssertEqual(media.cards.first(where: { $0.id == pure.card.id })?.status, .completed)
+        XCTAssertTrue(state.characterModeActive)
+        say("换颜色")
+        XCTAssertEqual(state.draftMessage, "换颜色")
+        say(edit)
+        XCTAssertNil(media.currentEdit)
+        XCTAssertEqual(state.draftMessage, edit)
+        XCTAssertEqual(wire.posts, initial + 2)
+        say("忘记角色参考")
+        XCTAssertEqual(state.draftMessage, "share-proof")
+        XCTAssertFalse(state.hasCharacterDrafts)
+        XCTAssertTrue(state.failedMessagesByRoom[target.room, default: []].isEmpty)
+        print("PASS character chat: owner composer, local adoption, stale approvals blocked, one edit image, text-only style 0 images")
+        print("PASS role draft gate: unknown text/replies/retry/task held through reference loss, room return and style; offline forget restores original draft")
     }
 
     func testComposerPlansDoNotTreatOrdinaryMessagesAsApprovals() throws {

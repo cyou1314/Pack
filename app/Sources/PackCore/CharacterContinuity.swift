@@ -1,43 +1,50 @@
 import Foundation
 
-/// Local character-sheet prototype. No parsing, persistence, image access or submission.
-/// A selection ID is just a label from a future trusted picker, not consent or a file handle.
-struct CharacterContinuity {
-    struct Scope: Hashable {
-        let trial: String
-        let owner: UUID
-        let room: Int
-        let character: UUID
+/// Local character-sheet rules. No parsing, persistence, image access or submission.
+/// A selection ID is just a label from the trusted picker, not consent or a file handle.
+package struct CharacterContinuity {
+    package struct Scope: Hashable {
+        package let trial: String
+        package let owner: UUID
+        package let room: Int
+        package let character: UUID
+
+        package init(trial: String, owner: UUID, room: Int, character: UUID) {
+            self.trial = trial
+            self.owner = owner
+            self.room = room
+            self.character = character
+        }
     }
 
-    enum Field: Hashable { case hair, wardrobe, accessory, expression, pose, framing }
-    enum Edit {
+    package enum Field: Hashable { case hair, wardrobe, accessory, expression, pose, framing }
+    package enum Edit {
         case set(String)
         case replaceLocked(from: String, to: String)
     }
-    enum Intent {
+    package enum Intent {
         case unclear
         case selectedIdentity(source: Scope, selection: UUID)
         case reuseAdoptedIdentity
         case styleOnly(String) // Explicit user words only; never inherit an image.
     }
-    enum Problem: Error, Equatable { case clarify, wrongScope, stale, locked, invalid }
+    package enum Problem: Error, Equatable { case clarify, wrongScope, stale, locked, invalid }
 
-    struct Look: Equatable {
-        let reviewID: UUID
-        let version: Int
-        let fields: [Field: String]
-        let locked: Set<Field>
-        let identitySelection: UUID?
-        let styleWords: String?
+    package struct Look: Equatable {
+        package let reviewID: UUID
+        package let version: Int
+        package let fields: [Field: String]
+        package let locked: Set<Field>
+        package let identitySelection: UUID?
+        package let styleWords: String?
     }
 
     private var adopted: [Scope: Look] = [:]
     private var pending: [Scope: Look] = [:]
 
-    init() {}
+    package init() {}
 
-    func current(in scope: Scope) -> Look? { adopted[scope] }
+    package func current(in scope: Scope) -> Look? { adopted[scope] }
 
     private static func checked(_ value: String) throws -> String {
         let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -47,7 +54,7 @@ struct CharacterContinuity {
 
     /// Version zero starts a new character. A correction supersedes the previous
     /// review even if it needs clarification; only adopted fields are inherited.
-    mutating func propose(in scope: Scope, basedOn version: Int, intent: Intent,
+    package mutating func propose(in scope: Scope, basedOn version: Int, intent: Intent,
                           edits: [Field: Edit], lock: Set<Field> = []) throws -> Look {
         pending[scope] = nil
         guard scope.room > 0, try Self.checked(scope.trial) == scope.trial else {
@@ -94,13 +101,13 @@ struct CharacterContinuity {
     }
 
     /// Adopt this exact review once. This has no external side effects.
-    mutating func adopt(_ reviewID: UUID, in scope: Scope) throws {
+    package mutating func adopt(_ reviewID: UUID, in scope: Scope) throws {
         guard let review = pending[scope], review.reviewID == reviewID else { throw Problem.stale }
         pending[scope] = nil
         adopted[scope] = review
     }
 
-    mutating func discard(_ reviewID: UUID, in scope: Scope) {
+    package mutating func discard(_ reviewID: UUID, in scope: Scope) {
         if pending[scope]?.reviewID == reviewID { pending[scope] = nil }
     }
 }

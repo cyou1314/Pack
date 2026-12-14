@@ -258,7 +258,7 @@ final class HistoryCoordinator: ObservableObject {
                 status = after.tips == [id] ? "已设为云端最新。未替换本机，可核对后接收。"
                     : "出现并发改动，已保存为独立分支。请再次核对。"
             case .drafts:
-                guard preview.draftOnly, preview.protected,
+                guard preview.draftOnly, preview.protected, !state.hasCharacterDrafts,
                       state.draftMessage == (current.header.drafts[state.currentRoom] ?? ""),
                       state.sendingMessage == nil, !state.inlineTaskSending,
                       state.replyByRoom.isEmpty, state.attachmentsByRoom.values.allSatisfy({ $0.isEmpty }) else { throw HistoryIssue.changed }
@@ -270,7 +270,7 @@ final class HistoryCoordinator: ObservableObject {
                 graph = latest
                 status = "已同步核对过的草稿，原版本保留。"
             case .recover:
-                guard !state.rooms.contains(where: { $0.name != "pack-main" }),
+                guard !state.hasCharacterDrafts, !state.rooms.contains(where: { $0.name != "pack-main" }),
                       !state.roomDrafts.values.contains(where: { !$0.isEmpty }),
                       state.draftMessage.isEmpty, state.sendingMessage == nil, !state.inlineTaskSending,
                       state.replyByRoom.isEmpty, state.attachmentsByRoom.values.allSatisfy({ $0.isEmpty })

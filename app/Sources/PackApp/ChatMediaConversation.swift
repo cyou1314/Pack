@@ -2,6 +2,7 @@ import Foundation
 import AppKit
 import SwiftUI
 import AVKit
+import PackCore
 
 @MainActor
 final class ChatMediaConversation: ObservableObject {
@@ -9,6 +10,7 @@ final class ChatMediaConversation: ObservableObject {
     @Published private(set) var busy = Set<UUID>()
     @Published private(set) var notices = [UUID: String]()
     @Published private(set) var unavailable = false
+    @Published private(set) var character = CharacterChat()
     private var watchers = [UUID: Task<Void, Never>]()
     let store: ChatMediaStore
     let ark: ArkMedia
@@ -46,8 +48,57 @@ final class ChatMediaConversation: ObservableObject {
         return card.id
     }
 
+    func forgetCharacter() {
+        if character.adopted != nil || character.draft != nil { character = CharacterChat() }
+    }
+
+    func expireCharacterDraft() {
+        if character.draft != nil { character.expire() }
+    }
+
+    private var characterTarget: AgentRoomReplyTarget? {
+        guard let owner, owner.chatMedia === self, owner.mediaTrialSession == store.session,
+              let target = owner.agentReplyTarget(), target.hubURL == PackTrialLaunch.hubURL,
+              authorized(room: target.roomID) else { return nil }
+        return target
+    }
+
+    func prepareCharacter(_ text: String, owner state: AppState, selected: [PendingAttachment],
+                          anchor: Int?) throws -> UUID? {
+        expireCharacterDraft()
+        guard owner === state, state.chatMedia === self, state.mediaTrialSession == store.session,
+              state.replyByRoom[state.currentRoom] == nil, !state.showInlineTask,
+              state.attachmentPostReview == nil, state.sendingMessage == nil,
+              text == state.draftMessage.trimmingCharacters(in: .whitespacesAndNewlines),
+              selected.map(\.id) == state.attachments.map(\.id)
+        else { throw ChatMediaError.stale }
+        let request = try CharacterChat.parse(text)
+        if case .forget = request, selected.isEmpty {
+            // Forgetting requires no Hub connection or readable payment ledger.
+            forgetCharacter()
+            return nil
+        }
+        guard let target = characterTarget, !unavailable else { throw ChatMediaError.stale }
+        return try character.apply(request, trial: store.session.id, target: target,
+                                   anchor: anchor, selected: state.attachments)
+    }
+
+    var currentCharacter: CharacterChat.Adoption? {
+        guard let adopted = character.adopted, adopted.target == characterTarget else { return nil }
+        return adopted
+    }
+
+    var currentEdit: CharacterChat.Draft? {
+        guard let owner, let draft = character.draft, draft.target == characterTarget,
+              draft.adoption == currentCharacter?.look.reviewID, owner.attachments.isEmpty,
+              owner.draftMessage.isEmpty, !owner.showInlineTask, owner.replyByRoom[owner.currentRoom] == nil,
+              owner.sendingMessage == nil, owner.attachmentPostReview == nil else { return nil }
+        return draft
+    }
+
     func discard(_ card: MediaCard, room: Int) {
         guard card.room == room, card.status == .review, !busy.contains(card.id) else { return }
+        if character.draft?.card == card { expireCharacterDraft(); return }
         var next = card
         next.status = .cancelled
         do { try store.save(next, replacing: card) }
@@ -79,11 +130,26 @@ final class ChatMediaConversation: ObservableObject {
                 notices[card.id] = "此旧草稿需要重新确认格式。请取消后在对话中重新输入。"
                 return
             }
-            let image = try card.reference.map { _ in try store.bytes(card, reference: true) }
+            // A stale, foreign or forgotten character draft has no durable
+            // review to fall back to. Bind the exact target and bytes again.
+            let local = currentEdit.flatMap { $0.card == original ? $0 : nil }
+            guard local != nil || cards.contains(original) else { return }
+            let image: Data?
+            if let local {
+                guard local.jpeg.map(mediaDigest) == original.reference else { return }
+                image = local.jpeg
+            } else {
+                image = try card.reference.map { _ in try store.bytes(card, reference: true) }
+            }
             card.account = mediaDigest(Data(key.utf8))
             card.status = .uncertain
             card.submitted = Date()
-            try store.save(card, replacing: original)
+            if local != nil {
+                try store.claimCharacter(card, from: original, jpeg: image)
+                expireCharacterDraft()
+            } else {
+                try store.save(card, replacing: original)
+            }
             reload()
             let response = try await ark.submit(card.plan, image: image, key: key)
             var next = card
@@ -186,9 +252,39 @@ final class ChatMediaConversation: ObservableObject {
 }
 
 extension AppState {
-    /// This path is intentionally local to the user's trial, not a room_post
-    /// broadcast to every member. Normal sends, replies and mentions are intact.
+    /// The parser can offer a local media review, never permission to post
+    /// ordinary messages. In role mode even unknown text/replies stay put.
     func prepareMediaIfRequested(text: String, selected: [PendingAttachment]) -> Bool {
+        if routeLocalMedia(text: text, selected: selected) { return true }
+        guard characterModeActive else { return false }
+        attachmentNoticeByRoom[currentRoom] = "未发群。请明确角色改动，或先退出角色草稿模式。" + CharacterChat.draftNote
+        return true
+    }
+
+    private func routeLocalMedia(text: String, selected: [PendingAttachment]) -> Bool {
+        if mediaTrialSession != nil && CharacterChat.claims(text) {
+            // No fallback to group chat, including invalid references, replies,
+            // or mentions. This path is exclusively local until Ark approval.
+            do {
+                guard let media = chatMedia else { throw ChatMediaError.stale }
+                let anchor = messages.last(where: { !["task_card", "report", "question_answer"].contains($0.kind) })?.id
+                let id = try media.prepareCharacter(text, owner: self, selected: selected, anchor: anchor)
+                attachmentsByRoom[currentRoom] = []
+                if id == nil {
+                    leaveCharacterMode()
+                } else {
+                    if media.character.adopted != nil { protectCharacterDraft() }
+                    draftMessage = ""
+                }
+                attachmentNoticeByRoom[currentRoom] = id == nil ? "本次角色参考已清除，已恢复普通群聊。" : nil
+                mediaFocus = id
+            } catch CharacterContinuity.Problem.locked {
+                attachmentNoticeByRoom[currentRoom] = "这项已锁定，未发送。如需替换，请附图重新采用。" + CharacterChat.draftNote
+            } catch {
+                attachmentNoticeByRoom[currentRoom] = CharacterChat.help
+            }
+            return true
+        }
         guard let media = chatMedia else { return false }
         let compact = text.filter { !$0.isWhitespace }
         if compact.range(of: #"(别|不要|不许|不能|不想|禁止|不用|请勿|切勿|勿|不要再).{0,40}(群发|(发|分享|公开|贴|传).{0,14}(群|房间|其他人|别人|大家))"#,
@@ -260,7 +356,36 @@ struct ChatMediaTimeline: View {
                 ChatMediaBubble(state: state, conversation: conversation, card: card)
                     .id(card.id)
             }
+            if anchor == nil {
+                if let adopted = conversation.currentCharacter, adopted.scope.room == room.id {
+                    CharacterAdoptionBubble(adopted: adopted).id(adopted.look.reviewID)
+                }
+                if let edit = conversation.currentEdit, edit.card.room == room.id {
+                    ChatMediaBubble(state: state, conversation: conversation, card: edit.card).id(edit.card.id)
+                }
+            }
         }
+    }
+}
+
+@MainActor
+private struct CharacterAdoptionBubble: View {
+    let adopted: CharacterChat.Adoption
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            if let image = NSImage(data: adopted.jpeg) {
+                Image(nsImage: image).resizable().scaledToFit().frame(width: 84, height: 84)
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                Text("已采用角色参考 · 采用本身不会发送图片").font(.headline)
+                Text(verbatim: adopted.summary).textSelection(.enabled)
+                Text("试试“只把服装改成蓝西装，其他不变”或“忘记角色参考”。")
+                Text("参考图换房、重连或退出后清除，文字草稿仍受保护。不保证精确还原同一张脸。" + CharacterChat.draftNote)
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -328,6 +453,12 @@ private struct ChatMediaBubble: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(verbatim: "Pack · 本机对话 · \(status)").font(.headline)
             Text(verbatim: detail)
+            if let edit = conversation.currentEdit, edit.card == card {
+                Text(verbatim: edit.change).font(.headline)
+                Text(verbatim: edit.kept)
+                Text("未确认的卡片换房或退出后失效。确认后，本次请求、使用的参考图和回执会保留在本机。" + CharacterChat.draftNote)
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             source
             receipt
             if [.review, .polling, .downloading].contains(card.status) { controls }
@@ -363,7 +494,8 @@ private struct ChatMediaBubble: View {
     @ViewBuilder private var controls: some View {
         if card.status == .review {
             Text(String(format: "预计 ¥%.2f · 本机预留 ¥%.2f · 本试用目录 24 小时预留限额 ¥24", Double(card.plan.estimateFen) / 100, Double(card.plan.holdFen) / 100))
-            Text("确认后仅将上方文字和本条参考图发送至火山方舟（北京）。请确认你有权使用素材。实际费用以方舟为准，本地预留不保证封顶。待核、查询和未领取的任务会持续占用预留，直到完成或手动结束。视频首帧不支持真人脸。此卡片和成品不会自动发给群成员。")
+            let scope = card.reference == nil ? "仅将上方提示词（不含图片）" : "将上方提示词和本条参考图"
+            Text("确认后" + scope + "发送至火山方舟（北京）。请确认你有权使用素材。实际费用以方舟为准，本地预留不保证封顶。待核、查询和未领取的任务会持续占用预留，直到完成或手动结束。视频首帧不支持真人脸。此卡片和成品不会自动发给群成员。")
                 .font(.caption).foregroundStyle(.secondary)
         }
         if conversation.watching(card.id) {
@@ -407,7 +539,11 @@ private struct ChatMediaBubble: View {
     private func loadFiles() async {
         do {
             if card.reference != nil {
-                if let data = try? conversation.store.bytes(card, reference: true) { reference = NSImage(data: data) }
+                if let edit = conversation.currentEdit, edit.card == card, let data = edit.jpeg {
+                    reference = NSImage(data: data)
+                } else if let data = try? conversation.store.bytes(card, reference: true) {
+                    reference = NSImage(data: data)
+                }
                 if reference == nil { fileError = "本机参考图已丢失或损坏。" }
             }
             guard card.status == .completed else { return }
