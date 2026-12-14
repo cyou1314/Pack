@@ -141,7 +141,7 @@ extension PackDrive {
         }
     }
 
-    private func media(_ id: String, limit: Int) async throws -> Data {
+    func media(_ id: String, limit: Int) async throws -> Data {
         try Task.checkCancellation()
         guard Self.validDriveID(id) else { throw WorkspaceIssue.invalid }
         return try await call("https://www.googleapis.com/drive/v3/files/" + id + "?alt=media", limit: limit)

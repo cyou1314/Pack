@@ -164,10 +164,12 @@ def seed(work):
     return digest
 
 
-def stage(work, raw):
+def stage(work, raw, *, journal=False):
     request = work / ".pack-restore-request"
-    request.write_bytes(json.dumps({"id": "c"*32, "drafts": {ROOM: "work"}, "seen": {}, "room": ROOM}).encode()
-                        + b"\n" + raw)
+    prefs = {"id": "c"*32, "drafts": {ROOM: "work"}, "seen": {}, "room": ROOM}
+    if journal:
+        prefs["journal"] = True
+    request.write_bytes(json.dumps(prefs).encode() + b"\n" + raw)
     request.chmod(0o600)
 
 
@@ -191,6 +193,18 @@ def main():
         digest = seed(work)
         with run_hub(sys.executable, hub, work, log):
             raw = asyncio.run(export(work))
+        # The v2 journal reuses the blank-only importer. Its receipt must describe
+        # the actual sanitized export, not the pre-import task execution state.
+        journal = root / "journal"
+        with run_hub(sys.executable, hub, journal, log):
+            pass
+        stage(journal, raw, journal=True)
+        with run_hub(sys.executable, hub, journal, log):
+            receipt = json.loads((journal / ".pack-restore-receipt").read_text())
+            after = asyncio.run(export(journal))
+            assert hashlib.sha256(after).hexdigest() == receipt["journalBody"]
+            assert "journal" not in receipt
+            assert all(t["status"] in {"cancelled", "blocked"} for t in json.loads(after)["tables"]["tasks"])
         target = root / "clean"
         with run_hub(sys.executable, hub, target, log):
             own = settings(target)

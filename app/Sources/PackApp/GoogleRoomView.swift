@@ -8,6 +8,8 @@ final class PackGoogleAccount: ObservableObject {
     static let shared = PackGoogleAccount()
     @Published private(set) var drive: PackDrive?
     @Published private(set) var devices = [PackMac]()
+    let history = HistoryCoordinator()
+    @Published private(set) var histories = [PackDrive.File]()
     @Published private(set) var backups = [PackDrive.File]()
     @Published private(set) var inbox = [PackDrive.File]()
     @Published private(set) var busy = false
@@ -86,6 +88,7 @@ final class PackGoogleAccount: ObservableObject {
             try await service.register(name: me.name)
         }
         guard drive?.identity.token == service.identity.token else { return }
+        histories = files.filter { $0.appProperties?["kind"] == "journal-v2" }
         backups = files.filter { $0.appProperties?["kind"] == "workspace-v1" }
         devices = all.filter { $0.id != me.id }
         var names = Set<String>()
@@ -109,6 +112,8 @@ final class PackGoogleAccount: ObservableObject {
         login = nil
         expiry?.cancel()
         expiry = nil
+        history.stop()
+        histories = []
         drive = nil
         devices = []
         backups = []
@@ -133,7 +138,7 @@ struct GoogleAccountPanel: View {
                     }.disabled(account.busy)
                 } else {
                     TextField("这台 Mac 的显示名称", text: $account.name).disabled(account.busy)
-                    Text("登录后在 Google Drive 应用专用空间登记设备名称和公钥。仅在你确认交接或保存备份时上传工作内容。")
+                    Text("登录后在 Google Drive 应用专用空间登记设备名称和公钥。仅在你确认交接、保存备份或开启本次会话的增量备份后上传工作内容。")
                         .font(.caption).foregroundStyle(.secondary)
                     HStack {
                         if account.busy {

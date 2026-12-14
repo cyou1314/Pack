@@ -39,10 +39,14 @@ struct WorkspacePanel: View {
     var body: some View {
         GroupBox("工作空间备份与恢复") {
             VStack(alignment: .leading, spacing: 8) {
-                Text("保留群聊与附件、项目任务和结果、技能、插件版本引用及 Pack 记忆。备份按次保存，不会自动同步。")
+                Text("保留群聊与附件、项目任务和结果、技能、插件版本引用及 Pack 记忆。手动备份按次保存，自动增量备份需单独开启。")
                 Text("备份和解密密钥分开保存在同一 Google 账号的 Drive 应用空间。可访问该空间的人能读取内容。请勿在消息、草稿或附件里放密钥。")
                     .font(.caption).foregroundStyle(.secondary)
                 if let drive = account.drive {
+                    WorkspaceHistoryPanel(state: state, session: session, coordinator: account.history,
+                                          drive: drive, spaces: account.histories, occupied: occupied)
+                        .disabled(account.busy || operation != nil)
+                    Divider()
                     HStack {
                         Button("保存工作空间到 Google…") { confirmSave = true }
                         Text("可用备份 \(backups.count) 份").foregroundStyle(.secondary)
