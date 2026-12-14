@@ -20,7 +20,25 @@ check_engine() {
   codesign --verify --deep --strict "$payload/Electron.app" >&2 || fail "Electron bundle signature verification failed"
 }
 
-[ "$#" -le 1 ] || fail "usage: build-dmg.sh [OUTPUT.dmg | --check-engine]"
+stage_hub() {
+  local py="$1" dest="$2" files name
+  files="$("$py" -ISB "$ROOT/installer/manager.py" --list-hub-files)"
+  while IFS= read -r name; do
+    cp "$ROOT/hub/$name" "$dest/$name"
+  done <<< "$files"
+}
+
+[ "$#" -le 1 ] || fail "usage: build-dmg.sh [OUTPUT.dmg | --check-engine | --check-hub]"
+if [ "${1:-}" = "--check-hub" ]; then
+  # Exercise the exact production copy in a disposable directory. Do not
+  # initialize in the DMG staging tree: init creates a DB and private token.
+  CHECK="$(mktemp -d "${TMPDIR:-/tmp}/pack-hub-check.XXXXXX")"
+  trap 'rm -rf "$CHECK"' EXIT
+  PY="${PACK_PYTHON:-python3}"
+  stage_hub "$PY" "$CHECK"
+  HOME="$CHECK" "$PY" -ESB "$CHECK/hub.py" init
+  exit 0
+fi
 if [ "${1:-}" != "--check-engine" ]; then
   [ ! -e "$OUT" ] && [ ! -L "$OUT" ] || fail "Output exists; choose a new path."
 fi
@@ -69,7 +87,7 @@ rsync -a --exclude='site-packages' --exclude='__pycache__' "$PYROOT/lib/python3.
 rsync -a "$PYROOT/bin/python3.12" "$STAGE/python/bin/"
 ln -s python3.12 "$STAGE/python/bin/python3"
 rsync -a --exclude='pip' --exclude='pip-*' --exclude='__pycache__' "$VENV/lib/python3.12/site-packages/" "$STAGE/python/lib/python3.12/site-packages/"
-for f in hub.py room_watch.py backup-db.sh verify-backup.sh collaboration_policy.py collaboration_store.py collaboration_task_adapter.py; do cp "$ROOT/hub/$f" "$STAGE/hub/$f"; done
+stage_hub "$PYROOT/bin/python3" "$STAGE/hub"
 for f in headless.cjs gateway-page.js package.json; do cp "$ENGINE/app/$f" "$STAGE/engine/app/$f"; done
 ditto "$ENGINE/Electron.app" "$STAGE/engine/Electron.app"
 check_engine "$STAGE/engine" "$STAGE/engine.lock.json" >/dev/null
