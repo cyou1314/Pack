@@ -98,8 +98,10 @@ final class AppState: ObservableObject {
     @Published var editingMessageId: Int?
     @Published var editingMessageText = ""
     private var draftPreferences = PackPreferences.current
+    var mediaTrialSession: PackTrialLaunch.Session? { draftPreferences.launch.session }
     @Published var currentRoom = "pack-main" {
         didSet {
+            if oldValue != currentRoom { chatMedia?.forgetCharacter() }
             if draftPreferences.launch.session != nil {
                 draftPreferences.set(currentRoom, forKey: "workspace.currentRoom")
             }
@@ -169,7 +171,9 @@ final class AppState: ObservableObject {
     @Published var chatMedia: ChatMediaConversation?
     @Published var mediaFocus: UUID?
     @Published var attachmentPostReview: AttachmentPostReview?
-    @Published var attachmentsByRoom: [String: [PendingAttachment]] = [:]
+    @Published var attachmentsByRoom: [String: [PendingAttachment]] = [:] {
+        didSet { if !attachments.isEmpty { chatMedia?.expireCharacterDraft() } }
+    }
     @Published var attachmentNoticeByRoom: [String: String] = [:]
     @Published var attachmentImages: [Int: NSImage] = [:]
     @Published var attachmentFailures: Set<Int> = []
@@ -191,6 +195,7 @@ final class AppState: ObservableObject {
     private var loadingWorkspaceDraft = false
     @Published var draftMessage: String = "" {
         didSet {
+            if !draftMessage.isEmpty { chatMedia?.expireCharacterDraft() }
             guard !loadingWorkspaceDraft else { return }
             persistDraft(draftMessage, in: currentRoom)
         }
@@ -269,6 +274,8 @@ final class AppState: ObservableObject {
     /// Displaying a missing draft is not an edit. In particular, do not turn a
     /// synced deletion into an empty string on receipt or the next app launch.
     func loadWorkspaceDrafts(from preferences: PackPreferences = .current) {
+        chatMedia?.forgetCharacter()
+        if chatMedia?.store.session != preferences.launch.session { chatMedia = nil }
         draftPreferences = preferences
         if let session = preferences.launch.session, chatMedia == nil {
             chatMedia = ChatMediaConversation(session: session, owner: self)
@@ -630,6 +637,7 @@ final class AppState: ObservableObject {
     }
 
     private func installHubClients(_ cfg: PackConfig) {
+        chatMedia?.forgetCharacter()
         clientGeneration += 1
         roomCatalogClientGeneration = nil
         questionResponderName = nil
@@ -1878,6 +1886,10 @@ final class AppState: ObservableObject {
 
     func submitComposer() {
         if showInlineTask {
+            if mediaTrialSession != nil && CharacterChat.claims(draftMessage) {
+                inlineTaskError = "请关闭派活。角色参考仅在本机对话处理。"
+                return
+            }
             guard replyByRoom[currentRoom] == nil else { inlineTaskError = "回复消息请先关闭派活"; return }
             createTaskFromDraft()
         } else { sendDraft() }

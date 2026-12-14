@@ -161,11 +161,25 @@ struct ChatMediaStore {
     /// Commit by comparing against the last on-disk record, not a view's cache.
     /// Persist uncertainty (and its hold) BEFORE a non-idempotent external POST.
     func save(_ card: MediaCard, replacing old: MediaCard? = nil, data: Data? = nil) throws {
+        try commit(card, replacing: old, data: data, localReview: false)
+    }
+
+    /// Never create a durable reusable review for a volatile character draft.
+    /// Its first durable state is the unrepeatable claim, before crossing the wire.
+    func claimCharacter(_ card: MediaCard, from review: MediaCard, jpeg: Data?) throws {
+        guard review.valid, review.status == .review, card.status == .uncertain,
+              card.plan.kind == .image else { throw ChatMediaError.stale }
+        try commit(card, replacing: review, data: jpeg, localReview: true)
+    }
+
+    private func commit(_ card: MediaCard, replacing old: MediaCard?, data: Data?, localReview: Bool) throws {
         try locked {
             let prior = try all()
+            let creating = old == nil || localReview
+            let expectedOnDisk: MediaCard? = localReview ? nil : old
             guard card.valid, card.follows(old),
-                  (data != nil) == (old == nil ? card.reference != nil : card.status == .completed),
-                  card.trial == session.id, prior.first(where: { $0.id == card.id }) == old else {
+                  (data != nil) == (creating ? card.reference != nil : card.status == .completed),
+                  card.trial == session.id, prior.first(where: { $0.id == card.id }) == expectedOnDisk else {
                 throw ChatMediaError.stale
             }
             if old == nil || old?.status == .review && card.status == .uncertain {
@@ -183,13 +197,14 @@ struct ChatMediaStore {
                 }
                 let pending = active.filter { [.uncertain, .polling, .downloading].contains($0.status) }
                     .reduce(0) { $0 + ($1.plan.kind == .image ? ArkMedia.imageMax : ArkMedia.movieMax) }
-                let need = old == nil ? (data?.count ?? 0) : (card.plan.kind == .image ? ArkMedia.imageMax : ArkMedia.movieMax)
-                guard (old != nil || prior.count < 500), used + pending + need + 32768 <= 512 * 1024 * 1024
+                let resultSpace = old == nil ? 0 : (card.plan.kind == .image ? ArkMedia.imageMax : ArkMedia.movieMax)
+                let need = resultSpace + (creating ? (data?.count ?? 0) : 0)
+                guard (!creating || prior.count < 500), used + pending + need + 32768 <= 512 * 1024 * 1024
                 else { throw ChatMediaError.limit }
             }
             if let data {
-                guard mediaDigest(data) == (old == nil ? card.reference : card.output) else { throw ChatMediaError.invalid }
-                try write(data, to: url(card, reference: old == nil))
+                guard mediaDigest(data) == (creating ? card.reference : card.output) else { throw ChatMediaError.invalid }
+                try write(data, to: url(card, reference: creating))
             }
             try write(JSONEncoder().encode(card), to: directory.appendingPathComponent(card.id.uuidString + ".json"))
         }
