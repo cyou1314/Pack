@@ -83,3 +83,20 @@ python3.12 installer/test_manager_paths.py
 ```
 
 第一条命令仅在临时目录按 DMG 正式复制逻辑执行 `hub.py init`，不启动服务，退出时清理测试数据库和令牌。第二条在 CI 中另验证漏掉 `room_team.py` 时初始化确实失败，以及安装中断、卸载和重装后的文件归属与数据保留。这些检查不需要 Engine、签名或真实账号，不代表完整 DMG 已构建或通过真机验收。
+
+## 下载后先配对试用包（不执行包内代码）
+
+适用于 GitHub Actions 的 `pack-first-try-ARM64-<commit>` 产物，**不是正式 DMG**。使用受信任的仓库副本和 Python 3.12，在解压之前核对外层 ZIP。请从目标仓库的 Actions 运行页及该次上传日志或产物元数据独立确认：
+
+- 预期提交（完整 40 位）、运行编号和第几次运行。重跑后尝试次数会变化。
+- 预期产物的 SHA-256（允许 `sha256:` 前缀）。不能从下载包内的清单反推此值，也不能将内层 `Pack-First-Run.zip` 的摘要用作外层摘要。
+
+```bash
+python3.12 -I installer/verify_trial_artifact.py "$DOWNLOADED_ZIP" \
+  --sha256 "$ARTIFACT_DIGEST" --commit "$EXPECTED_COMMIT" \
+  --run "$RUN_ID" --attempt "$RUN_ATTEMPT"
+```
+
+默认显示中文核对结果。追加 `--json` 可得到包含两层摘要及 16 项文件摘要的可保存验收记录。校验失败时以非零状态退出，不输出成功记录；请先核对下载对象与目标运行，勿跳过检查。工具仅支持当前试用包布局，外层及各层展开大小分别限 128 MiB。
+
+校验器先按外部摘要核对原始字节，再在内存中检查内外清单、来源说明、Hub 提交、试用 App 标识与版本、最低系统版本和 arm64 可执行文件头。**不联网、不安装、不运行包内脚本，不验证 GitHub 账号、Apple 签名、公证或真实功能。** 仍须在 Mac 上按试用文档完成签名和启动检查。可用 `python3.12 -I installer/test_trial_artifact.py` 单独运行错包、篡改、缺件及版本不一致回归。
