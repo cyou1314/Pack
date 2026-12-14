@@ -312,7 +312,7 @@ struct WorkspaceHistory {
     /// Each manifest is a complete recipe: recovery never needs to replay deltas.
     /// A pre-existing tip that appeared during upload survives as a sibling.
     func publish(_ content: HistoryContent, parents: Set<String>, graph: HistoryGraph,
-                 reuse: HistoryVersion? = nil) async throws -> String {
+                 reuse: HistoryVersion? = nil, expectedTips: Set<String>? = nil) async throws -> String {
         guard parents.count <= 16 else { throw HistoryIssue.limit }
         guard parents.isSubset(of: Set(graph.byID.keys)) else { throw HistoryIssue.missing }
         let ordered = parents.sorted()
@@ -357,6 +357,13 @@ struct WorkspaceHistory {
         var tags = ["kind": "revision-v2", "count": String(ordered.count),
                     "auth": tag("parents|" + id + "|" + ordered.joined(separator: ","))]
         for (index, parent) in ordered.enumerated() { tags["p\(index)"] = parent }
+        try Task.checkCancellation()
+        // A concurrent write after this last read is still a sibling, never
+        // overwritten. A write observed during verification invalidates review.
+        if let expectedTips {
+            let fresh = try await list()
+            guard fresh.tips == expectedTips else { throw HistoryIssue.changed }
+        }
         try Task.checkCancellation()
         let file = try await drive.appendHistory(name: id, tags: tags, bytes: bytes, in: namespace)
         guard PackDrive.validDriveID(file) else { throw HistoryIssue.invalid }
@@ -415,11 +422,15 @@ extension WorkspaceHistory {
         "history.v2." + Self.hexDigest(Data((drive.historySubject + "|" + space).utf8))
     }
 
-    func backup(_ local: HistoryContent, cursor: HistoryCursor?, graph: HistoryGraph) async throws -> HistoryCursor {
+    func backup(_ local: HistoryContent, cursor: HistoryCursor?, graph: HistoryGraph,
+                verifyUnchanged: Bool = true) async throws -> HistoryCursor {
         let fingerprint = try local.baseline()
         if let cursor {
             guard graph.byID[cursor.id] != nil else { throw HistoryIssue.missing }
-            if cursor.baseline == fingerprint { return cursor }
+            if cursor.baseline == fingerprint {
+                if verifyUnchanged { try await verifySafety(cursor, local: local, graph: graph) }
+                return cursor
+            }
         }
         let id = try await publish(local, parents: cursor.map { Set([$0.id]) } ?? [], graph: graph)
         return HistoryCursor(id: id, baseline: fingerprint)
@@ -472,6 +483,7 @@ extension WorkspaceHistory {
             _ = try await content(existing)
             return tip
         }
-        return try await publish(review.content, parents: graph.tips, graph: graph, reuse: selected)
+        return try await publish(review.content, parents: graph.tips, graph: graph, reuse: selected,
+                                 expectedTips: graph.tips)
     }
 }

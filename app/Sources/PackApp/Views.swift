@@ -185,8 +185,22 @@ private struct ParameterAvatar: View {
     }
 }
 
+/// The account, trial preferences and background journal outlive individual
+/// windows. A reopened trial window must not create a competing draft writer.
+@MainActor
+final class PackWindowState {
+    static let current = PackWindowState(launch: .current)
+    private let trial: AppState?
+
+    init(launch: PackTrialLaunch) {
+        trial = launch.session == nil ? nil : AppState()
+    }
+
+    func forWindow() -> AppState { trial ?? AppState() }
+}
+
 struct ContentView: View {
-    @StateObject private var state = AppState()
+    @StateObject private var state = PackWindowState.current.forWindow()
 
     private struct CollaborationTarget: Identifiable {
         let id = UUID()

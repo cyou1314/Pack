@@ -56,6 +56,26 @@ final class WorkspaceHistoryTests: XCTestCase {
         } catch { }
     }
 
+    @MainActor
+    func testReopeningTrialWindowKeepsOneWriterAndDismissalInvalidatesPendingInspection() {
+        let session = PackTrialLaunch.Session(workspace: URL(fileURLWithPath: "/synthetic"),
+                                              id: String(repeating: "c", count: 32))
+        let trial = PackWindowState(launch: .trial(session))
+        let original = trial.forWindow()
+        original.roomDrafts = ["main": "unsent"]
+        XCTAssertTrue(trial.forWindow() === original)
+        XCTAssertEqual(trial.forWindow().roomDrafts["main"], "unsent")
+        let regular = PackWindowState(launch: .regular)
+        XCTAssertFalse(regular.forWindow() === regular.forWindow())
+        let coordinator = HistoryCoordinator()
+        let pending = coordinator.inspectionTicket()
+        XCTAssertTrue(coordinator.acceptsInspection(pending))
+        coordinator.dismissReview()
+        XCTAssertFalse(coordinator.acceptsInspection(pending))
+        XCTAssertTrue(coordinator.acceptsInspection(coordinator.inspectionTicket()))
+        coordinator.stop()
+    }
+
     func testRandomTicketsAreNotChangesAndOnlyChangedBlocksAreUploaded() async throws {
         let drive = JournalDrive()
         let stream = try await WorkspaceHistory(drive: drive, root: drive.root)
@@ -195,8 +215,24 @@ final class WorkspaceHistoryTests: XCTestCase {
         XCTAssertFalse(view.protected)
         XCTAssertFalse(view.draftOnly)
         await fails { try await history.verifySafety(first, local: local, graph: graph) }
+        await fails { try await history.backup(local, cursor: first, graph: graph) }
         await fails { try await history.resolve(rollback, graph: graph, current: local, cursor: first) }
         XCTAssertEqual(drive.catalog.count, 5)
+    }
+
+    func testRemoteEditDuringResolutionInvalidatesFinalManifestPublication() async throws {
+        let drive = JournalDrive()
+        let history = try await WorkspaceHistory(drive: drive, root: drive.root)
+        let local = try sample("local")
+        let initial = try await history.backup(sample("start"), cursor: nil, graph: history.list())
+        let saved = try await history.backup(local, cursor: initial, graph: history.list())
+        let graph = try await history.list()
+        let review = try await history.review(initial.id, graph: graph, local: local, cursor: saved)
+        let concurrent = try await history.backup(sample("new"), cursor: saved, graph: graph)
+        await fails { try await history.resolve(review, graph: graph, current: local, cursor: saved) }
+        let latest = try await history.list()
+        XCTAssertEqual(latest.tips, [concurrent.id])
+        XCTAssertEqual(latest.versions.count, 3)
     }
 
     func testPublishedBytesAlwaysLeaveRoomForTheJournalMarker() throws {

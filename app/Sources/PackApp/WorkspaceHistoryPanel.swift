@@ -17,6 +17,8 @@ final class HistoryCoordinator: ObservableObject {
     private var timer: Task<Void, Never>?
     private var generation = UUID()
     private var reviewGeneration = UUID()
+    func inspectionTicket() -> UUID { reviewGeneration }
+    func acceptsInspection(_ ticket: UUID) -> Bool { ticket == reviewGeneration }
 
     func stop() {
         generation = UUID()
@@ -131,28 +133,30 @@ final class HistoryCoordinator: ObservableObject {
                 guard let self, !Task.isCancelled else { return }
                 if drive.identity.expires <= Date() { self.stop(); return }
                 if !self.busy && self.review == nil {
-                    self.sync(drive, state, session)
+                    self.sync(drive, state, session, scheduled: true)
                 }
             }
         }
     }
 
-    func sync(_ drive: PackDrive, _ state: AppState, _ session: PackTrialLaunch.Session) {
+    func sync(_ drive: PackDrive, _ state: AppState, _ session: PackTrialLaunch.Session, scheduled: Bool = false) {
         perform { [self] in
             try check(drive, session)
             if !automatic { schedule(drive, state, session) }
-            try await synchronize(drive, state, session)
+            try await synchronize(drive, state, session, scheduled: scheduled)
         }
     }
 
-    private func synchronize(_ drive: PackDrive, _ state: AppState, _ session: PackTrialLaunch.Session) async throws {
+    private func synchronize(_ drive: PackDrive, _ state: AppState, _ session: PackTrialLaunch.Session,
+                             scheduled: Bool = false) async throws {
         guard let history else { throw HistoryIssue.missing }
         status = "正在检查本机改动和云端版本…"
         let before = try await history.list()
         try check(drive, session)
         let current = try await HistoryContent(export: state.exportWorkspace(session))
         try check(drive, session)
-        let saved = try await history.backup(current, cursor: cursor, graph: before)
+        let saved = try await history.backup(current, cursor: cursor, graph: before, verifyUnchanged: !scheduled)
+        let metadataOnly = scheduled && saved == cursor
         try check(drive, session)
         // A stale listing must not advance the local cursor, even after HTTP success.
         let after = try await history.list()
@@ -165,13 +169,15 @@ final class HistoryCoordinator: ObservableObject {
             status = "多台设备有不同改动。各版本均保留，请逐一核对后选择。"
         } else if after.tips != [saved.id] {
             status = "云端有新版本，请核对后接收。本机未被覆盖。"
+        } else if metadataOnly {
+            status = "本机无改动，仅核对了版本列表。立即备份可重新校验全部文件。"
         } else {
             status = "已核对本次快照 · " + Date().formatted(date: .omitted, time: .standard)
         }
     }
 
     func inspect(_ id: String, drive: PackDrive, state: AppState, session: PackTrialLaunch.Session) {
-        let request = reviewGeneration
+        let request = inspectionTicket()
         perform { [self] in
             guard let history else { throw HistoryIssue.missing }
             try check(drive, session)
@@ -181,7 +187,7 @@ final class HistoryCoordinator: ObservableObject {
             let result = try await history.review(id, graph: latest, local: current, cursor: cursor)
             try check(drive, session)
             graph = latest
-            guard reviewGeneration == request else { status = ""; return }
+            guard acceptsInspection(request) else { status = ""; return }
             review = result
             status = result.protected ? "已核对。所有历史版本都将保留。" : "本机安全副本未通过核对或尚未保存。请先检查原版本并备份本机，暂不可替换。"
         }
@@ -219,7 +225,9 @@ final class HistoryCoordinator: ObservableObject {
             let current = try await HistoryContent(export: state.exportWorkspace(session))
             try check(drive, session)
             try preview.validate(graph: latest, current: current, cursor: cursor)
-            guard state.roomDrafts == current.header.drafts, state.currentRoom == current.header.room,
+            let stored = PackPreferences.current.dictionary(forKey: "pack.roomDrafts")
+            guard (stored as? [String: String]) == current.header.drafts,
+                  state.roomDrafts == current.header.drafts, state.currentRoom == current.header.room,
                   state.lastSeenByRoom == current.header.seen else { throw HistoryIssue.changed }
             switch action {
             case .resolve:
@@ -237,7 +245,8 @@ final class HistoryCoordinator: ObservableObject {
             case .drafts:
                 guard preview.draftOnly, preview.protected,
                       state.draftMessage == (current.header.drafts[state.currentRoom] ?? ""),
-                      state.sendingMessage == nil, state.attachments.isEmpty else { throw HistoryIssue.changed }
+                      state.sendingMessage == nil, !state.inlineTaskSending,
+                      state.replyByRoom.isEmpty, state.attachmentsByRoom.values.allSatisfy({ $0.isEmpty }) else { throw HistoryIssue.changed }
                 let baseline = try preview.content.baseline()
                 state.roomDrafts = preview.content.header.drafts
                 state.draftMessage = state.roomDrafts[state.currentRoom] ?? ""
@@ -250,7 +259,8 @@ final class HistoryCoordinator: ObservableObject {
             case .recover:
                 guard !state.rooms.contains(where: { $0.name != "pack-main" }),
                       !state.roomDrafts.values.contains(where: { !$0.isEmpty }),
-                      state.draftMessage.isEmpty, state.sendingMessage == nil, state.attachments.isEmpty
+                      state.draftMessage.isEmpty, state.sendingMessage == nil, !state.inlineTaskSending,
+                      state.replyByRoom.isEmpty, state.attachmentsByRoom.values.allSatisfy({ $0.isEmpty })
                 else { throw WorkspaceIssue.occupied }
                 let ticket = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
                 let bytes = try preview.content.stageData(ticket: ticket)
