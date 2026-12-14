@@ -219,6 +219,17 @@ actor HubClient {
         return [:]
     }
 
+    // Queue writes carry member credentials. A lost receipt must not trigger
+    // the generic session retry or log task data.
+    func roomWorkerCall(_ name: String, _ args: [String: Any]) async throws -> [String: Any] {
+        do {
+            return try await callOnce(name: name, args: args)
+        } catch {
+            sessionId = nil
+            throw error
+        }
+    }
+
     // Explicit owner publication must not retry a potentially committed write.
     func publishAgentReply(roomID: Int, room: String, body: String) async throws -> [String: Any] {
         try await callOnce(name: "room_publish_agent_reply",

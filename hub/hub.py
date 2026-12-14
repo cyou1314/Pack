@@ -1501,8 +1501,9 @@ def sweep_once():
             conn.execute("BEGIN IMMEDIATE")
         from collaboration_task_adapter import expire_due_with_tasks
         expired_runs = expire_due_with_tasks(conn, now=now)
+        expired_api = room_team.expire_api_work(conn, now)
         conn.commit()
-        return len(rows) + n_expired + expired_runs
+        return len(rows) + n_expired + expired_runs + expired_api
     finally:
         conn.close()
 def sweeper():
@@ -3659,14 +3660,16 @@ def build_server():
             scoped = room_team.managed(conn, row["id"])
             roster = room_team.members(conn, row["id"]) if scoped else []
             return {"room_id": row["id"], "scoped": scoped, "archived": row["archived_at"] is not None,
-                    "members": [{**{k: m[k] for k in ("id", "name", "display_name", "provider", "kind", "access_mode")},
-                                 "local_api": room_team.local_api(dict(m))} for m in roster]}
+                    "members": [{**{k: m[k] for k in ("id", "name", "display_name", "kind", "access_mode")},
+                                 "local_api": room_team.local_api(dict(m)),
+                                 "provider": room_team.provider(dict(m))} for m in roster]}
         finally:
             conn.close()
 
     @mcp.tool
     def room_team_launch(room_id: int, title: str, brief: str, lanes: list[dict],
-                         operation_id: str, delegate: bool = False, reviewer: dict | None = None) -> dict:
+                         operation_id: str, delegate: bool = False, reviewer: dict | None = None,
+                         api_members: list[str] | None = None) -> dict:
         """Assign parallel work in a selected room. Optionally authorize the first assignee to form one subteam."""
         me = authenticate()
         require(me)
@@ -3677,8 +3680,10 @@ def build_server():
         conn = db()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            digest, prior = room_team.operation(conn, me["id"], operation_id,
-                                                ["launch", room_id, title, brief, lanes, delegate, reviewer])
+            request = ["launch", room_id, title, brief, lanes, delegate, reviewer]
+            if api_members:
+                request.append(sorted(api_members))
+            digest, prior = room_team.operation(conn, me["id"], operation_id, request)
             if prior:
                 return prior
             room_team.active(conn, room_id)
@@ -3688,18 +3693,37 @@ def build_server():
                 raise ValueError("the authorized child room already has its work items")
             if not isinstance(lanes, list) or not lanes:
                 raise ValueError("at least one work item is required")
-            plan = room_team.lane_plan(conn, room_id, lanes + ([reviewer] if reviewer is not None else []))
+            plan = room_team.lane_plan(conn, room_id, lanes + ([reviewer] if reviewer is not None else []),
+                                       api_members=api_members)
+            if delegate and any(room_team.local_api(m) for m in [plan[0][0], *plan[0][2]]):
+                raise ValueError("API workers cannot coordinate a child room")
             if delegate and plan[0][0].get("kind") == "external":
                 raise ValueError("a room-bound agent cannot create subteams")
             for member, work, backups in plan:
-                if _is_executor_pinned(title, brief + "\n" + work) and (backups or member.get("kind") == "external"):
+                if _is_executor_pinned(title, brief + "\n" + work) and (
+                        backups or room_team.local_api(member) or member.get("kind") == "external"):
                     raise ValueError("executor-pinned work requires its original execution route")
             ids = room_team.insert_lanes(conn, room_id=room_id, actor_id=me["id"], title=title,
                                          brief=brief, plan=plan, now=_now(), delegate=delegate, review=reviewer is not None)
+            room_team.open_api_slots(conn, ids, plan, operation_id, _now())
             out = room_team.record(conn, me["id"], operation_id, digest, room_id, ids)
             audit(conn, me["name"], "room_team_launch", f"room {room_id} lanes={len(ids)} delegation={delegate}")
             conn.commit()
             return out
+        finally:
+            conn.close()
+
+    @mcp.tool
+    def task_team_api_poll(room_id: int, task_id: int, operation_id: str) -> dict:
+        """Renew one API position and return the next queue action for this member."""
+        me = authenticate()
+        require(me, "member")
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            result = room_team.api_poll(conn, me, room_id, task_id, operation_id, _now())
+            conn.commit()
+            return result
         finally:
             conn.close()
 
@@ -3716,7 +3740,7 @@ def build_server():
             row = conn.execute("SELECT data FROM room_summaries WHERE room_id=?", (task["room_id"],)).fetchone()
             member = conn.execute("SELECT * FROM members WHERE id=? AND removed_at IS NULL", (me["id"],)).fetchone()
             existing = conn.execute("SELECT room_id FROM room_teams WHERE parent_task_id=?", (task_id,)).fetchone()
-            may_create = bool(route["may_delegate"] and not existing and not _is_external(me))
+            may_create = bool(route["may_delegate"] and not existing and not _is_external(me) and not room_team.local_api(me))
             return {"room_id": task["room_id"], "checkpoint": room_team.checkpoint(conn, task_id),
                     "summary": json.loads(row["data"]) if row else {key: [] for key in SUMMARY_SECTIONS},
                     "review_inputs": room_team.review_inputs(conn, task_id),
@@ -4679,6 +4703,10 @@ def build_server():
         now = _now()
         with _lock:
             t0 = conn.execute("SELECT room_id,assignee FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if t0 and room_team.local_api(me) and room_team.lane(conn, task_id):
+                if not room_team.ready_api_slot(conn, task_id, me["id"], now):
+                    conn.close()
+                    raise ValueError("API assignment expired or consumed")
             if t0 and room_team.waiting_on_review_inputs(conn, task_id):
                 conn.close()
                 raise ValueError("review awaits the assigned work items")
@@ -4902,7 +4930,7 @@ def build_server():
 
     @mcp.tool
     def task_block(task_id: int, claim_token: str, reason: str, fail_class: str = "",
-                   verified_not_sent: bool = False) -> dict:
+                   verified_not_sent: bool = False, api_quota_rejection: str = "") -> dict:
         """持有人报卡住：状态转 blocked 并说明原因，等调度员处理。
         可选 fail_class 自报失败类别（合成清单第 3 项）：quota=额度/限流、
         transient=网络/上游抖动、task=任务本身问题（如输入缺失）；
@@ -4916,13 +4944,27 @@ def build_server():
         fc = fail_class if fail_class in FAIL_CLASSES else "unknown"
         conn = db()
         try:
-            if verified_not_sent:
+            if verified_not_sent or api_quota_rejection:
                 conn.execute("BEGIN IMMEDIATE")
             t = _holder(conn, me, task_id, claim_token)
             if _is_external(me) and t["room_id"] != me["bound_room_id"]:
                 raise ValueError("forbidden: task is outside the bound room")
             now = _now()
             lane = room_team.lane(conn, task_id)
+            if api_quota_rejection:
+                # Only the authenticated API holder can report a structured
+                # provider refusal, and only for its own live, fenced request.
+                expected = {"openai": "insufficient_quota", "gemini-api": "daily_quota"}
+                if (verified_not_sent or fc != "quota" or not lane
+                        or expected.get(room_team.api_provider(me)) != api_quota_rejection
+                        or not conn.execute("""
+                            SELECT 1 FROM runs r JOIN room_team_api_slots a
+                              ON a.task_id=r.task_id AND a.member_id=r.member_id
+                            WHERE r.task_id=? AND r.member_id=? AND r.claim_token=?
+                              AND r.status='running' AND a.dispatched_at IS NOT NULL
+                        """, (task_id, me["id"], claim_token)).fetchone()):
+                    raise ValueError("API handoff needs a live API run and a matching refusal")
+                room_team.live_holder(conn, t, now)
             if verified_not_sent:
                 if not lane or fc != "quota" or room_team.prior_dispatch(conn, t):
                     raise ValueError("quota handoff needs a managed task before dispatch")
@@ -4942,7 +4984,10 @@ def build_server():
             _desktop_release_for_task(conn, task_id, me["name"], "block")
             audit(conn, me["name"], "task_block", f"task {task_id}: {reason} fail_class={fc}")
             relayed_to = None
-            if fc == "quota":
+            if api_quota_rejection:
+                t2 = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+                relayed_to = _auto_relay(conn, t2, me["name"], "官方 API 明确拒绝额度请求", team_quota=True)
+            elif fc == "quota":
                 # staging48 耗尽标记：block quota 是执行体侧的硬信号，自报
                 # 额度可能偏乐观——直接把本人周已用置 100 并刷新时间戳，
                 # 压过此前自报值，使后续接力候选判定（<90%）与未认领巡检
@@ -4973,7 +5018,7 @@ def build_server():
                     "status": "claimed" if relayed_to else "blocked",
                     "fail_class": fc, "next_claim_at": nca,
                     "relayed_to": relayed_to,
-                    "quota_marked_exhausted": fc == "quota"}
+                    "quota_marked_exhausted": fc == "quota" and not api_quota_rejection}
         finally:
             conn.close()
 
@@ -5458,6 +5503,9 @@ def build_server():
                     (task_id,)).fetchone()
                 if not x:
                     raise ValueError(f"task {task_id} has no transfer to accept")
+                if room_team.local_api(me) and room_team.lane(conn, task_id):
+                    if not room_team.ready_api_slot(conn, task_id, me["id"], _now()):
+                        raise ValueError("API transfer expired or consumed")
                 if x["to_member"] != me["name"]:
                     raise ValueError(
                         f"task {task_id} latest transfer is addressed to "
@@ -5570,11 +5618,14 @@ def build_server():
         conn = db()
         try:
             with _lock:
+                conn.execute("BEGIN IMMEDIATE")
                 t = _holder(conn, me, task_id, claim_token)
                 if _is_external(me) and t["room_id"] != me["bound_room_id"]:
                     raise ValueError("forbidden: task is outside the bound room")
                 if room_team.lane(conn, task_id):
                     room_team.live_holder(conn, t, _now())
+                    if room_team.local_api(me):
+                        room_team.consume_api_slot(conn, t, me, _now())
                 if t["status"] not in ("claimed", "working"):
                     raise ValueError(
                         f"task {task_id} not in claimed/working (status={t['status']})")

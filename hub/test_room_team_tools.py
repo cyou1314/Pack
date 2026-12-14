@@ -186,6 +186,75 @@ async def scenario(port, dispatcher):
     assert [item["task_id"] for item in inputs] == [work_a, work_b], inputs
     assert [item["excerpt"] for item in inputs] == ["Independent evidence A", "Independent evidence B"]
 
+    openai = "pack-agent-openai-fixture"
+    gemini = "pack-agent-gemini-fixture"
+    operation = op()
+    mixed = dict(room_id=room_id, title="Mixed team", operation_id=operation, brief="Inspect this record",
+                 lanes=[{"member": "muse-a", "work": "Inspect", "backups": [openai, gemini]},
+                        {"member": "muse-c", "work": "Independent evidence"}],
+                 api_members=[openai, gemini])
+    denied(await send("owner", "room_team_launch", **{**mixed, "api_members": [openai]}))
+    plan = confirmed(await send("owner", "room_team_launch", **mixed))
+    task, independent = plan["task_ids"]
+    assert confirmed(await send("owner", "room_team_launch", **mixed))["task_ids"] == [task, independent]
+    poll = dict(operation_id=operation, task_id=task, room_id=room_id)
+    denied(await send("outsider", "task_team_api_poll", **poll))
+    denied(await send(openai, "task_team_api_poll", **{**poll, "task_id": independent}))
+    denied(await send(openai, "task_team_api_poll", **{**poll, "operation_id": op()}))
+    assert confirmed(await send(gemini, "task_team_api_poll", **poll))["action"] == "wait"
+    original = confirmed(await send("muse-a", "task_claim", task_id=task))["claim_token"]
+    confirmed(await send("muse-a", "task_team_checkpoint", task_id=task, claim_token=original,
+                         expected_revision=0, body="A finished. Continue at B."))
+    await quota("muse-a", 100)
+    handed = confirmed(await send("muse-a", "task_block", task_id=task, claim_token=original,
+                                  reason="Quota", fail_class="quota", verified_not_sent=True))
+    assert handed["relayed_to"] == openai, handed
+    assert confirmed(await send(openai, "task_team_api_poll", **poll))["action"] == "accept"
+    key = confirmed(await send(openai, "task_accept_transfer", task_id=task))["claim_token"]
+    refusal = dict(task_id=task, claim_token=key, fail_class="quota", reason="Explicit rejection",
+                   api_quota_rejection="insufficient_quota")
+    denied(await send(openai, "task_block", **refusal))
+    confirmed(await send(openai, "run_start", task_id=task, claim_token=key))
+    denied(await send(openai, "run_start", task_id=task, claim_token=key))
+    denied(await send(openai, "task_block", **{**refusal, "api_quota_rejection": "daily_quota"}))
+    next_ai = confirmed(await send(openai, "task_block", **refusal))
+    assert next_ai["relayed_to"] == gemini and not next_ai["quota_marked_exhausted"], next_ai
+    denied(await send(openai, "task_block", **refusal))
+    assert confirmed(await send(gemini, "task_team_api_poll", **poll))["action"] == "accept"
+    final_key = confirmed(await send(gemini, "task_accept_transfer", task_id=task))["claim_token"]
+    context = confirmed(await send(gemini, "task_team_context", task_id=task, claim_token=final_key))
+    assert context["checkpoint"]["body"] == "A finished. Continue at B."
+    assert context["summary"]["decided"] == ["Room-only decision"] and "Global legacy" not in str(context)
+    confirmed(await send(gemini, "run_start", task_id=task, claim_token=final_key))
+    confirmed(await send(gemini, "task_complete", task_id=task, claim_token=final_key, result="B done"))
+    assert confirmed(await send(openai, "task_team_api_poll", **poll))["action"] == "stop"
+    assert confirmed(await send(gemini, "task_team_api_poll", **poll))["action"] == "stop"
+
+    api_op = op()
+    direct = confirmed(await send("owner", "room_team_launch", room_id=room_id, operation_id=api_op,
+                                  title="API primary", brief="Two roles", api_members=[openai, gemini],
+                                  lanes=[{"member": openai, "work": "Check"}],
+                                  reviewer={"member": gemini, "work": "Review"}))
+    direct_id, review_id = direct["task_ids"]
+    async def action(name, task_id):
+        return confirmed(await send(name, "task_team_api_poll", room_id=room_id,
+                                    task_id=task_id, operation_id=api_op))["action"]
+
+    assert await action(openai, direct_id) == "claim"
+    assert await action(gemini, review_id) == "wait"
+    key = confirmed(await send(openai, "task_claim", task_id=direct_id))["claim_token"]
+    confirmed(await send(openai, "run_start", task_id=direct_id, claim_token=key))
+    confirmed(await send(openai, "task_complete", task_id=direct_id, claim_token=key, result="Checked"))
+    assert await action(gemini, review_id) == "claim"
+    with sqlite3.connect(hub.DB_PATH) as db:
+        db.execute("UPDATE room_team_api_slots SET expires_at=? WHERE task_id=?", (time.time() - 1, review_id))
+    denied(await send(gemini, "task_claim", task_id=review_id))
+    hub.sweep_once()
+    assert await action(gemini, review_id) == "stop"
+    with sqlite3.connect(hub.DB_PATH) as db:
+        assert db.execute("SELECT status FROM tasks WHERE id=?", (review_id,)).fetchone()[0] == "blocked"
+    print("PASS scoped API primary, review, Muse to OpenAI to Gemini checkpoint transfer and dispatch fence")
+
     # The same room admits a multi-provider official API plan through the
     # existing signed, budgeted client path.
     registration = {"room": root["name"], "source_message_id": source["message_id"], "mode": "compare",

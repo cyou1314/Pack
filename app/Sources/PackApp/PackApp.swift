@@ -938,7 +938,8 @@ final class AppState: ObservableObject {
     }
 
     func launchRoomTeam(roomID: Int, title: String, brief: String, work: [PackRoomWorkItem],
-                        reviewer: PackRoomWorkItem?, delegate: Bool, operation: UUID) async throws -> [Int] {
+                        reviewer: PackRoomWorkItem?, delegate: Bool, operation: UUID,
+                        workers: [RoomAPIWorker], budget: Int64) async throws -> [Int] {
         guard let client, rooms.contains(where: { $0.id == roomID && $0.name == currentRoom }) else {
             throw HubError.badResponse("Room changed")
         }
@@ -948,10 +949,32 @@ final class AppState: ObservableObject {
             "delegate": delegate, "operation_id": operation.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         ]
         if let reviewer { arguments["reviewer"] = reviewer.arguments }
+        let generation = clientGeneration
+        if !workers.isEmpty {
+            arguments["api_members"] = workers.map { $0.target.binding.memberName }
+        }
         let response = try await client.call(name: "room_team_launch", args: arguments)
         guard scope == collaborationScope, intVal(response["room_id"]) == roomID,
               let taskIDs = response["task_ids"] as? [Int], taskIDs.count == work.count + (reviewer == nil ? 0 : 1) else {
             throw HubError.badResponse("Team operation receipt could not be verified")
+        }
+        let batch = RoomAPIBatch(operation: operation, roomID: roomID, title: title, brief: brief,
+                                 budget: budget, deadline: Date().addingTimeInterval(7200))
+        let items = work + (reviewer.map { [$0] } ?? [])
+        for (index, item) in items.enumerated() {
+            for worker in workers {
+                let binding = worker.target.binding
+                guard item.member == binding.memberName || item.backups.contains(binding.memberName) else { continue }
+                Task { [weak self] in
+                    await worker.watch(batch: batch, taskID: taskIDs[index], work: item.work,
+                                       review: index == work.count) { [weak self] in
+                        guard let self, self.clientGeneration == generation else { return false }
+                        let agents = AgentManagementModel.shared
+                        return agents.hubBinding(profileID: binding.profileID, hubURL: self.agentBindingHubURL) == binding
+                            && agents.credentialAvailability[binding.profileID] == .available
+                    }
+                }
+            }
         }
         return taskIDs
     }

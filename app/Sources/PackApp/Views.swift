@@ -449,8 +449,20 @@ private struct Sidebar: View {
     }
 }
 
+@MainActor
 private struct RoomNameDialog: View {
     @ObservedObject var state: AppState
+    @ObservedObject private var agents = AgentManagementModel.shared
+
+    private func memberLabel(_ member: MemberInfo) -> String {
+        guard member.name.hasPrefix("pack-agent-"),
+              let profile = agents.profiles.first(where: {
+                  agents.hubBinding(profileID: $0.id, hubURL: state.agentBindingHubURL)?.memberName == member.name
+              }) else { return member.name }
+        let platform = profile.providerID == "openai" ? "OpenAI" : "Gemini"
+        return "\(profile.displayName) · \(platform) · \(profile.modelID ?? "") · \(member.name.suffix(6))"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: DesignTokens.shellInset) {
             Text(state.roomRenameFrom == nil ? "新对话" : "重命名房间").font(DesignTokens.fontTitle)
@@ -461,7 +473,7 @@ private struct RoomNameDialog: View {
                     VStack(alignment: .leading, spacing: 4) {
                         ForEach(state.members.filter { $0.role == "member" && $0.name != "owner" && $0.kind != "external"
                             && $0.accessMode != "readonly" }) { member in
-                            Toggle(member.name, isOn: Binding(
+                            Toggle(memberLabel(member), isOn: Binding(
                                 get: { state.selectedRoomAgents.contains(member.name) },
                                 set: { selected in
                                     if selected { state.selectedRoomAgents.insert(member.name) }
@@ -479,6 +491,11 @@ private struct RoomNameDialog: View {
             HStack { Spacer(); Button("取消") { state.showRoomDialog = false }; Button(state.roomRenameFrom == nil ? "创建" : "保存") { state.saveRoom() }.buttonStyle(.borderedProminent).tint(DesignTokens.blue) }
         }.disabled(state.roomSaving).interactiveDismissDisabled(state.roomSaving)
             .padding(DesignTokens.chatInset).frame(width: DesignTokens.roomDialogWidth)
+            .task {
+                if state.roomRenameFrom == nil && state.members.contains(where: { $0.name.hasPrefix("pack-agent-") }) {
+                    await agents.refresh()
+                }
+            }
     }
 }
 

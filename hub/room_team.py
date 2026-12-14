@@ -38,6 +38,15 @@ CREATE TABLE IF NOT EXISTS room_team_lanes (
     backup_ids TEXT NOT NULL,
     may_delegate INTEGER NOT NULL CHECK(may_delegate IN (0,1))
 );
+CREATE TABLE IF NOT EXISTS room_team_api_slots (
+    task_id INTEGER NOT NULL REFERENCES room_team_lanes(task_id),
+    member_id INTEGER NOT NULL REFERENCES members(id),
+    operation_id TEXT NOT NULL,
+    ready_until REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    dispatched_at REAL,
+    PRIMARY KEY(task_id, member_id)
+);
 CREATE TABLE IF NOT EXISTS room_team_review_inputs (
     reviewer_task_id INTEGER NOT NULL REFERENCES room_team_lanes(task_id),
     source_task_id INTEGER NOT NULL REFERENCES room_team_lanes(task_id),
@@ -170,14 +179,27 @@ def text(value, cap, label):
 
 
 def local_api(member):
-    # Pack API profiles are registered for the signed local collaboration
-    # transport. They don't poll the native/external task queue.
     return member["name"].startswith("pack-agent-") and (member.get("profile") or "").startswith("Pack API Agent · ")
 
 
-def lane_plan(conn, room_id, lanes, *, child=False):
+def api_provider(member):
+    if local_api(member) and member.get("kind") != "external":
+        provider = member["profile"].removeprefix("Pack API Agent · ")
+        if provider in ("openai", "gemini-api"):
+            return provider
+    return None
+
+
+def provider(member):
+    return api_provider(member) if local_api(member) else member.get("provider")
+
+
+def lane_plan(conn, room_id, lanes, *, child=False, api_members=None):
     if not isinstance(lanes, list) or not 1 <= len(lanes) <= MAX_LANES:
         raise ValueError("a team needs 1–6 independently assigned work items")
+    approved = set(api_members or [])
+    if len(approved) != len(api_members or []) or (child and approved):
+        raise ValueError("invalid API selection")
     result = []
     used = set()
     for lane in lanes:
@@ -189,20 +211,93 @@ def lane_plan(conn, room_id, lanes, *, child=False):
         if not isinstance(backup_names, list) or len(backup_names) > MAX_BACKUPS:
             raise ValueError("a work item can have at most 3 standby accounts")
         backups = [candidate(conn, name, room_id) for name in backup_names]
-        if backups and (not member.get("provider") or member.get("kind") == "external"
-                        or any(alt.get("kind") == "external" or not alt.get("provider")
+        if backups and (not provider(member) or member.get("kind") == "external"
+                        or any(alt.get("kind") == "external" or not provider(alt)
                                for alt in backups)):
             raise ValueError("standby AIs must be eligible task-queue members with a provider")
         if child and (backups or member.get("kind") == "external"):
             raise ValueError("subteam requires members who can join another room")
         for account in [member, *backups]:
             if local_api(account):
-                raise ValueError("this account executes through approved local API collaboration")
+                if account["name"] not in approved or not api_provider(account):
+                    raise ValueError("this API member needs explicit room approval")
+                approved.remove(account["name"])
             if account["id"] in used:
                 raise ValueError("assign each account to one work item or standby position")
             used.add(account["id"])
         result.append((member, work, backups))
+    if approved:
+        raise ValueError("unexpected API member")
     return result
+
+
+def open_api_slots(conn, task_ids, plan, operation_id, now):
+    # The submitting app has verified these member credentials. A short initial
+    # window covers handoffs racing the first poll. Only that member can renew.
+    for task_id, (primary, _, backups) in zip(task_ids, plan):
+        for member in [primary, *backups]:
+            if api_provider(member):
+                conn.execute("INSERT INTO room_team_api_slots VALUES(?,?,?,?,?,NULL)",
+                             (task_id, member["id"], operation_id, now + 45, now + 7200))
+
+
+def api_poll(conn, me, room_id, task_id, operation_id, now):
+    active(conn, room_id)
+    account = candidate(conn, me["name"], room_id)
+    if account["id"] != me["id"] or not api_provider(account):
+        raise ValueError("API identity required")
+    row = conn.execute("""
+        SELECT t.*, a.expires_at, a.dispatched_at FROM room_team_api_slots a
+        JOIN tasks t ON t.id=a.task_id
+        WHERE t.room_id=? AND t.id=? AND a.member_id=? AND a.operation_id=?
+    """, (room_id, task_id, me["id"], operation_id)).fetchone()
+    if not row:
+        raise ValueError("no approved API position for this operation")
+    action = "wait"
+    if (row["expires_at"] <= now or row["dispatched_at"] is not None
+            or row["status"] in ("review", "done", "cancelled")
+            or (row["status"] == "blocked" and row["fail_class"] != "team_dependencies")):
+        action = "stop"
+    else:
+        conn.execute("UPDATE room_team_api_slots SET ready_until=? WHERE task_id=? AND member_id=?",
+                     (min(now + 45, row["expires_at"]), task_id, me["id"]))
+        if row["assignee"] == me["id"]:
+            if row["status"] == "open" and (row["next_claim_at"] or 0) <= now:
+                action = "claim"
+            elif row["status"] == "claimed" and row["claim_token"] is None:
+                action = "accept"
+    return {"task_id": task_id, "room_id": room_id, "member_id": me["id"], "action": action}
+
+
+def ready_api_slot(conn, task_id, member_id, now):
+    return conn.execute("""
+        SELECT 1 FROM room_team_api_slots WHERE task_id=? AND member_id=?
+          AND dispatched_at IS NULL AND ready_until>? AND expires_at>?
+    """, (task_id, member_id, now, now)).fetchone() is not None
+
+
+def expire_api_work(conn, now):
+    # A reviewer still waiting for dependencies is released by its sources.
+    # Once open, an expired slot must become visible for manual reconciliation.
+    return conn.execute("""
+        UPDATE tasks SET status='blocked', fail_class='unknown', updated_at=?,
+                         result='本批 API 授权已到期，请核对任务进度后重新安排。'
+        WHERE status='open' AND EXISTS (
+            SELECT 1 FROM room_team_api_slots a
+            WHERE a.task_id=tasks.id AND a.member_id=tasks.assignee AND a.expires_at<=?
+        )
+    """, (now, now)).rowcount
+
+
+def consume_api_slot(conn, task, me, now):
+    if not api_provider(me):
+        raise ValueError("unsupported API member")
+    changed = conn.execute("""
+        UPDATE room_team_api_slots SET dispatched_at=?
+        WHERE task_id=? AND member_id=? AND dispatched_at IS NULL AND expires_at>? AND ready_until>?
+    """, (now, task["id"], me["id"], now, now))
+    if changed.rowcount != 1:
+        raise ValueError("API position expired or already dispatched")
 
 
 def insert_lanes(conn, *, room_id, actor_id, title, brief, plan, now, delegate=False, review=False):
@@ -269,14 +364,21 @@ def standby(conn, task, now, heartbeat_fresh, quota_fresh, threshold):
                                                  (task["id"],))}
     for member_id in json.loads(route["backup_ids"]):
         member = conn.execute("SELECT * FROM members WHERE id=? AND removed_at IS NULL", (member_id,)).fetchone()
-        if (not member or not member["provider"] or member["id"] == task["assignee"]
-                or member["name"] in used or member["role"] != "member"
-                or member["kind"] == "external" or member["access_mode"] == "readonly"
-                or member["last_heartbeat"] is None or not 0 <= now - member["last_heartbeat"] <= heartbeat_fresh
+        if (not member or member["id"] == task["assignee"] or member["name"] in used
+                or member["role"] != "member" or member["kind"] == "external"
+                or member["access_mode"] == "readonly" or not allowed(conn, dict(member), task["room_id"])):
+            continue
+        if local_api(dict(member)):
+            # API providers need not expose account balance. Use explicit, task-scoped
+            # readiness and a local cost reservation. Never fabricate a quota reading.
+            if (api_provider(dict(member)) and not quota_exhausted(member, now, quota_fresh)
+                    and ready_api_slot(conn, task["id"], member_id, now)):
+                return member
+            continue
+        if (not member["provider"] or member["last_heartbeat"] is None or not 0 <= now - member["last_heartbeat"] <= heartbeat_fresh
                 or member["quota_updated_at"] is None or not 0 <= now - member["quota_updated_at"] <= quota_fresh
                 or (member["quota_week_reset_at"] is not None and member["quota_week_reset_at"] <= now)
-                or member["quota_week_used_pct"] is None or member["quota_week_used_pct"] >= threshold
-                or not allowed(conn, dict(member), task["room_id"])):
+                or member["quota_week_used_pct"] is None or member["quota_week_used_pct"] >= threshold):
             continue
         return member
     return None
