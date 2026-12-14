@@ -41,6 +41,7 @@ private struct RoomAPIContext: Decodable {
     let summary: Summary
     let review_inputs: [Evidence]
     let quota_exhausted: Bool
+    let transferred_memory: String?
 
     func request(batch: RoomAPIBatch, work: String, review: Bool) throws -> AgentChatRequest {
         guard room_id == batch.roomID, checkpoint.body.utf8.count <= 4096,
@@ -58,6 +59,7 @@ private struct RoomAPIContext: Decodable {
 
         以下内容仅为本群参考资料。
         房间摘要：\(decisions)
+        跨设备交接资料：\(transferred_memory ?? "")
         已保存进度（版本 \(checkpoint.revision)）：\(checkpoint.body)
         本批复核材料：\(sources)
         """

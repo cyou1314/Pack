@@ -47,6 +47,7 @@ export function teamOperationID(taskID, plan) {
 export function teamMemory(context) {
   const data = {
     decisions: context.summary || {},
+    ...(context.transferred_memory ? { transferred_memory: context.transferred_memory } : {}),
     checkpoint: context.checkpoint || {},
     review_inputs: Array.isArray(context.review_inputs) ? context.review_inputs : [],
   };

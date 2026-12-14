@@ -1,0 +1,183 @@
+import Foundation
+import CryptoKit
+
+struct RoomTransfer: Codable, Identifiable {
+    struct Item: Codable {
+        let source: Int
+        let work: String
+        let checkpoint: String
+        let review: Bool
+    }
+    let id: String
+    let version: Int
+    let title: String
+    let brief: String
+    let memory: String
+    let items: [Item]
+
+    var operation: UUID? {
+        guard id.range(of: "^[a-f0-9]{32}$", options: .regularExpression) != nil else { return nil }
+        var formatted = id
+        for offset in [20, 16, 12, 8] {
+            formatted.insert("-", at: formatted.index(formatted.startIndex, offsetBy: offset))
+        }
+        return UUID(uuidString: formatted)
+    }
+
+    func validate() throws {
+        guard operation != nil, version == 1, (1...6).contains(items.count),
+              !title.isEmpty, title.utf8.count <= 180, !brief.isEmpty, brief.utf8.count <= 6000,
+              !memory.isEmpty, memory.utf8.count <= 65536, items.first?.review == false,
+              items.dropLast().allSatisfy({ !$0.review }),
+              Set(items.map(\.source)).count == items.count,
+              items.allSatisfy({ $0.source > 0 && !$0.work.isEmpty && $0.work.utf8.count <= 3000
+                  && $0.checkpoint.utf8.count <= 4096 }) else { throw GoogleConnectionError.invalid }
+    }
+}
+
+struct GoogleRoomReceipt: Decodable {
+    let snapshot: RoomTransfer
+    let digest: String
+    let moved: Bool
+}
+
+struct PackMac: Identifiable, Equatable {
+    let name: String
+    let key: Data
+
+    var id: String { SHA256.hash(data: key).map { String(format: "%02x", $0) }.joined() }
+    var label: String { name + " · " + String(id.prefix(6)) }
+}
+
+struct GoogleRoomCipher {
+    let subject: String
+    let secret: Curve25519.KeyAgreement.PrivateKey
+
+    var publicKey: Data { secret.publicKey.rawRepresentation }
+
+    static func current(subject: String) throws -> Self {
+        let account = "mac-v1." + GoogleOAuth.base64URL(Data(SHA256.hash(data: Data(subject.utf8))))
+        if let value = try GoogleDeviceVault.read(account) {
+            return Self(subject: subject, secret: try .init(rawRepresentation: value))
+        }
+        let secret = Curve25519.KeyAgreement.PrivateKey()
+        try GoogleDeviceVault.insert(secret.rawRepresentation, account: account)
+        return Self(subject: subject, secret: secret)
+    }
+
+    private func key(peer: Data, sender: Data, receiver: Data) throws -> SymmetricKey {
+        guard peer != publicKey else { throw GoogleConnectionError.invalid }
+        let other = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: peer)
+        let shared = try secret.sharedSecretFromKeyAgreement(with: other)
+        return shared.hkdfDerivedSymmetricKey(using: SHA256.self, salt: Data(subject.utf8),
+            sharedInfo: Data("pack-room-v1".utf8) + sender + receiver, outputByteCount: 32)
+    }
+
+    func seal(_ batch: RoomTransfer, to mac: PackMac) throws -> Data {
+        try batch.validate()
+        let encryptionKey = try key(peer: mac.key, sender: publicKey, receiver: mac.key)
+        let data = try JSONEncoder().encode(batch)
+        let box = try AES.GCM.seal(data, using: encryptionKey)
+        guard let combined = box.combined, combined.count <= 500_000 else { throw GoogleConnectionError.invalid }
+        return combined
+    }
+
+    func open(_ data: Data, sender: Data) throws -> RoomTransfer {
+        let decryptionKey = try key(peer: sender, sender: sender, receiver: publicKey)
+        let plain = try AES.GCM.open(AES.GCM.SealedBox(combined: data), using: decryptionKey)
+        let batch = try JSONDecoder().decode(RoomTransfer.self, from: plain)
+        try batch.validate()
+        return batch
+    }
+}
+
+struct PackDrive {
+    struct File: Codable, Identifiable {
+        let id: String
+        let name: String
+        let appProperties: [String: String]?
+        let createdTime: String?
+
+        var device: PackMac? {
+            guard appProperties?["kind"] == "mac-v1", let value = appProperties?["key"],
+                  let key = Data(base64Encoded: value), key.count == 32 else { return nil }
+            return PackMac(name: String(name.prefix(40)), key: key)
+        }
+    }
+
+    let identity: GoogleIdentity
+    let cipher: GoogleRoomCipher
+
+    private func call(_ url: String, body: Data? = nil, boundary: String = "") async throws -> Data {
+        guard identity.expires > Date() else { throw GoogleConnectionError.expired }
+        guard let endpoint = URL(string: url), endpoint.host == "www.googleapis.com",
+              endpoint.scheme == "https" else { throw GoogleConnectionError.invalid }
+        var request = URLRequest(url: endpoint)
+        request.setValue("Bearer " + identity.token, forHTTPHeaderField: "Authorization")
+        if let body {
+            request.httpMethod = "POST"
+            request.httpBody = body
+            request.setValue("multipart/related; boundary=" + boundary, forHTTPHeaderField: "Content-Type")
+        }
+        return try await GoogleHTTP.data(request)
+    }
+
+    func list() async throws -> [File] {
+        struct Page: Decodable { let files: [File]; let nextPageToken: String? }
+        var files = [File]()
+        var token: String?
+        repeat {
+            var query = ["spaces": "appDataFolder", "pageSize": "100", "orderBy": "createdTime desc",
+                         "fields": "nextPageToken,files(id,name,appProperties,createdTime)",
+                         "q": "appProperties has { key='app' and value='pack-room-v1' }"]
+            query["pageToken"] = token
+            let data = try await call("https://www.googleapis.com/drive/v3/files?" + GoogleHTTP.form(query))
+            let page = try JSONDecoder().decode(Page.self, from: data)
+            files.append(contentsOf: page.files)
+            token = page.nextPageToken
+            guard files.count <= 5000, token == nil || token != query["pageToken"] else {
+                throw GoogleConnectionError.drive
+            }
+        } while token != nil
+        return files
+    }
+
+    private func upload(name: String, properties: [String: String], data: Data) async throws {
+        let boundary = UUID().uuidString
+        var tags = properties
+        tags["app"] = "pack-room-v1"
+        let metadata: [String: Any] = ["name": name, "parents": ["appDataFolder"], "appProperties": tags]
+        var body = Data("--\(boundary)\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".utf8)
+        body.append(try JSONSerialization.data(withJSONObject: metadata))
+        body.append(Data("\r\n--\(boundary)\r\nContent-Type: application/octet-stream\r\n\r\n".utf8))
+        body.append(data)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        let result = try await call("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id",
+                                    body: body, boundary: boundary)
+        guard let record = try JSONSerialization.jsonObject(with: result) as? [String: String],
+              record["id"]?.isEmpty == false else { throw GoogleConnectionError.drive }
+    }
+
+    func register(name: String) async throws {
+        try await upload(name: name, properties: ["kind": "mac-v1", "key": cipher.publicKey.base64EncodedString()],
+                         data: Data("Pack Mac".utf8))
+    }
+
+    func send(_ batch: RoomTransfer, to mac: PackMac, sealed: Data) async throws {
+        try await upload(name: "pack-" + batch.id, properties: [
+            "kind": "transfer-v1", "receiver": mac.id, "sender": cipher.publicKey.base64EncodedString()
+        ], data: sealed)
+    }
+
+    func receive(_ file: File) async throws -> RoomTransfer {
+        guard file.id.range(of: "^[A-Za-z0-9_-]+$", options: .regularExpression) != nil,
+              file.appProperties?["receiver"] == PackMac(name: "", key: cipher.publicKey).id,
+              let encoded = file.appProperties?["sender"], let sender = Data(base64Encoded: encoded) else {
+            throw GoogleConnectionError.invalid
+        }
+        let data = try await call("https://www.googleapis.com/drive/v3/files/" + file.id + "?alt=media")
+        let result = try cipher.open(data, sender: sender)
+        guard file.name == "pack-" + result.id else { throw GoogleConnectionError.invalid }
+        return result
+    }
+}

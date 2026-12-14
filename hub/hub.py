@@ -3667,9 +3667,26 @@ def build_server():
             conn.close()
 
     @mcp.tool
+    def room_team_move(room_id: int, task_id: int, recipient: str, confirm: str = "") -> dict:
+        """Preview a batch or commit the reviewed snapshot to one recipient fingerprint."""
+        me = authenticate()
+        require(me, "dispatcher")
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            result = room_team.move_batch(conn, room_id, task_id, recipient, confirm, _now(), _is_executor_pinned)
+            if confirm:
+                audit(conn, me["name"], "room_team_move",
+                      f"task {task_id} room {room_id} transfer={result['snapshot']['id']}")
+            conn.commit()
+            return result
+        finally:
+            conn.close()
+
+    @mcp.tool
     def room_team_launch(room_id: int, title: str, brief: str, lanes: list[dict],
                          operation_id: str, delegate: bool = False, reviewer: dict | None = None,
-                         api_members: list[str] | None = None) -> dict:
+                         api_members: list[str] | None = None, resume: dict | None = None) -> dict:
         """Assign parallel work in a selected room. Optionally authorize the first assignee to form one subteam."""
         me = authenticate()
         require(me)
@@ -3683,6 +3700,9 @@ def build_server():
             request = ["launch", room_id, title, brief, lanes, delegate, reviewer]
             if api_members:
                 request.append(sorted(api_members))
+            if resume is not None:
+                require(me, "dispatcher")
+                request.append({"resume": resume})
             digest, prior = room_team.operation(conn, me["id"], operation_id, request)
             if prior:
                 return prior
@@ -3705,6 +3725,8 @@ def build_server():
                     raise ValueError("executor-pinned work requires its original execution route")
             ids = room_team.insert_lanes(conn, room_id=room_id, actor_id=me["id"], title=title,
                                          brief=brief, plan=plan, now=_now(), delegate=delegate, review=reviewer is not None)
+            if resume is not None:
+                room_team.restore_progress(conn, ids, resume, me["id"], _now())
             room_team.open_api_slots(conn, ids, plan, operation_id, _now())
             out = room_team.record(conn, me["id"], operation_id, digest, room_id, ids)
             audit(conn, me["name"], "room_team_launch", f"room {room_id} lanes={len(ids)} delegation={delegate}")
@@ -3744,6 +3766,7 @@ def build_server():
             return {"room_id": task["room_id"], "checkpoint": room_team.checkpoint(conn, task_id),
                     "summary": json.loads(row["data"]) if row else {key: [] for key in SUMMARY_SECTIONS},
                     "review_inputs": room_team.review_inputs(conn, task_id),
+                    "transferred_memory": room_team.origin(conn, task_id),
                     "quota_exhausted": bool(member and room_team.quota_exhausted(member, _now(), RELAY_QUOTA_FRESH)),
                     "has_standby": bool(json.loads(route["backup_ids"])),
                     "may_delegate": may_create, "child_room_id": existing["room_id"] if existing else None,
@@ -5321,9 +5344,12 @@ def build_server():
         fc = t["fail_class"] or "unknown"
         now = _now()
         nca = None if clear_backoff else now + _backoff_seconds(fc, t["attempts"])
-        conn.execute(
-            "UPDATE tasks SET status='open', assignee=CASE WHEN EXISTS(SELECT 1 FROM members WHERE id=tasks.assignee AND removed_at IS NULL) THEN assignee ELSE NULL END, claim_token=NULL, lease_expires=NULL, next_claim_at=?, updated_at=? WHERE id=?",
+        changed = conn.execute(
+            "UPDATE tasks SET status='open', assignee=CASE WHEN EXISTS(SELECT 1 FROM members WHERE id=tasks.assignee AND removed_at IS NULL) THEN assignee ELSE NULL END, claim_token=NULL, lease_expires=NULL, next_claim_at=?, updated_at=? WHERE id=? AND status='blocked'",
             (nca, now, task_id))
+        if changed.rowcount != 1:
+            conn.close()
+            raise ValueError("task changed while releasing")
         audit(conn, me["name"], "task_release",
               f"task {task_id} fail_class={fc} next_claim_at={nca if nca is None else round(nca)}")
         conn.commit()

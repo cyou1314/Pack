@@ -184,6 +184,10 @@ final class AgentManagementModel: ObservableObject {
               credentialAvailability[profile.id] == .available else { throw AgentHubBindingError.unsupportedProfile }
         let token = try await hubTokenVault.read(for: binding)
         let hub = HubClient(cfg: PackConfig(hubUrl: binding.hubURL, token: token, ownerToken: nil))
+        let identity = try await hub.roomWorkerCall("heartbeat", [:])
+        guard identity["member"] as? String == binding.memberName, identity["ok"] as? Bool == true else {
+            throw AgentHubBindingError.unsupportedProfile
+        }
         return RoomAPIWorker(target: target, hub: hub, provider: try budgetedProviderServices())
     }
 
@@ -909,6 +913,7 @@ struct AgentManagementView: View {
             Text("原生账号与官方 API 是两种独立模式。原生账号使用服务商网页和独立本机会话；官方 API 使用 Pack 管理的 API Key。两种模式不会互相转换。")
                 .font(.system(size: 11)).foregroundStyle(.secondary)
 
+            GoogleAccountPanel()
             addProfileSection
             AgentPricingCatalogView(model: model)
             addNativeProfileSection
@@ -1099,7 +1104,7 @@ struct AgentManagementView: View {
                 if let binding {
                     Text("已登记：\(binding.memberName) · Hub 成员 #\(binding.memberID)")
                         .font(.system(size: 11, weight: .medium))
-                    Text("Hub 只保存成员身份与任务元数据。Hub 成员令牌保存在此 Mac 的独立钥匙串命名空间，不包含 Agent API Key。当前仍未开放自动派活。")
+                    Text("Hub 成员令牌和 API Key 分别保存在这台 Mac 的钥匙串中。选入群聊后可按批次授权执行。换机后需在新设备配置密钥并登记成员。")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                     HStack {

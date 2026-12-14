@@ -72,9 +72,9 @@ async def main():
 
     # ---------- 工具面 ----------
     tools = await tools_of(disp)
-    check("工具数 86", len(tools) == 86, f"got {len(tools)}")
-    check("含七个房间分工工具", all(name in tools for name in (
-        "room_team_create", "room_team_get", "room_team_launch",
+    check("工具数 87", len(tools) == 87, f"got {len(tools)}")
+    check("含八个房间分工工具", all(name in tools for name in (
+        "room_team_create", "room_team_get", "room_team_launch", "room_team_move",
         "task_team_api_poll", "task_team_context", "task_team_checkpoint", "task_team_child_create",
     )))
     check("含三个协作控制工具", all(t in tools for t in (

@@ -32,11 +32,21 @@ CREATE TABLE IF NOT EXISTS room_team_operations (
     task_ids TEXT NOT NULL,
     PRIMARY KEY(actor_id, operation_id)
 );
+CREATE TABLE IF NOT EXISTS room_team_moves (
+    first_task INTEGER PRIMARY KEY REFERENCES tasks(id),
+    recipient TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    snapshot TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS room_team_lanes (
     task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
     primary_id INTEGER NOT NULL REFERENCES members(id),
     backup_ids TEXT NOT NULL,
     may_delegate INTEGER NOT NULL CHECK(may_delegate IN (0,1))
+);
+CREATE TABLE IF NOT EXISTS room_team_origin (
+    task_id INTEGER PRIMARY KEY REFERENCES room_team_lanes(task_id),
+    memory TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS room_team_api_slots (
     task_id INTEGER NOT NULL REFERENCES room_team_lanes(task_id),
@@ -470,3 +480,99 @@ def return_child(conn, room_id, now):
     ).lastrowid
     conn.execute("UPDATE room_teams SET return_message_id=? WHERE room_id=?", (message_id, room_id))
     return message_id
+
+
+def origin(conn, task_id):
+    row = conn.execute("SELECT memory FROM room_team_origin WHERE task_id=?", (task_id,)).fetchone()
+    return row["memory"] if row else ""
+
+
+def restore_progress(conn, task_ids, resume, actor_id, now):
+    if not isinstance(resume, dict) or set(resume) != {"memory", "checkpoints"}:
+        raise ValueError("invalid handoff data")
+    memory = text(resume["memory"], 65536, "transferred memory")
+    progress = resume["checkpoints"]
+    if not isinstance(progress, list) or len(progress) != len(task_ids):
+        raise ValueError("progress must match each assigned task")
+    for task_id, body in zip(task_ids, progress):
+        if not isinstance(body, str):
+            raise ValueError("invalid task checkpoint")
+        conn.execute("INSERT INTO room_team_origin VALUES(?,?)", (task_id, memory))
+        if body:
+            save_checkpoint(conn, task_id, actor_id, 0, body, now)
+
+
+def move_batch(conn, room_id, task_id, recipient, confirm, now, pinned):
+    """Freeze a reviewed, idle batch and retain the receipt for the same receiver."""
+    if not re.fullmatch("[a-f0-9]{64}", recipient):
+        raise ValueError("目标设备标识有误")
+    active(conn, room_id)
+    team = conn.execute("SELECT * FROM room_teams WHERE room_id=?", (room_id,)).fetchone()
+    if not team or team["parent_task_id"]:
+        raise ValueError("请从主群选择分工任务")
+    operation = conn.execute("""
+        SELECT o.operation_id,o.task_ids FROM room_team_operations o
+        JOIN json_each(o.task_ids) item ON item.value=?
+        WHERE o.room_id=?
+    """, (task_id, room_id)).fetchone()
+    if not operation:
+        raise ValueError("请选择通过「群内分工」派发的任务")
+    ids = json.loads(operation["task_ids"])
+    saved = conn.execute("SELECT * FROM room_team_moves WHERE first_task=?", (ids[0],)).fetchone()
+    if saved:
+        if saved["recipient"] != recipient or (confirm and confirm != saved["digest"]):
+            raise ValueError("已移交的批次只能补发给原设备")
+        return {"snapshot": json.loads(saved["snapshot"]), "digest": saved["digest"], "moved": True}
+
+    summary = conn.execute("SELECT data FROM room_summaries WHERE room_id=?", (room_id,)).fetchone()
+    prior_memory = origin(conn, ids[0])
+    memory = [prior_memory] if prior_memory else []
+    memory.append("原群摘要\n" + (summary["data"] if summary else "{}"))
+    items = []
+    title = brief = None
+    for tid in ids:
+        row = conn.execute("SELECT * FROM tasks WHERE id=? AND room_id=?", (tid, room_id)).fetchone()
+        if (not row or not lane(conn, tid) or pinned(row["title"], row["body"])
+                or conn.execute("SELECT 1 FROM room_teams WHERE parent_task_id=?", (tid,)).fetchone()):
+            raise ValueError("此批次含子群或指定执行环境的分工，需在原群处理")
+        if row["status"] == "review":
+            raise ValueError("请先在原群验收已提交的结果")
+        if row["status"] == "done":
+            result = row["result"] or ""
+            excerpt = result[:1000] + ("（已截取）" if len(result) > 1000 else "")
+            memory.append(f"原任务 #{tid} {row['title']}（{row['status']}）\n{excerpt}")
+            continue
+        if (row["status"] not in ("open", "blocked") or row["claim_token"]
+                or conn.execute("SELECT 1 FROM runs WHERE task_id=?", (tid,)).fetchone()
+                or conn.execute("SELECT 1 FROM task_transfers WHERE task_id=? AND status='pending'", (tid,)).fetchone()
+                or (row["status"] == "blocked" and row["fail_class"] not in ("quota", "team_dependencies")
+                    and not (row["attempts"] == 0 and row["fail_class"] == "unknown"))):
+            raise ValueError("本批存在执行中、已取消或回执待核对的分工，请先在原群核对")
+        parts = row["body"].removeprefix("共同目标\n").split("\n\n你的分工\n")
+        if len(parts) != 2 or (brief is not None and parts[0] != brief):
+            raise ValueError("无法可靠拆分原任务内容")
+        brief, work = parts
+        title = row["title"].rsplit(" · ", 1)[0]
+        review = conn.execute("SELECT 1 FROM room_team_review_inputs WHERE reviewer_task_id=?", (tid,)).fetchone()
+        items.append({"source": tid, "work": work, "checkpoint": checkpoint(conn, tid)["body"],
+                      "review": bool(review and items)})
+    if not items:
+        raise ValueError("本批已经交付，没有需要继续的分工")
+    snapshot = {"version": 1, "title": title, "brief": brief, "items": items,
+                "memory": text("\n\n".join(memory), 65536, "transferred memory")}
+    raw = json.dumps(snapshot, ensure_ascii=False, sort_keys=True)
+    digest = hashlib.sha256((recipient + operation["operation_id"] + raw).encode()).hexdigest()
+    snapshot["id"] = digest[:32]
+    if confirm:
+        if confirm != digest:
+            raise ValueError("任务或摘要已变化，请重新预览")
+        for item in items:
+            changed = conn.execute("""
+                UPDATE tasks SET status='cancelled', result='已交接到另一台 Mac', updated_at=?
+                WHERE id=? AND status IN ('open','blocked') AND claim_token IS NULL
+            """, (now, item["source"]))
+            if changed.rowcount != 1:
+                raise ValueError("任务状态已变化，请重新预览")
+        conn.execute("INSERT INTO room_team_moves VALUES(?,?,?,?)",
+                     (ids[0], recipient, digest, json.dumps(snapshot, ensure_ascii=False)))
+    return {"snapshot": snapshot, "digest": digest, "moved": bool(confirm)}
