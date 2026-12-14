@@ -169,7 +169,9 @@ def snapshot(path, hub):
             check(remaining >= 0)
         after = generation(path / "Agents")
         check(after == before)
-    result = encoded(dict(schema=1, tables=tables, attachments=blobs, agents=agents))
+    # Canonical JSON object order for incremental backups. Keep arrays and opaque files intact.
+    result = json.dumps(dict(schema=1, tables=tables, attachments=blobs, agents=agents),
+                        allow_nan=False, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
     check(len(result.encode()) <= LIMIT)
     return result
 
@@ -326,6 +328,8 @@ def restore(path, revision, trial):
         check(len(raw) <= LIMIT)
         header, data = raw.split(b"\n", 1)
         prefs = json.loads(header)
+        journal = prefs.pop("journal", False)
+        check(type(journal) is bool)
         check(prefs.keys() <= {"drafts", "seen", "repository", "room", "id"} and
               re.fullmatch("[0-9a-f]{32}", prefs["id"]))
         doc = json.loads(data)
@@ -356,6 +360,10 @@ def restore(path, revision, trial):
             hub._write_attachment_atomic(str(dest), data)
         trial["verify_staged_database"](stage)
         trial["validate_workspace"](stage, revision)
+        if journal:
+            # Never compare a live, sanitized import to a portable pre-import DB:
+            # pending jobs and approvals have intentionally been rewritten.
+            prefs["journalBody"] = hashlib.sha256(snapshot(stage, hub).encode()).hexdigest()
         trial["write_new"](stage / RECEIPT, encoded(prefs))
         trial["exchange_workspaces"](stage, path)
     except Exception as error:

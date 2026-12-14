@@ -122,20 +122,23 @@ struct PackDrive {
         return try await GoogleHTTP.data(request, limit: limit)
     }
 
-    func list() async throws -> [File] {
+    func list(namespace: String = "pack-room-v1") async throws -> [File] {
+        guard Self.validDriveID(namespace) else { throw WorkspaceIssue.invalid }
+        // Keep read-only headroom for concurrently appended journal entries.
+        let pageLimit = namespace.hasPrefix("pack-versions-") ? HistoryGraph.readLimit : 5000
         struct Page: Decodable { let files: [File]; let nextPageToken: String? }
         var files = [File]()
         var token: String?
         repeat {
             var query = ["spaces": "appDataFolder", "pageSize": "100", "orderBy": "createdTime desc",
                          "fields": "nextPageToken,files(id,name,appProperties,createdTime)",
-                         "q": "appProperties has { key='app' and value='pack-room-v1' }"]
+                         "q": "appProperties has { key='app' and value='\(namespace)' } and trashed=false"]
             query["pageToken"] = token
             let data = try await call("https://www.googleapis.com/drive/v3/files?" + GoogleHTTP.form(query))
             let page = try JSONDecoder().decode(Page.self, from: data)
             files.append(contentsOf: page.files)
             token = page.nextPageToken
-            guard files.count <= 5000, token == nil || token != query["pageToken"] else {
+            guard files.count <= pageLimit, token == nil || token != query["pageToken"] else {
                 throw GoogleConnectionError.drive
             }
         } while token != nil
