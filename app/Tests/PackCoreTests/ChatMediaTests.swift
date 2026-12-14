@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import AVFoundation
 import XCTest
 @testable import PackApp
 
@@ -131,6 +132,87 @@ final class ChatMediaTests: XCTestCase {
         XCTAssertEqual(reopened.cards.first?.status, .uncertain)
         await reopened.confirm(card, room: 7, key: key)
         XCTAssertEqual(wire.posts, 1)
+    }
+
+    private func makeVideo(in folder: URL) async throws -> Data {
+        let url = folder.appendingPathComponent("fixture.mp4")
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        let settings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 1280, AVVideoHeightKey: 720,
+            AVVideoCompressionPropertiesKey: [AVVideoAllowFrameReorderingKey: false]
+        ]
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+        let attrs: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                                    kCVPixelBufferWidthKey as String: 1280, kCVPixelBufferHeightKey as String: 720]
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: attrs)
+        writer.add(input)
+        guard writer.startWriting() else { throw ChatMediaError.badFile }
+        writer.startSession(atSourceTime: .zero)
+        let pool = try XCTUnwrap(adaptor.pixelBufferPool)
+        let until = Date().addingTimeInterval(15)
+        for i in 0..<10 {
+            while !input.isReadyForMoreMediaData {
+                guard Date() < until else { throw ChatMediaError.unavailable }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            var ref: CVPixelBuffer?
+            guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &ref) == kCVReturnSuccess, let buffer = ref else {
+                throw ChatMediaError.unavailable
+            }
+            CVPixelBufferLockBaseAddress(buffer, [])
+            memset(CVPixelBufferGetBaseAddress(buffer)!, Int32(i * 20), CVPixelBufferGetBytesPerRow(buffer) * 720)
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+            guard adaptor.append(buffer, withPresentationTime: CMTime(value: Int64(i), timescale: 2)) else {
+                throw ChatMediaError.badFile
+            }
+        }
+        writer.endSession(atSourceTime: CMTime(value: 5, timescale: 1))
+        input.markAsFinished()
+        await writer.finishWriting()
+        guard writer.status == .completed else { throw ChatMediaError.badFile }
+        return try Data(contentsOf: url)
+    }
+
+    @MainActor
+    func testVideoReceiptReopenOnlyPollThenValidateSilentMovie() async throws {
+        let wire = Wire()
+        let (state, session) = try fixture(wire)
+        wire.movie = try await makeVideo(in: session.workspace)
+        state.draftMessage = "把这张图做成 5 秒视频"
+        state.submitComposer()
+        let media = try XCTUnwrap(state.chatMedia)
+        let card = try XCTUnwrap(media.cards.first)
+        XCTAssertEqual(card.plan.kind, .video)
+        XCTAssertEqual(wire.posts, 0)
+        await media.confirm(card, room: 7, key: key)
+        let reopened = ChatMediaConversation(session: session, wire: wire)
+        XCTAssertEqual(reopened.cards.first?.receipt, "cgt-20261214-abcde")
+        _ = await reopened.check(card.id, room: 7, key: key + "-other")
+        XCTAssertEqual(wire.queries, 0)
+        wire.wrongReceipt = true
+        _ = await reopened.check(card.id, room: 7, key: key)
+        XCTAssertEqual(reopened.cards.first?.status, .polling)
+        wire.wrongReceipt = false
+        wire.staleLink = true
+        _ = await reopened.check(card.id, room: 7, key: key)
+        XCTAssertEqual(reopened.cards.first?.status, .downloading)
+        XCTAssertEqual(reopened.cards.first?.tokens, 108000)
+        XCTAssertEqual(wire.downloads, 0)
+        let disk = reopened.store.url(card).deletingLastPathComponent()
+        for file in try FileManager.default.contentsOfDirectory(at: disk, includingPropertiesForKeys: nil) {
+            let saved = try Data(contentsOf: file)
+            XCTAssertNil(saved.range(of: Data("private-link-marker".utf8)))
+            XCTAssertNil(saved.range(of: Data(key.utf8)))
+        }
+        wire.staleLink = false
+        let final = ChatMediaConversation(session: session, wire: wire)
+        _ = await final.check(card.id, room: 7, key: key)
+        let result = try XCTUnwrap(final.cards.first)
+        XCTAssertEqual(result.status, .completed)
+        XCTAssertEqual(try final.store.bytes(result), wire.movie)
+        XCTAssertEqual(wire.posts, 1)
+        XCTAssertEqual(wire.downloads, 1)
+        XCTAssertEqual(wire.queries, 3)
     }
 
     func testComposerPlansDoNotTreatOrdinaryMessagesAsApprovals() throws {
