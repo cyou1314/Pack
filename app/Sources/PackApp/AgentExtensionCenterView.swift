@@ -356,7 +356,7 @@ struct AgentExtensionCenterView: View {
 private struct AgentPrivateExtensionRepositoryView: View {
     @ObservedObject var state: AppState
     @Environment(\.dismiss) private var dismiss
-    @State private var repository = ""
+    @State private var repository = PackPreferences.current.string(forKey: "workspace.repository") ?? ""
     @State private var token = ""
     @State private var busy = false
     @State private var status = ""
@@ -377,6 +377,7 @@ private struct AgentPrivateExtensionRepositoryView: View {
                 if state.privateExtensionCatalog != nil {
                     Button("断开连接") {
                         state.privateExtensionCatalog = nil
+                        PackPreferences.current.removeObject(forKey: "workspace.repository")
                         dismiss()
                     }
                 }
@@ -402,6 +403,7 @@ private struct AgentPrivateExtensionRepositoryView: View {
         do {
             state.privateExtensionCatalog = try await AgentWorkflowCatalog.connectPrivate(repository: repository,
                                                                                            token: credential)
+            PackPreferences.current.set(state.privateExtensionCatalog?.privateRepositoryName, forKey: "workspace.repository")
             dismiss()
         } catch AgentWorkflowCatalogError.privateRepositoryRequired {
             status = "请选择你有权限的 GitHub 私有仓库。"

@@ -914,6 +914,9 @@ struct AgentManagementView: View {
                 .font(.system(size: 11)).foregroundStyle(.secondary)
 
             GoogleAccountPanel()
+            if let session = PackTrialLaunch.current.session {
+                WorkspacePanel(state: state, session: session)
+            }
             addProfileSection
             AgentPricingCatalogView(model: model)
             addNativeProfileSection

@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import stat
 import tempfile
+import traceback
 import uuid
 from contextlib import closing
 from pathlib import Path
@@ -56,7 +57,8 @@ OBJECT = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\.json")
 
 def check(ok):
     if not ok:
-        raise ValueError("invalid or unsupported Pack workspace")
+        code = traceback.extract_stack(limit=2)[0].lineno
+        raise ValueError(f"invalid or unsupported Pack workspace (W{code})")
 
 
 def encoded(value):
@@ -127,10 +129,17 @@ def verified(data, row):
     return data
 
 
+def generation(root):
+    def identity(file):
+        st = file.stat(follow_symlinks=False)
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+    return {name: identity(file) for name, file in agent_files(root)}
+
+
 def snapshot(path, hub):
     remaining = LIMIT
     tables, blobs, agents = {}, {}, {}
-    before = {name: p.stat(follow_symlinks=False) for name, p in agent_files(path / "Agents")}
+    before = generation(path / "Agents")
     with closing(hub.db()) as db:
         db.execute("BEGIN")
         for table, columns in COLUMNS.items():
@@ -158,7 +167,7 @@ def snapshot(path, hub):
             agents[name] = base64.b64encode(agent_content(name, read(file, remaining))).decode()
             remaining -= len(agents[name])
             check(remaining >= 0)
-        after = {name: p.stat(follow_symlinks=False) for name, p in agent_files(path / "Agents")}
+        after = generation(path / "Agents")
         check(after == before)
     result = encoded(dict(schema=1, tables=tables, attachments=blobs, agents=agents))
     check(len(result.encode()) <= LIMIT)
@@ -306,6 +315,9 @@ def restore(path, revision, trial):
         trial["write_new"](stage / RECEIPT, encoded(prefs))
         trial["exchange_workspaces"](stage, path)
     except Exception as error:
+        # No imported values or credentials in diagnostics.
+        print("Workspace check:", type(error).__name__,
+              [frame.lineno for frame in traceback.extract_tb(error.__traceback__)], flush=True)
         if stage:
             shutil.rmtree(stage, ignore_errors=True)
         request.unlink(missing_ok=True)

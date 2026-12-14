@@ -108,7 +108,7 @@ struct PackDrive {
     let identity: GoogleIdentity
     let cipher: GoogleRoomCipher
 
-    private func call(_ url: String, body: Data? = nil, boundary: String = "") async throws -> Data {
+    func call(_ url: String, body: Data? = nil, boundary: String = "", limit: Int = 524_288) async throws -> Data {
         guard identity.expires > Date() else { throw GoogleConnectionError.expired }
         guard let endpoint = URL(string: url), endpoint.host == "www.googleapis.com",
               endpoint.scheme == "https" else { throw GoogleConnectionError.invalid }
@@ -119,7 +119,7 @@ struct PackDrive {
             request.httpBody = body
             request.setValue("multipart/related; boundary=" + boundary, forHTTPHeaderField: "Content-Type")
         }
-        return try await GoogleHTTP.data(request)
+        return try await GoogleHTTP.data(request, limit: limit)
     }
 
     func list() async throws -> [File] {
@@ -142,10 +142,11 @@ struct PackDrive {
         return files
     }
 
-    private func upload(name: String, properties: [String: String], data: Data) async throws {
+    @discardableResult
+    func upload(name: String, properties: [String: String], data: Data, namespace: String = "pack-room-v1") async throws -> String {
         let boundary = UUID().uuidString
         var tags = properties
-        tags["app"] = "pack-room-v1"
+        tags["app"] = namespace
         let metadata: [String: Any] = ["name": name, "parents": ["appDataFolder"], "appProperties": tags]
         var body = Data("--\(boundary)\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".utf8)
         body.append(try JSONSerialization.data(withJSONObject: metadata))
@@ -155,7 +156,8 @@ struct PackDrive {
         let result = try await call("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id",
                                     body: body, boundary: boundary)
         guard let record = try JSONSerialization.jsonObject(with: result) as? [String: String],
-              record["id"]?.isEmpty == false else { throw GoogleConnectionError.drive }
+              let id = record["id"], Self.validDriveID(id) else { throw GoogleConnectionError.drive }
+        return id
     }
 
     func register(name: String) async throws {

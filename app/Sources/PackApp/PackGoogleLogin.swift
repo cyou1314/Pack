@@ -84,14 +84,14 @@ enum GoogleHTTP {
         return URLSession(configuration: configuration, delegate: GoogleNoRedirect(), delegateQueue: nil)
     }()
 
-    static func data(_ request: URLRequest) async throws -> Data {
+    static func data(_ request: URLRequest, limit: Int = 524_288) async throws -> Data {
         let (bytes, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse else { throw GoogleConnectionError.drive }
         if http.statusCode == 401 { throw GoogleConnectionError.expired }
         guard (200..<300).contains(http.statusCode) else { throw GoogleConnectionError.drive }
         var result = Data()
         for try await byte in bytes {
-            guard result.count < 524_288 else { throw GoogleConnectionError.invalid }
+            guard result.count < limit else { throw GoogleConnectionError.invalid }
             result.append(byte)
         }
         return result

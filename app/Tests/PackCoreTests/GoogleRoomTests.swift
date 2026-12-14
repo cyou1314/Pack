@@ -3,6 +3,53 @@ import XCTest
 @testable import PackApp
 
 final class GoogleRoomTests: XCTestCase {
+    func testWorkspaceAccountAndBackupBinding() throws {
+        let id = String(repeating: "a", count: 32)
+        let data = Data("room memory and results".utf8)
+        let secret = SymmetricKey(size: .bits256)
+        let key = secret.withUnsafeBytes { Data($0) }
+        let sealed = try WorkspaceArchive.seal(data, key: secret, subject: "account", id: id)
+        XCTAssertEqual(try WorkspaceArchive.open(sealed, key: key, subject: "account", id: id), data)
+        XCTAssertThrowsError(try WorkspaceArchive.open(sealed, key: key, subject: "other", id: id))
+        XCTAssertThrowsError(try WorkspaceArchive.open(sealed, key: key, subject: "account", id: "different"))
+        var changed = sealed
+        changed[13] ^= 1
+        XCTAssertThrowsError(try WorkspaceArchive.open(changed, key: key, subject: "account", id: id))
+    }
+
+    func testWorkspaceManifestGuards() throws {
+        let id = String(repeating: "b", count: 32)
+        let name = "workspace-" + id
+        func check(_ parts: [String], _ bytes: Int = 100) throws {
+            try WorkspaceArchive.Manifest(version: 1, id: id, keyFile: "key", parts: parts, bytes: bytes)
+                .validate(name: name)
+        }
+        try check(["p1"])
+        try check(["p1", "p2"], WorkspaceArchive.chunkSize + 1)
+        XCTAssertThrowsError(try check(["../../token"]))
+        XCTAssertThrowsError(try check(["key"]))
+        XCTAssertThrowsError(try check(["p1", "p1"], WorkspaceArchive.chunkSize + 1))
+        XCTAssertThrowsError(try check(["p1"], Int.max))
+        XCTAssertThrowsError(try check([]))
+    }
+
+    func testWorkspaceEnvelopeAndStaging() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("snapshot")
+        let data = Data(#"{"schema":1,"agents":{},"tables":{"rooms":[{}],"messages":[],"tasks":[],"skills":[],"collaboration_room_extensions":[],"member_memory":[],"attachments":[]}}"#.utf8)
+        XCTAssertTrue(FileManager.default.createFile(atPath: file.path, contents: data, attributes: [.posixPermissions: 0o600]))
+        let header = WorkspaceHeader(id: String(repeating: "c", count: 32), drafts: ["room": "a\nb"], seen: [:],
+                                     room: "room", repository: nil)
+        let packed = try await WorkspaceArchive.pack(file: file, bytes: data.count, prefs: header)
+        XCTAssertTrue(try WorkspaceArchive.summary(packed, id: header.id).contains("群聊 1"))
+        XCTAssertThrowsError(try WorkspaceArchive.summary(packed, id: "wrong"))
+        try WorkspaceArchive.stage(packed, in: root)
+        XCTAssertThrowsError(try WorkspaceArchive.stage(packed, in: root))
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(".pack-restore-request")), packed)
+    }
+
     func testPKCEAndLoopbackBinding() {
         XCTAssertEqual(GoogleOAuth.challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
                        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")

@@ -222,6 +222,11 @@ final class AppState: ObservableObject {
 
     func start() {
         guard pollTask == nil else { return }
+        if let receipt = WorkspaceHeader.takeReceipt() {
+            roomDrafts = receipt.drafts
+            lastSeenByRoom = receipt.seen
+            currentRoom = receipt.room
+        }
         PackNotifications.shared.start(state: self)
         draftMessage = roomDrafts[currentRoom] ?? ""
         newNeedsApproval = approvalDefault
@@ -924,6 +929,24 @@ final class AppState: ObservableObject {
                 roomDialogError = "没有收到可靠回执。请保持原房间名和成员选择，再次核对提交。"
             }
         }
+    }
+
+    func exportWorkspace(_ session: PackTrialLaunch.Session) async throws -> Data {
+        guard let client, session == PackTrialLaunch.current.session, storedHubURL == PackTrialLaunch.hubURL else {
+            throw WorkspaceIssue.unavailable
+        }
+        let ticket = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+        let file = session.workspace.appendingPathComponent(".pack-export-" + ticket)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let report = try await client.roomWorkerCall("workspace_export", ["ticket": ticket])
+        guard report["ticket"] as? String == ticket, let size = report["bytes"] as? Int,
+              size > 0, size <= WorkspaceArchive.limit, storedHubURL == PackTrialLaunch.hubURL else {
+            throw WorkspaceIssue.invalid
+        }
+        let prefs = WorkspaceHeader(id: ticket, drafts: roomDrafts, seen: lastSeenByRoom,
+            room: currentRoom, repository: privateExtensionCatalog?.privateRepositoryName
+                ?? PackPreferences.current.string(forKey: "workspace.repository"))
+        return try await WorkspaceArchive.pack(file: file, bytes: size, prefs: prefs)
     }
 
     func roomTeam() async throws -> PackRoomTeam {
