@@ -3721,6 +3721,9 @@ def build_server():
                 request.append(sorted(api_members))
             if resume is not None:
                 require(me, "dispatcher")
+                # Reject before replay, including receipts from older Hub builds.
+                if api_members:
+                    raise ValueError("跨 Mac 接手不能使用官方 API 执行、接力或复核。")
                 request.append({"resume": resume})
             digest, prior = room_team.operation(conn, me["id"], operation_id, request)
             if prior:
@@ -3786,6 +3789,8 @@ def build_server():
                     "summary": json.loads(row["data"]) if row else {key: [] for key in SUMMARY_SECTIONS},
                     "review_inputs": room_team.review_inputs(conn, task_id),
                     "transferred_memory": room_team.origin(conn, task_id),
+                    "local_api_slot": room_team.local_api_slot(conn, task_id, me["id"], _now())
+                                      if room_team.local_api(me) else None,
                     "quota_exhausted": bool(member and room_team.quota_exhausted(member, _now(), RELAY_QUOTA_FRESH)),
                     "has_standby": bool(json.loads(route["backup_ids"])),
                     "may_delegate": may_create, "child_room_id": existing["room_id"] if existing else None,

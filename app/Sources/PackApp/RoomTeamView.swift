@@ -102,7 +102,7 @@ private struct RoomTeamComposer: View {
     @State private var error = ""
 
     private func target(_ member: PackRoomTeam.Member) -> RoomAPITarget? {
-        guard member.localAPI, member.accessMode != "readonly", !agents.pricingStorageUnavailable,
+        guard transfer == nil, member.localAPI, member.accessMode != "readonly", !agents.pricingStorageUnavailable,
               let url = try? AgentHubMemberBindingStore.canonicalHubURL(state.agentBindingHubURL),
               let binding = agents.hubBindings.first(where: {
                   $0.memberID == member.id && $0.memberName == member.name && $0.hubURL == url
@@ -171,7 +171,7 @@ private struct RoomTeamComposer: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     if let transfer {
-                        Text("正在接手 · 请在本群重新选择成员，并核对共享范围和本次预算。")
+                        Text("跨 Mac 接手只转交工作进度，不转移付费许可。为避免重复计费，本批不能用官方 API 执行、接力或复核。请重新选择其他成员并核对共享资料。")
                         if google.drive?.identity.subject != subject {
                             Text("请重新登录接收任务的 Google 账号。").foregroundStyle(.orange)
                             GoogleAccountPanel()
@@ -186,12 +186,13 @@ private struct RoomTeamComposer: View {
                     Text("群成员").font(.subheadline)
                     Text(team.members.map { label($0) }.joined(separator: "、"))
                         .foregroundStyle(.secondary).textSelection(.enabled)
-                    if team.members.contains(where: \.localAPI) {
+                    if transfer == nil && team.members.contains(where: \.localAPI) {
                         Text("在「Agent 管理」完成绑定并配置有效密钥和计价后，可选择 OpenAI 或 Gemini 官方 API。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     if eligible.isEmpty {
-                        Text("当前群需要已接入任务队列的成员才能直接派发分工。")
+                        Text(transfer == nil ? "当前群需要已接入任务队列的成员才能直接派发分工。"
+                            : "本群暂无可接手的成员。请在有非 API 队列成员的群里重新打开交接。")
                             .font(.caption)
                     } else {
                         editor
@@ -285,7 +286,9 @@ private struct RoomTeamComposer: View {
                                 if lane.backups.count < 3 && !backupChoices(for: lane).isEmpty {
                                     Button("添加下一位接力 AI") { lane.backups.append("") }
                                 }
-                                Text("按顺序尝试。确认发送前额度用尽或 API 明确拒绝额度请求后，下一位沿用房间摘要与已保存进度。API 接力会尝试调用，实际余量由服务商确认。").font(.caption).foregroundStyle(.secondary)
+                                Text(transfer == nil
+                                    ? "按顺序尝试。确认发送前额度用尽或 API 明确拒绝额度请求后，下一位沿用房间摘要与已保存进度。API 接力会尝试调用，实际余量由服务商确认。"
+                                    : "确认发送前额度用尽后，下一位沿用房间摘要与已保存进度。").font(.caption).foregroundStyle(.secondary)
                             }
                         }
                         TextField("这位成员的具体分工", text: $lane.work, axis: .vertical).lineLimit(2...4).disabled(transfer != nil)

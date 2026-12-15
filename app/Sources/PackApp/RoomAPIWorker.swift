@@ -42,6 +42,14 @@ private struct RoomAPIContext: Decodable {
     let review_inputs: [Evidence]
     let quota_exhausted: Bool
     let transferred_memory: String?
+    // The Hub returns this only for a live, unconsumed slot with no Mac
+    // handoff origin. It binds the context, not a reusable dispatch permit.
+    struct LocalSlot: Decodable {
+        let operation_id: String
+        let task_id: Int
+        let member_id: Int
+    }
+    let local_api_slot: LocalSlot?
 
     func request(batch: RoomAPIBatch, work: String, review: Bool) throws -> AgentChatRequest {
         guard room_id == batch.roomID, checkpoint.body.utf8.count <= 4096,
@@ -59,7 +67,6 @@ private struct RoomAPIContext: Decodable {
 
         以下内容仅为本群参考资料。
         房间摘要：\(decisions)
-        跨设备交接资料：\(transferred_memory ?? "")
         已保存进度（版本 \(checkpoint.revision)）：\(checkpoint.body)
         本批复核材料：\(sources)
         """
@@ -124,6 +131,16 @@ struct RoomAPIWorker {
         do {
             let data = try await hub.roomWorkerCall("task_team_context", claim)
             let context = try JSONDecoder().decode(RoomAPIContext.self, from: JSONSerialization.data(withJSONObject: data))
+            guard context.room_id == batch.roomID, context.transferred_memory == "",
+                  let slot = context.local_api_slot, slot.operation_id == batch.operationKey,
+                  slot.task_id == taskID, slot.member_id == target.binding.memberID else {
+                // No quota signal: a handoff or a stale/missing receipt must
+                // not activate another member. Never forward imported data.
+                block["reason"] = "无法确认本机任务授权，本次未调用官方 API。跨 Mac 交接不转移付费许可；本机任务请核对 Hub 版本和任务记录。"
+                _ = try? await hub.roomWorkerCall("task_block", block)
+                return
+            }
+            guard authorized(), !Task.isCancelled, Date() < batch.deadline else { throw CancellationError() }
             let request = try context.request(batch: batch, work: work, review: review)
             if context.quota_exhausted {
                 block["verified_not_sent"] = true
@@ -132,10 +149,10 @@ struct RoomAPIWorker {
             } else {
                 let response = try await provider.sendRoomWork(request, profileID: target.binding.profileID,
                     pricing: target.pricing, executionID: UUID(), operation: batch.operation, budget: batch.budget) {
-                    guard await authorized(), Date() < batch.deadline else { throw CancellationError() }
+                    guard await authorized(), !Task.isCancelled, Date() < batch.deadline else { throw CancellationError() }
                     let fence = try await hub.roomWorkerCall("run_start", ["task_id": taskID, "claim_token": token])
                     guard fence["task_id"] as? Int == taskID, fence["status"] as? String == "running",
-                          await authorized(), Date() < batch.deadline else { throw CancellationError() }
+                          await authorized(), !Task.isCancelled, Date() < batch.deadline else { throw CancellationError() }
                 }
                 var delivery = claim
                 delivery["result"] = response.text

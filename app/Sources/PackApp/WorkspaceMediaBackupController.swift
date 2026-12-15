@@ -10,6 +10,13 @@ private typealias MediaArchive = WorkspaceLargeMediaArchive
 
 @MainActor
 final class WorkspaceMediaBackupController {
+    fileprivate struct ReviewScope: Equatable {
+        let subject: String
+        let clientID: String
+        let epoch: UUID
+        let workspace: UUID
+    }
+
     struct Choice: Identifiable {
         let id: UUID
         let url: URL
@@ -19,6 +26,9 @@ final class WorkspaceMediaBackupController {
         let inode: UInt64
         let modifiedSeconds: Int
         let modifiedNanoseconds: Int
+        let changedSeconds: Int
+        let changedNanoseconds: Int
+        fileprivate let scope: ReviewScope
     }
 
     struct Item: Identifiable, Equatable {
@@ -62,6 +72,10 @@ final class WorkspaceMediaBackupController {
         self.checkContent = checkContent ?? { url, kind in
             try await WorkspaceMediaBackupController.checkMedia(url, kind: kind)
         }
+    }
+
+    private var reviewScope: ReviewScope {
+        ReviewScope(subject: files.subject, clientID: files.clientID, epoch: epoch, workspace: origin)
     }
 
     static func trialID(_ value: String) -> UUID? {
@@ -117,13 +131,20 @@ final class WorkspaceMediaBackupController {
             bytes += length
             guard bytes <= MediaArchive.snapshotBytes else { throw WorkspaceIssue.size }
             return Choice(id: UUID(), url: url, kind: kind, length: length, device: file.st_dev, inode: file.st_ino,
-                          modifiedSeconds: file.st_mtimespec.tv_sec, modifiedNanoseconds: file.st_mtimespec.tv_nsec)
+                          modifiedSeconds: file.st_mtimespec.tv_sec, modifiedNanoseconds: file.st_mtimespec.tv_nsec,
+                          changedSeconds: file.st_ctimespec.tv_sec, changedNanoseconds: file.st_ctimespec.tv_nsec,
+                          scope: reviewScope)
         }
     }
 
     /// Caller invokes only after the user confirms names/sizes and account.
     /// The upload plan and Drive IDs are persisted before the first write.
     func prepare(_ chosen: [Choice]) async throws -> UUID {
+        // These are local chooser tickets, not transferable approval. OAuth
+        // renewal in the same epoch keeps them; a new login or appData client
+        // needs a fresh selection before we even reopen the source file.
+        guard !chosen.isEmpty, chosen.allSatisfy({ $0.scope == reviewScope })
+        else { throw WorkspaceIssue.unavailable }
         try Self.requireNoRestoreRequest(in: trial)
         let fresh = try review(chosen.map(\.url))
         guard chosen.count == fresh.count, zip(chosen, fresh).allSatisfy({ pair in
@@ -131,6 +152,7 @@ final class WorkspaceMediaBackupController {
                 && pair.0.device == pair.1.device && pair.0.inode == pair.1.inode
                 && pair.0.modifiedSeconds == pair.1.modifiedSeconds
                 && pair.0.modifiedNanoseconds == pair.1.modifiedNanoseconds
+                && pair.0.changedSeconds == pair.1.changedSeconds && pair.0.changedNanoseconds == pair.1.changedNanoseconds
         }), Set(chosen.map(\.id)).count == chosen.count else { throw WorkspaceIssue.invalid }
         let createdRoot = !FileManager.default.fileExists(atPath: root.path)
         try ensureRoot()
@@ -146,7 +168,8 @@ final class WorkspaceMediaBackupController {
                 let file = Self.assetPath(directory, item.id, kind: item.kind)
                 let task = Task.detached {
                     try Self.copy(item.url, to: file, length: item.length, device: item.device, inode: item.inode,
-                                  seconds: item.modifiedSeconds, nanos: item.modifiedNanoseconds)
+                                  seconds: item.modifiedSeconds, nanos: item.modifiedNanoseconds,
+                                  changedSeconds: item.changedSeconds, changedNanos: item.changedNanoseconds)
                 }
                 let digest = try await withTaskCancellationHandler(operation: { try await task.value },
                                                                     onCancel: { task.cancel() })
@@ -234,8 +257,17 @@ final class WorkspaceMediaBackupController {
                 beforeCreate: { [trial] in try Self.requireNoRestoreRequest(in: trial) }))
         let addresses = try archive.logicalObjectIDs(pending.plan)
         guard Set(addresses) == Set(pending.catalog.mapping.keys) else { throw WorkspaceIssue.invalid }
-        let source = ApprovedSource(scope: scope, plan: pending.plan, directory: folder)
-        try await archive.publish(pending.plan, source: source)
+        let plan = pending.plan
+        let scan = Task.detached(priority: .utility) {
+            try ApprovedSource.capture(scope: scope, plan: plan, directory: folder)
+        }
+        let source = try await withTaskCancellationHandler(operation: { try await scan.value },
+                                                            onCancel: { scan.cancel() })
+        // The chunk writer must never see data outside the approved bytes.
+        // A whole-file hash at the end of the V3 publisher is too late to
+        // prevent off-device staging of a changed local source.
+        try Self.requireNoRestoreRequest(in: trial)
+        try await archive.publish(plan, source: source)
         if try await files.read(id: item.keyID, limit: 32) == nil {
             try Self.requireNoRestoreRequest(in: trial)
             try await files.create(id: item.keyID, data: secret, properties: [:])
@@ -390,17 +422,52 @@ final class WorkspaceMediaBackupController {
         let scope: WorkspaceLargeMediaArchive.Scope
         let plan: WorkspaceLargeMediaArchive.Plan
         let directory: URL
+        let chunks: [UUID: [Data]]
+
+        /// Freeze only digests in memory (not the files). Confirm the entire
+        /// approved revision before making any cloud read or write.
+        static func capture(scope: WorkspaceLargeMediaArchive.Scope, plan: WorkspaceLargeMediaArchive.Plan,
+                            directory: URL) throws -> Self {
+            var frozen = [UUID: [Data]]()
+            for asset in plan.assets {
+                try Task.checkCancellation()
+                let handle = try WorkspaceMediaBackupController.privateRead(
+                    WorkspaceMediaBackupController.assetPath(directory, asset.id, kind: asset.kind))
+                defer { try? handle.close() }
+                var digest = SHA256()
+                var expected = [Data]()
+                for offset in stride(from: 0, to: asset.length, by: WorkspaceLargeMediaArchive.chunkBytes) {
+                    try Task.checkCancellation()
+                    let count = min(WorkspaceLargeMediaArchive.chunkBytes, asset.length - offset)
+                    guard let value = try handle.read(upToCount: count), value.count == count
+                    else { throw WorkspaceLargeMediaArchive.Issue.sourceChanged }
+                    digest.update(data: value)
+                    expected.append(Data(SHA256.hash(data: value)))
+                }
+                let whole = digest.finalize().map { String(format: "%02x", $0) }.joined()
+                guard whole == asset.sha256, try handle.read(upToCount: 1)?.isEmpty ?? true
+                else { throw WorkspaceLargeMediaArchive.Issue.sourceChanged }
+                frozen[asset.id] = expected
+            }
+            return Self(scope: scope, plan: plan, directory: directory, chunks: frozen)
+        }
 
         func readPublished(_ asset: WorkspaceLargeMediaArchive.Asset, scope: WorkspaceLargeMediaArchive.Scope,
                            offset: Int, count: Int) async throws -> Data {
+            let size = WorkspaceLargeMediaArchive.chunkBytes
             guard scope == self.scope, plan.assets.contains(asset), asset.approvedSelection == plan.id,
-                  offset >= 0, (1...WorkspaceLargeMediaArchive.chunkBytes).contains(count),
-                  offset <= asset.length - count else { throw WorkspaceIssue.invalid }
+                  offset >= 0, offset < asset.length, offset.isMultiple(of: size),
+                  count == min(size, asset.length - offset),
+                  let expected = chunks[asset.id], expected.indices.contains(offset / size)
+            else { throw WorkspaceIssue.invalid }
             let handle = try WorkspaceMediaBackupController.privateRead(
                 WorkspaceMediaBackupController.assetPath(directory, asset.id, kind: asset.kind))
             defer { try? handle.close() }
             try handle.seek(toOffset: UInt64(offset))
-            return try handle.read(upToCount: count) ?? Data()
+            guard let value = try handle.read(upToCount: count), value.count == count,
+                  Data(SHA256.hash(data: value)) == expected[offset / size]
+            else { throw WorkspaceLargeMediaArchive.Issue.sourceChanged }
+            return value
         }
     }
 
@@ -464,7 +531,8 @@ final class WorkspaceMediaBackupController {
     }
 
     private nonisolated static func copy(_ url: URL, to destination: URL, length: Int,
-                                          device: Int32, inode: UInt64, seconds: Int, nanos: Int) throws -> String {
+                                          device: Int32, inode: UInt64, seconds: Int, nanos: Int,
+                                          changedSeconds: Int, changedNanos: Int) throws -> String {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
@@ -474,7 +542,8 @@ final class WorkspaceMediaBackupController {
         var before = stat()
         guard fstat(fd, &before) == 0, before.st_mode & 0o170000 == 0o100000, before.st_size == length,
               before.st_dev == device, before.st_ino == inode,
-              before.st_mtimespec.tv_sec == seconds, before.st_mtimespec.tv_nsec == nanos else {
+              before.st_mtimespec.tv_sec == seconds, before.st_mtimespec.tv_nsec == nanos,
+              before.st_ctimespec.tv_sec == changedSeconds, before.st_ctimespec.tv_nsec == changedNanos else {
             throw WorkspaceIssue.invalid
         }
         try writePrivate(Data(), at: destination)
@@ -493,7 +562,9 @@ final class WorkspaceMediaBackupController {
         var after = stat()
         guard fstat(fd, &after) == 0, after.st_size == before.st_size,
               after.st_mtimespec.tv_sec == before.st_mtimespec.tv_sec,
-              after.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec else { throw WorkspaceIssue.invalid }
+              after.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec,
+              after.st_ctimespec.tv_sec == before.st_ctimespec.tv_sec,
+              after.st_ctimespec.tv_nsec == before.st_ctimespec.tv_nsec else { throw WorkspaceIssue.invalid }
         try output.synchronize()
         return digest.finalize().map { String(format: "%02x", $0) }.joined()
     }

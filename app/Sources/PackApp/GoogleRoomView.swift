@@ -418,6 +418,8 @@ struct GoogleRoomView: View {
 
     private func details(_ batch: RoomTransfer) -> some View {
         VStack(alignment: .leading, spacing: 8) {
+            Text("交接后不能用官方 API 继续这批分工。请先确认接收群有合适的非 API 队列成员。")
+                .foregroundStyle(.orange)
             Text(batch.title).font(.headline)
             Text(batch.brief)
             Text(batch.memory).font(.callout).foregroundStyle(.secondary)

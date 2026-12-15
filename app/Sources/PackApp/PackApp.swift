@@ -1171,6 +1171,10 @@ final class AppState: ObservableObject {
     func launchRoomTeam(roomID: Int, title: String, brief: String, work: [PackRoomWorkItem],
                         reviewer: PackRoomWorkItem?, delegate: Bool, operation: UUID,
                         workers: [RoomAPIWorker], budget: Int64, transfer: RoomTransfer?) async throws -> [Int] {
+        // A handoff transfers progress, not authority to spend from this Mac.
+        guard transfer == nil || workers.isEmpty else {
+            throw HubError.toolError("跨 Mac 接手不能使用官方 API 执行、接力或复核。请选择其他成员。")
+        }
         guard let client, rooms.contains(where: { $0.id == roomID && $0.name == currentRoom }) else {
             throw HubError.badResponse("Room changed")
         }

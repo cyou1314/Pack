@@ -12,6 +12,7 @@ struct WorkspaceMediaBackupPanel: View {
 
     @State private var choices: [WorkspaceMediaBackupController.Choice] = []
     @State private var pending: [UUID] = []
+    @State private var pendingSample: WorkspaceStagingReview.PendingSample?
     @State private var backups: [WorkspaceMediaBackupController.Item] = []
     @State private var preview: WorkspaceMediaRecoveryPreview?
     @State private var restore: WorkspaceMediaRecoveryPreview?
@@ -39,6 +40,11 @@ struct WorkspaceMediaBackupPanel: View {
                     Button("查看备份与待续传…") { run(controller) { try await reload($0) } }
                     if task != nil { Button("停止") { task?.cancel() } }
                 }
+                WorkspaceStagingStatus(review: WorkspaceStagingReview(
+                    epoch: drive.identity.epoch, destination: WorkspaceMediaBackupController.trialID(session.id),
+                    busy: task != nil, pending: pendingSample, selected: preview,
+                    restored: recovered?.preview, stagedPlan: recovered?.stage.plan
+                ))
                 if !choices.isEmpty {
                     ForEach(choices) { item in
                         Text(verbatim: item.url.lastPathComponent + " · " +
@@ -126,6 +132,7 @@ struct WorkspaceMediaBackupPanel: View {
     private func clear() {
         task?.cancel()
         approve = false; restore = nil; choices = []; pending = []; backups = []
+        pendingSample = nil
         preview = nil; recovered = nil; status = ""
     }
 
@@ -165,6 +172,9 @@ struct WorkspaceMediaBackupPanel: View {
 
     private func reload(_ controller: WorkspaceMediaBackupController) async throws {
         pending = try controller.pendingPlans()
+        if let destination = WorkspaceMediaBackupController.trialID(session.id) {
+            pendingSample = .init(epoch: drive.identity.epoch, destination: destination, count: pending.count)
+        }
         backups = try await controller.list()
     }
 
@@ -176,6 +186,7 @@ struct WorkspaceMediaBackupPanel: View {
             defer { task = nil }
             do { try await action(controller); if status == "正在核对…" { status = "" } }
             catch {
+                pendingSample = nil
                 pending = (try? controller.pendingPlans()) ?? []
                 status = "操作未确认。可以核对同一账号并续传，现有文件未被覆盖。"
             }
