@@ -36,9 +36,7 @@ package struct AgentLongTaskDelivery: Sendable {
                 case .rejected: evidence = .rejected
                 case .cancelledBeforeDispatch: evidence = .cancelled
                 case .completed: evidence = .unverified // No matching queue checkpoint.
-                case .prepared:
-                    evidence = charge?.state == .unknown || charge?.state == .settled ? .unverified : .notSent
-                case nil:
+                case .prepared, nil:
                     evidence = charge == nil && !needsReview && step.state == .pending ? .notSent : .unverified
                 }
             }

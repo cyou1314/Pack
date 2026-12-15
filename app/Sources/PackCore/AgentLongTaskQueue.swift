@@ -503,24 +503,31 @@ package actor AgentLongTaskQueue {
 
     @discardableResult
     private func recover(jobID: UUID, step: AgentLongTaskStep) async throws -> Bool {
-        guard let record = await journal.record(step.id) else { return false }
-        guard matches(record, jobID: jobID, step: step) else { throw AgentLongTaskError.checkpointUnavailable }
-        switch record.state {
+        let record = await journal.record(step.id)
+        if let record, !matches(record, jobID: jobID, step: step) {
+            throw AgentLongTaskError.checkpointUnavailable
+        }
+        switch record?.state {
         case .completed:
-            guard record.response != nil else { throw AgentLongTaskError.checkpointUnavailable }
+            guard record?.response != nil else { throw AgentLongTaskError.checkpointUnavailable }
             try checkpoint(jobID, stepID: step.id)
             return true
-        case .prepared:
-            return false
+        case nil, .prepared:
+            // Journal and ledger are separate durable files. An older journal can
+            // look identical to a pre-dispatch crash even after a paid send. Never
+            // reuse a surviving reservation as permission to send this item again.
+            let rows = await costs(jobID: jobID)
+            guard rows.contains(where: { $0.executionID == step.id }) else { return false }
         case .dispatching, .outcomeUnknown, .rejected, .cancelledBeforeDispatch:
-            var job = try job(jobID)
-            guard job.state != .finished,
-                  job.steps.first(where: { $0.state == .pending })?.id == step.id else { return true }
-            job.state = .needsReview
-            job.retry = nil
-            try save(job)
-            return true
+            break
         }
+        var job = try job(jobID)
+        guard job.state != .finished,
+              job.steps.first(where: { $0.state == .pending })?.id == step.id else { return true }
+        job.state = .needsReview
+        job.retry = nil
+        try save(job)
+        return true
     }
 
     private func advance(_ snapshot: AgentLongTaskJob, step: AgentLongTaskStep) async {
