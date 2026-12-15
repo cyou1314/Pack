@@ -1,6 +1,56 @@
 import AppKit
 import SwiftUI
 
+/// Both full-restore entry points stage the same local handoff. The launcher
+/// still checks the actual database and files, sanitizes imported work and
+/// keeps the original directory on an atomic switch; the App only knows about
+/// live or unsent work that would be lost by quitting.
+@MainActor
+enum WorkspaceRecovery {
+    static func requireIdentity(_ expected: GoogleIdentity, current: GoogleIdentity?,
+                                session: PackTrialLaunch.Session, active: PackTrialLaunch.Session?,
+                                now: Date = Date()) throws {
+        guard active == session, let current,
+              !expected.subject.isEmpty, !expected.token.isEmpty,
+              current.subject == expected.subject, current.token == expected.token,
+              expected.expires > now, current.expires > now
+        else { throw WorkspaceIssue.unavailable }
+    }
+
+    static func hasPendingWork(_ state: AppState) -> Bool {
+        state.hasCharacterDrafts || state.characterModeActive ||
+            state.sendingMessage != nil || state.sendingRoom != nil || state.inlineTaskSending ||
+            state.attachmentPostReview != nil || !state.replyByRoom.isEmpty ||
+            state.attachmentsByRoom.values.contains { !$0.isEmpty } ||
+            state.failedMessagesByRoom.values.contains { !$0.isEmpty } ||
+            state.roomSaving || state.editingMessageId != nil ||
+            !state.questionSending.isEmpty || state.questionInputs.values.contains { !$0.isEmpty } ||
+            (state.showCreateTask && (!state.newTitle.isEmpty || !state.newBody.isEmpty))
+    }
+
+    static func isOccupied(_ state: AppState, session: PackTrialLaunch.Session) -> Bool {
+        hasPendingWork(state) || !state.draftMessage.isEmpty ||
+            state.roomDrafts.values.contains { !$0.isEmpty } ||
+            state.currentRoom != "pack-main" || state.rooms.contains { $0.name != "pack-main" } ||
+            [".pack-restore-request", ".pack-restore-receipt"].contains { name in
+                FileManager.default.fileExists(atPath: session.workspace.appendingPathComponent(name).path)
+            }
+    }
+
+    static func stageManual(_ data: Data, state: AppState, session: PackTrialLaunch.Session,
+                            expected: GoogleIdentity, current: GoogleIdentity?,
+                            active: PackTrialLaunch.Session?) throws {
+        try requireIdentity(expected, current: current, session: session, active: active)
+        try stage(data, state: state, session: session)
+    }
+
+    static func stage(_ data: Data, state: AppState, session: PackTrialLaunch.Session) throws {
+        guard state.mediaTrialSession == session else { throw WorkspaceIssue.unavailable }
+        guard !isOccupied(state, session: session) else { throw WorkspaceIssue.occupied }
+        try WorkspaceArchive.stage(data, in: session.workspace)
+    }
+}
+
 @MainActor
 struct WorkspacePanel: View {
     @ObservedObject var state: AppState
@@ -14,7 +64,7 @@ struct WorkspacePanel: View {
     @State private var confirmRestore = false
 
     private struct Preview {
-        let subject: String
+        let identity: GoogleIdentity
         let file: String
         let contents: Data
         let summary: String
@@ -23,8 +73,7 @@ struct WorkspacePanel: View {
     private var backups: [PackDrive.File] { account.backups }
     private var selected: PackDrive.File? { backups.first { $0.id == choice } ?? backups.first }
     private var occupied: Bool {
-        state.hasCharacterDrafts || state.rooms.contains { $0.name != "pack-main" } || state.roomDrafts.values.contains { !$0.isEmpty }
-            || FileManager.default.fileExists(atPath: session.workspace.appendingPathComponent(".pack-restore-receipt").path)
+        WorkspaceRecovery.isOccupied(state, session: session)
     }
 
     private func label(_ file: PackDrive.File) -> String {
@@ -59,7 +108,8 @@ struct WorkspacePanel: View {
                         })) {
                             ForEach(backups) { item in Text(label(item)).tag(item.id) }
                         }.disabled(operation != nil)
-                        if let preview, preview.file == file.id, preview.subject == drive.identity.subject {
+                        if let preview, preview.file == file.id, preview.identity.subject == drive.identity.subject,
+                           preview.identity.token == drive.identity.token {
                             Text(preview.summary).font(.callout)
                             Button("恢复到空白工作区并重新打开 Pack…") { confirmRestore = true }
                                 .disabled(occupied || operation != nil || account.busy)
@@ -68,7 +118,7 @@ struct WorkspacePanel: View {
                                 .disabled(operation != nil || account.busy)
                         }
                         if occupied {
-                            Text("已有工作内容。请在新解压的空白试用工作区中恢复。").font(.caption)
+                            Text("本机有工作内容或未完成操作。请先处理未发内容，或在新解压的空白试用工作区中恢复。").font(.caption)
                         }
                     }
                 } else {
@@ -153,19 +203,25 @@ struct WorkspacePanel: View {
             notice = "正在下载和校验备份…"
             let (contents, summary) = try await drive.loadWorkspace(file)
             try Task.checkCancellation()
-            guard drive.identity.token == account.drive?.identity.token, file.id == selected?.id else { return }
-            preview = Preview(subject: drive.identity.subject, file: file.id, contents: contents, summary: summary)
+            try WorkspaceRecovery.requireIdentity(drive.identity, current: account.drive?.identity,
+                                                  session: session, active: PackTrialLaunch.current.session)
+            guard file.id == selected?.id else { return }
+            preview = Preview(identity: drive.identity, file: file.id, contents: contents, summary: summary)
             notice = "已通过解密和完整性检查。恢复前还会检查数据库和文件。"
         }
     }
 
     private func restore() {
-        guard let preview, let drive = account.drive, preview.subject == drive.identity.subject,
-              preview.file == selected?.id, drive.identity.expires > Date(), !occupied else { return }
+        guard let preview, preview.file == selected?.id, operation == nil,
+              !account.busy, !account.history.busy else { return }
         do {
-            try WorkspaceArchive.stage(preview.contents, in: session.workspace)
+            try WorkspaceRecovery.stageManual(preview.contents, state: state, session: session,
+                                              expected: preview.identity, current: account.drive?.identity,
+                                              active: PackTrialLaunch.current.session)
+            account.history.stop()
             notice = "已准备好恢复。请退出 Pack，让启动器重新打开工作区。"
             NSApplication.shared.terminate(nil)
-        } catch { notice = "无法准备恢复，请检查空白工作区和磁盘可用空间。" }
+        } catch let issue as WorkspaceIssue { notice = issue.localizedDescription }
+        catch { notice = "无法准备恢复，请检查空白工作区和磁盘可用空间。" }
     }
 }

@@ -17,7 +17,9 @@ private actor RestartSecrets: AgentSecretBackend {
 
 private enum RestartCase: String, CaseIterable {
     // Keep the in-flight SIGKILL case last so all other seed states reach disk.
-    case committed, stale, rejected, failedCheckpoint, interrupted
+    case committed, stale, rejected, failedCheckpoint, preparedOnly, missingRecord, rolledBack, interrupted
+
+    var recoveredCopy: Bool { self == .missingRecord || self == .rolledBack }
 }
 
 private struct RestartTransport: AgentHTTPTransport {
@@ -143,6 +145,26 @@ final class AgentLongTaskProcessTests: XCTestCase {
         }
     }
 
+    // Fork the *killed* worker's disk state, not a hand-authored queue. Both
+    // copies have real delivery witnesses, the second hold and no second reply.
+    private func forkInterrupted(_ root: URL, scenario: RestartCase) throws {
+        let folder = root.appendingPathComponent(scenario.rawValue)
+        try fm.copyItem(at: root.appendingPathComponent("interrupted"), to: folder)
+        let file = folder.appendingPathComponent("agent-execution-journal.json")
+        var document = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        var rows = try XCTUnwrap(document["records"] as? [[String: Any]])
+        let indices = rows.indices.filter { rows[$0]["state"] as? String == "dispatching" }
+        guard indices.count == 1, let i = indices.first else { throw AgentLongTaskError.stateChanged }
+        if scenario == .missingRecord {
+            rows.remove(at: i)
+        } else {
+            rows[i]["state"] = "prepared"
+        }
+        document["records"] = rows
+        try JSONSerialization.data(withJSONObject: document).write(to: file, options: .atomic)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    }
+
     func testInterruptedBatchAcrossProcesses() async throws {
         let env = ProcessInfo.processInfo.environment
         if let value = env[variable] {
@@ -153,7 +175,7 @@ final class AgentLongTaskProcessTests: XCTestCase {
                   try String(contentsOf: root.appendingPathComponent("nonce"), encoding: .utf8) == value else {
                 throw AgentLongTaskError.stateChanged
             }
-            for scenario in RestartCase.allCases {
+            for scenario in RestartCase.allCases where phase != "seed" || !scenario.recoveredCopy {
                 try await exercise(scenario, directory: root.appendingPathComponent(scenario.rawValue), phase: phase)
             }
             try Data(String(getpid()).utf8).write(to: root.appendingPathComponent(phase + ".ok"),
@@ -168,6 +190,13 @@ final class AgentLongTaskProcessTests: XCTestCase {
         try Data(id.uuidString.utf8).write(to: root.appendingPathComponent("nonce"))
         for phase in ["seed", "recover", "verify"] {
             try await child(id, phase: phase)
+            for scenario in RestartCase.allCases where scenario.recoveredCopy {
+                if phase == "seed" { try forkInterrupted(root, scenario: scenario) }
+                XCTAssertEqual(try calls(root.appendingPathComponent(scenario.rawValue)), [1, 2])
+            }
+            let prepared = root.appendingPathComponent(RestartCase.preparedOnly.rawValue)
+            XCTAssertEqual(try calls(prepared), phase == "seed" ? [] : [1, 2, 3])
+            print("PASS orphan-hold: \(phase) · missing/stale [1, 2] · preflight \(try calls(prepared))")
             let checkpoint = root.appendingPathComponent(RestartCase.failedCheckpoint.rawValue)
             XCTAssertEqual(try calls(checkpoint), phase == "seed" ? [1] : [1, 2, 3])
             print("PASS long-task process: \(phase)")
@@ -221,6 +250,13 @@ final class AgentLongTaskProcessTests: XCTestCase {
                 inputs: inputs, profileID: profile.id, budgetMicrosUSD: 5_000_000, hours: 2)
             let job = try await queue.approve(review)
             switch scenario {
+            case .missingRecord, .rolledBack:
+                throw AgentLongTaskError.stateChanged // forked by the parent only after SIGKILL
+            case .preparedOnly:
+                let first = review.job.steps[0]
+                _ = try await journal.prepare(executionID: first.id, profileID: profile.id,
+                    providerID: first.approval.providerID, modelID: first.approval.modelID,
+                    requestFingerprint: first.approval.fingerprint, budgetScopeID: job)
             case .committed, .stale:
                 // Simulate a saved response before the queue checkpoint using the
                 // real adapter, result store and ledger. Only the stale scope differs.
@@ -267,6 +303,20 @@ final class AgentLongTaskProcessTests: XCTestCase {
         let second = job.items[1].id
         if phase == "recover" {
             switch scenario {
+            case .preparedOnly:
+                let costs = await queue.costs(jobID: id)
+                XCTAssertTrue(costs.isEmpty)
+                XCTAssertTrue(job.waitingForNetwork)
+                let sheet = try await queue.delivery(id)
+                XCTAssertEqual(sheet.items.first?.evidence, .notSent)
+            case .missingRecord, .rolledBack:
+                XCTAssertEqual(job.phase, .needsReview)
+                let saved = await journal.record(second)
+                if scenario == .missingRecord {
+                    XCTAssertNil(saved)
+                } else {
+                    XCTAssertEqual(saved?.state, .prepared)
+                }
             case .committed, .failedCheckpoint:
                 XCTAssertEqual(job.completed, 1)
                 XCTAssertTrue(job.waitingForNetwork)
@@ -292,6 +342,15 @@ final class AgentLongTaskProcessTests: XCTestCase {
         }
         await queue.setOnline(true)
         await queue.waitForWorker()
+        if scenario.recoveredCopy {
+            do {
+                try await queue.resume(id)
+                XCTFail("A reconnect or ordinary resume cannot authorize a second send")
+            } catch AgentLongTaskError.stateChanged {}
+            await queue.setOnline(false)
+            await queue.setOnline(true)
+            await queue.waitForWorker()
+        }
         if phase == "recover" && scenario == .interrupted {
             XCTAssertEqual(try calls(root), [1, 2])
             let before = await queue.costs(jobID: id)
@@ -337,7 +396,20 @@ final class AgentLongTaskProcessTests: XCTestCase {
             XCTAssertTrue(report.contains("2. 2.md（需人工核对，已跳过）"))
             XCTAssertFalse(report.contains("Result 2"))
             XCTAssertEqual(try calls(root), [1, 2, 3])
-        case .committed, .failedCheckpoint:
+        case .missingRecord, .rolledBack:
+            XCTAssertEqual(final.phase, .needsReview)
+            XCTAssertEqual(final.completed, 1)
+            XCTAssertEqual(try calls(root), [1, 2])
+            XCTAssertEqual(costs.count, 2)
+            let hold = try XCTUnwrap(costs.first { $0.executionID == second })
+            XCTAssertEqual(hold.state, .reserved)
+            XCTAssertGreaterThan(hold.reservedMicrosUSD, 0)
+            let sheet = try await queue.delivery(id)
+            XCTAssertEqual(sheet.items.map(\.evidence), [.saved, .unverified, .notSent])
+            XCTAssertEqual(sheet.items[1].heldMicrosUSD, hold.reservedMicrosUSD)
+            XCTAssertTrue(report.contains("2. 2.md（尚无交付） · 记录缺失或不符，请人工核对"))
+            XCTAssertFalse(report.contains("Result 2") || report.contains("Result 3"))
+        case .committed, .failedCheckpoint, .preparedOnly:
             XCTAssertEqual(final.phase, .finished)
             XCTAssertEqual(final.completed, 3)
             XCTAssertEqual(costs.count, 3)

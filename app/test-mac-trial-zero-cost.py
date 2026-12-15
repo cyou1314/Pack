@@ -376,9 +376,15 @@ def main():
         with run_hub(sys.executable, hub, target, log):
             assert (target / ".pack-restore-error").read_text() == "invalid"
             assert not (target / ".pack-restore-receipt").exists()
-        stage(target, raw)
+        manual_source = root / "manual-source.json"
+        manual_source.write_bytes(raw)
+        manual_source.chmod(0o600)
+        swift_fixture(root, "manual-stage")
         with run_hub(sys.executable, hub, target, log):
-            assert (target / ".pack-restore-receipt").exists(), log.read_text()
+            receipt = json.loads((target / ".pack-restore-receipt").read_text())
+            assert receipt["id"] == "c"*32 and receipt["drafts"] == {"trial-team": "manual draft"}
+            assert "journalBody" not in receipt
+            print("PASS manual and history recovery gate: shared pending-work guard, distinct validated receipt", flush=True)
             asyncio.run(reconnect(target))
             assert settings(target) == own and own != settings(work)
             assert (target / "attachments" / digest[:2] / (digest + ".png")).read_bytes() == b"test document"
