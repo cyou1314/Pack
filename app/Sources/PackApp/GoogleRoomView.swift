@@ -14,7 +14,9 @@ final class PackGoogleAccount: ObservableObject {
     @Published private(set) var inbox = [PackDrive.File]()
     @Published private(set) var busy = false
     @Published private(set) var message = ""
-    @Published var name = String((Host.current().localizedName ?? "我的 Mac").prefix(40))
+    @Published var name = "Pack Mac " + String(UUID().uuidString.prefix(6))
+    @Published private(set) var registration: GoogleHandoffDirectory.State = .unknown
+    private let handoff = GoogleHandoffDirectory()
     @Published var rememberLogin = false
     private var login: GoogleBrowserLogin?
     private var expiry: Task<Void, Never>?
@@ -100,12 +102,12 @@ final class PackGoogleAccount: ObservableObject {
                     self?.endRenewal(id, reason: .expired)
                 }
             }
-            try await reload(service, registerIfNeeded: true)
+            try await reload(service)
             if !persistenceWarning.isEmpty { message = persistenceWarning }
         } catch {
             guard operation == id else { return }
             message = (error as? GoogleConnectionError)?.localizedDescription
-                ?? "登录或设备登记未完成，请检查 Google 配置和网络。"
+                ?? "登录或设备列表读取未完成，请检查 Google 配置和网络。"
         }
     }
 
@@ -128,7 +130,7 @@ final class PackGoogleAccount: ObservableObject {
             let service = PackDrive(identity: identity, cipher: cipher, renewal: broker)
             drive = service
             // No device registration or automatic backup on restoring login.
-            try await reload(service, registerIfNeeded: false)
+            try await reload(service)
         } catch {
             guard operation == id else { return }
             if drive == nil { renewal?.stop(); renewal = nil }
@@ -159,25 +161,45 @@ final class PackGoogleAccount: ObservableObject {
         let id = operation
         busy = true
         defer { if operation == id { busy = false } }
-        do { try await reload(drive, registerIfNeeded: true) }
+        do { try await reload(drive) }
         catch { if operation == id { message = "设备列表更新失败，请核对登录和 Drive 授权。" } }
     }
 
-    private func reload(_ service: PackDrive, registerIfNeeded: Bool) async throws {
-        let files = try await service.list()
-        let me = PackMac(name: String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40)),
-                         key: service.cipher.publicKey)
-        guard service.identity.matchesSession(drive?.identity), !me.name.isEmpty else {
-            throw GoogleConnectionError.unavailable
+    func prepareHandoff() -> GoogleHandoffDirectory.Offer? {
+        guard !busy, let drive else { return nil }
+        return handoff.prepare(drive, alias: name)
+    }
+
+    func registerHandoff(_ offer: GoogleHandoffDirectory.Offer) async {
+        guard !busy, let service = drive, offer.account.matchesSession(service.identity), name == offer.alias else { return }
+        let id = operation
+        busy = true
+        defer { if operation == id { busy = false } }
+        do {
+            let files = try await handoff.register(offer, service: service) {
+                self.operation == id && self.name == offer.alias && service.identity.matchesSession(self.drive?.identity)
+            }
+            guard operation == id else { return }
+            accept(files, service: service)
+        } catch {
+            guard operation == id else { return }
+            registration = .unknown
+            message = "本次登记结果未确认。请先刷新设备列表，不会自动重发。"
         }
+    }
+
+    private func reload(_ service: PackDrive) async throws {
+        registration = .unknown
+        let files = try await handoff.list(service) { service.identity.matchesSession(self.drive?.identity) }
+        accept(files, service: service)
+    }
+
+    private func accept(_ files: [PackDrive.File], service: PackDrive) {
+        guard service.identity.matchesSession(drive?.identity) else { return }
+        registration = handoff.state
+        let me = PackMac(name: "", key: service.cipher.publicKey)
         var seen = Set<String>()
         let all = files.compactMap(\.device).filter { seen.insert($0.id).inserted }
-        if let registered = all.first(where: { $0.id == me.id }) {
-            name = registered.name
-        } else if registerIfNeeded {
-            try await service.register(name: me.name)
-        }
-        guard service.identity.matchesSession(drive?.identity) else { return }
         histories = files.filter { $0.appProperties?["kind"] == "journal-v2" }
         backups = files.filter { $0.appProperties?["kind"] == "workspace-v1" }
         devices = all.filter { $0.id != me.id }
@@ -209,6 +231,9 @@ final class PackGoogleAccount: ObservableObject {
         expiry?.cancel()
         expiry = nil
         history.stop()
+        handoff.clear()
+        registration = .unknown
+        name = "Pack Mac " + String(UUID().uuidString.prefix(6))
         histories = []
         drive = nil
         devices = []
@@ -222,12 +247,28 @@ final class PackGoogleAccount: ObservableObject {
 @MainActor
 struct GoogleAccountPanel: View {
     @ObservedObject private var account = PackGoogleAccount.shared
+    @State private var offer: GoogleHandoffDirectory.Offer?
 
     var body: some View {
         GroupBox("Pack 账号与设备") {
             VStack(alignment: .leading, spacing: 8) {
                 if let drive = account.drive {
-                    Text(drive.identity.email + " · " + account.name)
+                    Text(verbatim: drive.identity.email)
+                    switch account.registration {
+                    case .listed(let alias):
+                        Text(verbatim: "交接名录已登记 · " + alias)
+                    case .absent:
+                        HStack {
+                            TextField("交接别名", text: $account.name)
+                            Button("登记这台 Mac…") { offer = account.prepareHandoff() }
+                                .disabled(!GoogleHandoffDirectory.validAlias(account.name))
+                        }.disabled(account.busy)
+                        Text("别名可用 1–32 个字母、汉字、数字、空格、短横或下划线。请勿填写隐私信息。").font(.caption)
+                    case .unknown:
+                        Text("交接登记状态待核对，请刷新设备列表。").font(.caption)
+                    }
+                    Text("登记只发布交接别名和公钥，不代表设备在线。退出本机不会撤销已有登记。")
+                        .font(.caption).foregroundStyle(.secondary)
                     Text("其他 Mac \(account.devices.count) 台 · 待接手 \(account.inbox.count) 批")
                     HStack {
                         Button("刷新设备和任务") { Task { await account.refresh() } }
@@ -237,8 +278,7 @@ struct GoogleAccountPanel: View {
                     Text("本机退出会停止备份并清除本机登录，不撤销 Google 授权或删除云端数据。")
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
-                    TextField("这台 Mac 的显示名称", text: $account.name).disabled(account.busy)
-                    Text("登录后在 Google Drive 应用专用空间登记设备名称和公钥。仅在你确认交接、保存备份或开启本次会话的增量备份后上传工作内容。")
+                    Text("登录和刷新只读取交接名录，不自动登记。仅在你确认交接、保存备份或开启本次会话的增量备份后上传工作内容。")
                         .font(.caption).foregroundStyle(.secondary)
                     Toggle("在这台 Mac 保持 Google 登录", isOn: $account.rememberLogin).disabled(account.busy)
                     Text("保存到本机钥匙串；保持登录不等于启用自动备份。")
@@ -249,7 +289,6 @@ struct GoogleAccountPanel: View {
                             Button("取消登录") { account.disconnect() }
                         } else {
                             Button("使用 Google 登录") { Task { await account.connect() } }
-                                .disabled(account.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             if account.isRemembered {
                                 Button("重试本机登录") { Task { await account.restoreRemembered(retry: true) } }
                             }
@@ -263,6 +302,14 @@ struct GoogleAccountPanel: View {
                 if !account.message.isEmpty { Text(account.message).foregroundStyle(.orange).font(.caption) }
             }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
         }
+        .confirmationDialog("登记这台 Mac 以接收交接？", isPresented: Binding(
+            get: { offer != nil }, set: { if !$0 { offer = nil } }
+        ), presenting: offer) { selected in
+            Button("确认登记") { Task { await account.registerHandoff(selected) } }
+        } message: { selected in
+            Text(verbatim: "向 \(selected.account.email) 的 Drive 应用空间发布别名「\(selected.alias)」及交接公钥。同一账号的设备可看到此登记。不会开启自动备份。")
+        }
+        .onChange(of: account.drive?.identity.epoch) { _, _ in offer = nil }
         .task { await account.restoreRemembered() }
     }
 }
@@ -334,7 +381,7 @@ struct GoogleRoomView: View {
                             Divider()
                             Text("交给另一台 Mac").font(.headline)
                             if account.devices.isEmpty {
-                                Text("先在另一台 Mac 登录同一 Google 账号，再刷新设备列表。")
+                                Text("先在另一台 Mac 登录同一 Google 账号，确认登记后再刷新设备列表。")
                             } else {
                                 Picker("接收设备", selection: $recipient) {
                                     Text("选择 Mac").tag("")
