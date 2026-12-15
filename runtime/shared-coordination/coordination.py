@@ -75,7 +75,14 @@ class Coordinator:
             identity = db.execute("SELECT pin, clock FROM identity").fetchall()
             require(len(identity) == 1 and identity[0][0] == self.pin and now >= identity[0][1])
             db.execute("UPDATE identity SET clock=?", (now,))
-            yield db, now
+            # A denied transition must not forget an observed later clock.
+            db.execute("SAVEPOINT transition")
+            try:
+                yield db, now
+            except Refused:
+                db.execute("ROLLBACK TO transition")
+                db.commit()
+                raise
             db.commit()
         except BaseException:
             db.rollback()
@@ -101,8 +108,8 @@ class Coordinator:
         require(type(seq) is int and 0 < seq < 2**63 and
                 type(fence) is int and 0 <= fence < 2**63 and
                 type(issued) is int and 0 <= issued < 2**62)
-        require(op in ("claim", "start", "finish", "status") and hexval(proof, 128))
-        require((op in ("claim", "status")) == (fence == 0))
+        require(op in ("claim", "start", "finish", "status", "recover") and hexval(proof, 128))
+        require((op in ("claim", "status", "recover")) == (fence == 0))
         try:
             Ed25519PublicKey.from_public_bytes(bytes.fromhex(device)).verify(
                 bytes.fromhex(proof), message(self.pin, device, seq, issued, op, origin, digest, fence))
@@ -129,7 +136,9 @@ class Coordinator:
                 db.execute("UPDATE tasks SET key=?,fence=?,until=? WHERE origin=?",
                            (device, next_fence, now + 30, origin))
                 result = ("granted", next_fence)
-            elif op in ("claim", "status"):
+            elif op == "recover" and row is not None and row[4] == "leased" and row[1] == device and now < row[3]:
+                result = ("granted", row[2])
+            elif op in ("claim", "status", "recover"):
                 result = ("missing" if row is None else row[4], None)
             else:
                 require(row is not None and row[1] == device and row[2] == fence)
