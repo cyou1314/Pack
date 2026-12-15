@@ -163,6 +163,18 @@ def main():
         assert not (tampered / ".trial-runtime").exists()
 
         assert not (kit / "Pack-Trial").exists() and not (kit / ".trial-runtime").exists()
+        # Run the distributed command itself on untouched media. A green
+        # doctor must not create the real trial, contact Google, or grant live dispatch.
+        initial = subprocess.run([str(kit / "Start-Pack-Trial.command"), "--doctor"],
+                                 capture_output=True, text=True, timeout=30, check=True)
+        expected_scope = {
+            "READINESS_SCOPE=THIS_LOCAL_TRIAL_ONLY", "SHARED_TRUSTED_HUB=UNVERIFIED_DISABLED",
+            "CROSS_DEVICE_PAID_AUTHORITY=NOT_GRANTED", "GOOGLE_AND_PROVIDER_CHECK=NOT_PERFORMED",
+            "PACK_TRIAL_DOCTOR=READY",
+        }
+        assert expected_scope <= set(initial.stdout.splitlines()), initial.stdout + initial.stderr
+        assert not (kit / "Pack-Trial").exists() and not (kit / ".trial-runtime").exists()
+        print("PASS local trial preflight: no workspace writes, shared scope unverified, no cross-device paid authority")
         stale_cache = root / "invalid cache"
         shutil.copytree(kit, stale_cache)
         cache = stale_cache / ".trial-runtime"
@@ -172,6 +184,7 @@ def main():
                                 capture_output=True, text=True, timeout=30)
         assert doctor.returncode == 1 and "PACK_TRIAL_DOCTOR=BLOCKED" in doctor.stderr, doctor.stderr
         assert "Python 缓存" in doctor.stderr
+        assert "READINESS_SCOPE=" not in doctor.stdout and "PACK_TRIAL_DOCTOR=READY" not in doctor.stdout
         assert (cache / "venv").read_text(encoding="utf-8") == "preserve this unrelated file"
         assert not (stale_cache / "Pack-Trial").exists()
         runtime = root / "private-runtime"
