@@ -241,12 +241,20 @@ def lane_plan(conn, room_id, lanes, *, child=False, api_members=None):
     return result
 
 
+def has_handoff_origin(conn, task_id):
+    # Presence of the row, not the content of the transferred text, is the
+    # durable boundary. Older Hub builds could leave live API slots on it.
+    return conn.execute("SELECT 1 FROM room_team_origin WHERE task_id=?", (task_id,)).fetchone() is not None
+
+
 def open_api_slots(conn, task_ids, plan, operation_id, now):
     # The submitting app has verified these member credentials. A short initial
     # window covers handoffs racing the first poll. Only that member can renew.
     for task_id, (primary, _, backups) in zip(task_ids, plan):
         for member in [primary, *backups]:
             if api_provider(member):
+                if has_handoff_origin(conn, task_id):
+                    raise ValueError("handoff tasks cannot acquire API positions")
                 conn.execute("INSERT INTO room_team_api_slots VALUES(?,?,?,?,?,NULL)",
                              (task_id, member["id"], operation_id, now + 45, now + 7200))
 
@@ -264,7 +272,7 @@ def api_poll(conn, me, room_id, task_id, operation_id, now):
     if not row:
         raise ValueError("no approved API position for this operation")
     action = "wait"
-    if (row["expires_at"] <= now or row["dispatched_at"] is not None
+    if (has_handoff_origin(conn, task_id) or row["expires_at"] <= now or row["dispatched_at"] is not None
             or row["status"] in ("review", "done", "cancelled")
             or (row["status"] == "blocked" and row["fail_class"] != "team_dependencies")):
         action = "stop"
@@ -279,11 +287,17 @@ def api_poll(conn, me, room_id, task_id, operation_id, now):
     return {"task_id": task_id, "room_id": room_id, "member_id": me["id"], "action": action}
 
 
+def local_api_slot(conn, task_id, member_id, now):
+    row = conn.execute("""
+        SELECT task_id, member_id, operation_id FROM room_team_api_slots AS a
+        WHERE task_id=? AND member_id=? AND dispatched_at IS NULL AND ready_until>? AND expires_at>?
+          AND NOT EXISTS (SELECT 1 FROM room_team_origin WHERE task_id=a.task_id)
+    """, (task_id, member_id, now, now)).fetchone()
+    return dict(row) if row else None
+
+
 def ready_api_slot(conn, task_id, member_id, now):
-    return conn.execute("""
-        SELECT 1 FROM room_team_api_slots WHERE task_id=? AND member_id=?
-          AND dispatched_at IS NULL AND ready_until>? AND expires_at>?
-    """, (task_id, member_id, now, now)).fetchone() is not None
+    return local_api_slot(conn, task_id, member_id, now) is not None
 
 
 def expire_api_work(conn, now):
@@ -305,6 +319,7 @@ def consume_api_slot(conn, task, me, now):
     changed = conn.execute("""
         UPDATE room_team_api_slots SET dispatched_at=?
         WHERE task_id=? AND member_id=? AND dispatched_at IS NULL AND expires_at>? AND ready_until>?
+          AND NOT EXISTS (SELECT 1 FROM room_team_origin WHERE task_id=room_team_api_slots.task_id)
     """, (now, task["id"], me["id"], now, now))
     if changed.rowcount != 1:
         raise ValueError("API position expired or already dispatched")

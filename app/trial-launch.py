@@ -206,7 +206,7 @@ def stop_launch(_signal, _frame):
 def doctor(root, scratch):
     """Check the local prerequisites without preparing or opening the trial."""
     unpack_verified(root, scratch)
-    print("候选包文件、签名及系统版本检查通过。")
+    print("候选包文件、开发签名及系统版本检查通过。")
     if not os.access(root, os.W_OK | os.X_OK):
         raise ValueError("试用包所在目录不可写。请解压到当前测试账户拥有的本地目录。")
     def check_private_writable_dir(path, message):
@@ -255,6 +255,13 @@ def doctor(root, scratch):
     print("DEPENDENCIES=READY" if ready else "DEPENDENCIES=INSTALL_ON_START")
     if not ready:
         print("首次正常启动时从试用包安装固定依赖。")
+    # READY is deliberately local. This diagnostic does not prove a remote
+    # coordinator, sign-in, provider reachability, or payment authority.
+    print("READINESS_SCOPE=THIS_LOCAL_TRIAL_ONLY")
+    print("SHARED_TRUSTED_HUB=UNVERIFIED_DISABLED")
+    print("CROSS_DEVICE_PAID_AUTHORITY=NOT_GRANTED")
+    print("GOOGLE_AND_PROVIDER_CHECK=NOT_PERFORMED")
+    print("已检查本机试用条件；未连接或核验共享中枢、Google 账号或模型服务。本次检查未授予任何跨设备付费权限。")
     print("PACK_TRIAL_DOCTOR=READY")
     return 0
 

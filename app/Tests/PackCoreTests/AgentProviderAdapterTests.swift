@@ -4,6 +4,12 @@ import XCTest
 @testable import PackApp
 
 private actor RoomWorkerFixture: RoomWorkerHub {
+    enum Source: CaseIterable, Equatable, Sendable {
+        case local, handoff, unknownOrigin, noSlot, wrongOperation, wrongRoom, wrongMember, wrongTask
+    }
+    private let source: Source
+    private var operation = ""
+    init(source: Source = .local) { self.source = source }
     private(set) var calls: [String] = []
     private(set) var refusal: String?
     private(set) var delivered: String?
@@ -16,17 +22,35 @@ private actor RoomWorkerFixture: RoomWorkerHub {
         }
         switch name {
         case "task_team_api_poll":
+            operation = try XCTUnwrap(args["operation_id"] as? String)
             return ["room_id": 17, "member_id": 11, "task_id": 19, "action": "accept"]
         case "task_accept_transfer":
             return ["task_id": 19, "claim_token": "fixture-lease"]
         case "task_team_context":
-            return ["room_id": 17, "checkpoint": ["revision": 2, "body": "Continue at B"],
-                    "summary": ["decided": ["Room decision"], "in_progress": [], "pending": []],
-                    "review_inputs": [], "quota_exhausted": false, "other_memory": "Never forward"]
+            var result: [String: Any] = [
+                "room_id": source == .wrongRoom ? 18 : 17,
+                "checkpoint": ["revision": 2, "body": "Continue at B"],
+                "summary": ["decided": ["Room decision"], "in_progress": [], "pending": []],
+                "review_inputs": [], "quota_exhausted": false, "other_memory": "Never forward"
+            ]
+            if source != .unknownOrigin { result["transferred_memory"] = source == .handoff ? "Another Mac" : "" }
+            if source != .noSlot {
+                let slot: [String: Any] = ["operation_id": source == .wrongOperation ? "wrong" : operation,
+                                           "member_id": source == .wrongMember ? 12 : 11,
+                                           "task_id": source == .wrongTask ? 20 : 19]
+                result["local_api_slot"] = slot
+            }
+            return result
         case "run_start":
             return ["task_id": 19, "status": "running"]
         case "task_block":
             refusal = args["api_quota_rejection"] as? String
+            if source != .local {
+                XCTAssertNil(args["verified_not_sent"])
+                XCTAssertNil(args["api_quota_rejection"])
+                XCTAssertNotEqual(args["fail_class"] as? String, "quota")
+                XCTAssertTrue((args["reason"] as? String)?.contains("本次未调用官方 API") == true)
+            }
         case "task_complete":
             delivered = args["result"] as? String
         default:
@@ -242,11 +266,62 @@ final class AgentProviderAdapterTests: XCTestCase {
             }
             XCTAssertFalse(sent.contains("Never forward"))
             XCTAssertFalse(sent.contains("fixture-lease"))
+            XCTAssertFalse(sent.contains(batch.operationKey))
+            let submitted = await transport.callCount()
+            XCTAssertEqual(submitted, 1)
             let refusal = await hub.refusal
             let delivered = await hub.delivered
             XCTAssertEqual(refusal, body.contains("insufficient_quota") ? "insufficient_quota" : nil)
             XCTAssertEqual(delivered, status == 200 ? "Finished B" : nil)
         }
+    }
+
+    @MainActor
+    func testRoomHandoffAndMissingOrMismatchedSlotNeverAuthorizeAPI() async throws {
+        let response = AgentHTTPResponse(statusCode: 429, headers: [:],
+            body: Data(#"{"error":{"code":"insufficient_quota"}}"#.utf8))
+        let (root, account, registry, vault, transport, _) = try await fixture(
+            providerID: "openai", modelID: "gpt-6.2-sol", response: response)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let client = AgentProviderClient(registry: registry, vault: vault,
+            journal: try AgentExecutionJournal(directory: root), costLedger: try AgentCostLedger(directory: root),
+            transport: transport)
+        let pricing = try XCTUnwrap(AgentModelPricingCatalog.lookup(providerID: "openai", modelID: "gpt-6.2-sol"))
+        let target = RoomAPITarget(binding: .init(profileID: account.id, hubURL: "http://127.0.0.1:8877/mcp",
+            memberID: 11, memberName: "pack-agent-openai-fixture"), pricing: pricing, displayName: "API")
+        let batch = RoomAPIBatch(operation: UUID(), roomID: 17, title: "Current task", brief: "Shared objective",
+                                 budget: 1_000_000, deadline: Date().addingTimeInterval(120))
+        let transfer = RoomTransfer(id: batch.operationKey, version: 1, title: batch.title, brief: batch.brief,
+            memory: "Another Mac", items: [.init(source: 12, work: "Finish", checkpoint: "Draft", review: false)])
+        try transfer.validate()
+        // Bypass the picker and call the real launch handler. Its gate must
+        // reject before connection setup or any invocation of a worker.
+        let fakeHub = RoomWorkerFixture()
+        let state = AppState()
+        do {
+            _ = try await state.launchRoomTeam(roomID: 17, title: batch.title, brief: batch.brief,
+                work: [.init(member: target.binding.memberName, work: "Finish")], reviewer: nil, delegate: false,
+                operation: batch.operation, workers: [.init(target: target, hub: fakeHub, provider: client)],
+                budget: batch.budget, transfer: transfer)
+            XCTFail("A Mac handoff cannot carry paid workers")
+        } catch HubError.toolError(let detail) {
+            XCTAssertTrue(detail.contains("跨 Mac"))
+        }
+        let launchCalls = await fakeHub.calls
+        XCTAssertTrue(launchCalls.isEmpty)
+
+        // An already-issued claim from a stale Hub is not a send permit.
+        for source in RoomWorkerFixture.Source.allCases where source != .local {
+            let hub = RoomWorkerFixture(source: source)
+            let worker = RoomAPIWorker(target: target, hub: hub, provider: client)
+            await worker.watch(batch: batch, taskID: 19, work: "Finish", review: false) { true }
+            let calls = await hub.calls
+            XCTAssertEqual(calls, ["task_team_api_poll", "task_accept_transfer", "task_team_context", "task_block"])
+        }
+        let submissions = await transport.callCount()
+        let holds = await client.collaborationCostReservations(scopeID: batch.operation)
+        XCTAssertEqual(submissions, 0)
+        XCTAssertTrue(holds.isEmpty)
     }
 
     func testRoomQuotaRequiresStructuredRefusal() throws {

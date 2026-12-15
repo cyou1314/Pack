@@ -279,6 +279,11 @@ async def scenario(port, dispatcher):
     final_key = confirmed(await send(gemini, "task_accept_transfer", task_id=task))["claim_token"]
     context = confirmed(await send(gemini, "task_team_context", task_id=task, claim_token=final_key))
     assert context["checkpoint"]["body"] == "A finished. Continue at B."
+    assert context["transferred_memory"] == ""
+    assert context["local_api_slot"] == {
+        "operation_id": operation, "task_id": task,
+        "member_id": next(m["id"] for m in roster["members"] if m["name"] == gemini),
+    }
     assert context["summary"]["decided"] == ["Room-only decision"] and "Global legacy" not in str(context)
     confirmed(await send(gemini, "run_start", task_id=task, claim_token=final_key))
     confirmed(await send(gemini, "task_complete", task_id=task, claim_token=final_key, result="B done"))
@@ -309,6 +314,35 @@ async def scenario(port, dispatcher):
     with sqlite3.connect(hub.DB_PATH) as db:
         assert db.execute("SELECT status FROM tasks WHERE id=?", (review_id,)).fetchone()[0] == "blocked"
     print("PASS scoped API primary, review, Muse to OpenAI to Gemini checkpoint transfer and dispatch fence")
+
+    # A pre-upgrade Hub could have both a live API slot and a transferred
+    # origin, even with an already-claimed task. Neither slot can be renewed,
+    # claimed or consumed on the new Hub, including after a lost receipt.
+    legacy_id = op()
+    legacy = confirmed(await send("dispatcher", "room_team_launch", room_id=room_id, operation_id=legacy_id,
+                                  title="Stale positions", brief="Two slots", api_members=[openai, gemini],
+                                  lanes=[{"member": openai, "work": "A"}, {"member": gemini, "work": "B"}]))
+    held, idle = legacy["task_ids"]
+    old_key = confirmed(await send(openai, "task_claim", task_id=held))["claim_token"]
+    with sqlite3.connect(hub.DB_PATH) as db:
+        db.executemany("INSERT INTO room_team_origin VALUES(?,?)", [(held, "Another Mac"), (idle, "")])
+        initial = db.execute("SELECT * FROM room_team_api_slots WHERE operation_id=? ORDER BY task_id",
+                             (legacy_id,)).fetchall()
+        assert len(initial) == 2 and all(row[-1] is None for row in initial)
+    for member, task_id in ((openai, held), (gemini, idle)):
+        stopped = confirmed(await send(member, "task_team_api_poll", room_id=room_id,
+                                       operation_id=legacy_id, task_id=task_id))
+        assert stopped["action"] == "stop"
+    denied(await send(gemini, "task_claim", task_id=idle))
+    old_context = confirmed(await send(openai, "task_team_context", task_id=held, claim_token=old_key))
+    assert old_context.get("local_api_slot") is None and old_context["transferred_memory"] == "Another Mac"
+    for _ in range(2):
+        denied(await send(openai, "run_start", task_id=held, claim_token=old_key))
+    with sqlite3.connect(hub.DB_PATH) as db:
+        assert not db.execute("SELECT 1 FROM runs WHERE task_id IN (?,?)", (held, idle)).fetchone()
+        assert db.execute("SELECT * FROM room_team_api_slots WHERE operation_id=? ORDER BY task_id",
+                          (legacy_id,)).fetchall() == initial
+    print("PASS stale Mac handoff API slots stopped before renewal, claim or repeated run_start")
 
     move_plan = confirmed(await send("dispatcher", "room_team_launch", room_id=room_id,
                                      title="Across Macs", brief="Keep this goal", operation_id=op(),
@@ -351,6 +385,28 @@ async def scenario(port, dispatcher):
               "operation_id": batch["id"], "lanes": [{"member": "other-ai", "work": batch["items"][0]["work"]}],
               "reviewer": {"member": "muse-c", "work": "Review"},
               "resume": {"memory": batch["memory"], "checkpoints": [i["checkpoint"] for i in batch["items"]]}}
+    # Use the genuine transfer payload in a valid room with an API member,
+    # bypassing the App and its confirmation UI. Even repeated attempts must
+    # leave the operation available for a non-API handoff, with no side effects.
+    def team_counts():
+        with sqlite3.connect(hub.DB_PATH) as db:
+            return tuple(db.execute("SELECT COUNT(*) FROM " + table).fetchone()[0] for table in (
+                "tasks", "room_team_lanes", "room_team_operations", "room_team_origin", "room_team_api_slots", "runs"))
+
+    original_counts = team_counts()
+    for primary, backups, reviewer in ((openai, [], "muse-c"), ("other-ai", [openai], "muse-c"),
+                                       ("other-ai", [], openai)):
+        paid = {**resume, "room_id": room_id,
+                "lanes": [{"member": primary, "work": batch["items"][0]["work"], "backups": backups}],
+                "reviewer": {"member": reviewer, "work": "Review"}, "api_members": [openai]}
+        for _ in range(2):
+            refusal = await send("dispatcher", "room_team_launch", **paid)
+            assert "跨 Mac" in refusal.get("error", ""), refusal
+        denied(await send("dispatcher", "room_team_launch", **{**paid, "api_members": []}))
+        del paid["api_members"]
+        denied(await send("dispatcher", "room_team_launch", **paid))
+        assert team_counts() == original_counts
+    print("PASS Mac handoff blocks API primary, standby and review without creating tasks or slots")
     denied(await send("dispatcher", "room_team_launch", **{**resume, "resume": {"memory": "x", "checkpoints": []}}))
     new_plan = confirmed(await send("dispatcher", "room_team_launch", **resume))
     assert confirmed(await send("dispatcher", "room_team_launch", **resume))["replayed"]
@@ -359,7 +415,7 @@ async def scenario(port, dispatcher):
     new_key = confirmed(await send("other-ai", "task_claim", task_id=moved_task))["claim_token"]
     context = confirmed(await send("other-ai", "task_team_context", task_id=moved_task, claim_token=new_key))
     assert context["checkpoint"]["body"] == "Resume at section 4"
-    assert "Accepted evidence" in context["transferred_memory"]
+    assert "Accepted evidence" in context["transferred_memory"] and context.get("local_api_slot") is None
     assert "Room-only decision" in context["transferred_memory"] and context["summary"]["decided"] == []
     print("PASS Mac handoff preview, atomic stop, same-device recovery, replay and scoped task history")
 

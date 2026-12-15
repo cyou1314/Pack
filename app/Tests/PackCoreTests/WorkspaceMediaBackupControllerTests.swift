@@ -17,6 +17,8 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         var creates = 0
         var allocations = 0
         var authorizeReads = true
+        var objectReads = 0
+        var beforeNextObjectRead: (() throws -> Void)?
         var loseOnCreate: Int?
         var properties: [String: [String: String]] = [:]
 
@@ -84,6 +86,10 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
                 }
                 return try JSONSerialization.data(withJSONObject: ["id": id])
             default:
+                objectReads += 1
+                let probe = beforeNextObjectRead
+                beforeNextObjectRead = nil
+                try probe?()
                 XCTAssertTrue(url.path.hasPrefix("/drive/v3/files/"))
                 XCTAssertEqual(query["alt"], "media")
                 let remote = folder.appendingPathComponent(url.lastPathComponent)
@@ -271,6 +277,77 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         print("PASS recovered media catalog: reviewed 65 MiB file, current epoch and read authorization, non-overwriting explicit copy")
         print("PASS media backup scope: blank listing leaves no files, full restore and different desktop client block writes")
         print("PASS selected 65 MiB Drive fixture: two workspaces, preallocation, lost ACK resume, authenticated staged restore")
+    }
+
+    func testApprovalScopeAndStagedBytesStayPinnedBeforeAnyUpload() async throws {
+        let fm = FileManager.default
+        let root = try directory(fm.temporaryDirectory, UUID().uuidString)
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let trial = try directory(root, "trial")
+        let stash = trial.appendingPathComponent("Agents/LargeMediaBackup", isDirectory: true)
+        let source = root.appendingPathComponent("selected-fixture.mp4")
+        let content = Data(repeating: 7, count: 512)
+        try content.write(to: source)
+        let cloud = try DriveFixture(root.appendingPathComponent("appData"))
+        let workspace = UUID(), epoch = UUID()
+        func controller(subject: String = "fixture-account", client: String = "fixture-desktop-client",
+                        selectedEpoch: UUID? = nil, origin: UUID? = nil) -> WorkspaceMediaBackupController {
+            WorkspaceMediaBackupController(files: cloud.client(subject: subject, clientID: client),
+                                           origin: origin ?? workspace, root: stash, trial: trial, epoch: selectedEpoch ?? epoch,
+                                           checkContent: { _, _ in })
+        }
+
+        let reviewed = try controller().review([source])
+        for mismatched in [controller(subject: "unrelated-account"), controller(client: "another-oauth-client"),
+                           controller(selectedEpoch: UUID()), controller(origin: UUID())] {
+            do {
+                _ = try await mismatched.prepare(reviewed)
+                XCTFail("a choice from a different session/scope is not approval")
+            } catch WorkspaceIssue.unavailable {}
+        }
+        XCTAssertEqual(cloud.allocations, 0)
+        XCTAssertEqual(cloud.objectReads, 0)
+        XCTAssertEqual(cloud.creates, 0)
+        XCTAssertFalse(fm.fileExists(atPath: stash.path))
+
+        // Another controller in the same verified scope can proceed; labels
+        // do not bind to a transient OAuth access token that may renew.
+        let current = controller()
+        let id = try await current.prepare(reviewed)
+        let dir = stash.appendingPathComponent(id.uuidString, isDirectory: true)
+        let staged = try XCTUnwrap(fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+                                   .first(where: { $0.lastPathComponent.hasPrefix("approved-") }))
+        func setFirstByte(_ value: UInt8) throws {
+            let handle = try FileHandle(forWritingTo: staged)
+            defer { try? handle.close() }
+            try handle.seek(toOffset: 0)
+            try handle.write(contentsOf: Data([value]))
+        }
+        try setFirstByte(9)
+        do {
+            _ = try await current.resume(id)
+            XCTFail("no Drive request may start before the approved local revision verifies")
+        } catch WorkspaceLargeMediaArchive.Issue.sourceChanged {}
+        XCTAssertEqual(cloud.objectReads, 0)
+        XCTAssertEqual(cloud.creates, 0)
+
+        // Synthetic disk edit after the whole-file local check but before
+        // the first useful read. A changed chunk never reaches create.
+        try setFirstByte(7)
+        cloud.beforeNextObjectRead = { try setFirstByte(9) }
+        do {
+            _ = try await current.resume(id)
+            XCTFail("the exact returned chunk must still match the frozen fingerprint")
+        } catch WorkspaceLargeMediaArchive.Issue.sourceChanged {}
+        XCTAssertEqual(cloud.objectReads, 1)
+        XCTAssertEqual(cloud.creates, 0)
+        XCTAssertEqual(try Data(contentsOf: source), content)
+
+        try setFirstByte(7)
+        _ = try await current.resume(id)
+        XCTAssertEqual(cloud.allocations, 1)
+        XCTAssertEqual(cloud.creates, 4)
+        print("PASS approved media byte fence: wrong client/account/epoch/workspace and changed stage block before upload")
     }
 
     func testVerifiedPNGPickerAndCorruptRecoveredCopyRefusal() async throws {
