@@ -1,9 +1,11 @@
 """Loopback-only HTTPS rehearsal, never imported by the Pack App or live Hub."""
+import base64
 import hashlib
 import hmac
 import http.client
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import re
 import secrets
 import sqlite3
 import ssl
@@ -18,6 +20,8 @@ from coordination import Refused, hexval, message, require
 
 _PATH = "/fixture/coordination/v1"
 _LIMIT = 4096
+_READINESS = "/fixture/readiness/v1"
+_NONCE = re.compile(r"[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}")
 _FIELDS = {"device", "seq", "issued", "op", "origin", "digest", "fence", "proof"}
 
 
@@ -66,9 +70,27 @@ class PairingDesk:
             self.coord.enroll(device)
 
 
+def readiness_message(nonce, ledger, certificate):
+    return f"PackFixtureReadiness/v1|{nonce}|{ledger}|{certificate}".encode("ascii")
+
+
+class FixtureReadiness:
+    """Inert signing fixture; deliberately holds no ledger handle or device key."""
+
+    def __init__(self, ledger, certificate, signing_key):
+        require(hexval(ledger, 64) and hexval(certificate, 64))
+        self.ledger, self.certificate, self.signing_key = ledger, certificate, signing_key
+
+    def respond(self, data):
+        require(set(data) == {"nonce"} and isinstance(data["nonce"], str)
+                and _NONCE.fullmatch(data["nonce"]) is not None)
+        signature = self.signing_key.sign(readiness_message(data["nonce"], self.ledger, self.certificate))
+        return {"signature": base64.b64encode(signature).decode("ascii")}
+
+
 class LoopbackHub(HTTPServer):
-    def __init__(self, coord, context):
-        self.coord = coord
+    def __init__(self, coord, context, *, readiness=None):
+        self.coord, self.readiness = coord, readiness
         self.drop_reply = None  # injected by the rehearsal only, not a request field
         self.tls = context
         self.tls.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -95,7 +117,8 @@ class _Handler(BaseHTTPRequestHandler):
         pass  # Do not log signed bodies or device data.
 
     def do_POST(self):
-        if self.path != _PATH:
+        readiness = self.path == _READINESS and self.server.readiness is not None
+        if self.path != _PATH and not readiness:
             self._reply(404, {})
             return
         try:
@@ -108,6 +131,9 @@ class _Handler(BaseHTTPRequestHandler):
             data = self.rfile.read(size)
             require(len(data) == size)
             packet = _json_read(data)
+            if readiness:
+                self._reply(200, self.server.readiness.respond(packet))
+                return
             require(set(packet) == _FIELDS)
             state, fence = self.server.coord.request(**packet)
         except (ValueError, TypeError, RecursionError):
