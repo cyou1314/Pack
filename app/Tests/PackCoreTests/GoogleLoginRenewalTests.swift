@@ -171,7 +171,8 @@ final class GoogleLoginRenewalTests: XCTestCase {
             }, save: { _ in XCTFail("missing replacement must preserve old token") },
             invalidated: { _, reason in
                 XCTAssertEqual(reason, .revoked)
-                XCTAssertNoThrow(try reopened.forget())
+                do { try reopened.forget() }
+                catch { XCTFail("failed to remove revoked fixture grant: \(error)") }
             })
         let user = try await broker.access()
         XCTAssertEqual(user.subject, subject)

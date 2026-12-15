@@ -39,6 +39,24 @@ enum WorkspaceRecovery {
         try stage(data, state: state, session: session)
     }
 
+    static func confirmManual(_ data: Data, state: AppState, session: PackTrialLaunch.Session,
+                               expected: GoogleIdentity,
+                               current: @MainActor () -> GoogleIdentity?,
+                               active: @MainActor () -> PackTrialLaunch.Session?,
+                               stillReady: @MainActor () -> Bool,
+                               authorize: @MainActor () async throws -> GoogleIdentity) async throws {
+        try requireIdentity(expected, current: current(), session: session, active: active())
+        guard stillReady(), !isOccupied(state, session: session) else { throw WorkspaceIssue.occupied }
+        let access = try await authorize()
+        // Authentication may suspend while a token is renewed. Never stage a
+        // restore based on the pre-await selection, sign-in or local drafts.
+        try Task.checkCancellation()
+        try requireIdentity(expected, current: current(), session: session, active: active())
+        guard expected.matchesSession(access), access.expires > Date(),
+              GoogleOAuth.validToken(access.token), stillReady() else { throw WorkspaceIssue.unavailable }
+        try stage(data, state: state, session: session)
+    }
+
     static func stage(_ data: Data, state: AppState, session: PackTrialLaunch.Session) throws {
         guard state.mediaTrialSession == session else { throw WorkspaceIssue.unavailable }
         guard !isOccupied(state, session: session) else { throw WorkspaceIssue.occupied }
@@ -206,16 +224,18 @@ struct WorkspacePanel: View {
     }
 
     private func restore() {
-        guard let preview, preview.file == selected?.id, operation == nil,
+        guard let preview, let drive = account.drive, preview.file == selected?.id, operation == nil,
               !account.busy, !account.history.busy else { return }
-        do {
-            try WorkspaceRecovery.stageManual(preview.contents, state: state, session: session,
-                                              expected: preview.identity, current: account.drive?.identity,
-                                              active: PackTrialLaunch.current.session)
+        perform(drive) {
+            notice = "正在核对登录和空白工作区…"
+            try await WorkspaceRecovery.confirmManual(preview.contents, state: state, session: session,
+                expected: preview.identity, current: { account.drive?.identity },
+                active: { PackTrialLaunch.current.session },
+                stillReady: { preview.file == selected?.id && !account.busy && !account.history.busy },
+                authorize: { try await drive.renewal.access() })
             account.history.stop()
             notice = "已准备好恢复。请退出 Pack，让启动器重新打开工作区。"
             NSApplication.shared.terminate(nil)
-        } catch let issue as WorkspaceIssue { notice = issue.localizedDescription }
-        catch { notice = "无法准备恢复，请检查空白工作区和磁盘可用空间。" }
+        }
     }
 }

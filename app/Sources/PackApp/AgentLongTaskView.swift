@@ -238,25 +238,27 @@ struct AgentLongTaskView: View {
     private func controls(_ job: AgentLongTaskSnapshot, queue: AgentLongTaskQueue) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                switch job.phase {
-                case .queued:
-                    Button(job.inFlight == nil ? "暂停" : "完成当前项后暂停") {
-                        run { try await queue.pause(job.id) }
+                if !job.restoredReadOnly {
+                    switch job.phase {
+                    case .queued:
+                        Button(job.inFlight == nil ? "暂停" : "完成当前项后暂停") {
+                            run { try await queue.pause(job.id) }
+                        }
+                    case .paused, .blocked, .expired:
+                        Button(job.deadline <= Date() ? "续期…" : "继续") {
+                            if job.deadline <= Date() { confirmation = .renew }
+                            else { run { try await queue.resume(job.id) } }
+                        }
+                        .disabled(job.inFlight != nil)
+                    case .budget:
+                        TextField("新的总预算（美元）", text: $newBudget).frame(width: 140)
+                        Button("续批预算…") { confirmation = .increase }
+                            .disabled(Self.parseBudget(newBudget).map { $0 <= job.budgetMicrosUSD } ?? true)
+                    case .needsReview:
+                        Button("处理当前项…") { confirmation = .skip }
+                    case .finished:
+                        EmptyView()
                     }
-                case .paused, .blocked, .expired:
-                    Button(job.deadline <= Date() ? "续期…" : "继续") {
-                        if job.deadline <= Date() { confirmation = .renew }
-                        else { run { try await queue.resume(job.id) } }
-                    }
-                    .disabled(job.inFlight != nil)
-                case .budget:
-                    TextField("新的总预算（美元）", text: $newBudget).frame(width: 140)
-                    Button("续批预算…") { confirmation = .increase }
-                        .disabled(Self.parseBudget(newBudget).map { $0 <= job.budgetMicrosUSD } ?? true)
-                case .needsReview:
-                    Button("处理当前项…") { confirmation = .skip }
-                case .finished:
-                    EmptyView()
                 }
                 if job.phase != .queued && job.phase != .finished {
                     Button("结束并保留…") { confirmation = .finish }
@@ -272,7 +274,10 @@ struct AgentLongTaskView: View {
                     }
                 }
             }
-            if job.phase == .blocked {
+            if job.restoredReadOnly && job.phase != .finished {
+                Text("从备份恢复的任务仅保留记录，不能在这台 Mac 继续执行。你仍可查看、结束或导出。")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if job.phase == .blocked {
                 Text("请核对 Agent 仍使用原模型，凭证有效，工作区可写。恢复存储后可重开 Pack。")
                     .font(.caption)
             } else if job.phase == .paused && job.inFlight != nil {

@@ -101,13 +101,13 @@ final class WorkspaceDeviceTests: XCTestCase {
         try b.receive(early, session: ticket, timing: timing(122, 123))
         XCTAssertEqual(try row(b, reg.id, 123).presence, .unknown)
         XCTAssertEqual(try row(b, reg.id, 8).presence, .unknown) // clock rollback
-        let invalid: [Directory.Timing?] = [
-            nil, timing(10, 11, age: -1), timing(11, 12, age: 120),
-            timing(14, 13), timing(15, 135), timing(135, 136, age: 119)
+        let invalid: [(Directory.Timing?, Double)] = [
+            (nil, 9), (timing(10, 11, age: -1), 11), (timing(11, 12, age: 120), 12),
+            (timing(14, 13), 13), (timing(15, 135), 135), (timing(135, 136, age: 119), 136)
         ]
-        for sample in invalid {
+        for (sample, observedAt) in invalid {
             try b.receive(a.heartbeat(), session: ticket, timing: sample)
-            XCTAssertEqual(try row(b, reg.id, sample?.receivedAt ?? 9).presence, .unknown)
+            XCTAssertEqual(try row(b, reg.id, observedAt).presence, .unknown)
         }
         try b.receive(a.heartbeat(), session: ticket, timing: timing(136, 137))
         XCTAssertEqual(try row(b, reg.id, 137).presence, .online)

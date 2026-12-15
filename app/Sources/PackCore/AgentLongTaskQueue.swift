@@ -133,6 +133,7 @@ package struct AgentLongTaskSnapshot: Identifiable, Equatable, Sendable {
     package let deadline: Date
     package let budgetMicrosUSD: Int64
     package let items: [Item]
+    package var restoredReadOnly: Bool = false
     package var completed: Int { items.filter { $0.state == .completed }.count }
     package var omitted: Int { items.filter { $0.state == .omitted }.count }
 }
@@ -236,7 +237,8 @@ package actor AgentLongTaskQueue {
             inFlight: inFlight, waitingForNetwork: phase == .queued && !online && inFlight == nil,
             retryAfter: phase == .queued && online && inFlight == nil ? job.retry?.notBefore : nil,
             deadline: job.deadline, budgetMicrosUSD: job.budgetMicrosUSD,
-            items: job.steps.map { .init(id: $0.id, source: $0.source, state: $0.state) })
+            items: job.steps.map { .init(id: $0.id, source: $0.source, state: $0.state) },
+            restoredReadOnly: job.requiresDispatchAuthority == true)
     }
 
     package func costs(jobID: UUID) async -> [AgentCostReservation] {

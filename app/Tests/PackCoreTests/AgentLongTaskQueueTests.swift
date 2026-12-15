@@ -200,6 +200,7 @@ final class AgentLongTaskQueueTests: XCTestCase {
         }
         await restored.waitForWorker()
         let delivery = try await restored.delivery(id)
+        XCTAssertTrue(delivery.snapshot.restoredReadOnly)
         XCTAssertEqual(delivery.items[1].id, origin)
         XCTAssertEqual(delivery.items.map(\.evidence), [.saved, .unverified, .unverified])
         XCTAssertTrue(delivery.next.contains("不能续跑"))
