@@ -190,9 +190,15 @@ final class GoogleLoginRenewalTests: XCTestCase {
         locked = true
         XCTAssertThrowsError(try reopened.forget())
         XCTAssertNotNil(stored)
+        XCTAssertTrue(reopened.cleanupPending)
         let before = reads
         XCTAssertNil(try openVault(preferences).restore(clientID: client))
         XCTAssertEqual(reads, before)
+        locked = false
+        let retry = openVault(preferences)
+        try retry.forget()
+        XCTAssertFalse(retry.cleanupPending)
+        XCTAssertNil(stored)
         print("PASS Google vault: explicit opt-in, reopen, revocation and locked-keychain sign-out")
     }
 

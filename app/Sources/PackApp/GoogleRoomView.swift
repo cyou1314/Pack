@@ -23,6 +23,7 @@ final class PackGoogleAccount: ObservableObject {
     private var attemptedRestore = false
 
     var isRemembered: Bool { GoogleLoginVault.current.enabled }
+    var cleanupPending: Bool { GoogleLoginVault.current.cleanupPending }
 
     private func desktopClient() throws -> GoogleDesktopClient {
         if let data = try GoogleDeviceVault.read("desktop-client") {
@@ -46,7 +47,7 @@ final class PackGoogleAccount: ObservableObject {
             let data = try Data(contentsOf: url)
             let client = try GoogleDesktopClient.read(data)
             let config = try JSONEncoder().encode(["installed": client])
-            if GoogleLoginVault.current.enabled { try GoogleLoginVault.current.forget() }
+            try GoogleLoginVault.current.forget()
             rememberLogin = false
             try GoogleDeviceVault.insert(config, account: "desktop-client", replace: true)
             message = "已配置桌面客户端，可以使用 Google 登录。"
@@ -65,7 +66,7 @@ final class PackGoogleAccount: ObservableObject {
         do {
             // An explicit new login invalidates the previous local grant;
             // the renewal will only adopt the chosen, verified subject.
-            if GoogleLoginVault.current.enabled { try GoogleLoginVault.current.forget() }
+            try GoogleLoginVault.current.forget()
             let client = try desktopClient()
             let flow = GoogleBrowserLogin()
             login = flow
@@ -251,6 +252,8 @@ struct GoogleAccountPanel: View {
                                 .disabled(account.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             if account.isRemembered {
                                 Button("重试本机登录") { Task { await account.restoreRemembered(retry: true) } }
+                            }
+                            if account.isRemembered || account.cleanupPending {
                                 Button("清除本机登录") { account.disconnect() }
                             }
                             Button("配置桌面客户端…") { account.configure() }

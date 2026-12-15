@@ -18,6 +18,7 @@ struct GoogleRememberedGrant: Codable, Sendable, Equatable {
 struct GoogleLoginVault {
     private static let slot = "remembered-login-v1"
     private static let consent = "google.rememberedLogin"
+    private static let cleanup = "google.loginCleanupPending"
     let preferences: PackPreferences
     let read: () throws -> Data?
     let put: (Data) throws -> Void
@@ -31,9 +32,10 @@ struct GoogleLoginVault {
     }
 
     var enabled: Bool { preferences.bool(forKey: Self.consent) }
+    var cleanupPending: Bool { preferences.bool(forKey: Self.cleanup) }
 
     func restore(clientID: String) throws -> GoogleRememberedGrant? {
-        guard enabled else { return nil }
+        guard enabled, !cleanupPending else { return nil }
         guard let record = try read(), record.count <= 16_384,
               let grant = try? JSONDecoder().decode(GoogleRememberedGrant.self, from: record)
         else { throw GoogleConnectionError.keychain }
@@ -44,14 +46,19 @@ struct GoogleLoginVault {
     func remember(_ grant: GoogleRememberedGrant) throws {
         try grant.validate(clientID: grant.clientID)
         try put(JSONEncoder().encode(grant))
+        preferences.set(false, forKey: Self.cleanup)
         preferences.set(true, forKey: Self.consent)
     }
 
     func forget() throws {
         // Fail closed even if the Keychain is locked and removal fails.
+        let shouldErase = enabled || cleanupPending
         preferences.set(false, forKey: Self.consent)
+        guard shouldErase else { return }
+        preferences.set(true, forKey: Self.cleanup)
         _ = preferences.store.synchronize()
         try erase()
+        preferences.set(false, forKey: Self.cleanup)
     }
 }
 
