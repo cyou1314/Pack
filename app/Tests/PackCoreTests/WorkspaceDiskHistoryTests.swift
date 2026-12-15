@@ -147,6 +147,12 @@ final class WorkspaceDiskHistoryTests: XCTestCase {
         guard root.lastPathComponent.hasPrefix("pack-trial-zero-cost-") else { throw HistoryIssue.invalid }
         let suite = "com.cyou.pack.integration." + root.lastPathComponent
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        if phase == "manual-stage" {
+            defer { store.removePersistentDomain(forName: suite) }
+            try await stageManualFixture(root, defaults: store)
+            try Data(phase.utf8).write(to: root.appendingPathComponent("phase-ok"), options: .withoutOverwriting)
+            return
+        }
         let a = try TrialDevice(root.appendingPathComponent("trial workspace"), defaults: store)
         let b = try TrialDevice(root.appendingPathComponent("journal"), defaults: store)
         let c = try TrialDevice(root.appendingPathComponent("rollback"), defaults: store)
@@ -155,6 +161,98 @@ final class WorkspaceDiskHistoryTests: XCTestCase {
         if phase == "verify-c" { store.removePersistentDomain(forName: suite) }
         _ = store.synchronize()
         try Data(phase.utf8).write(to: root.appendingPathComponent("phase-ok"), options: .withoutOverwriting)
+    }
+
+    @MainActor
+    private func verifyRestoreGuards(_ state: AppState, session: PackTrialLaunch.Session,
+                                     attempt: @MainActor () throws -> Void) throws {
+        let request = session.workspace.appendingPathComponent(".pack-restore-request")
+        func assertOccupied(_ label: String) {
+            XCTAssertThrowsError(try attempt(), label) { error in
+                guard case .occupied? = error as? WorkspaceIssue else {
+                    return XCTFail("Wrong refusal for \(label): \(error)")
+                }
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: request.path), label)
+        }
+        state.draftMessage = "ordinary draft"
+        assertOccupied("ordinary draft")
+        XCTAssertEqual(state.draftMessage, "ordinary draft")
+        state.draftMessage = ""
+        state.draftMessage = "采用这张图作为角色参考，服装：白衬衫"
+        state.draftMessage = "local private correction"
+        assertOccupied("private role draft")
+        XCTAssertTrue(state.hasCharacterDrafts)
+        XCTAssertEqual(state.draftMessage, "local private correction")
+        state.draftMessage = "忘记角色参考"
+        state.submitComposer()
+        XCTAssertFalse(state.hasCharacterDrafts)
+
+        let room = state.currentRoom
+        state.attachmentsByRoom[room] = [PendingAttachment(id: UUID(), url: request)]
+        assertOccupied("selected attachment")
+        state.attachmentsByRoom[room] = []
+        state.replyByRoom[room] = ReplySnapshot(author: "owner", text: "draft quoted text")
+        assertOccupied("unsent reply")
+        state.replyByRoom[room] = nil
+        state.sendingMessage = "in flight"
+        assertOccupied("active send")
+        state.sendingMessage = nil
+        state.inlineTaskSending = true
+        assertOccupied("active assignment")
+        state.inlineTaskSending = false
+        let message = FailedChatMessage(id: UUID(), room: room, body: "unsent", wireBody: "unsent",
+                                        reply: nil, attachments: [])
+        state.failedMessagesByRoom[room] = [message]
+        assertOccupied("failed unsent message")
+        XCTAssertEqual(state.failedMessagesByRoom[room]?.first?.id, message.id)
+        state.failedMessagesByRoom[room] = []
+        state.rooms = [RoomItem(id: 2, name: "another-room", lastMessageId: 0)]
+        assertOccupied("known nonempty workspace")
+        state.rooms = []
+    }
+
+    @MainActor
+    private func stageManualFixture(_ root: URL, defaults: UserDefaults) async throws {
+        let device = try TrialDevice(root.appendingPathComponent("clean"), defaults: defaults)
+        let source = root.appendingPathComponent("manual-source.json")
+        let size = try XCTUnwrap(source.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+        let id = String(repeating: "c", count: 32)
+        let header = WorkspaceHeader(id: id, drafts: ["trial-team": "manual draft"], seen: [:],
+                                      room: "trial-team", repository: nil)
+        let content = try await WorkspaceArchive.pack(file: source, bytes: size, prefs: header)
+        let owner = GoogleIdentity(subject: "fixture-account", email: "fixture@example.test",
+                                   token: "fixture-token", expires: Date().addingTimeInterval(120))
+        let other = GoogleIdentity(subject: "other-account", email: "other@example.test",
+                                   token: owner.token, expires: owner.expires)
+        let newer = GoogleIdentity(subject: owner.subject, email: owner.email,
+                                   token: "new-fixture-token", expires: owner.expires)
+        let expired = GoogleIdentity(subject: owner.subject, email: owner.email, token: owner.token,
+                                     expires: Date().addingTimeInterval(-120))
+        let key = SymmetricKey(size: .bits256)
+        let ciphertext = try WorkspaceArchive.seal(content, key: key, subject: owner.subject, id: id)
+        let keyBytes = key.withUnsafeBytes { Data($0) }
+        XCTAssertThrowsError(try WorkspaceArchive.open(ciphertext, key: keyBytes, subject: other.subject, id: id))
+        let preview = try WorkspaceArchive.open(ciphertext, key: keyBytes, subject: owner.subject, id: id)
+        _ = try WorkspaceArchive.summary(preview, id: id)
+        let state = device.reopen()
+        let session = device.session
+        for rejected in [other, newer, expired] {
+            XCTAssertThrowsError(try WorkspaceRecovery.stageManual(preview, state: state, session: session,
+                                                                   expected: owner, current: rejected, active: session))
+        }
+        XCTAssertThrowsError(try WorkspaceRecovery.stageManual(preview, state: state, session: session,
+                                                               expected: owner, current: owner, active: nil))
+        let attempt: @MainActor () throws -> Void = {
+            try WorkspaceRecovery.stageManual(preview, state: state, session: session,
+                                             expected: owner, current: owner, active: session)
+        }
+        try verifyRestoreGuards(state, session: session, attempt: attempt)
+        try attempt()
+        let request = session.workspace.appendingPathComponent(".pack-restore-request")
+        XCTAssertEqual(try Data(contentsOf: request), preview)
+        XCTAssertThrowsError(try attempt())
+        XCTAssertEqual(try Data(contentsOf: request), preview)
     }
 
     @MainActor
@@ -195,8 +293,14 @@ final class WorkspaceDiskHistoryTests: XCTestCase {
             let selected = try XCTUnwrap(graph.versions.first { graph.tips.contains($0.id) })
             let remote = try await journal.content(selected)
             XCTAssertNil(try device.coordinator.checkpoint(journal, session: device.session))
-            XCTAssertTrue(device.reopen().roomDrafts.isEmpty)
-            try device.coordinator.stageRestore(remote, version: selected.id, history: journal, session: device.session)
+            let state = device.reopen()
+            XCTAssertTrue(state.roomDrafts.isEmpty)
+            let attempt: @MainActor () throws -> Void = {
+                try device.coordinator.stageRestore(remote, version: selected.id, history: journal,
+                                                    state: state, session: device.session)
+            }
+            if phase == "stage-b" { try verifyRestoreGuards(state, session: device.session, attempt: attempt) }
+            try attempt()
         case "adopt-b", "restart-b", "verify-c":
             let device = phase == "verify-c" ? c : b
             let state = device.reopen()
