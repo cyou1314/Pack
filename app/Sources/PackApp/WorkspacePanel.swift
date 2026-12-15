@@ -8,13 +8,8 @@ import SwiftUI
 @MainActor
 enum WorkspaceRecovery {
     static func requireIdentity(_ expected: GoogleIdentity, current: GoogleIdentity?,
-                                session: PackTrialLaunch.Session, active: PackTrialLaunch.Session?,
-                                now: Date = Date()) throws {
-        guard active == session, let current,
-              !expected.subject.isEmpty, !expected.token.isEmpty,
-              current.subject == expected.subject, current.token == expected.token,
-              expected.expires > now, current.expires > now
-        else { throw WorkspaceIssue.unavailable }
+                                session: PackTrialLaunch.Session, active: PackTrialLaunch.Session?) throws {
+        guard active == session, expected.matchesSession(current) else { throw WorkspaceIssue.unavailable }
     }
 
     static func hasPendingWork(_ state: AppState) -> Bool {
@@ -108,8 +103,7 @@ struct WorkspacePanel: View {
                         })) {
                             ForEach(backups) { item in Text(label(item)).tag(item.id) }
                         }.disabled(operation != nil)
-                        if let preview, preview.file == file.id, preview.identity.subject == drive.identity.subject,
-                           preview.identity.token == drive.identity.token {
+                        if let preview, preview.file == file.id, preview.identity.matchesSession(drive.identity) {
                             Text(preview.summary).font(.callout)
                             Button("恢复到空白工作区并重新打开 Pack…") { confirmRestore = true }
                                 .disabled(occupied || operation != nil || account.busy)
@@ -134,7 +128,7 @@ struct WorkspacePanel: View {
             }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
         }
         .onAppear { showReceipt() }
-        .onChange(of: account.drive?.identity.token) { _, _ in
+        .onChange(of: account.drive?.identity.epoch) { _, _ in
             operation?.cancel()
             preview = nil
             choice = ""
@@ -165,13 +159,13 @@ struct WorkspacePanel: View {
     }
 
     private func perform(_ drive: PackDrive, action: @escaping @MainActor () async throws -> Void) {
-        guard operation == nil, drive.identity.token == account.drive?.identity.token else { return }
+        guard operation == nil, drive.identity.matchesSession(account.drive?.identity) else { return }
         preview = nil
         operation = Task {
             defer { operation = nil }
             do { try await action() }
             catch {
-                guard drive.identity.token == account.drive?.identity.token else { return }
+                guard drive.identity.matchesSession(account.drive?.identity) else { return }
                 if Task.isCancelled { notice = "操作已停止，请刷新备份列表核对。" }
                 else if let issue = error as? WorkspaceIssue { notice = issue.localizedDescription }
                 else if let issue = error as? GoogleConnectionError { notice = issue.localizedDescription }
@@ -190,9 +184,9 @@ struct WorkspacePanel: View {
             notice = "正在加密并保存到 Google Drive…"
             try await drive.saveWorkspace(contents, id: header.id)
             try Task.checkCancellation()
-            guard drive.identity.token == account.drive?.identity.token else { return }
+            guard drive.identity.matchesSession(account.drive?.identity) else { return }
             await account.refresh()
-            guard drive.identity.token == account.drive?.identity.token else { return }
+            guard drive.identity.matchesSession(account.drive?.identity) else { return }
             choice = backups.first { $0.name == "workspace-" + header.id }?.id ?? ""
             notice = choice.isEmpty ? "已提交备份，请刷新列表核对。" : "工作空间已保存。请在新 Mac 登录同一账号并检查备份。"
         }
