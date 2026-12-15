@@ -341,12 +341,50 @@ final class WorkspaceDiskHistoryTests: XCTestCase {
             XCTAssertNil(try device.coordinator.checkpoint(journal, session: device.session))
             let state = device.reopen()
             XCTAssertTrue(state.roomDrafts.isEmpty)
+            let session = device.session
+            let expected = GoogleIdentity(subject: drive.historySubject, email: "fixture@example.test",
+                                          token: "fixture-cached-access", expires: Date().addingTimeInterval(120))
+            var current = expected.accountLabel
+            var refreshes = 0
+            let broker = GoogleLoginRenewal(clientID: expected.clientID, subject: expected.subject,
+                epoch: expected.epoch, identity: expected, exchange: { _ in
+                    refreshes += 1
+                    throw GoogleConnectionError.revoked
+                }, save: { _ in XCTFail("the fixture must not save a refresh token") },
+                invalidated: { _, _ in XCTFail("valid access was rejected") })
+            let authorization = try await WorkspaceRecovery.authorize(expected.accountLabel,
+                current: { current }, session: session, active: { session }, access: { try await broker.access() })
+            XCTAssertEqual(refreshes, 0)
             let attempt: @MainActor () throws -> Void = {
                 try device.coordinator.stageRestore(remote, version: selected.id, history: journal,
-                                                    state: state, session: device.session)
+                    state: state, session: session, authorization: authorization, expected: expected.accountLabel,
+                    current: current, active: session)
             }
-            if phase == "stage-b" { try verifyRestoreGuards(state, session: device.session, attempt: attempt) }
+            if phase == "stage-b" {
+                try verifyRestoreGuards(state, session: session, attempt: attempt)
+                current = expected.withEpoch(UUID()).accountLabel
+                XCTAssertThrowsError(try attempt())
+                current = expected.accountLabel
+                XCTAssertThrowsError(try WorkspaceRecovery.validate(authorization, expected: expected.accountLabel,
+                    current: current, session: session, active: session, now: Date().addingTimeInterval(240)))
+                XCTAssertThrowsError(try WorkspaceRecovery.validate(authorization, expected: expected.accountLabel,
+                    current: current, session: session, active: c.session))
+                XCTAssertFalse(FileManager.default.fileExists(
+                    atPath: session.workspace.appendingPathComponent(".pack-restore-request").path))
+                do {
+                    _ = try await WorkspaceRecovery.authorize(expected.accountLabel,
+                        current: { current }, session: session, active: { session }, access: {
+                            current = expected.withEpoch(UUID()).accountLabel
+                            return expected
+                        })
+                    XCTFail("history authorization cannot outlive account re-selection")
+                } catch { XCTAssertTrue(error is WorkspaceIssue) }
+                current = expected.accountLabel
+            }
             try attempt()
+            if phase == "stage-b" {
+                print("PASS history restore authorization: cached bearer without exchange, re-selection and expiry held, valid receipt staged")
+            }
         case "adopt-b", "restart-b", "verify-c":
             let device = phase == "verify-c" ? c : b
             let state = device.reopen()
