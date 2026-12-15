@@ -51,8 +51,9 @@ final class HubPresenceSession {
     }
 
     static func local(_ state: AppState, session: PackTrialLaunch.Session) throws -> HubPresenceSession {
-        guard PackTrialLaunch.current.session == session, state.mediaTrialSession == session,
-              let target = state.agentReplyTarget(), target.hubURL == PackTrialLaunch.hubURL else {
+        guard let target = state.agentReplyTarget(),
+              SharedHubPreflight.inspect(session, launched: PackTrialLaunch.current.session,
+                  active: state.mediaTrialSession, ownerEndpoint: target.hubURL).permitsLocalPresence else {
             throw Problem.inactive
         }
         let client = try state.collaborationClient(for: target)
@@ -217,6 +218,7 @@ struct HubPresencePanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
+            SharedHubPreflightPanel(state: state, session: session)
             Text("本机 Hub 会话预览").bold()
             Text("仅显示同一私有试用目录的会话，不是 Google 设备列表。心跳不授予任务或付款权限。")
                 .font(.caption).foregroundStyle(.secondary)
