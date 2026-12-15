@@ -1,9 +1,11 @@
 """Local synthetic CA, two independent signing keys, no external connections."""
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
-from http.client import RemoteDisconnected
+import json
+from http.client import HTTPSConnection, RemoteDisconnected
 from ipaddress import ip_address
 from pathlib import Path
 import sqlite3
@@ -18,7 +20,8 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 from cryptography.x509.oid import NameOID
 
 from coordination import Coordinator, Refused
-from transport import LoopbackClient, LoopbackHub, PairingDesk, pairing_message
+from transport import (FixtureReadiness, LoopbackClient, LoopbackHub, PairingDesk,
+                       pairing_message, readiness_message)
 
 ORIGIN, DIGEST = "ab"*32, "cd"*32
 
@@ -77,8 +80,8 @@ class TransportTests(unittest.TestCase):
         return challenge, proof
 
     @contextmanager
-    def listening(self):
-        with LoopbackHub(self.coord, self.context) as hub:
+    def listening(self, *, readiness=None):
+        with LoopbackHub(self.coord, self.context, readiness=readiness) as hub:
             worker = Thread(target=hub.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
             worker.start()
             try:
@@ -144,6 +147,30 @@ class TransportTests(unittest.TestCase):
             with self.assertRaises(Refused):
                 self.client(hub, 0).request("status", ORIGIN, DIGEST)
             self.assertEqual(self.client(hub, 1).request("recover", ORIGIN, DIGEST), ("unresolved", None))
+
+    def test_inert_readiness_proof_never_mutates_the_ledger(self):
+        key = ed25519.Ed25519PrivateKey.generate()
+        readiness = FixtureReadiness(self.pin, self.fingerprint, key)
+        nonce = "9FE46436-A63A-40B4-B7BF-747B9201458E"
+        before = self.db.read_bytes()
+
+        def post(hub, data):
+            with closing(HTTPSConnection("127.0.0.1", hub.server_port, timeout=3,
+                         context=ssl.create_default_context(cafile=self.ca))) as conn:
+                conn.request("POST", "/fixture/readiness/v1", json.dumps(data),
+                             {"Content-Type": "application/json"})
+                response = conn.getresponse()
+                return response.status, json.loads(response.read())
+
+        with self.listening() as hub:
+            self.assertEqual(post(hub, {"nonce": nonce})[0], 404)
+        with self.listening(readiness=readiness) as hub:
+            code, body = post(hub, {"nonce": nonce})
+            self.assertEqual(code, 200)
+            key.public_key().verify(base64.b64decode(body["signature"]),
+                                    readiness_message(nonce, self.pin, self.fingerprint))
+            self.assertEqual(post(hub, {"nonce": nonce, "op": "start"})[0], 403)
+        self.assertEqual(self.db.read_bytes(), before)
 
     def test_two_connections_share_one_lease(self):
         self.approve(0)
