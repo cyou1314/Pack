@@ -39,8 +39,8 @@ final class HistoryCoordinator: ObservableObject {
 
     private func check(_ drive: PackDrive, _ session: PackTrialLaunch.Session) throws {
         try Task.checkCancellation()
-        guard drive.identity.expires > Date(), PackGoogleAccount.shared.drive?.identity.token == drive.identity.token,
-              session == PackTrialLaunch.current.session else { throw WorkspaceIssue.unavailable }
+        try WorkspaceRecovery.requireIdentity(drive.identity, current: PackGoogleAccount.shared.drive?.identity,
+                                              session: session, active: PackTrialLaunch.current.session)
     }
 
     private func perform(_ work: @escaping @MainActor () async throws -> Void) {
@@ -101,10 +101,10 @@ final class HistoryCoordinator: ObservableObject {
 
     /// The launcher, not the active database, consumes the staged request.
     func stageRestore(_ content: HistoryContent, version: String, history: WorkspaceHistory,
-                      session: PackTrialLaunch.Session) throws {
+                      state: AppState, session: PackTrialLaunch.Session) throws {
         guard prefs.launch.session == session else { throw HistoryIssue.invalid }
         let ticket = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
-        try WorkspaceArchive.stage(content.stageData(ticket: ticket), in: session.workspace)
+        try WorkspaceRecovery.stage(content.stageData(ticket: ticket), state: state, session: session)
         prefs.set(["ticket": ticket, "version": version], forKey: history.checkpointKey() + ".restore")
     }
 
@@ -258,10 +258,9 @@ final class HistoryCoordinator: ObservableObject {
                 status = after.tips == [id] ? "已设为云端最新。未替换本机，可核对后接收。"
                     : "出现并发改动，已保存为独立分支。请再次核对。"
             case .drafts:
-                guard preview.draftOnly, preview.protected, !state.hasCharacterDrafts,
-                      state.draftMessage == (current.header.drafts[state.currentRoom] ?? ""),
-                      state.sendingMessage == nil, !state.inlineTaskSending,
-                      state.replyByRoom.isEmpty, state.attachmentsByRoom.values.allSatisfy({ $0.isEmpty }) else { throw HistoryIssue.changed }
+                guard preview.draftOnly, preview.protected, !WorkspaceRecovery.hasPendingWork(state),
+                      state.draftMessage == (current.header.drafts[state.currentRoom] ?? "")
+                else { throw HistoryIssue.changed }
                 let baseline = try preview.content.baseline()
                 state.roomDrafts = preview.content.header.drafts
                 state.showCurrentDraft()
@@ -270,12 +269,8 @@ final class HistoryCoordinator: ObservableObject {
                 graph = latest
                 status = "已同步核对过的草稿，原版本保留。"
             case .recover:
-                guard !state.hasCharacterDrafts, !state.rooms.contains(where: { $0.name != "pack-main" }),
-                      !state.roomDrafts.values.contains(where: { !$0.isEmpty }),
-                      state.draftMessage.isEmpty, state.sendingMessage == nil, !state.inlineTaskSending,
-                      state.replyByRoom.isEmpty, state.attachmentsByRoom.values.allSatisfy({ $0.isEmpty })
-                else { throw WorkspaceIssue.occupied }
-                try stageRestore(preview.content, version: preview.version.id, history: history, session: session)
+                try stageRestore(preview.content, version: preview.version.id, history: history,
+                                 state: state, session: session)
                 stop()
                 status = "已准备恢复，请退出 Pack，让启动器检查空白工作区并重启。"
                 NSApplication.shared.terminate(nil)
