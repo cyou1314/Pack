@@ -529,10 +529,10 @@ log "python: $PY"
 log "temporary root: $TMP_ROOT"
 log "default suite order: shared-coordination 15 16 17 18 19 23 24 38 39 40 41 42 43 44 45 46"
 
-# The standalone coordination core uses temporary databases only. Running the
-# named test file (rather than discovery) also fails if the file is missing.
+# Isolated coordination uses temporary databases and loopback TLS only.
+# Explicit modules make missing tests fail instead of silently skipping them.
 log "--- shared-coordination: signed devices and task fences, no network"
-if "$PY" -B "$ROOT/runtime/shared-coordination/test_coordination.py" -v; then
+if (cd "$ROOT/runtime/shared-coordination" && "$PY" -B -m unittest -v test_coordination test_transport); then
   record_result "shared-coordination" 0 "isolated task-lock tests passed"
 else
   record_result "shared-coordination" "$?" "isolated task-lock tests failed"
