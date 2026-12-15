@@ -1,0 +1,230 @@
+import CryptoKit
+import Foundation
+import XCTest
+@testable import PackApp
+@testable import PackCore
+
+@MainActor
+final class WorkspaceMediaBackupControllerTests: XCTestCase {
+    @MainActor
+    private final class DriveFixture {
+        enum Fault: Error { case lostACK }
+        let folder: URL
+        var reserved = Set<String>()
+        var creates = 0
+        var allocations = 0
+        var loseOnCreate: Int?
+        var properties: [String: [String: String]] = [:]
+
+        init(_ folder: URL) throws {
+            self.folder = folder
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+        }
+
+        func client(subject: String = "fixture-account", clientID: String = "fixture-desktop-client") -> WorkspaceMediaDriveFiles {
+            WorkspaceMediaDriveFiles(subject: subject, clientID: clientID, authorize: {},
+                exchange: { request, limit in try self.exchange(request, limit: limit) },
+                list: {
+                    self.properties.compactMap { id, tags in
+                        guard tags["app"] == "pack-media-v3" else { return nil }
+                        return PackDrive.File(id: id, name: "pack-media-" + id, appProperties: tags, createdTime: nil)
+                    }
+                })
+        }
+
+        func exchange(_ request: URLRequest, limit: Int) throws -> Data {
+            let url = try XCTUnwrap(request.url)
+            let components = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
+            XCTAssertEqual(url.scheme, "https")
+            XCTAssertEqual(url.host, "www.googleapis.com")
+            let query = Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+            switch url.path {
+            case "/drive/v3/files/generateIds":
+                XCTAssertEqual(query["space"], "appDataFolder")
+                XCTAssertEqual(query["type"], "files")
+                let count = try XCTUnwrap(Int(query["count"] ?? ""))
+                XCTAssertTrue((1...1000).contains(count))
+                allocations += 1
+                let ids = (0..<count).map { _ in UUID().uuidString }
+                for id in ids { XCTAssertTrue(reserved.insert(id).inserted) }
+                return try JSONSerialization.data(withJSONObject: ["space": "appDataFolder", "kind": "drive#generatedIds", "ids": ids])
+            case "/upload/drive/v3/files":
+                XCTAssertEqual(request.httpMethod, "POST")
+                XCTAssertEqual(query["uploadType"], "multipart")
+                let raw = try XCTUnwrap(request.httpBody)
+                let boundary = try XCTUnwrap(request.value(forHTTPHeaderField: "Content-Type")?.components(separatedBy: "boundary=").last)
+                let first = Data("--\(boundary)\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".utf8)
+                let second = Data("\r\n--\(boundary)\r\nContent-Type: application/octet-stream\r\n\r\n".utf8)
+                let end = Data("\r\n--\(boundary)--\r\n".utf8)
+                XCTAssertTrue(raw.starts(with: first))
+                XCTAssertEqual(raw.suffix(end.count), end)
+                let breakAt = try XCTUnwrap(raw.range(of: second))
+                let metadata = try XCTUnwrap(try JSONSerialization.jsonObject(with: raw[first.count..<breakAt.lowerBound]) as? [String: Any])
+                let id = try XCTUnwrap(metadata["id"] as? String)
+                XCTAssertEqual(metadata["parents"] as? [String], ["appDataFolder"])
+                XCTAssertEqual(metadata["mimeType"] as? String, "application/octet-stream")
+                guard reserved.contains(id) else { throw WorkspaceIssue.invalid }
+                let destination = folder.appendingPathComponent(id)
+                if FileManager.default.fileExists(atPath: destination.path) { throw WorkspaceMediaDriveFiles.Response.exists }
+                let payload = Data(raw[breakAt.upperBound..<(raw.count-end.count)])
+                XCTAssertLessThanOrEqual(payload.count, WorkspaceLargeMediaArchive.chunkBytes + 28)
+                try payload.write(to: destination, options: .withoutOverwriting)
+                creates += 1
+                properties[id] = metadata["appProperties"] as? [String: String] ?? [:]
+                if creates == loseOnCreate {
+                    loseOnCreate = nil
+                    throw Fault.lostACK
+                }
+                return try JSONSerialization.data(withJSONObject: ["id": id])
+            default:
+                XCTAssertTrue(url.path.hasPrefix("/drive/v3/files/"))
+                XCTAssertEqual(query["alt"], "media")
+                let remote = folder.appendingPathComponent(url.lastPathComponent)
+                guard FileManager.default.fileExists(atPath: remote.path) else {
+                    throw WorkspaceMediaDriveFiles.Response.missing
+                }
+                let handle = try FileHandle(forReadingFrom: remote)
+                defer { try? handle.close() }
+                let value = try handle.read(upToCount: limit + 1) ?? Data()
+                guard value.count <= limit else { throw WorkspaceIssue.size }
+                return value
+            }
+        }
+    }
+
+    private func directory(_ parent: URL, _ name: String) throws -> URL {
+        let url = parent.appendingPathComponent(name, isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        return url
+    }
+
+    func testReservedIDConflictMustNotOverwritePriorObject() async throws {
+        let root = try directory(FileManager.default.temporaryDirectory, UUID().uuidString)
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let cloud = try DriveFixture(root.appendingPathComponent("appData"))
+        let client = cloud.client()
+        let ids = try await client.reserve(1)
+        let id = try XCTUnwrap(ids.first)
+        let first = Data("first immutable bytes".utf8)
+        try await client.create(id: id, data: first, properties: [:])
+        try await client.create(id: id, data: Data("do not replace".utf8), properties: [:])
+        let original = try await client.read(id: id, limit: 1024)
+        XCTAssertEqual(original, first)
+        XCTAssertEqual(cloud.creates, 1)
+    }
+
+    func testTwoWorkspaceSelected65MiBBackupResumeAndVerifiedRecovery() async throws {
+        let fm = FileManager.default
+        let root = try directory(fm.temporaryDirectory, UUID().uuidString)
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let inputs = try directory(root, "selected-files")
+        let trialA = try directory(root, "trial-a")
+        let trialB = try directory(root, "trial-b")
+        let backupA = trialA.appendingPathComponent("Agents/LargeMediaBackup", isDirectory: true)
+        let backupB = trialB.appendingPathComponent("Agents/LargeMediaBackup", isDirectory: true)
+        let actual = inputs.appendingPathComponent("fixture.mp4")
+        XCTAssertTrue(fm.createFile(atPath: actual.path, contents: nil, attributes: [.posixPermissions: 0o600]))
+        let output = try FileHandle(forWritingTo: actual)
+        for i in 0..<65 {
+            try output.write(contentsOf: Data(repeating: UInt8(i + 9), count: WorkspaceLargeMediaArchive.chunkBytes))
+        }
+        try output.close()
+        let excluded = trialA.appendingPathComponent("role-reference.png")
+        try Data("no publication".utf8).write(to: excluded)
+        let existing = trialB.appendingPathComponent("leave-unmodified")
+        try Data("independent workspace".utf8).write(to: existing)
+
+        let cloud = try DriveFixture(root.appendingPathComponent("appData"))
+        let a = UUID(), b = UUID()
+        func source() -> WorkspaceMediaBackupController {
+            // 65 MiB of fixture-only opaque bytes. AV decoding is not being
+            // simulated as a successful production format validation.
+            WorkspaceMediaBackupController(files: cloud.client(), origin: a, root: backupA, trial: trialA,
+                                            checkContent: { _, _ in })
+        }
+        let picker = source()
+        XCTAssertEqual(try picker.pendingPlans(), [])
+        XCTAssertFalse(fm.fileExists(atPath: trialA.appendingPathComponent("Agents").path))
+        XCTAssertThrowsError(try picker.review([excluded]))
+        XCTAssertThrowsError(try picker.review([actual, actual]))
+        let picks = try picker.review([actual])
+        XCTAssertEqual(cloud.allocations, 0)
+        XCTAssertEqual(cloud.creates, 0)
+        let restoreRequest = trialA.appendingPathComponent(".pack-restore-request")
+        try Data("staged full restore".utf8).write(to: restoreRequest, options: .withoutOverwriting)
+        do {
+            _ = try await picker.prepare(picks)
+            XCTFail("media preparation must not run while full restore is staged")
+        } catch WorkspaceIssue.occupied {}
+        XCTAssertEqual(cloud.allocations, 0)
+        XCTAssertFalse(fm.fileExists(atPath: trialA.appendingPathComponent("Agents").path))
+        try fm.removeItem(at: restoreRequest)
+        let id = try await picker.prepare(picks)
+        XCTAssertEqual(cloud.allocations, 1)
+        XCTAssertEqual(cloud.reserved.count, 68) // 65 chunks, archive manifest, secret and discoverable root
+        XCTAssertEqual(cloud.creates, 0)
+        cloud.loseOnCreate = 4
+        do {
+            _ = try await picker.resume(id)
+            XCTFail("first lost ACK cannot report success")
+        } catch DriveFixture.Fault.lostACK {}
+        XCTAssertEqual(cloud.creates, 4)
+        let notPublished = try await picker.list()
+        XCTAssertTrue(notPublished.isEmpty)
+
+        let wrongClient = WorkspaceMediaBackupController(files: cloud.client(clientID: "other-desktop-client"),
+                                                          origin: a, root: backupA, trial: trialA)
+        XCTAssertEqual(try wrongClient.pendingPlans(), [])
+        do {
+            _ = try await wrongClient.resume(id)
+            XCTFail("same account but a different OAuth client must not take over a staged upload")
+        } catch WorkspaceIssue.invalid {}
+        XCTAssertEqual(cloud.creates, 4)
+        let reopened = source()
+        XCTAssertEqual(try reopened.pendingPlans(), [id])
+        cloud.loseOnCreate = 68
+        do {
+            _ = try await reopened.resume(id)
+            XCTFail("lost catalog ACK cannot report confirmation")
+        } catch DriveFixture.Fault.lostACK {}
+        XCTAssertEqual(cloud.creates, 68)
+        let published = try await source().resume(id)
+        XCTAssertEqual(cloud.creates, 68)
+        XCTAssertEqual(cloud.allocations, 1)
+        XCTAssertEqual(try reopened.pendingPlans(), [])
+        XCTAssertNotEqual(a, b)
+
+        let receiver = WorkspaceMediaBackupController(files: cloud.client(), origin: b, root: backupB, trial: trialB)
+        XCTAssertEqual(try receiver.pendingPlans(), [])
+        XCTAssertFalse(fm.fileExists(atPath: trialB.appendingPathComponent("Agents").path))
+        let listed = try await receiver.list()
+        XCTAssertEqual(listed.map(\.id), [published.id])
+        XCTAssertEqual(try Data(contentsOf: existing), Data("independent workspace".utf8))
+        let item = try XCTUnwrap(listed.first)
+        XCTAssertEqual(item.workspace, a)
+        let stage = try await receiver.recover(item)
+        XCTAssertEqual(stage.plan.assets.first?.approvedSelection, id)
+        let asset = try XCTUnwrap(stage.plan.assets.first)
+        let restored = try XCTUnwrap(stage.file(for: asset))
+        let restoredFile = try FileHandle(forReadingFrom: restored)
+        let sourceFile = try FileHandle(forReadingFrom: actual)
+        defer { try? restoredFile.close(); try? sourceFile.close() }
+        for _ in 0..<65 {
+            XCTAssertEqual(try restoredFile.read(upToCount: WorkspaceLargeMediaArchive.chunkBytes),
+                           try sourceFile.read(upToCount: WorkspaceLargeMediaArchive.chunkBytes))
+        }
+        XCTAssertTrue(try restoredFile.read(upToCount: 1)?.isEmpty ?? true)
+        XCTAssertEqual(try Data(contentsOf: existing), Data("independent workspace".utf8))
+        let foreign = WorkspaceMediaBackupController(files: cloud.client(subject: "foreign-account"), origin: b,
+                                                      root: backupB, trial: trialB)
+        do {
+            _ = try await foreign.recover(item)
+            XCTFail("foreign account cannot open authenticated root")
+        } catch WorkspaceIssue.invalid {}
+        XCTAssertEqual(cloud.creates, 68)
+        print("PASS media backup scope: blank listing leaves no files, full restore and different desktop client block writes")
+        print("PASS selected 65 MiB Drive fixture: two workspaces, preallocation, lost ACK resume, authenticated staged restore")
+    }
+}
