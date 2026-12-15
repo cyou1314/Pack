@@ -48,8 +48,8 @@ struct SharedHubReadiness {
         Data("PackFixtureReadiness/v1|\(nonce)|\(hex(ledger))|\(hex(certificate))".utf8)
     }
 
-    /// Production has no provisioning or exchange. Nothing here chooses a
-    /// target from a Hub response, discovery, Drive, an account or user text.
+    /// Production supplies neither provisioning nor an active route. No
+    /// target is learned from a Hub response, discovery, Drive or user text.
     static func check(provisioning: Provisioning?, context: UUID,
                       currentContext: () -> UUID?,
                       now: () -> ContinuousClock.Instant = { ContinuousClock().now },
