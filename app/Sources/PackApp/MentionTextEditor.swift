@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 
 /// Mention styling is visual only; the bound draft remains a plain string.
+@MainActor
 struct MentionTextEditor: NSViewRepresentable {
     @ObservedObject var state: AppState
     func makeCoordinator() -> Coordinator { Coordinator(state: state) }
@@ -56,6 +57,7 @@ struct MentionTextEditor: NSViewRepresentable {
         let height = min(max(used + extraLine, line * CGFloat(DesignTokens.composerMinLines)), line * CGFloat(DesignTokens.composerMaxLines))
         return CGSize(width: width, height: ceil(height))
     }
+    @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate {
         var state: AppState
         weak var editor: MentionNSTextView?
