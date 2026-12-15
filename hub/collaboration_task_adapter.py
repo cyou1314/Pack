@@ -1,9 +1,10 @@
 """Fail-closed binding between collaboration DAG steps and native Hub tasks.
 
-This adapter creates metadata-only, blocked task placeholders. It deliberately
-does not dispatch Providers, expose task claims, or copy source-message content.
-Every linked task is immutable through legacy Hub task APIs until a future
-collaboration-aware execution adapter authorizes a specific transition.
+This adapter creates metadata-only, blocked task placeholders. Provider dispatch
+and all prompts/results remain on the local Pack device. The owner-only
+collaboration step adapter may reserve ledger steps and accept boolean completion,
+but legacy task claims and mutations remain blocked. Source-message content is
+never copied into task cards.
 """
 import collaboration_store
 

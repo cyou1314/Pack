@@ -362,11 +362,14 @@ def expire_due(conn, *, now):
     return len(due)
 
 
-def claim_step(conn, run_id, step_key, *, member_id, eligible_member_ids, now):
+def claim_step(conn, run_id, step_key, *, member_id, eligible_member_ids, now,
+               allow_linked_task=False):
     """Reserve one bounded attempt and return an internal fencing token.
 
     This is a database reservation only. The caller must still revalidate
     Provider readiness, credentials, permissions and context before execution.
+    Linked task placeholders are bypassed only when the owner-only collaboration
+    adapter explicitly passes allow_linked_task=True; legacy callers stay blocked.
     """
     _require_write(conn)
     member_id = _positive_id(member_id, "member ID")
@@ -379,9 +382,9 @@ def claim_step(conn, run_id, step_key, *, member_id, eligible_member_ids, now):
     if not _active(conn, run_id, now):
         _sync_linked_task_cancellation(conn, run_id, now)
         return None
-    # A linked native Hub task is held by the adapter. The ledger-only claim
-    # primitive must never bypass the task lifecycle or make that placeholder runnable.
-    if _has_task_link(conn, run_id, step_key):
+    # Linked placeholders remain blocked through legacy task APIs. Only the
+    # owner-authorized collaboration execution adapter may reserve a linked step.
+    if _has_task_link(conn, run_id, step_key) and not allow_linked_task:
         return None
     run = conn.execute(
         "SELECT room_id FROM collaboration_runs WHERE id=?", (run_id,)
@@ -420,8 +423,13 @@ def claim_step(conn, run_id, step_key, *, member_id, eligible_member_ids, now):
     return fence
 
 
-def finish_step(conn, run_id, step_key, *, fence, succeeded, now):
-    """Accept one matching completion; stale, duplicate and late results lose."""
+def finish_step(conn, run_id, step_key, *, fence, succeeded, now,
+                allow_linked_task=False):
+    """Accept one matching completion; stale, duplicate and late results lose.
+
+    Linked task placeholders are bypassed only by the owner-only collaboration
+    adapter. The adapter must synchronize terminal placeholder cleanup afterward.
+    """
     _require_write(conn)
     if type(succeeded) is not bool or not isinstance(fence, str) or not fence:
         raise ValueError("invalid completion")
@@ -429,7 +437,7 @@ def finish_step(conn, run_id, step_key, *, fence, succeeded, now):
     if not _active(conn, run_id, now):
         _sync_linked_task_cancellation(conn, run_id, now)
         return False
-    if _has_task_link(conn, run_id, step_key):
+    if _has_task_link(conn, run_id, step_key) and not allow_linked_task:
         return False
     row = conn.execute(
         "SELECT r.room_id,s.member_id FROM collaboration_runs r "
