@@ -46,6 +46,7 @@ final class SharedHubReadinessTests: XCTestCase {
         }
     }
 
+    @MainActor
     func testPythonWireProofVector() throws {
         let bytes = stride(from: 0, to: 64, by: 2).compactMap { n -> UInt8? in
             let value = "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664"
