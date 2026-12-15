@@ -136,6 +136,8 @@ async def serve(listener, path, revision, bootstrap_only=False):
     if not bootstrap_only:
         import workspace_snapshot
         workspace_snapshot.register(server_tools, hub, path, write_new)
+        import workspace_presence
+        workspace_presence.register(server_tools, hub, path, validate_workspace(path, revision))
     app = server_tools.http_app(path="/mcp", transport="streamable-http")
     server = uvicorn.Server(uvicorn.Config(app, log_level="warning", access_log=False,
                                           timeout_graceful_shutdown=2))

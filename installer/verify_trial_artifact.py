@@ -19,9 +19,19 @@ FILES = {
     "Pack.app.zip", "SOURCE.txt", "ACCEPTANCE.md", "Start-Pack-Trial.command",
     "trial-launch.py", "trial-upgrade.py", "Hub/hub.py", "Hub/collaboration_policy.py",
     "Hub/collaboration_store.py", "Hub/collaboration_task_adapter.py", "Hub/room_team.py",
-    "Hub/workspace_snapshot.py", "Hub/mac-trial.py", "Hub/requirements-trial.lock",
+    "Hub/workspace_snapshot.py", "Hub/workspace_presence.py", "Hub/mac-trial.py", "Hub/requirements-trial.lock",
     "Hub/wheelhouse.zip", "Hub/SOURCE-REVISION",
 }
+# These known and already accepted pins predate the 17-file presence kit.
+# An omitted presence module does not cause fall-back for a new commit.
+LEGACY_16 = frozenset({
+    "3d9881984f6cb2861af56fdc011ad4ce325a1245",
+    "b1ad42a53d39be60376168c580c77c1fbb933f5f",
+    "b5aa4c363cdada7558ab8826d0a486fe69146cd5",
+    "32a9e3280637b095b3059eeee357f894a85df4e7",
+    "b727bde54a556081b099553ad833607763f48edc",
+})
+PRESENCE_FILE = "Hub/workspace_presence.py"
 MAX_BYTES = 128 * 1024 * 1024
 
 
@@ -120,7 +130,8 @@ def verify(path, digest, commit, run, attempt):
         kit_bytes = outer.read(KIT + ".zip")
     prefix = KIT + "/"
     with zipfile.ZipFile(io.BytesIO(kit_bytes)) as kit:
-        hashes = checked_files(kit, prefix, FILES)
+        expected_kit = FILES - {PRESENCE_FILE} if commit in LEGACY_16 else FILES
+        hashes = checked_files(kit, prefix, expected_kit)
         require(kit.getinfo(prefix + "Start-Pack-Trial.command").external_attr >> 16 & 0o111,
                 "试用启动器不可执行")
         require(kit.read(prefix + "Hub/SOURCE-REVISION") == (commit + "\n").encode(),
