@@ -5,12 +5,15 @@ import unittest
 
 from collaboration_store import (
     claim_step,
+    enable_run,
     expire_due as expire_store_due,
     initialize as initialize_store,
     write_transaction,
 )
 from collaboration_task_adapter import (
+    claim_linked_step,
     cancel_run_with_tasks,
+    finish_linked_step,
     create_run_with_tasks,
     expire_due_with_tasks,
     initialize as initialize_task_adapter,
@@ -116,7 +119,8 @@ class CollaborationTaskAdapterTests(unittest.TestCase):
         self.assertTrue(all(row["fail_class"] == "collaboration_hold" for row in rows))
         self.assertTrue(all(row["created_by"] == 1 for row in rows))
         self.assertNotIn(PRIVATE_SOURCE, " ".join(row["body"] for row in rows))
-        self.assertTrue(all("Execution is disabled" in row["body"] for row in rows))
+        self.assertTrue(all(
+            "controlled by the collaboration ledger" in row["body"] for row in rows))
         self.assertEqual(
             self.conn.execute(
                 "SELECT COUNT(*) FROM messages WHERE kind='task_card'"
@@ -148,10 +152,13 @@ class CollaborationTaskAdapterTests(unittest.TestCase):
     def test_ledger_only_claim_and_legacy_task_mutations_fail_closed(self):
         with write_transaction(self.conn):
             run_id, task_ids = self.create()
+            self.assertTrue(enable_run(
+                self.conn, run_id, actor_id=1, actor_role="owner", now=2))
         with write_transaction(self.conn):
+            # Even an enabled run cannot be claimed through the legacy ledger path.
             self.assertIsNone(claim_step(
                 self.conn, run_id, "work-0", member_id=3,
-                eligible_member_ids=self.eligible, now=2,
+                eligible_member_ids=self.eligible, now=3,
             ))
         task_id = next(iter(task_ids.values()))
         for sql in (
@@ -292,6 +299,106 @@ class CollaborationTaskAdapterTests(unittest.TestCase):
         )
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM audit").fetchone()[0], 0)
 
+
+    def test_failed_linked_step_fails_run_and_cancels_all_placeholders(self):
+        with write_transaction(self.conn):
+            run_id, task_ids = self.create()
+            self.assertTrue(enable_run(
+                self.conn, run_id, actor_id=1, actor_role="owner", now=2))
+            fence = claim_linked_step(
+                self.conn, run_id, "work-0", member_id=3,
+                eligible_member_ids=self.eligible, now=3)
+            self.assertTrue(fence)
+            self.assertTrue(finish_linked_step(
+                self.conn, run_id, "work-0", member_id=3, fence=fence,
+                succeeded=False, now=4))
+
+        snapshot = task_links_snapshot(self.conn, run_id)
+        self.assertEqual(snapshot["status"], "failed")
+        self.assertFalse(snapshot["execution_enabled"])
+        self.assertEqual(
+            {row[0] for row in self.conn.execute(
+                "SELECT status FROM tasks WHERE id IN (%s)" %
+                ",".join("?" for _ in task_ids),
+                tuple(task_ids.values()),
+            )},
+            {"cancelled"},
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM collaboration_task_completions WHERE run_id=?",
+                (run_id,),
+            ).fetchone()[0],
+            0,
+        )
+
+    def test_linked_steps_use_member_fences_and_close_placeholders_on_success(self):
+        with write_transaction(self.conn):
+            run_id, task_ids = self.create()
+            self.assertTrue(enable_run(
+                self.conn, run_id, actor_id=1, actor_role="owner", now=2))
+
+            first = claim_linked_step(
+                self.conn, run_id, "work-0", member_id=3,
+                eligible_member_ids=self.eligible, now=3, claim_id="a" * 32)
+            replay = claim_linked_step(
+                self.conn, run_id, "work-0", member_id=3,
+                eligible_member_ids=self.eligible, now=3, claim_id="a" * 32)
+            self.assertTrue(first)
+            self.assertEqual(replay, first)
+            self.assertIsNone(claim_linked_step(
+                self.conn, run_id, "work-0", member_id=4,
+                eligible_member_ids=self.eligible, now=3))
+            second = claim_linked_step(
+                self.conn, run_id, "work-1", member_id=4,
+                eligible_member_ids=self.eligible, now=3)
+            self.assertTrue(second)
+
+            self.assertFalse(finish_linked_step(
+                self.conn, run_id, "work-0", member_id=4, fence=first,
+                succeeded=True, now=4))
+            self.assertTrue(finish_linked_step(
+                self.conn, run_id, "work-0", member_id=3, fence=first,
+                succeeded=True, now=4))
+            self.assertTrue(finish_linked_step(
+                self.conn, run_id, "work-1", member_id=4, fence=second,
+                succeeded=True, now=4))
+
+            review = claim_linked_step(
+                self.conn, run_id, "review", member_id=5,
+                eligible_member_ids=self.eligible, now=5)
+            self.assertTrue(review)
+            self.assertTrue(finish_linked_step(
+                self.conn, run_id, "review", member_id=5, fence=review,
+                succeeded=True, now=6))
+
+            final = claim_linked_step(
+                self.conn, run_id, "final", member_id=2,
+                eligible_member_ids=self.eligible, now=7)
+            self.assertTrue(final)
+            self.assertTrue(finish_linked_step(
+                self.conn, run_id, "final", member_id=2, fence=final,
+                succeeded=True, now=8))
+
+        snapshot = task_links_snapshot(self.conn, run_id)
+        self.assertEqual(snapshot["status"], "succeeded")
+        self.assertFalse(snapshot["execution_enabled"])
+        self.assertTrue(all(step["status"] == "succeeded" for step in snapshot["steps"]))
+        statuses = {
+            row[0] for row in self.conn.execute(
+                "SELECT status FROM tasks WHERE id IN (%s)" %
+                ",".join("?" for _ in task_ids),
+                tuple(task_ids.values()),
+            )
+        }
+        self.assertEqual(statuses, {"done"})
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM collaboration_task_completions WHERE run_id=?",
+                (run_id,),
+            ).fetchone()[0],
+            len(task_ids),
+        )
 
 if __name__ == "__main__":
     unittest.main()

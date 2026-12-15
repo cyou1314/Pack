@@ -8,6 +8,7 @@ from collaboration_store import (
     cancel_run,
     claim_step,
     create_run,
+    enable_run,
     expire_due,
     finish_step,
     initialize,
@@ -62,7 +63,7 @@ class CollaborationStoreTests(unittest.TestCase):
             INSERT INTO messages VALUES(24,10,1,'chat',NULL,NULL);
         """)
 
-    def create(self, **overrides):
+    def create(self, enabled=False, **overrides):
         args = dict(
             room_id=10,
             source_message_id=20,
@@ -78,7 +79,11 @@ class CollaborationStoreTests(unittest.TestCase):
             max_calls=4,
         )
         args.update(overrides)
-        return create_run(self.conn, **args)
+        run_id = create_run(self.conn, **args)
+        if enabled:
+            enable_run(
+                self.conn, run_id, actor_id=1, actor_role="owner", now=args["now"])
+        return run_id
 
     def test_idempotency_and_conflicts(self):
         with write_transaction(self.conn):
@@ -94,9 +99,61 @@ class CollaborationStoreTests(unittest.TestCase):
             self.assertEqual(run_id, self.create(now=200))
         self.assertEqual(snapshot(self.conn, run_id)["calls_used"], 0)
 
-    def test_dependencies_budget_and_success(self):
+    def test_existing_run_schema_migrates_to_disabled_execution(self):
         with write_transaction(self.conn):
             run_id = self.create()
+        self.conn.execute("ALTER TABLE collaboration_runs DROP COLUMN execution_enabled")
+        self.conn.commit()
+
+        initialize(self.conn)
+        state = snapshot(self.conn, run_id)
+        self.assertFalse(state["execution_enabled"])
+        self.assertEqual(state["status"], "active")
+
+    def test_run_is_disabled_until_owner_enables_it(self):
+        with write_transaction(self.conn):
+            run_id = self.create()
+            self.assertFalse(snapshot(self.conn, run_id)["execution_enabled"])
+            self.assertIsNone(claim_step(
+                self.conn, run_id, "work-0", member_id=3,
+                eligible_member_ids=self.eligible, now=2))
+            with self.assertRaises(PermissionError):
+                enable_run(
+                    self.conn, run_id, actor_id=2, actor_role="owner", now=2)
+            self.assertTrue(enable_run(
+                self.conn, run_id, actor_id=1, actor_role="owner", now=2))
+            self.assertFalse(enable_run(
+                self.conn, run_id, actor_id=1, actor_role="owner", now=3))
+            self.assertTrue(snapshot(self.conn, run_id)["execution_enabled"])
+            self.assertTrue(claim_step(
+                self.conn, run_id, "work-0", member_id=3,
+                eligible_member_ids=self.eligible, now=4))
+
+    def test_step_claim_id_is_idempotent_without_spending_budget_twice(self):
+        with write_transaction(self.conn):
+            run_id = self.create(enabled=True)
+            claim_id = "a" * 32
+            first = claim_step(
+                self.conn, run_id, "work-0", member_id=3,
+                eligible_member_ids=self.eligible, now=2, claim_id=claim_id)
+            replay = claim_step(
+                self.conn, run_id, "work-0", member_id=3,
+                eligible_member_ids=self.eligible, now=3, claim_id=claim_id)
+            different = claim_step(
+                self.conn, run_id, "work-0", member_id=3,
+                eligible_member_ids=self.eligible, now=3, claim_id="b" * 32)
+            wrong_member = claim_step(
+                self.conn, run_id, "work-0", member_id=4,
+                eligible_member_ids=self.eligible, now=3, claim_id=claim_id)
+            self.assertEqual(first, claim_id)
+            self.assertEqual(replay, first)
+            self.assertIsNone(different)
+            self.assertIsNone(wrong_member)
+            self.assertEqual(snapshot(self.conn, run_id)["calls_used"], 1)
+
+    def test_dependencies_budget_and_success(self):
+        with write_transaction(self.conn):
+            run_id = self.create(enabled=True)
             self.assertIsNone(claim_step(
                 self.conn, run_id, "review", member_id=5,
                 eligible_member_ids=self.eligible, now=2))
@@ -114,19 +171,22 @@ class CollaborationStoreTests(unittest.TestCase):
                 self.conn, run_id, "work-0", member_id=3,
                 eligible_member_ids=self.eligible, now=2))
             self.assertFalse(finish_step(
-                self.conn, run_id, "work-0", fence="wrong",
-                succeeded=True, now=3))
-            self.assertTrue(finish_step(
-                self.conn, run_id, "work-0", fence=first,
+                self.conn, run_id, "work-0", member_id=3, fence="00000000000000000000000000000000",
                 succeeded=True, now=3))
             self.assertFalse(finish_step(
-                self.conn, run_id, "work-0", fence=first,
+                self.conn, run_id, "work-0", member_id=4, fence=first,
+                succeeded=True, now=3))
+            self.assertTrue(finish_step(
+                self.conn, run_id, "work-0", member_id=3, fence=first,
+                succeeded=True, now=3))
+            self.assertFalse(finish_step(
+                self.conn, run_id, "work-0", member_id=3, fence=first,
                 succeeded=True, now=3))
             self.assertIsNone(claim_step(
                 self.conn, run_id, "review", member_id=5,
                 eligible_member_ids=self.eligible, now=3))
             self.assertTrue(finish_step(
-                self.conn, run_id, "work-1", fence=second,
+                self.conn, run_id, "work-1", member_id=4, fence=second,
                 succeeded=True, now=3))
             review = claim_step(
                 self.conn, run_id, "review", member_id=5,
@@ -136,19 +196,20 @@ class CollaborationStoreTests(unittest.TestCase):
                 self.conn, run_id, "final", member_id=2,
                 eligible_member_ids=self.eligible, now=4))
             self.assertTrue(finish_step(
-                self.conn, run_id, "review", fence=review,
+                self.conn, run_id, "review", member_id=5, fence=review,
                 succeeded=True, now=5))
             final = claim_step(
                 self.conn, run_id, "final", member_id=2,
                 eligible_member_ids=self.eligible, now=6)
             self.assertTrue(final)
             self.assertTrue(finish_step(
-                self.conn, run_id, "final", fence=final,
+                self.conn, run_id, "final", member_id=2, fence=final,
                 succeeded=True, now=7))
             self.assertFalse(cancel_run(
                 self.conn, run_id, actor_id=1, actor_role="owner", now=8))
         state = snapshot(self.conn, run_id)
         self.assertEqual((state["status"], state["calls_used"]), ("succeeded", 4))
+        self.assertFalse(state["execution_enabled"])
         self.assertTrue(all(step["status"] == "succeeded" for step in state["steps"]))
         self.assertEqual(
             next(step for step in state["steps"] if step["key"] == "final")["after"],
@@ -157,7 +218,7 @@ class CollaborationStoreTests(unittest.TestCase):
 
     def test_failure_stops_other_inflight_steps(self):
         with write_transaction(self.conn):
-            run_id = self.create()
+            run_id = self.create(enabled=True)
             first = claim_step(
                 self.conn, run_id, "work-0", member_id=3,
                 eligible_member_ids=self.eligible, now=2)
@@ -165,16 +226,17 @@ class CollaborationStoreTests(unittest.TestCase):
                 self.conn, run_id, "work-1", member_id=4,
                 eligible_member_ids=self.eligible, now=2)
             self.assertTrue(finish_step(
-                self.conn, run_id, "work-0", fence=first,
+                self.conn, run_id, "work-0", member_id=3, fence=first,
                 succeeded=False, now=3))
             self.assertFalse(finish_step(
-                self.conn, run_id, "work-1", fence=second,
+                self.conn, run_id, "work-1", member_id=4, fence=second,
                 succeeded=True, now=3))
             self.assertIsNone(claim_step(
                 self.conn, run_id, "review", member_id=5,
                 eligible_member_ids=self.eligible, now=4))
         state = snapshot(self.conn, run_id)
         self.assertEqual(state["status"], "failed")
+        self.assertFalse(state["execution_enabled"])
         self.assertEqual(state["calls_used"], 2)
         self.assertEqual(
             {step["status"] for step in state["steps"]},
@@ -183,7 +245,7 @@ class CollaborationStoreTests(unittest.TestCase):
 
     def test_owner_only_cancel_and_expiry(self):
         with write_transaction(self.conn):
-            run_id = self.create()
+            run_id = self.create(enabled=True)
             with self.assertRaises(ValueError):
                 cancel_run(self.conn, run_id, actor_id=1, actor_role="member", now=2)
             with self.assertRaises(PermissionError):
@@ -205,12 +267,13 @@ class CollaborationStoreTests(unittest.TestCase):
             self.assertEqual(snapshot(self.conn, archived_swept)["status"], "cancelled")
             self.assertEqual(expire_due(self.conn, now=100), 0)
         self.assertEqual(snapshot(self.conn, run_id)["status"], "cancelled")
+        self.assertFalse(snapshot(self.conn, run_id)["execution_enabled"])
         self.assertEqual(snapshot(self.conn, second)["status"], "cancelled")
         self.assertEqual(snapshot(self.conn, third)["status"], "cancelled")
 
     def test_member_revocation_and_external_room_binding_fail_closed(self):
         with write_transaction(self.conn):
-            run_id = self.create(source_message_id=21)
+            run_id = self.create(enabled=True, source_message_id=21)
             self.conn.execute("UPDATE members SET removed_at=10 WHERE id=3")
             self.assertIsNone(claim_step(
                 self.conn, run_id, "work-0", member_id=3,
@@ -261,7 +324,7 @@ class CollaborationStoreTests(unittest.TestCase):
 
     def test_source_message_edit_cancels_run(self):
         with write_transaction(self.conn):
-            run_id = self.create(source_message_id=24)
+            run_id = self.create(enabled=True, source_message_id=24)
             self.conn.execute(
                 "UPDATE messages SET edited_at=11 WHERE id=24")
             self.assertIsNone(claim_step(
@@ -274,14 +337,14 @@ class CollaborationStoreTests(unittest.TestCase):
             self.create()
         with self.assertRaises(ValueError):
             with write_transaction(self.conn):
-                run_id = self.create()
+                run_id = self.create(enabled=True)
                 claim_step(
                     self.conn, run_id, "work-0", member_id=3,
                     eligible_member_ids=self.eligible, now=2)
                 raise ValueError("injected rollback")
         self.assertIsNone(snapshot(self.conn, run_id))
         with write_transaction(self.conn):
-            run_id = self.create()
+            run_id = self.create(enabled=True)
             self.assertTrue(claim_step(
                 self.conn, run_id, "work-0", member_id=3,
                 eligible_member_ids=self.eligible, now=2))
@@ -297,7 +360,7 @@ class CollaborationStoreTests(unittest.TestCase):
 
     def test_concurrent_claims_reserve_only_once(self):
         with write_transaction(self.conn):
-            run_id = self.create()
+            run_id = self.create(enabled=True)
 
         def worker():
             conn = self.connect()
