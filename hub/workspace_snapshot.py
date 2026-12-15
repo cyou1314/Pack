@@ -99,6 +99,10 @@ def agent_content(name, data):
     if folder == "LongTasks":
         check(doc["schemaVersion"] == 1 and filename == str(uuid.UUID(doc["id"])) + ".json")
         if doc["state"] != "finished":
+            # Applied on both export and import (including old snapshots). Never
+            # trust a portable flag, or mutate the originating machine's queue.
+            # A newer dispatch might exist beyond this version's local journal.
+            doc["requiresDispatchAuthority"] = True
             doc["state"] = "paused"
             doc.pop("retry", None)
         return encoded(doc).encode()

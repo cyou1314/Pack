@@ -64,9 +64,14 @@ struct AgentLongTaskJob: Codable, Sendable {
     var state: AgentLongTaskPhase = .queued
     var retry: Retry? = nil
     var steps: [AgentLongTaskStep]
+    // Absent on local jobs, including legacy files with no known provenance.
+    // The Hub forces true on every unfinished manual/history import.
+    var requiresDispatchAuthority: Bool? = nil
 
     func isValid() throws -> Bool {
-        guard schemaVersion == 1, !title.isEmpty, title.utf8.count <= 160,
+        guard requiresDispatchAuthority == nil ||
+                (requiresDispatchAuthority == true && state != .queued && retry == nil),
+              schemaVersion == 1, !title.isEmpty, title.utf8.count <= 160,
               !profileName.isEmpty, profileName.utf8.count <= 512,
               [2, 8, 24].contains(hours), createdAt.timeIntervalSince1970.isFinite,
               deadline.timeIntervalSince1970.isFinite, deadline > createdAt, budgetMicrosUSD > 0,
@@ -128,6 +133,7 @@ package struct AgentLongTaskSnapshot: Identifiable, Equatable, Sendable {
     package let deadline: Date
     package let budgetMicrosUSD: Int64
     package let items: [Item]
+    package var restoredReadOnly: Bool = false
     package var completed: Int { items.filter { $0.state == .completed }.count }
     package var omitted: Int { items.filter { $0.state == .omitted }.count }
 }
@@ -231,7 +237,8 @@ package actor AgentLongTaskQueue {
             inFlight: inFlight, waitingForNetwork: phase == .queued && !online && inFlight == nil,
             retryAfter: phase == .queued && online && inFlight == nil ? job.retry?.notBefore : nil,
             deadline: job.deadline, budgetMicrosUSD: job.budgetMicrosUSD,
-            items: job.steps.map { .init(id: $0.id, source: $0.source, state: $0.state) })
+            items: job.steps.map { .init(id: $0.id, source: $0.source, state: $0.state) },
+            restoredReadOnly: job.requiresDispatchAuthority == true)
     }
 
     package func costs(jobID: UUID) async -> [AgentCostReservation] {
@@ -311,6 +318,7 @@ package actor AgentLongTaskQueue {
 
     package func resume(_ id: UUID, newBudget: Int64? = nil, renewDeadline: Bool = false) async throws {
         let current = try job(id)
+        try WorkspaceDispatchEscrow.requireLocal(current)
         let budget = newBudget ?? current.budgetMicrosUSD
         if let newBudget {
             guard current.state == .budget, newBudget > current.budgetMicrosUSD else {
@@ -384,9 +392,11 @@ package actor AgentLongTaskQueue {
             } ?? true
             return .init(number: index + 1, step: step, record: record, charge: charge,
                          compatible: validRecord && validCharge, active: state.inFlight == step.id,
-                         needsReview: state.phase == .needsReview && step.id == firstPending)
+                         needsReview: task.requiresDispatchAuthority == true ||
+                            (state.phase == .needsReview && step.id == firstPending))
         }
-        return .init(snapshot: state, items: items, model: task.pricing.modelID, pricing: task.pricing.pricingVersion)
+        return .init(snapshot: state, items: items, model: task.pricing.modelID, pricing: task.pricing.pricingVersion,
+                     restored: task.requiresDispatchAuthority == true)
     }
 
     package func report(_ id: UUID) async throws -> String {
@@ -576,6 +586,7 @@ package actor AgentLongTaskQueue {
     private func permitDispatch(_ id: UUID) throws {
         try requireStorage()
         var job = try job(id)
+        try WorkspaceDispatchEscrow.requireLocal(job)
         guard job.state == .queued else { throw AgentLongTaskError.dispatchDeferred }
         guard job.deadline > now() else {
             job.state = .expired

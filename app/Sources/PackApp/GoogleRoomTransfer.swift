@@ -107,19 +107,32 @@ struct PackDrive {
 
     let identity: GoogleIdentity
     let cipher: GoogleRoomCipher
+    let renewal: GoogleLoginRenewal
+    private let transport: GoogleLoginRenewal.Transport
+
+    init(identity: GoogleIdentity, cipher: GoogleRoomCipher, renewal: GoogleLoginRenewal,
+         transport: @escaping GoogleLoginRenewal.Transport = { request, limit in
+             try await GoogleHTTP.data(request, limit: limit)
+         }) {
+        self.identity = identity.accountLabel
+        self.cipher = cipher
+        self.renewal = renewal
+        self.transport = transport
+    }
 
     func call(_ url: String, body: Data? = nil, boundary: String = "", limit: Int = 524_288) async throws -> Data {
-        guard identity.expires > Date() else { throw GoogleConnectionError.expired }
         guard let endpoint = URL(string: url), endpoint.host == "www.googleapis.com",
-              endpoint.scheme == "https" else { throw GoogleConnectionError.invalid }
+              endpoint.scheme == "https", endpoint.user == nil, endpoint.password == nil,
+              endpoint.port == nil,
+              endpoint.path == "/drive/v3/files" || endpoint.path.hasPrefix("/drive/v3/files/") ||
+                endpoint.path == "/upload/drive/v3/files" else { throw GoogleConnectionError.invalid }
         var request = URLRequest(url: endpoint)
-        request.setValue("Bearer " + identity.token, forHTTPHeaderField: "Authorization")
         if let body {
             request.httpMethod = "POST"
             request.httpBody = body
             request.setValue("multipart/related; boundary=" + boundary, forHTTPHeaderField: "Content-Type")
         }
-        return try await GoogleHTTP.data(request, limit: limit)
+        return try await renewal.send(request, limit: limit, transport: transport)
     }
 
     func list(namespace: String = "pack-room-v1") async throws -> [File] {

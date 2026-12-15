@@ -222,6 +222,13 @@ async def change_local_avatar(work):
         return result["avatar"]["combo"]
 
 
+def verify_imported_job(root, job):
+    original = json.loads((root / "queued.json").read_bytes())
+    assert job["requiresDispatchAuthority"] is True
+    assert job["id"] == original["id"]
+    assert [s["id"] for s in job["steps"]] == [s["id"] for s in original["steps"]]
+
+
 def journal_round_trip(root, hub, log, run_hub, work, raw, digest):
     b, c = root / "journal", root / "rollback"
     with run_hub(sys.executable, hub, b, log):
@@ -242,6 +249,7 @@ def journal_round_trip(root, hub, log, run_hub, work, raw, digest):
         assert hashlib.sha256(attachment.read_bytes()).hexdigest() == digest
         job = json.loads(next((target / "Agents/LongTasks").glob("*.json")).read_text())
         assert job["steps"] and job["state"] == "paused" and "retry" not in job
+        verify_imported_job(root, job)
         assert not (target / "Agents/agent-provisioning.json").exists()
         with sqlite3.connect(target / "pack.db") as db:
             assert db.execute("SELECT kind FROM messages WHERE body='journal-approval'").fetchall() == [("chat",)]
@@ -377,7 +385,14 @@ def main():
             assert (target / ".pack-restore-error").read_text() == "invalid"
             assert not (target / ".pack-restore-receipt").exists()
         manual_source = root / "manual-source.json"
-        manual_source.write_bytes(raw)
+        # A pre-guard manual archive has no provenance marker. Import must
+        # add one while preserving the stable operation IDs.
+        manual = json.loads(raw)
+        path = next(k for k in manual["agents"] if k.startswith("LongTasks/"))
+        portable = json.loads(base64.b64decode(manual["agents"][path]))
+        portable.pop("requiresDispatchAuthority")
+        manual["agents"][path] = base64.b64encode(json.dumps(portable).encode()).decode()
+        manual_source.write_bytes(json.dumps(manual).encode())
         manual_source.chmod(0o600)
         swift_fixture(root, "manual-stage")
         with run_hub(sys.executable, hub, target, log):
@@ -390,6 +405,8 @@ def main():
             assert (target / "attachments" / digest[:2] / (digest + ".png")).read_bytes() == b"test document"
             job = json.loads(next((target / "Agents/LongTasks").glob("*.json")).read_text())
             assert job["state"] == "paused" and "retry" not in job
+            verify_imported_job(root, job)
+            print("PASS restored dispatch guard: manual and history imports preserve origin IDs; no portable grant", flush=True)
             with sqlite3.connect(target / "pack.db") as db:
                 assert db.execute("SELECT body FROM skill_versions").fetchone() == ("skill body",)
                 assert db.execute("SELECT text FROM member_memory").fetchone() == ("memory",)

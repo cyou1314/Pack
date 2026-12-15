@@ -68,6 +68,7 @@ package struct AgentLongTaskDelivery: Sendable {
     package let items: [Item]
     let model: String
     let pricing: String
+    var restored: Bool = false
 
     private static func dollars(_ micros: Int64) -> String {
         String(format: "$%.6f", locale: Locale(identifier: "en_US_POSIX"), Double(micros) / 1_000_000)
@@ -105,6 +106,9 @@ package struct AgentLongTaskDelivery: Sendable {
     }
 
     package var next: String {
+        if restored && snapshot.phase != .finished {
+            return "这是备份中的进度，原设备可能已继续执行。为避免重复计费，本机只能核对、结束或导出，不能续跑。"
+        }
         let first = items.first { $0.state == .pending }
         if let active = items.first(where: { $0.evidence == .active }) {
             return "第 \(active.number) 项正在处理，尚未确认结果。"

@@ -248,11 +248,57 @@ final class WorkspaceDiskHistoryTests: XCTestCase {
                                              expected: owner, current: owner, active: session)
         }
         try verifyRestoreGuards(state, session: session, attempt: attempt)
-        try attempt()
         let request = session.workspace.appendingPathComponent(".pack-restore-request")
+        let oldAccess = expired.withEpoch(owner.epoch)
+        let stored = GoogleRememberedGrant(clientID: owner.clientID, subject: owner.subject,
+                                           token: "fixture-refresh")
+        var selected = owner.accountLabel
+        var refreshes = 0
+        func broker(_ remembered: GoogleRememberedGrant?, exchange: @escaping GoogleLoginRenewal.Exchange)
+            -> GoogleLoginRenewal {
+            GoogleLoginRenewal(clientID: owner.clientID, subject: owner.subject, epoch: owner.epoch,
+                identity: oldAccess, remembered: remembered, exchange: exchange,
+                save: { _ in XCTFail("fixture unexpectedly rotated its refresh token") }, invalidated: { _, _ in })
+        }
+        func confirm(using renewal: GoogleLoginRenewal) async throws {
+            try await WorkspaceRecovery.confirmManual(preview, state: state, session: session,
+                expected: owner.accountLabel, current: { selected }, active: { session },
+                stillReady: { true }, authorize: { try await renewal.access() })
+        }
+        let nonRenewable = broker(nil) { _ in XCTFail("no refresh grant"); throw GoogleConnectionError.expired }
+        do { try await confirm(using: nonRenewable); XCTFail("same-session expired label staged restore") }
+        catch { XCTAssertEqual(error as? GoogleConnectionError, .expired) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: request.path))
+        let revoked = broker(stored) { _ in throw GoogleConnectionError.revoked }
+        do { try await confirm(using: revoked); XCTFail("revoked grant staged restore") }
+        catch { XCTAssertEqual(error as? GoogleConnectionError, .revoked) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: request.path))
+        let edited = broker(stored) { _ in
+            state.draftMessage = "在续签期间新写的草稿"
+            return GoogleGrant(identity: newer, refreshToken: nil)
+        }
+        do { try await confirm(using: edited); XCTFail("late draft was overwritten") }
+        catch { XCTAssertTrue(error is WorkspaceIssue) }
+        XCTAssertEqual(state.draftMessage, "在续签期间新写的草稿")
+        state.draftMessage = ""
+        let switched = broker(stored) { _ in
+            selected = newer.accountLabel // Same Google subject, a different sign-in epoch.
+            return GoogleGrant(identity: newer, refreshToken: nil)
+        }
+        do { try await confirm(using: switched); XCTFail("stale account selection staged restore") }
+        catch { XCTAssertTrue(error is WorkspaceIssue) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: request.path))
+        selected = owner.accountLabel
+        let continued = broker(stored) { _ in
+            refreshes += 1
+            return GoogleGrant(identity: newer, refreshToken: nil)
+        }
+        try await confirm(using: continued)
+        XCTAssertEqual(refreshes, 1)
         XCTAssertEqual(try Data(contentsOf: request), preview)
         XCTAssertThrowsError(try attempt())
         XCTAssertEqual(try Data(contentsOf: request), preview)
+        print("PASS manual restore authorization: expired and revoked held; pending draft and changed epoch held; renewed same epoch staged")
     }
 
     @MainActor

@@ -164,6 +164,61 @@ final class AgentLongTaskQueueTests: XCTestCase {
         }
     }
 
+    func testImportedPaidQueueCannotResumeEvenWithCredentialsOrAnEmptyCheckpoint() async throws {
+        let fixture = try await fixture(heldCall: 1)
+        let original = try fixture.workspace().queue
+        await original.restore()
+        let id = try await original.approve(fixture.review(original))
+        await original.setOnline(true)
+        try await waitForCall(fixture.provider, 1)
+        await original.setOnline(false)
+        await fixture.provider.release()
+        await original.waitForWorker()
+        let files = try AgentLongTaskStore(root: fixture.root)
+        let jobs = try files.load()
+        var imported = try XCTUnwrap(jobs[id])
+        XCTAssertNil(imported.requiresDispatchAuthority)
+        XCTAssertEqual(imported.steps.map(\.state), [.completed, .pending, .pending])
+        let origin = imported.steps[1].id
+
+        // Match the Hub projection: it knows nothing about post-backup
+        // activity on the source. The current profile/key are fully usable.
+        imported.requiresDispatchAuthority = true
+        XCTAssertFalse(try imported.isValid()) // A queued import must never be loaded.
+        imported.state = .paused
+        imported.retry = nil
+        XCTAssertTrue(try imported.isValid())
+        try files.save(imported, existingCount: jobs.count, replacing: true)
+        let restored = try fixture.workspace().queue
+        await restored.restore()
+        await restored.setOnline(true)
+        for renew in [false, true] {
+            do {
+                try await restored.resume(id, renewDeadline: renew)
+                XCTFail("Local credentials are not authority for a restored operation")
+            } catch is WorkspaceDispatchEscrow.RestoredTaskBlocked {}
+        }
+        await restored.waitForWorker()
+        let delivery = try await restored.delivery(id)
+        XCTAssertTrue(delivery.snapshot.restoredReadOnly)
+        XCTAssertEqual(delivery.items[1].id, origin)
+        XCTAssertEqual(delivery.items.map(\.evidence), [.saved, .unverified, .unverified])
+        XCTAssertTrue(delivery.next.contains("不能续跑"))
+        try await restored.finishPartial(id)
+        let reopened = try fixture.workspace().queue
+        await reopened.restore()
+        await reopened.setOnline(true)
+        await reopened.waitForWorker()
+        let report = try await reopened.report(id)
+        XCTAssertTrue(report.contains("Result 1"))
+        XCTAssertFalse(report.contains("尚未发送"))
+        let final = try await reopened.delivery(id)
+        XCTAssertEqual(final.snapshot.phase, .finished)
+        XCTAssertEqual(final.items[1].id, origin)
+        let calls = await fixture.provider.calls
+        XCTAssertEqual(calls.count, 1)
+    }
+
     func testFiftyItemsOverEightSimulatedHoursResumeAfterOfflineAndReopen() async throws {
         let fixture = try await fixture(simulatedDuration: 600, heldCall: 20)
         let original = try fixture.workspace().queue
