@@ -198,6 +198,19 @@ final class AppState: ObservableObject {
     // Empty values are deliberate: the room stays protected even with an
     // empty composer or after losing the volatile character on reconnect.
     @Published private var privateDrafts: [String: String] = [:]
+    // A failed/lost response is not proof that Hub did not archive the room.
+    // The trial-local fence survives restart; repeating the explicit
+    // archive-to-true operation is safe, reopening the composer is not.
+    @Published private var archiveFences = Set<String>()
+    @Published private var archiving = [String: UUID]()
+    func archiveFenced(_ room: String) -> Bool { archiveFences.contains(room) }
+    func archiveInFlight(_ room: String) -> Bool { archiving[room] != nil }
+    var composerArchiveFenced: Bool { archiveFenced(currentRoom) }
+    var composerArchiveNotice: String {
+        archiveInFlight(currentRoom) ? "正在归档，此房间暂不可编辑或发送。"
+            : "此房间已请求归档。若房间仍在列表中，可再次确认归档；编辑和发送保持关闭。"
+    }
+
     private struct AdoptionPrefix { let previous: String?; let text: String }
     private var adoptionPrefixes: [String: AdoptionPrefix] = [:]
     var hasCharacterDrafts: Bool { !privateDrafts.isEmpty }
@@ -211,7 +224,7 @@ final class AppState: ObservableObject {
     }
 
     func protectCharacterDraft() {
-        guard privateDrafts[currentRoom] == nil, mediaTrialSession != nil else { return }
+        guard !composerArchiveFenced, privateDrafts[currentRoom] == nil, mediaTrialSession != nil else { return }
         privateDrafts[currentRoom] = ""
         savePrivateDrafts()
         if roomDrafts[currentRoom] == draftMessage {
@@ -233,6 +246,14 @@ final class AppState: ObservableObject {
     private var loadingWorkspaceDraft = false
     @Published var draftMessage: String = "" {
         didSet {
+            if !loadingWorkspaceDraft, composerArchiveFenced {
+                // A stale editor, IME completion or quick action cannot
+                // create a private slot or turn its text into a synced draft.
+                loadingWorkspaceDraft = true
+                draftMessage = oldValue
+                loadingWorkspaceDraft = false
+                return
+            }
             if !draftMessage.isEmpty { chatMedia?.expireCharacterDraft() }
             guard !loadingWorkspaceDraft else { return }
             persistDraft(draftMessage, in: currentRoom)
@@ -240,6 +261,7 @@ final class AppState: ObservableObject {
     }
 
     private func persistDraft(_ text: String, in room: String) {
+        guard !archiveFenced(room) else { return }
         if mediaTrialSession != nil {
             let start = CharacterChat.adoptionPrefix(text)
             let candidate = adoptionPrefixes.removeValue(forKey: room)
@@ -335,7 +357,10 @@ final class AppState: ObservableObject {
     func loadWorkspaceDrafts(from preferences: PackPreferences = .current) {
         chatMedia?.forgetCharacter()
         if chatMedia?.store.session != preferences.launch.session { chatMedia = nil }
+        if draftPreferences.launch.session != preferences.launch.session { archiving = [:] }
         draftPreferences = preferences
+        archiveFences = preferences.launch.session == nil ? [] :
+            Set((preferences.stringArray(forKey: "chat.requestedArchiveRooms") ?? []).filter { $0 != "pack-main" })
         adoptionPrefixes = [:]
         privateDrafts = preferences.launch.session == nil ? [:] :
             (preferences.dictionary(forKey: "chat.privateCharacterDrafts") as? [String: String] ?? [:])
@@ -1049,6 +1074,10 @@ final class AppState: ObservableObject {
             roomDialogError = "名称须为 1–40 字，不能包含空格或斜杠"; return
         }
         let old = roomRenameFrom
+        guard !archiveFenced(name), old.map({ !archiveFenced($0) }) ?? true else {
+            roomDialogError = "该房间已请求归档，不能重新命名。"
+            return
+        }
         guard name == old || privateDrafts[name] == nil else {
             roomDialogError = "目标房间保留了角色草稿，请先核对。"
             return
@@ -1188,19 +1217,73 @@ final class AppState: ObservableObject {
         return taskIDs
     }
 
-    func archiveRoom(_ name: String) {
-        guard name != "pack-main" else { return }
+    private func canArchive(_ name: String) -> Bool {
+        guard name != "pack-main", !archiveInFlight(name) else { return false }
         guard !hasCharacterDraft(in: name) else {
             lastActionNote = "操作未完成：请先进入该房间，说“忘记角色参考”清除本机角色草稿，再归档。"
-            return
+            return false
         }
-        guard let client else { return }
-        Task {
-            guard !hasCharacterDraft(in: name) else { return }
+        if mediaTrialSession != nil {
+            let activeComposer = name == currentRoom && (!draftMessage.isEmpty || showInlineTask || editingMessageId != nil)
+            guard !activeComposer, roomDrafts[name, default: ""].isEmpty, replyByRoom[name] == nil,
+                  attachmentsByRoom[name, default: []].isEmpty, failedMessagesByRoom[name, default: []].isEmpty,
+                  attachmentPostReview?.message.room != name, sendingRoom != name, !roomSaving else {
+                let notice = "该房间还有草稿或未完成操作。请先保留并处理这些内容，再归档。"
+                lastActionNote = "操作未完成：" + notice
+                attachmentNoticeByRoom[name] = notice
+                return false
+            }
+        }
+        return true
+    }
+
+    func archiveRoom(_ name: String) {
+        guard canArchive(name), let client else { return }
+        if mediaTrialSession != nil {
+            _ = archiveTrialRoom(name) {
+                try await client.call(name: "room_archive", args: ["room": name, "archived": true])
+            }
+        } else {
+            Task {
+                do {
+                    _ = try await client.call(name: "room_archive", args: ["room": name, "archived": true])
+                    if currentRoom == name { selectRoom("pack-main") } else { await refresh() }
+                } catch { lastActionNote = "操作未完成，请检查连接后重试" }
+            }
+        }
+    }
+
+    /// The fence and one active request are claimed synchronously, before the
+    /// Hub call can suspend. An ambiguous interruption keeps the room
+    /// read-only until the same archive operation is explicitly confirmed.
+    @discardableResult
+    func archiveTrialRoom(_ name: String,
+                          submit: @escaping @MainActor () async throws -> [String: Any]) -> Task<Void, Never>? {
+        guard let session = mediaTrialSession, canArchive(name),
+              let target = rooms.first(where: { $0.name == name }), target.id > 0 else { return nil }
+        let id = UUID()
+        let clientEpoch = clientGeneration
+        let newlyFenced = archiveFences.insert(name).inserted
+        draftPreferences.set(archiveFences.sorted(), forKey: "chat.requestedArchiveRooms")
+        guard draftPreferences.store.synchronize() else {
+            if newlyFenced { archiveFences.remove(name) }
+            lastActionNote = "操作未完成：本机无法保留归档状态，未发送归档请求。"
+            return nil
+        }
+        archiving[name] = id
+        return Task {
+            defer { if archiving[name] == id { archiving[name] = nil } }
             do {
-                _ = try await client.call(name: "room_archive", args: ["room": name, "archived": true])
+                let receipt = try await submit()
+                guard mediaTrialSession == session, clientGeneration == clientEpoch, archiving[name] == id else { return }
+                guard receipt["name"] as? String == name, receipt["room_id"] as? Int == target.id,
+                      receipt["archived"] as? Bool == true else { throw HubError.badResponse("archive not confirmed") }
+                rooms.removeAll { $0.name == name }
                 if currentRoom == name { selectRoom("pack-main") } else { await refresh() }
-            } catch { lastActionNote = "操作未完成，请检查连接后重试" }
+            } catch {
+                guard mediaTrialSession == session, archiving[name] == id else { return }
+                lastActionNote = "操作未完成：归档未确认。此房间保持只读，可在房间菜单再次确认归档。"
+            }
         }
     }
 
@@ -1330,6 +1413,7 @@ final class AppState: ObservableObject {
 
     func addAttachments(_ urls: [URL]) {
         let room = currentRoom
+        guard !composerArchiveFenced else { return }
         guard let ownerClient else { attachmentNoticeByRoom[room] = "缺少 owner 凭证，无法上传图片。"; return }
         let available = max(0, AttachmentLimits.maxCount - (attachmentsByRoom[room]?.count ?? 0))
         guard available > 0 else { attachmentNoticeByRoom[room] = "每条消息最多添加 4 张图片。"; return }
@@ -1432,7 +1516,7 @@ final class AppState: ObservableObject {
     }
 
     func agentReplyTarget() -> AgentRoomReplyTarget? {
-        guard connected, !roomLoading, ownerClient != nil,
+        guard !composerArchiveFenced, connected, !roomLoading, ownerClient != nil,
               roomCatalogClientGeneration == clientGeneration,
               let room = rooms.first(where: { $0.name == currentRoom }), room.id > 0 else {
             return nil
@@ -1755,6 +1839,7 @@ final class AppState: ObservableObject {
     }
 
     func sendDraft() {
+        guard !composerArchiveFenced else { return }
         let room = currentRoom
         let selected = attachmentsByRoom[room] ?? []
         guard sendingMessage == nil, attachmentPostReview == nil else { return }
@@ -1828,6 +1913,7 @@ final class AppState: ObservableObject {
                           approved: AttachmentPostReview? = nil) {
         // Also guard the retry and pre-existing approval paths, which bypass
         // the current composer's parser. Adoption is never a room permission.
+        guard !composerArchiveFenced, !archiveFenced(message.room) else { return }
         guard !characterModeActive, privateDrafts[message.room] == nil else {
             attachmentNoticeByRoom[currentRoom] = CharacterChat.modeNotice
             if retry { failedMessageNotices[message.id] = CharacterChat.modeNotice }
@@ -1907,7 +1993,7 @@ final class AppState: ObservableObject {
               failedMessagesByRoom[message.room]?.contains(where: { $0.id == message.id }) == true else { return }
         // Discard means restore to the ordinary composer. A private slot
         // must neither absorb that failed message nor lose its own draft.
-        guard !hasCharacterDraft(in: message.room) else {
+        guard !archiveFenced(message.room), !hasCharacterDraft(in: message.room) else {
             failedMessageNotices[message.id] = "失败消息已保留。请先在原房间退出角色草稿模式，再恢复消息。"
             return
         }
@@ -1930,6 +2016,7 @@ final class AppState: ObservableObject {
     }
 
     func replyTo(_ message: RoomMessage) {
+        guard !composerArchiveFenced else { return }
         let visible = message.deleted ? "（已删除）" : ReplyCodec.decode(message.body).body
         let snapshot = String(visible.prefix(DesignTokens.replySnapshotLimit))
         replyByRoom[currentRoom] = ReplySnapshot(author: message.author, text: snapshot)
@@ -1981,6 +2068,7 @@ final class AppState: ObservableObject {
     }
 
     func submitComposer() {
+        guard !composerArchiveFenced else { return }
         if showInlineTask {
             if characterModeActive || (mediaTrialSession != nil && CharacterChat.claims(draftMessage)) {
                 inlineTaskError = "请关闭派活。角色参考仅在本机对话处理。" + CharacterChat.draftNote

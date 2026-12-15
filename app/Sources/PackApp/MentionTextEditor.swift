@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 
 /// Mention styling is visual only; the bound draft remains a plain string.
+@MainActor
 struct MentionTextEditor: NSViewRepresentable {
     @ObservedObject var state: AppState
     func makeCoordinator() -> Coordinator { Coordinator(state: state) }
@@ -28,6 +29,7 @@ struct MentionTextEditor: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let editor = scroll.documentView as? MentionNSTextView else { return }
         context.coordinator.state = state
+        editor.isEditable = context.coordinator.canEditRoom
         editor.placeholder = state.connected ? "发消息或派活，@ 成员指派" : "连接恢复后可发送"
         if editor.string != state.draftMessage && !editor.hasMarkedText() {
             editor.string = state.draftMessage
@@ -37,7 +39,11 @@ struct MentionTextEditor: NSViewRepresentable {
         editor.needsDisplay = true
         if context.coordinator.lastFocusRequest != state.composerFocusRequest {
             context.coordinator.lastFocusRequest = state.composerFocusRequest
-            DispatchQueue.main.async { editor.window?.makeFirstResponder(editor) }
+            let coordinator = context.coordinator
+            DispatchQueue.main.async { [weak coordinator] in
+                guard coordinator?.canEditRoom == true else { return }
+                editor.window?.makeFirstResponder(editor)
+            }
         }
     }
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize? {
@@ -51,18 +57,29 @@ struct MentionTextEditor: NSViewRepresentable {
         let height = min(max(used + extraLine, line * CGFloat(DesignTokens.composerMinLines)), line * CGFloat(DesignTokens.composerMaxLines))
         return CGSize(width: width, height: ceil(height))
     }
+    @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate {
         var state: AppState
         weak var editor: MentionNSTextView?
         var lastFocusRequest = 0
-        init(state: AppState) { self.state = state }
+        let room: String
+        var canEditRoom: Bool { state.currentRoom == room && !state.archiveFenced(room) }
+        init(state: AppState) {
+            self.state = state
+            room = state.currentRoom
+        }
+        func textView(_ textView: NSTextView, shouldChangeTextIn affectedCharRange: NSRange,
+                      replacementString: String?) -> Bool {
+            canEditRoom
+        }
         func textDidChange(_ notification: Notification) {
-            guard let editor else { return }
+            guard canEditRoom, let editor else { return }
             state.draftMessage = editor.string
             if !editor.hasMarkedText() { styleMentions() }
             editor.invalidateIntrinsicContentSize()
         }
         func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            guard canEditRoom else { return true }
             if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
                 state.dismissMentions(); return true
             }

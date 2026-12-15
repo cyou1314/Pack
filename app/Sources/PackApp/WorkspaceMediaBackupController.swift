@@ -21,7 +21,7 @@ final class WorkspaceMediaBackupController {
         let modifiedNanoseconds: Int
     }
 
-    struct Item: Identifiable {
+    struct Item: Identifiable, Equatable {
         let id: String
         let archive: UUID
         let workspace: UUID
@@ -46,15 +46,17 @@ final class WorkspaceMediaBackupController {
 
     private let files: any WorkspaceMediaCloudFiles
     private let origin: UUID
+    private let epoch: UUID
     private let root: URL
     private let trial: URL
     private let checkContent: @Sendable (URL, WorkspaceLargeMediaArchive.Kind) async throws -> Void
     private static let recordMax = 400 * 1024
 
     init(files: any WorkspaceMediaCloudFiles, origin: UUID, root: URL, trial: URL,
-         checkContent: (@Sendable (URL, WorkspaceLargeMediaArchive.Kind) async throws -> Void)? = nil) {
+         epoch: UUID = UUID(), checkContent: (@Sendable (URL, WorkspaceLargeMediaArchive.Kind) async throws -> Void)? = nil) {
         self.files = files
         self.origin = origin
+        self.epoch = epoch
         self.root = root
         self.trial = trial
         self.checkContent = checkContent ?? { url, kind in
@@ -274,9 +276,19 @@ final class WorkspaceMediaBackupController {
         }
     }
 
-    func recover(_ item: Item) async throws -> WorkspaceLargeMediaArchive.Stage {
-        try Self.requireNoRestoreRequest(in: trial)
-        guard let bytes = try await files.read(id: item.keyID, limit: 32), bytes.count == 32
+    private struct Revision: Encodable {
+        let catalog: Catalog
+        let plan: MediaArchive.Plan
+    }
+
+    func inspect(_ item: Item) async throws -> WorkspaceMediaRecoveryPreview {
+        let (_, preview) = try await authenticatedArchive(item)
+        return preview
+    }
+
+    private func authenticatedArchive(_ item: Item) async throws -> (MediaArchive, WorkspaceMediaRecoveryPreview) {
+        guard PackDrive.validDriveID(item.id), PackDrive.validDriveID(item.keyID), item.id != item.keyID,
+              let bytes = try await files.read(id: item.keyID, limit: 32), bytes.count == 32
         else { throw WorkspaceIssue.invalid }
         let key = SymmetricKey(data: bytes)
         let catalog = try await readCatalog(item, key: key)
@@ -288,14 +300,60 @@ final class WorkspaceMediaBackupController {
               plan.assets.allSatisfy({ $0.approvedSelection == item.archive }),
               Set(try archive.logicalObjectIDs(plan)) == Set(catalog.mapping.keys)
         else { throw WorkspaceIssue.invalid }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let bytesToSeal = aad(item) + (try encoder.encode(Revision(catalog: catalog, plan: plan)))
+        let revision = SHA256.hash(data: bytesToSeal).map { String(format: "%02x", $0) }.joined()
+        return (archive, WorkspaceMediaRecoveryPreview(item: item, revision: revision,
+                                                       sessionEpoch: epoch, destinationWorkspace: origin, plan: plan))
+    }
+
+    private func requireReview(_ previous: WorkspaceMediaRecoveryPreview) throws {
         try Self.requireNoRestoreRequest(in: trial)
+        guard previous.sessionEpoch == epoch, previous.destinationWorkspace == origin
+        else { throw WorkspaceIssue.unavailable }
+    }
+
+    func recover(_ previous: WorkspaceMediaRecoveryPreview) async throws -> WorkspaceMediaRecoveredCatalog {
+        try requireReview(previous)
+        let (archive, current) = try await authenticatedArchive(previous.item)
+        guard current == previous else { throw WorkspaceIssue.invalid }
+        try requireReview(current)
         let createdRoot = !FileManager.default.fileExists(atPath: root.path)
         try ensureRoot()
-        do { return try await archive.restore(item.archive, stagingIn: root) }
-        catch {
+        do {
+            let stage = try await archive.restore(current.item.archive, stagingIn: root)
+            guard stage.plan == current.plan else {
+                try? FileManager.default.removeItem(at: stage.directory)
+                throw WorkspaceIssue.invalid
+            }
+            return WorkspaceMediaRecoveredCatalog(preview: current, stage: stage)
+        } catch {
             if createdRoot { _ = rmdir(root.path) } // removes only our empty parent
             throw error
         }
+    }
+
+    // Compatible internal/testing entry point. The UI always uses a review
+    // before staging so it can display verified metadata before large downloads.
+    func recover(_ item: Item) async throws -> WorkspaceLargeMediaArchive.Stage {
+        let preview = try await inspect(item)
+        return try await recover(preview).stage
+    }
+
+    func saveCopy(_ asset: WorkspaceLargeMediaArchive.Asset, from recovered: WorkspaceMediaRecoveredCatalog,
+                  in directory: URL) async throws -> URL {
+        try requireReview(recovered.preview)
+        guard recovered.preview.assets.contains(asset), recovered.stage.plan == recovered.preview.plan
+        else { throw WorkspaceIssue.invalid }
+        let target = try WorkspaceMediaRecoveredCatalog.reviewDestination(directory)
+        let current = try await inspect(recovered.preview.item)
+        guard current == recovered.preview else { throw WorkspaceIssue.invalid }
+        try requireReview(current)
+        // No suspension between the current scope/revision check and the
+        // nondestructive local commit. AppData is read-only in this path.
+        return try WorkspaceMediaRecoveredCatalog.saveVerified(asset, from: recovered.stage,
+                                                               stagingParent: root, directory: target)
     }
 
     private func aad(_ item: Item) -> Data {

@@ -16,6 +16,7 @@ import zipfile
 TOOL = Path(__file__).with_name("verify_trial_artifact.py").resolve()
 COMMIT = "1" * 40
 OTHER = "2" * 40
+LEGACY = "b727bde54a556081b099553ad833607763f48edc"
 
 
 def sha(data):
@@ -36,7 +37,10 @@ def manifest(files):
     return "".join(f"{sha(data)}  {name}\n" for name, data in files.items()).encode()
 
 
-def sample(*, app_commit=COMMIT, hub_commit=COMMIT, tamper=False, omit=False, bad_plist=False, cpu=0x100000c):
+def sample(*, source_commit=COMMIT, app_commit=None, hub_commit=None, tamper=False, omit=False,
+           bad_plist=False, cpu=0x100000c):
+    app_commit = app_commit or source_commit
+    hub_commit = hub_commit or source_commit
     plist = {"CFBundleIdentifier": "com.cyou.pack.trial", "CFBundleExecutable": "PackApp",
              "PackTrialRevision": app_commit, "LSMinimumSystemVersion": "14.0"}
     header = bytes.fromhex("cffaedfe") + cpu.to_bytes(4, "little") + bytes.fromhex("0000000002000000")
@@ -44,7 +48,7 @@ def sample(*, app_commit=COMMIT, hub_commit=COMMIT, tamper=False, omit=False, ba
                    "Pack.app/Contents/MacOS/PackApp": header})
     files = {
         "Pack.app.zip": app,
-        "SOURCE.txt": (f"Pack app commit: {COMMIT}\nHub source commit: {COMMIT}\n"
+        "SOURCE.txt": (f"Pack app commit: {source_commit}\nHub source commit: {source_commit}\n"
                        "Actions run: 42 (attempt 2)\nArchitecture: arm64\nMinimum macOS: 14.0\n"
                        "Signature: ad-hoc development signature\n"
                        "Hub dependencies: bundled wheels for CPython 3.12 and Apple silicon\n").encode(),
@@ -52,12 +56,12 @@ def sample(*, app_commit=COMMIT, hub_commit=COMMIT, tamper=False, omit=False, ba
         "trial-launch.py": b"raise RuntimeError()", "trial-upgrade.py": b"raise RuntimeError()",
         "Hub/SOURCE-REVISION": (hub_commit + "\n").encode(),
     }
-    for name in ("hub.py", "room_team.py", "workspace_snapshot.py", "mac-trial.py",
+    for name in ("hub.py", "room_team.py", "workspace_snapshot.py", "workspace_presence.py", "mac-trial.py",
                  "collaboration_policy.py", "collaboration_store.py", "collaboration_task_adapter.py",
                  "requirements-trial.lock", "wheelhouse.zip"):
         files["Hub/" + name] = b"fixture"
     if omit:
-        del files["Hub/room_team.py"]
+        del files["Hub/workspace_presence.py" if omit == "presence" else "Hub/room_team.py"]
     files["SHA256SUMS"] = manifest(files)
     if tamper:
         files["Hub/hub.py"] = b"different bytes"
@@ -85,13 +89,19 @@ class TrialArtifactTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 receipt = json.loads(result.stdout)
                 self.assertEqual(receipt["artifact_sha256"], sha(data))
-                self.assertEqual(receipt["commit"], COMMIT)
-                self.assertEqual(len(receipt["files"]), 16)
+                self.assertEqual(receipt["commit"], commit)
+                self.assertEqual(len(receipt["files"]), 16 if commit == LEGACY else 17)
                 self.assertFalse(receipt["release_verified"])
                 self.assertFalse(receipt["signature_verified"])
 
     def test_valid_receipt(self):
         self.check(sample())
+
+    def test_known_old_kit_remains_valid_without_downgrading_new_pins(self):
+        self.check(sample(source_commit=LEGACY, omit="presence"), commit=LEGACY)
+        self.check(sample(source_commit=LEGACY), commit=LEGACY, error="文件目录")
+        self.check(sample(omit="presence"), error="文件目录")
+        self.check(sample(source_commit=OTHER, omit="presence"), commit=OTHER, error="文件目录")
 
     def test_external_pin_precedes_package_metadata(self):
         original = sample()
@@ -103,6 +113,7 @@ class TrialArtifactTest(unittest.TestCase):
     def test_repacked_but_inconsistent(self):
         self.check(sample(tamper=True), error="Hub/hub.py")
         self.check(sample(omit=True), error="文件目录")
+        self.check(sample(omit="presence"), error="文件目录")
         self.check(sample(app_commit=OTHER), error="App 身份")
         self.check(sample(hub_commit=OTHER), error="Hub 提交")
         self.check(sample(bad_plist=True), error="App 元数据")

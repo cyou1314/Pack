@@ -135,6 +135,26 @@ public protocol AgentHTTPTransport: Sendable {
     func send(_ request: AgentHTTPRequest) async throws -> AgentHTTPResponse
 }
 
+#if DEBUG
+// Test composition only. No runtime switch, bearer, URL, body, or usable permit.
+// A staging outcome can never be promoted to an AgentChatResponse.
+struct AgentDispatchStagingIntent: Encodable, Sendable {
+    let origin: UUID
+    let operation: UUID
+    let profile: UUID
+    let fingerprint: String
+    let micros: Int64
+}
+
+enum AgentDispatchStagingOutcome: String, Error, Sendable {
+    case possible, blocked, unavailable
+}
+
+protocol AgentDispatchStagingTransport: AgentHTTPTransport {
+    func stage(_ intent: AgentDispatchStagingIntent) async -> AgentDispatchStagingOutcome
+}
+
+#endif
 final class AgentRejectRedirectsDelegate: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession,
                     task: URLSessionTask,
@@ -580,7 +600,21 @@ public struct AgentProviderClient: Sendable {
 
         // Credential lookup is local. Keep the record prepared if the local
         // credential is unavailable so the same invocation can be resumed safely.
+        #if DEBUG
+        let staging = transport as? any AgentDispatchStagingTransport
+        let apiKey: String?
+        if staging != nil {
+            guard isLongTask, !isExtensionLab, onTextDelta == nil, estimate != nil,
+                  approvedTarget?.fingerprint == fingerprint, request.approvedPricing != nil else {
+                throw AgentProviderError.invalidRequest
+            }
+            apiKey = nil
+        } else {
+            apiKey = try await vault.read(for: profile)
+        }
+        #else
         let apiKey = try await vault.read(for: profile)
+        #endif
 
         do {
             try Task.checkCancellation()
@@ -632,6 +666,17 @@ public struct AgentProviderClient: Sendable {
 
         do {
             try Task.checkCancellation()
+            #if DEBUG
+            if let staging, let estimate {
+                // After the same local approval, reservation and durable journal
+                // boundary. No HTTP fallback, even on loss, denial or cancellation.
+                let order = AgentDispatchStagingIntent(origin: executionID, operation: scopeID,
+                    profile: profileID, fingerprint: fingerprint, micros: estimate.reservedMicrosUSD)
+                let outcome = await staging.stage(order)
+                throw outcome
+            }
+            guard let apiKey else { throw AgentProviderError.invalidRequest }
+            #endif
             let response: AgentChatResponse
             switch profile.providerID {
             case "openai":

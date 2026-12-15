@@ -13,18 +13,19 @@ struct WorkspaceMediaBackupPanel: View {
     @State private var choices: [WorkspaceMediaBackupController.Choice] = []
     @State private var pending: [UUID] = []
     @State private var backups: [WorkspaceMediaBackupController.Item] = []
-    @State private var restore: WorkspaceMediaBackupController.Item?
+    @State private var preview: WorkspaceMediaRecoveryPreview?
+    @State private var restore: WorkspaceMediaRecoveryPreview?
     @State private var approve = false
     @State private var task: Task<Void, Never>?
     @State private var status = ""
-    @State private var staged: URL?
+    @State private var recovered: WorkspaceMediaRecoveredCatalog?
 
     private var controller: WorkspaceMediaBackupController? {
         guard session == PackTrialLaunch.current.session,
               let origin = WorkspaceMediaBackupController.trialID(session.id) else { return nil }
         return WorkspaceMediaBackupController(files: WorkspaceMediaDriveFiles(drive: drive), origin: origin,
             root: session.workspace.appendingPathComponent("Agents/LargeMediaBackup", isDirectory: true),
-            trial: session.workspace)
+            trial: session.workspace, epoch: drive.identity.epoch)
     }
 
     var body: some View {
@@ -56,11 +57,34 @@ struct WorkspaceMediaBackupPanel: View {
                     }.disabled(task != nil)
                 }
                 ForEach(backups) { item in
-                    Button("核对后恢复 " + String(item.archive.uuidString.prefix(8)) + "…") { restore = item }
-                        .disabled(task != nil)
+                    Button("核对已备份文件 " + String(item.archive.uuidString.prefix(8)) + "…") {
+                        run(controller) {
+                            preview = nil; recovered = nil
+                            preview = try await $0.inspect(item)
+                        }
+                    }.disabled(task != nil)
                 }
-                if let staged {
-                    Button("在 Finder 查看已核验文件") { NSWorkspace.shared.activateFileViewerSelecting([staged]) }
+                if let preview {
+                    Text("已核对的备份清单").font(.headline)
+                    Text("仅你明确选择备份的文件。不是群聊公开分享，也不包含私有草稿或参考图。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    ForEach(preview.assets, id: \.id) { asset in
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(verbatim: WorkspaceMediaRecoveryPreview.copiedName(asset))
+                                Text(verbatim: WorkspaceMediaRecoveryPreview.description(asset)).font(.caption)
+                            }
+                            Spacer()
+                            if let recovered, recovered.preview == preview {
+                                Button("保存恢复副本…") {
+                                    save(asset, recovered: recovered, with: controller)
+                                }.disabled(task != nil)
+                            }
+                        }
+                    }
+                    if recovered?.preview != preview {
+                        Button("确认恢复此备份…") { restore = preview }.disabled(task != nil)
+                    }
                 }
                 if !status.isEmpty { Text(status).font(.caption).textSelection(.enabled) }
             } else {
@@ -84,16 +108,16 @@ struct WorkspaceMediaBackupPanel: View {
         }
         .confirmationDialog("恢复到独立本机暂存目录？", isPresented: Binding(
             get: { restore != nil }, set: { if !$0 { restore = nil } }
-        ), presenting: restore) { item in
+        ), presenting: restore) { selection in
             Button("确认下载并校验") {
-                guard let controller else { return }
+                guard let controller, preview == selection else { return }
                 run(controller) {
-                    staged = try await $0.recover(item).directory
-                    status = "文件已验证并另存，未覆盖工作区。"
+                    recovered = try await $0.recover(selection)
+                    status = "文件已验证并暂存。可单独保存每个副本，工作区未被覆盖。"
                 }
             }
-        } message: { _ in
-            Text("仅下载此备份。不会覆盖现有文件、恢复旧任务或打开旧账号。")
+        } message: { selection in
+            Text("下载清单中的 \(selection.assets.count) 个文件到本机暂存。不会覆盖现有文件、恢复旧任务或打开旧账号。")
         }
         .onChange(of: drive.identity.epoch) { _, _ in clear() }
         .onDisappear { clear() }
@@ -101,7 +125,8 @@ struct WorkspaceMediaBackupPanel: View {
 
     private func clear() {
         task?.cancel()
-        approve = false; restore = nil; choices = []; pending = []; backups = []; staged = nil; status = ""
+        approve = false; restore = nil; choices = []; pending = []; backups = []
+        preview = nil; recovered = nil; status = ""
     }
 
     private func choose(_ controller: WorkspaceMediaBackupController) {
@@ -115,6 +140,27 @@ struct WorkspaceMediaBackupPanel: View {
         guard panel.runModal() == .OK else { return }
         do { choices = try controller.review(panel.urls); status = "" }
         catch { choices = []; status = "所选文件不可用、过大、重复或位于 Pack 工作区。没有上传。" }
+    }
+
+    private func save(_ asset: WorkspaceLargeMediaArchive.Asset, recovered: WorkspaceMediaRecoveredCatalog,
+                      with controller: WorkspaceMediaBackupController) {
+        guard task == nil, preview == recovered.preview else { return }
+        let panel = NSOpenPanel()
+        panel.message = "选择恢复副本的存放目录。不会覆盖同名文件。"
+        panel.prompt = "保存副本"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.resolvesAliases = false
+        guard panel.runModal() == .OK, let directory = panel.url else { return }
+        run(controller) {
+            do {
+                let file = try await $0.saveCopy(asset, from: recovered, in: directory)
+                status = "副本已保存：" + file.lastPathComponent
+            } catch WorkspaceIssue.occupied {
+                status = "该目录已有同名副本，未覆盖。请另选目录。"
+            }
+        }
     }
 
     private func reload(_ controller: WorkspaceMediaBackupController) async throws {

@@ -1,5 +1,8 @@
 import CryptoKit
+import CoreGraphics
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 import XCTest
 @testable import PackApp
 @testable import PackCore
@@ -13,6 +16,7 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         var reserved = Set<String>()
         var creates = 0
         var allocations = 0
+        var authorizeReads = true
         var loseOnCreate: Int?
         var properties: [String: [String: String]] = [:]
 
@@ -23,7 +27,9 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         }
 
         func client(subject: String = "fixture-account", clientID: String = "fixture-desktop-client") -> WorkspaceMediaDriveFiles {
-            WorkspaceMediaDriveFiles(subject: subject, clientID: clientID, authorize: {},
+            WorkspaceMediaDriveFiles(subject: subject, clientID: clientID, authorize: {
+                guard self.authorizeReads else { throw WorkspaceIssue.unavailable }
+            },
                 exchange: { request, limit in try self.exchange(request, limit: limit) },
                 list: {
                     self.properties.compactMap { id, tags in
@@ -196,7 +202,9 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         XCTAssertEqual(try reopened.pendingPlans(), [])
         XCTAssertNotEqual(a, b)
 
-        let receiver = WorkspaceMediaBackupController(files: cloud.client(), origin: b, root: backupB, trial: trialB)
+        let epoch = UUID()
+        let receiver = WorkspaceMediaBackupController(files: cloud.client(), origin: b, root: backupB, trial: trialB,
+                                                      epoch: epoch)
         XCTAssertEqual(try receiver.pendingPlans(), [])
         XCTAssertFalse(fm.fileExists(atPath: trialB.appendingPathComponent("Agents").path))
         let listed = try await receiver.list()
@@ -204,7 +212,13 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: existing), Data("independent workspace".utf8))
         let item = try XCTUnwrap(listed.first)
         XCTAssertEqual(item.workspace, a)
-        let stage = try await receiver.recover(item)
+        let preview = try await receiver.inspect(item)
+        XCTAssertEqual(preview.assets.count, 1)
+        XCTAssertEqual(preview.assets.first?.length, 65 * WorkspaceLargeMediaArchive.chunkBytes)
+        XCTAssertEqual(preview.assets.first?.kind, .mp4)
+        XCTAssertFalse(fm.fileExists(atPath: trialB.appendingPathComponent("Agents").path))
+        let recovered = try await receiver.recover(preview)
+        let stage = recovered.stage
         XCTAssertEqual(stage.plan.assets.first?.approvedSelection, id)
         let asset = try XCTUnwrap(stage.plan.assets.first)
         let restored = try XCTUnwrap(stage.file(for: asset))
@@ -223,8 +237,88 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
             _ = try await foreign.recover(item)
             XCTFail("foreign account cannot open authenticated root")
         } catch WorkspaceIssue.invalid {}
+        let export = try directory(root, "authorized-output")
+        let otherEpoch = WorkspaceMediaBackupController(files: cloud.client(), origin: b, root: backupB, trial: trialB)
+        do {
+            _ = try await otherEpoch.saveCopy(asset, from: recovered, in: export)
+            XCTFail("old consent cannot survive a new login epoch")
+        } catch WorkspaceIssue.unavailable {}
+        let unrelated = WorkspaceLargeMediaArchive.Asset(id: UUID(), room: 0, message: 0, kind: .png,
+                                                          length: 1, sha256: asset.sha256, approvedSelection: id)
+        do {
+            _ = try await receiver.saveCopy(unrelated, from: recovered, in: export)
+            XCTFail("an unselected asset has no export authority")
+        } catch WorkspaceIssue.invalid {}
+        cloud.authorizeReads = false
+        do {
+            _ = try await receiver.saveCopy(asset, from: recovered, in: export)
+            XCTFail("revoked account cannot authorize an export")
+        } catch WorkspaceIssue.unavailable {}
+        cloud.authorizeReads = true
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: export.path), [])
+        let copied = try await receiver.saveCopy(asset, from: recovered, in: export)
+        XCTAssertEqual(copied.lastPathComponent, WorkspaceMediaRecoveryPreview.copiedName(asset))
+        XCTAssertEqual(try copied.resourceValues(forKeys: [.fileSizeKey]).fileSize, asset.length)
+        let userEdit = Data("keep the existing local copy".utf8)
+        try userEdit.write(to: copied, options: .atomic)
+        do {
+            _ = try await receiver.saveCopy(asset, from: recovered, in: export)
+            XCTFail("an existing file must never be overwritten")
+        } catch WorkspaceIssue.occupied {}
+        XCTAssertEqual(try Data(contentsOf: copied), userEdit)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: export.path), [copied.lastPathComponent])
         XCTAssertEqual(cloud.creates, 68)
+        print("PASS recovered media catalog: reviewed 65 MiB file, current epoch and read authorization, non-overwriting explicit copy")
         print("PASS media backup scope: blank listing leaves no files, full restore and different desktop client block writes")
         print("PASS selected 65 MiB Drive fixture: two workspaces, preallocation, lost ACK resume, authenticated staged restore")
     }
+
+    func testVerifiedPNGPickerAndCorruptRecoveredCopyRefusal() async throws {
+        let fm = FileManager.default
+        let root = try directory(fm.temporaryDirectory, UUID().uuidString)
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let a = try directory(root, "trial-a")
+        let b = try directory(root, "trial-b")
+        let old = a.appendingPathComponent(".pack-trial-id")
+        try Data("fixture".utf8).write(to: old)
+        let local = root.appendingPathComponent("explicit-photo.png")
+        let image = try XCTUnwrap(CGContext(data: nil, width: 4, height: 4, bitsPerComponent: 8, bytesPerRow: 16,
+                                            space: CGColorSpaceCreateDeviceRGB(),
+                                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        image.setFillColor(red: 0.7, green: 0.3, blue: 0.1, alpha: 1)
+        image.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
+        let target = try XCTUnwrap(CGImageDestinationCreateWithURL(local as CFURL, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(target, try XCTUnwrap(image.makeImage()), nil)
+        XCTAssertTrue(CGImageDestinationFinalize(target))
+        let direct = try Data(contentsOf: local)
+        let cloud = try DriveFixture(root.appendingPathComponent("appData"))
+        let producer = WorkspaceMediaBackupController(files: cloud.client(), origin: UUID(),
+            root: a.appendingPathComponent("media", isDirectory: true), trial: a)
+        let client = WorkspaceMediaBackupController(files: cloud.client(), origin: UUID(),
+            root: b.appendingPathComponent("media", isDirectory: true), trial: b)
+        let selection = try producer.review([local])
+        let id = try await producer.prepare(selection)  // Actual ImageIO type check.
+        let item = try await producer.resume(id)
+        let preview = try await client.inspect(item)
+        let staged = try await client.recover(preview)
+        let asset = try XCTUnwrap(preview.assets.first)
+        let folder = try directory(root, "saved")
+        let successful = try await client.saveCopy(asset, from: staged, in: folder)
+        XCTAssertEqual(try Data(contentsOf: successful), direct)
+        let localStage = try XCTUnwrap(staged.stage.file(for: asset))
+        let edited = try FileHandle(forWritingTo: localStage)
+        try edited.seek(toOffset: 4)
+        try edited.write(contentsOf: Data([0]))
+        try edited.close()
+        let empty = try directory(root, "must-remain-empty")
+        do {
+            _ = try await client.saveCopy(asset, from: staged, in: empty)
+            XCTFail("the local stage must be rehashed before committing a copy")
+        } catch WorkspaceIssue.invalid {}
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: empty.path), [])
+        XCTAssertEqual(try Data(contentsOf: local), direct)
+        XCTAssertEqual(try Data(contentsOf: successful), direct)
+        print("PASS recovered PNG: explicit picker path, real image metadata validation, byte-exact copy, corrupted stage leaves no output")
+    }
+
 }

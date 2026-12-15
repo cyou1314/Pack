@@ -129,6 +129,8 @@ struct WorkspacePanel: View {
                 Text("保留群聊与附件、项目任务和结果、技能、插件版本引用及 Pack 记忆。手动备份按次保存，自动增量备份需单独开启。")
                 Text("备份和解密密钥分开保存在同一 Google 账号的 Drive 应用空间。可访问该空间的人能读取内容。请勿在消息、草稿或附件里放密钥。")
                     .font(.caption).foregroundStyle(.secondary)
+                HubPresencePanel(state: state, session: session)
+                Divider()
                 if let drive = account.drive {
                     WorkspaceHistoryPanel(state: state, session: session, coordinator: account.history,
                                           drive: drive, spaces: account.histories, occupied: occupied)
