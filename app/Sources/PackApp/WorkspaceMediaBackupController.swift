@@ -1,0 +1,430 @@
+import CryptoKit
+import Darwin
+import Foundation
+import ImageIO
+import AVFoundation
+import UniformTypeIdentifiers
+import PackCore
+
+private typealias MediaArchive = WorkspaceLargeMediaArchive
+
+@MainActor
+final class WorkspaceMediaBackupController {
+    struct Choice: Identifiable {
+        let id: UUID
+        let url: URL
+        let kind: WorkspaceLargeMediaArchive.Kind
+        let length: Int
+        let device: Int32
+        let inode: UInt64
+        let modifiedSeconds: Int
+        let modifiedNanoseconds: Int
+    }
+
+    struct Item: Identifiable {
+        let id: String
+        let archive: UUID
+        let workspace: UUID
+        let keyID: String
+    }
+
+    private struct Catalog: Codable, Equatable {
+        let version: Int
+        let archive: UUID
+        let workspace: UUID
+        let mapping: [String: String]
+    }
+
+    private struct Pending: Codable {
+        let rootID: String
+        let keyID: String
+        let subject: String
+        let catalog: Catalog
+        let plan: MediaArchive.Plan
+    }
+
+    private let files: any WorkspaceMediaCloudFiles
+    private let origin: UUID
+    private let root: URL
+    private let trial: URL
+    private let checkContent: @Sendable (URL, WorkspaceLargeMediaArchive.Kind) async throws -> Void
+    private static let recordMax = 400 * 1024
+
+    init(files: any WorkspaceMediaCloudFiles, origin: UUID, root: URL, trial: URL,
+         checkContent: (@Sendable (URL, WorkspaceLargeMediaArchive.Kind) async throws -> Void)? = nil) {
+        self.files = files
+        self.origin = origin
+        self.root = root
+        self.trial = trial
+        self.checkContent = checkContent ?? { url, kind in
+            try await WorkspaceMediaBackupController.checkMedia(url, kind: kind)
+        }
+    }
+
+    static func trialID(_ value: String) -> UUID? {
+        let compact = Array(value)
+        guard compact.count == 32 else { return nil }
+        let lengths = [8, 4, 4, 4, 12]
+        var offset = 0
+        let parts = lengths.map { length in
+            defer { offset += length }
+            return String(compact[offset..<(offset + length)])
+        }
+        return UUID(uuidString: parts.joined(separator: "-"))
+    }
+
+    /// Only explicit file-picker choices. Never enumerate a running trial's
+    /// role cards, generated receipt store, room, drafts, or private references.
+    func review(_ urls: [URL]) throws -> [Choice] {
+        guard (1...16).contains(urls.count) else { throw WorkspaceIssue.size }
+        var seen = Set<URL>(), bytes = 0
+        return try urls.map { url in
+            guard url.isFileURL, !url.hasDirectoryPath else { throw WorkspaceIssue.invalid }
+            let source = url.standardizedFileURL
+            let resolved = source.resolvingSymlinksInPath()
+            let trial = self.trial.standardizedFileURL.resolvingSymlinksInPath()
+            guard !resolved.path.hasPrefix(trial.path + "/"), resolved != trial,
+                  seen.insert(resolved).inserted else { throw WorkspaceIssue.invalid }
+            // Also reject a file inside another Pack trial, including paths
+            // reached via a symlinked directory. Check only its ancestors.
+            var parent = resolved.deletingLastPathComponent()
+            while parent.path != "/" {
+                if FileManager.default.fileExists(atPath: parent.appendingPathComponent(".pack-trial-id").path) {
+                    throw WorkspaceIssue.invalid
+                }
+                let next = parent.deletingLastPathComponent()
+                if next == parent { break }
+                parent = next
+            }
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+            let flags = try source.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+            guard flags.isRegularFile == true, flags.isSymbolicLink == false, let length = flags.fileSize,
+                  (1...MediaArchive.assetBytes).contains(length) else { throw WorkspaceIssue.invalid }
+            let kind: MediaArchive.Kind
+            switch source.pathExtension.lowercased() {
+            case "jpg", "jpeg": kind = .jpeg
+            case "png": kind = .png
+            case "mp4": kind = .mp4
+            default: throw WorkspaceIssue.invalid
+            }
+            var file = stat()
+            guard lstat(source.path, &file) == 0, file.st_mode & 0o170000 == 0o100000, file.st_size == length
+            else { throw WorkspaceIssue.invalid }
+            bytes += length
+            guard bytes <= MediaArchive.snapshotBytes else { throw WorkspaceIssue.size }
+            return Choice(id: UUID(), url: url, kind: kind, length: length, device: file.st_dev, inode: file.st_ino,
+                          modifiedSeconds: file.st_mtimespec.tv_sec, modifiedNanoseconds: file.st_mtimespec.tv_nsec)
+        }
+    }
+
+    /// Caller invokes only after the user confirms names/sizes and account.
+    /// The upload plan and Drive IDs are persisted before the first write.
+    func prepare(_ chosen: [Choice]) async throws -> UUID {
+        let fresh = try review(chosen.map(\.url))
+        guard chosen.count == fresh.count, zip(chosen, fresh).allSatisfy({ pair in
+            pair.0.url == pair.1.url && pair.0.kind == pair.1.kind && pair.0.length == pair.1.length
+                && pair.0.device == pair.1.device && pair.0.inode == pair.1.inode
+                && pair.0.modifiedSeconds == pair.1.modifiedSeconds
+                && pair.0.modifiedNanoseconds == pair.1.modifiedNanoseconds
+        }), Set(chosen.map(\.id)).count == chosen.count else { throw WorkspaceIssue.invalid }
+        try ensureRoot()
+        let planID = UUID()
+        let directory = root.appendingPathComponent(planID.uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        do {
+            var entries = [MediaArchive.Asset]()
+            for item in chosen {
+                try Task.checkCancellation()
+                let file = Self.assetPath(directory, item.id, kind: item.kind)
+                let task = Task.detached {
+                    try Self.copy(item.url, to: file, length: item.length, device: item.device, inode: item.inode,
+                                  seconds: item.modifiedSeconds, nanos: item.modifiedNanoseconds)
+                }
+                let digest = try await withTaskCancellationHandler(operation: { try await task.value },
+                                                                    onCancel: { task.cancel() })
+                try await checkContent(file, item.kind)
+                entries.append(.init(id: item.id, room: 0, message: 0, kind: item.kind, length: item.length,
+                                     sha256: digest, approvedSelection: planID))
+            }
+            let plan = try MediaArchive.Plan(id: planID, assets: entries)
+            let scope = try MediaArchive.Scope(accountSubject: files.subject, workspace: origin)
+            let key = SymmetricKey(size: .bits256)
+            let skeleton = try MediaArchive(scope: scope, key: key, transport: WorkspaceMediaMappedTransport(mapping: [:], files: files))
+            let logical = try skeleton.logicalObjectIDs(plan)
+            let ids = try await files.reserve(logical.count + 2)
+            guard ids.count == logical.count + 2, Set(ids).count == ids.count,
+                  ids.allSatisfy(PackDrive.validDriveID) else { throw WorkspaceIssue.invalid }
+            let catalog = Catalog(version: 3, archive: plan.id, workspace: origin,
+                                  mapping: Dictionary(uniqueKeysWithValues: zip(logical, ids.prefix(logical.count))))
+            let record = Pending(rootID: ids[logical.count], keyID: ids[logical.count + 1],
+                                 subject: files.subject, catalog: catalog, plan: plan)
+            try Self.writePrivate(key.withUnsafeBytes { Data($0) }, at: directory.appendingPathComponent("key"))
+            try Self.writePrivate(JSONEncoder().encode(record), at: directory.appendingPathComponent("pending"))
+            try Self.syncDirectory(directory)
+            try Self.syncDirectory(root)
+            try Self.syncDirectory(root.deletingLastPathComponent())
+            return plan.id
+        } catch {
+            // Only our freshly created scratch directory, never the originals
+            // or any earlier approved plan, is discarded here.
+            try? FileManager.default.removeItem(at: directory)
+            throw error
+        }
+    }
+
+    func pendingPlans() throws -> [UUID] {
+        try ensureRoot()
+        let candidates = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        return candidates.prefix(500).compactMap { item in
+            guard let id = UUID(uuidString: item.lastPathComponent),
+                  let pending = try? readPending(id), pending.subject == files.subject,
+                  !FileManager.default.fileExists(atPath: item.appendingPathComponent("completed").path) else { return nil }
+            return id
+        }.sorted { $0.uuidString < $1.uuidString }
+    }
+
+    private func ensureRoot() throws {
+        let parent = root.deletingLastPathComponent()
+        guard parent.path == trial.path || parent.deletingLastPathComponent().path == trial.path else { throw WorkspaceIssue.invalid }
+        try Self.privateDirectory(trial, create: false)
+        try Self.privateDirectory(parent, create: parent.path != trial.path)
+        try Self.privateDirectory(root, create: true)
+    }
+
+    private func readPending(_ id: UUID) throws -> Pending {
+        let folder = root.appendingPathComponent(id.uuidString, isDirectory: true)
+        try Self.privateDirectory(folder, create: false)
+        let content = try Self.readLocal(folder.appendingPathComponent("pending"), limit: Self.recordMax)
+        let pending = try JSONDecoder().decode(Pending.self, from: content)
+        guard pending.subject == files.subject, pending.plan.id == id, pending.catalog.archive == id,
+              pending.catalog.workspace == origin, pending.plan.assets.allSatisfy({ $0.approvedSelection == id })
+        else { throw WorkspaceIssue.invalid }
+        return pending
+    }
+
+    func resume(_ id: UUID) async throws -> Item {
+        let folder = root.appendingPathComponent(id.uuidString, isDirectory: true)
+        let pending = try readPending(id)
+        let secret = try Self.readLocal(folder.appendingPathComponent("key"), limit: 32)
+        guard secret.count == 32 else { throw WorkspaceIssue.invalid }
+        let key = SymmetricKey(data: secret)
+        let item = Item(id: pending.rootID, archive: id, workspace: origin, keyID: pending.keyID)
+        try validate(pending.catalog, for: item)
+        let scope = try MediaArchive.Scope(accountSubject: files.subject, workspace: origin)
+        let archive = try MediaArchive(scope: scope, key: key,
+            transport: WorkspaceMediaMappedTransport(mapping: pending.catalog.mapping, files: files))
+        let addresses = try archive.logicalObjectIDs(pending.plan)
+        guard Set(addresses) == Set(pending.catalog.mapping.keys) else { throw WorkspaceIssue.invalid }
+        let source = ApprovedSource(scope: scope, plan: pending.plan, directory: folder)
+        try await archive.publish(pending.plan, source: source)
+        if try await files.read(id: item.keyID, limit: 32) == nil {
+            try await files.create(id: item.keyID, data: secret, properties: [:])
+        }
+        guard try await files.read(id: item.keyID, limit: 32) == secret else { throw WorkspaceIssue.invalid }
+        // The catalog record is the only discoverable item. It is written last.
+        let catalogBytes = try JSONEncoder().encode(pending.catalog)
+        let catalogKey = catalogEncryptionKey(key, item: item)
+        if try await files.read(id: item.id, limit: Self.recordMax) == nil {
+            guard let sealed = try AES.GCM.seal(catalogBytes, using: catalogKey, authenticating: aad(item)).combined,
+                  sealed.count <= Self.recordMax else { throw WorkspaceIssue.size }
+            try await files.create(id: item.id, data: sealed, properties: [
+                "app": WorkspaceMediaDriveFiles.catalog, "kind": "media-root-v3",
+                "archive": item.archive.uuidString, "workspace": item.workspace.uuidString, "mediaKey": item.keyID
+            ])
+        }
+        guard try await readCatalog(item, key: key) == pending.catalog else { throw WorkspaceIssue.invalid }
+        let complete = folder.appendingPathComponent("completed")
+        if !FileManager.default.fileExists(atPath: complete.path) {
+            try Self.writePrivate(Data("confirmed".utf8), at: complete)
+        }
+        return item
+    }
+
+    func list() async throws -> [Item] {
+        let roots = try await files.roots()
+        guard roots.count <= 5000, Set(roots.map(\.id)).count == roots.count else { throw WorkspaceIssue.invalid }
+        return try roots.compactMap { row in
+            let p = row.appProperties ?? [:]
+            guard p["app"] == WorkspaceMediaDriveFiles.catalog, p["kind"] == "media-root-v3" else { return nil }
+            guard let archive = p["archive"].flatMap(UUID.init(uuidString:)),
+                  let workspace = p["workspace"].flatMap(UUID.init(uuidString:)),
+                  let key = p["mediaKey"], PackDrive.validDriveID(key), PackDrive.validDriveID(row.id), row.id != key
+            else { throw WorkspaceIssue.invalid }
+            return Item(id: row.id, archive: archive, workspace: workspace, keyID: key)
+        }
+    }
+
+    func recover(_ item: Item) async throws -> WorkspaceLargeMediaArchive.Stage {
+        guard let bytes = try await files.read(id: item.keyID, limit: 32), bytes.count == 32
+        else { throw WorkspaceIssue.invalid }
+        let key = SymmetricKey(data: bytes)
+        let catalog = try await readCatalog(item, key: key)
+        try validate(catalog, for: item)
+        let scope = try MediaArchive.Scope(accountSubject: files.subject, workspace: item.workspace)
+        let archive = try MediaArchive(scope: scope, key: key,
+            transport: WorkspaceMediaMappedTransport(mapping: catalog.mapping, files: files))
+        guard let plan = try await archive.publishedPlan(item.archive),
+              plan.assets.allSatisfy({ $0.approvedSelection == item.archive }),
+              Set(try archive.logicalObjectIDs(plan)) == Set(catalog.mapping.keys)
+        else { throw WorkspaceIssue.invalid }
+        try ensureRoot()
+        return try await archive.restore(item.archive, stagingIn: root)
+    }
+
+    private func aad(_ item: Item) -> Data {
+        // UUIDs and Drive IDs cannot contain delimiter. Prefix the one
+        // variable textual field with its byte count.
+        Data("pack-media-catalog-v3|\(files.subject.utf8.count):\(files.subject)|\(item.workspace)|\(item.archive)|\(item.id)|\(item.keyID)".utf8)
+    }
+
+    private func catalogEncryptionKey(_ key: SymmetricKey, item: Item) -> SymmetricKey {
+        HKDF<SHA256>.deriveKey(inputKeyMaterial: key, salt: aad(item),
+                             info: Data("pack-media-v3/catalog".utf8), outputByteCount: 32)
+    }
+
+    private func readCatalog(_ item: Item, key: SymmetricKey) async throws -> Catalog {
+        guard let raw = try await files.read(id: item.id, limit: Self.recordMax),
+              raw.count <= Self.recordMax,
+              let box = try? AES.GCM.SealedBox(combined: raw),
+              let decrypted = try? AES.GCM.open(box, using: catalogEncryptionKey(key, item: item), authenticating: aad(item))
+        else { throw WorkspaceIssue.invalid }
+        return try JSONDecoder().decode(Catalog.self, from: decrypted)
+    }
+
+    private func validate(_ catalog: Catalog, for item: Item) throws {
+        guard catalog.version == 3, catalog.archive == item.archive, catalog.workspace == item.workspace,
+              (2...770).contains(catalog.mapping.count),
+              Set(catalog.mapping.values).count == catalog.mapping.count,
+              !catalog.mapping.values.contains(item.keyID), !catalog.mapping.values.contains(item.id),
+              catalog.mapping.values.allSatisfy(PackDrive.validDriveID)
+        else { throw WorkspaceIssue.invalid }
+    }
+
+    private struct ApprovedSource: WorkspacePublishedMediaSource {
+        let scope: WorkspaceLargeMediaArchive.Scope
+        let plan: WorkspaceLargeMediaArchive.Plan
+        let directory: URL
+
+        func readPublished(_ asset: WorkspaceLargeMediaArchive.Asset, scope: WorkspaceLargeMediaArchive.Scope,
+                           offset: Int, count: Int) async throws -> Data {
+            guard scope == self.scope, plan.assets.contains(asset), asset.approvedSelection == plan.id,
+                  offset >= 0, (1...WorkspaceLargeMediaArchive.chunkBytes).contains(count),
+                  offset <= asset.length - count else { throw WorkspaceIssue.invalid }
+            let handle = try WorkspaceMediaBackupController.privateRead(
+                WorkspaceMediaBackupController.assetPath(directory, asset.id, kind: asset.kind))
+            defer { try? handle.close() }
+            try handle.seek(toOffset: UInt64(offset))
+            return try handle.read(upToCount: count) ?? Data()
+        }
+    }
+
+    private nonisolated static func assetPath(_ parent: URL, _ id: UUID,
+                                              kind: WorkspaceLargeMediaArchive.Kind) -> URL {
+        parent.appendingPathComponent("approved-" + id.uuidString + "." + kind.rawValue)
+    }
+
+    private nonisolated static func privateDirectory(_ url: URL, create: Bool) throws {
+        let fm = FileManager.default
+        if create, !fm.fileExists(atPath: url.path) {
+            try fm.createDirectory(at: url, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        }
+        let attrs = try fm.attributesOfItem(atPath: url.path)
+        guard attrs[.type] as? FileAttributeType == .typeDirectory,
+              (attrs[.ownerAccountID] as? NSNumber)?.uint32Value == geteuid(),
+              let mode = attrs[.posixPermissions] as? NSNumber, mode.intValue & 0o077 == 0
+        else { throw WorkspaceIssue.invalid }
+    }
+
+    private nonisolated static func syncDirectory(_ url: URL) throws {
+        let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard fd >= 0 else { throw WorkspaceIssue.invalid }
+        defer { close(fd) }
+        guard fsync(fd) == 0 else { throw WorkspaceIssue.invalid }
+    }
+
+    private nonisolated static func privateRead(_ url: URL) throws -> FileHandle {
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { throw WorkspaceIssue.invalid }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var st = stat()
+        guard fstat(fd, &st) == 0, st.st_uid == geteuid(), st.st_nlink == 1,
+              st.st_mode & 0o170000 == 0o100000, st.st_mode & 0o077 == 0
+        else { try? handle.close(); throw WorkspaceIssue.invalid }
+        return handle
+    }
+
+    private nonisolated static func readLocal(_ url: URL, limit: Int) throws -> Data {
+        let handle = try privateRead(url)
+        defer { try? handle.close() }
+        let result = try handle.read(upToCount: limit + 1) ?? Data()
+        guard result.count <= limit else { throw WorkspaceIssue.size }
+        return result
+    }
+
+    private nonisolated static func writePrivate(_ data: Data, at url: URL) throws {
+        let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw WorkspaceIssue.occupied }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        try handle.write(contentsOf: data)
+        try handle.synchronize()
+    }
+
+    private nonisolated static func copy(_ url: URL, to destination: URL, length: Int,
+                                          device: Int32, inode: UInt64, seconds: Int, nanos: Int) throws -> String {
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { throw WorkspaceIssue.invalid }
+        let input = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? input.close() }
+        var before = stat()
+        guard fstat(fd, &before) == 0, before.st_mode & 0o170000 == 0o100000, before.st_size == length,
+              before.st_dev == device, before.st_ino == inode,
+              before.st_mtimespec.tv_sec == seconds, before.st_mtimespec.tv_nsec == nanos else {
+            throw WorkspaceIssue.invalid
+        }
+        try writePrivate(Data(), at: destination)
+        let output = try FileHandle(forWritingTo: destination)
+        defer { try? output.close() }
+        var digest = SHA256(), remaining = length
+        while remaining > 0 {
+            try Task.checkCancellation()
+            let count = min(remaining, WorkspaceLargeMediaArchive.chunkBytes)
+            guard let chunk = try input.read(upToCount: count), chunk.count == count else { throw WorkspaceIssue.invalid }
+            try output.write(contentsOf: chunk)
+            digest.update(data: chunk)
+            remaining -= chunk.count
+        }
+        guard try input.read(upToCount: 1)?.isEmpty ?? true else { throw WorkspaceIssue.invalid }
+        var after = stat()
+        guard fstat(fd, &after) == 0, after.st_size == before.st_size,
+              after.st_mtimespec.tv_sec == before.st_mtimespec.tv_sec,
+              after.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec else { throw WorkspaceIssue.invalid }
+        try output.synchronize()
+        return digest.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private nonisolated static func checkMedia(_ url: URL, kind: WorkspaceLargeMediaArchive.Kind) async throws {
+        if kind == .mp4 {
+            let handle = try privateRead(url)
+            defer { try? handle.close() }
+            guard let header = try handle.read(upToCount: 16), header.count == 16,
+                  String(decoding: header[4..<8], as: UTF8.self) == "ftyp" else { throw WorkspaceIssue.invalid }
+            let movie = AVURLAsset(url: url, options: [
+                AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue
+            ])
+            let video = try await movie.loadTracks(withMediaType: .video)
+            let duration = try await movie.load(.duration).seconds
+            guard !video.isEmpty, duration.isFinite, duration > 0, try await movie.load(.isPlayable)
+            else { throw WorkspaceIssue.invalid }
+        } else {
+            guard let image = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  CGImageSourceGetCount(image) == 1, let type = CGImageSourceGetType(image) as String?,
+                  type == (kind == .jpeg ? UTType.jpeg.identifier : UTType.png.identifier)
+            else { throw WorkspaceIssue.invalid }
+        }
+    }
+}

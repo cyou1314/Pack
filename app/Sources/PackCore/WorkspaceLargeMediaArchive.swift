@@ -46,14 +46,19 @@ package struct WorkspaceLargeMediaArchive {
         package let kind: Kind
         package let length: Int
         package let sha256: String
+        // Only for a local file the user explicitly published to this backup,
+        // never a group message or a private Pack draft/reference.
+        package let approvedSelection: UUID?
 
-        package init(id: UUID, room: Int, message: Int, kind: Kind, length: Int, sha256: String) {
+        package init(id: UUID, room: Int, message: Int, kind: Kind, length: Int, sha256: String,
+                     approvedSelection: UUID? = nil) {
             self.id = id
             self.room = room
             self.message = message
             self.kind = kind
             self.length = length
             self.sha256 = sha256
+            self.approvedSelection = approvedSelection
         }
     }
 
@@ -76,7 +81,9 @@ package struct WorkspaceLargeMediaArchive {
                   Set(assets.map(\.id)).count == assets.count else { throw Issue.invalid }
             var total = 0
             for asset in assets {
-                guard asset.room > 0, asset.message > 0,
+                let roomPublication = asset.room > 0 && asset.message > 0 && asset.approvedSelection == nil
+                let directOptIn = asset.room == 0 && asset.message == 0 && asset.approvedSelection == id
+                guard roomPublication || directOptIn,
                       (1...WorkspaceLargeMediaArchive.assetBytes).contains(asset.length),
                       asset.sha256.utf8.count == 64, asset.sha256.utf8.allSatisfy({
                           (48...57).contains($0) || (97...102).contains($0)
@@ -198,6 +205,20 @@ package struct WorkspaceLargeMediaArchive {
 
     private func manifestAddress(_ id: UUID) -> Address {
         Address(archive: id, purpose: "manifest", asset: nil, index: nil)
+    }
+
+    /// Determine every logical address before cloud reservation. A transport
+    /// can reserve server-side IDs exactly once and bind the two sets.
+    package func logicalObjectIDs(_ plan: Plan) throws -> [String] {
+        try plan.validate()
+        var result = [String]()
+        for asset in plan.assets {
+            for offset in chunks(asset) {
+                result.append(try locator(chunkAddress(for: plan, asset: asset, offset: offset)).id)
+            }
+        }
+        result.append(try locator(manifestAddress(plan.id)).id)
+        return result
     }
 
     /// The manifest is the only commit record. Unpublished chunks left by an

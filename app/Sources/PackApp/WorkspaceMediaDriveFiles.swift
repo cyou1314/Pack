@@ -1,0 +1,149 @@
+import CryptoKit
+import Foundation
+import PackCore
+
+protocol WorkspaceMediaCloudFiles: Sendable {
+    var subject: String { get }
+    func reserve(_ count: Int) async throws -> [String]
+    func read(id: String, limit: Int) async throws -> Data?
+    func create(id: String, data: Data, properties: [String: String]) async throws
+    func roots() async throws -> [PackDrive.File]
+}
+
+/// Google pre-generated *server* IDs: https://developers.google.com/workspace/drive/api/reference/rest/v3/files/generateIds
+/// Recreating a used binary ID returns 409. The caller must still read back
+/// and authenticate that object's bytes. Filenames are never identity.
+@MainActor
+final class WorkspaceMediaDriveFiles: WorkspaceMediaCloudFiles {
+    nonisolated let subject: String
+    static let catalog = "pack-media-v3"
+    enum Response: Error { case missing, exists }
+    typealias Exchange = @MainActor (URLRequest, Int) async throws -> Data
+    private let authorize: @MainActor () throws -> Void
+    private let exchange: Exchange
+    private let listFiles: @MainActor () async throws -> [PackDrive.File]
+
+    convenience init(drive: PackDrive) {
+        let subject = drive.identity.subject
+        self.init(subject: subject, authorize: {
+            guard let active = PackGoogleAccount.shared.drive, active.identity.subject == subject,
+                  active.renewal === drive.renewal else { throw WorkspaceIssue.unavailable }
+        }, exchange: { request, limit in
+            try await drive.renewal.send(request, limit: limit) { request, limit in
+                try await Self.http(request, limit: limit)
+            }
+        }, list: { try await drive.list(namespace: Self.catalog) })
+    }
+
+    /// The integration fixture exercises the same request builder and status
+    /// semantics without constructing a broker or contacting Google.
+    init(subject: String, authorize: @escaping @MainActor () throws -> Void,
+         exchange: @escaping Exchange, list: @escaping @MainActor () async throws -> [PackDrive.File]) {
+        self.subject = subject
+        self.authorize = authorize
+        self.exchange = exchange
+        self.listFiles = list
+    }
+
+    private func check() throws {
+        try Task.checkCancellation()
+        try authorize()
+    }
+
+    private func request(_ path: String, body: Data? = nil, boundary: String? = nil,
+                         limit: Int) async throws -> Data {
+        try check()
+        guard let url = URL(string: "https://www.googleapis.com" + path) else { throw WorkspaceIssue.invalid }
+        var request = URLRequest(url: url)
+        if let body, let boundary {
+            request.httpMethod = "POST"
+            request.httpBody = body
+            request.setValue("multipart/related; boundary=" + boundary, forHTTPHeaderField: "Content-Type")
+        }
+        let result = try await exchange(request, limit)
+        try check()
+        guard result.count <= limit else { throw WorkspaceIssue.size }
+        return result
+    }
+
+    private static func http(_ request: URLRequest, limit: Int) async throws -> Data {
+        let (bytes, response) = try await GoogleHTTP.session.bytes(for: request)
+        guard let http = response as? HTTPURLResponse, http.url == request.url else { throw WorkspaceIssue.invalid }
+        switch http.statusCode {
+        case 401: throw GoogleConnectionError.expired
+        case 404: throw Response.missing
+        case 409: throw Response.exists
+        case 200..<300: break
+        default: throw GoogleConnectionError.drive
+        }
+        var output = Data()
+        for try await byte in bytes {
+            guard output.count < limit else { throw WorkspaceIssue.size }
+            output.append(byte)
+        }
+        return output
+    }
+
+    func reserve(_ count: Int) async throws -> [String] {
+        struct Result: Decodable { let ids: [String]; let space: String; let kind: String }
+        guard (1...1000).contains(count) else { throw WorkspaceIssue.invalid }
+        let result = try await request("/drive/v3/files/generateIds?space=appDataFolder&type=files&count=" + String(count),
+                                       limit: 300_000)
+        let record = try JSONDecoder().decode(Result.self, from: result)
+        guard record.space == "appDataFolder", record.kind == "drive#generatedIds", record.ids.count == count,
+              Set(record.ids).count == count, record.ids.allSatisfy(PackDrive.validDriveID)
+        else { throw WorkspaceIssue.invalid }
+        return record.ids
+    }
+
+    func read(id: String, limit: Int) async throws -> Data? {
+        guard PackDrive.validDriveID(id), (1...(WorkspaceLargeMediaArchive.chunkBytes + 28)).contains(limit)
+        else { throw WorkspaceIssue.invalid }
+        do { return try await request("/drive/v3/files/" + id + "?alt=media", limit: limit) }
+        catch Response.missing { return nil }
+    }
+
+    func create(id: String, data: Data, properties: [String: String]) async throws {
+        guard PackDrive.validDriveID(id), (1...(WorkspaceLargeMediaArchive.chunkBytes + 28)).contains(data.count)
+        else { throw WorkspaceIssue.invalid }
+        let marker = UUID().uuidString
+        let metadata: [String: Any] = ["id": id, "parents": ["appDataFolder"], "name": "pack-media-" + id,
+                                        "mimeType": "application/octet-stream", "appProperties": properties]
+        var body = Data("--\(marker)\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".utf8)
+        body.append(try JSONSerialization.data(withJSONObject: metadata))
+        body.append(Data("\r\n--\(marker)\r\nContent-Type: application/octet-stream\r\n\r\n".utf8))
+        body.append(data)
+        body.append(Data("\r\n--\(marker)--\r\n".utf8))
+        do {
+            let reply = try await request("/upload/drive/v3/files?uploadType=multipart&fields=id",
+                                          body: body, boundary: marker, limit: 4096)
+            let row = try JSONSerialization.jsonObject(with: reply) as? [String: String]
+            guard row?["id"] == id else { throw WorkspaceIssue.invalid }
+        } catch Response.exists {
+            // Recheck authorization after swallowing the Drive conflict.
+            try check()
+        }
+    }
+
+    func roots() async throws -> [PackDrive.File] {
+        try check()
+        let files = try await listFiles()
+        try check()
+        return files
+    }
+}
+
+struct WorkspaceMediaMappedTransport: WorkspaceLargeMediaTransport {
+    let mapping: [String: String]
+    let files: any WorkspaceMediaCloudFiles
+
+    func read(_ id: String, limit: Int) async throws -> Data? {
+        guard let remote = mapping[id] else { throw WorkspaceIssue.invalid }
+        return try await files.read(id: remote, limit: limit)
+    }
+
+    func createIfAbsent(_ data: Data, id: String) async throws {
+        guard let remote = mapping[id] else { throw WorkspaceIssue.invalid }
+        try await files.create(id: remote, data: data, properties: [:])
+    }
+}
