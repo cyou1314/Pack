@@ -171,6 +171,64 @@ final class ChatMediaTests: XCTestCase {
     }
 
     @MainActor
+    func testArchiveFencePreservesDraftAndRejectsLateCompositionAfterLostReceipt() async throws {
+        let wire = Wire()
+        let (state, session) = try fixture(wire)
+        let room = "archive-fence"
+        state.rooms.append(RoomItem(id: 41, name: room, lastMessageId: 0))
+        state.currentRoom = "pack-main"
+        state.draftMessage = "另一房可以继续编辑"
+        state.currentRoom = room
+        state.showCurrentDraft()
+        state.draftMessage = "归档前的普通草稿"
+        XCTAssertNil(state.archiveTrialRoom(room) {
+            XCTFail("archiving an occupied composer must not dispatch")
+            return [:]
+        })
+        XCTAssertEqual(state.draftMessage, "归档前的普通草稿")
+        XCTAssertFalse(state.archiveFenced(room))
+        state.draftMessage = ""
+        var waiting: CheckedContinuation<[String: Any], Error>?
+        let request = try XCTUnwrap(state.archiveTrialRoom(room) {
+            try await withCheckedThrowingContinuation { waiting = $0 }
+        })
+        // The fence already exists before the request starts.
+        XCTAssertTrue(state.composerArchiveFenced)
+        XCTAssertTrue(state.archiveInFlight(room))
+        XCTAssertNil(state.archiveTrialRoom(room) { XCTFail("duplicate archive request"); return [:] })
+        state.draftMessage = adopt
+        state.submitComposer()
+        XCTAssertTrue(state.draftMessage.isEmpty)
+        XCTAssertFalse(state.hasCharacterDrafts)
+        XCTAssertNil(state.workspaceHeader("archive-fixture").drafts[room])
+        XCTAssertNil(state.sendingMessage)
+        let deadline = Date().addingTimeInterval(2)
+        while waiting == nil && Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        let reply = try XCTUnwrap(waiting)
+        reply.resume(throwing: CancellationError())
+        await request.value
+        XCTAssertTrue(state.archiveFenced(room))
+        XCTAssertFalse(state.archiveInFlight(room))
+        XCTAssertTrue(state.lastActionNote.contains("归档未确认"))
+
+        let fresh = AppState()
+        let prefs = PackPreferences(launch: .trial(session), store: try XCTUnwrap(UserDefaults(suiteName: session.id)))
+        fresh.loadWorkspaceDrafts(from: prefs)
+        XCTAssertEqual(fresh.currentRoom, room)
+        XCTAssertTrue(fresh.composerArchiveFenced)
+        fresh.draftMessage = adopt
+        fresh.submitComposer()
+        XCTAssertTrue(fresh.draftMessage.isEmpty)
+        XCTAssertFalse(fresh.hasCharacterDrafts)
+        XCTAssertEqual(fresh.workspaceHeader("archive-reopen").drafts, ["pack-main": "另一房可以继续编辑"])
+        fresh.currentRoom = "pack-main"
+        fresh.showCurrentDraft()
+        fresh.draftMessage = "普通群聊现在还可编辑"
+        XCTAssertEqual(fresh.roomDrafts["pack-main"], "普通群聊现在还可编辑")
+        XCTAssertEqual(wire.posts, 0)
+    }
+
+    @MainActor
     func testProtectedRoomCannotBeArchivedOrAbsorbFailedOrdinaryText() throws {
         let wire = Wire()
         let (state, _) = try fixture(wire)
@@ -690,6 +748,50 @@ final class ChatMediaTests: XCTestCase {
         let published = try XCTUnwrap(state.messages.first(where: { $0.body == "share-proof" }))
         let witness = String(try XCTUnwrap(published.attachments.first?.id))
         try Data(witness.utf8).write(to: root.appendingPathComponent("attachment-proof"))
+
+        // Exercise the same in-flight path with a usable owner and a real
+        // packaged Hub. The Python witness rejects any extra room post.
+        let dispatcher = HubClient(cfg: PackConfig(hubUrl: PackTrialLaunch.hubURL, token: token, ownerToken: owner))
+        try await exerciseArchiveWithPackagedHub(state, dispatcher)
+    }
+
+    @MainActor
+    private func exerciseArchiveWithPackagedHub(_ state: AppState, _ hub: HubClient) async throws {
+        let room = "archive-fence-packaged"
+        let created = try await hub.call(name: "room_create", args: ["name": room])
+        let id = try XCTUnwrap(created["room_id"] as? Int)
+        await state.refresh()
+        XCTAssertTrue(state.rooms.contains { $0.name == room && $0.id == id })
+        state.selectRoom(room)
+        await state.refresh()
+        XCTAssertNotNil(state.agentReplyTarget()) // Actual owner and live room.
+        var release: CheckedContinuation<Void, Never>?
+        let request = try XCTUnwrap(state.archiveTrialRoom(room) {
+            await withCheckedContinuation { release = $0 }
+            return try await hub.call(name: "room_archive", args: ["room": room, "archived": true])
+        })
+        let deadline = Date().addingTimeInterval(2)
+        while release == nil && Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        let latch = try XCTUnwrap(release)
+        XCTAssertTrue(state.archiveInFlight(room))
+        // Ordinary fallback is also blocked; there is a real owner client.
+        state.draftMessage = "private-fenced-room-message"
+        state.sendDraft()
+        state.draftMessage = adopt
+        state.submitComposer()
+        XCTAssertFalse(state.hasCharacterDrafts)
+        XCTAssertNil(state.workspaceHeader("archive-package").drafts[room])
+        XCTAssertNil(state.sendingMessage)
+        latch.resume()
+        await request.value
+        let remote = try await hub.call(name: "room_list", args: ["include_archived": true])
+        let rooms = try XCTUnwrap(remote["rooms"] as? [[String: Any]])
+        XCTAssertTrue(rooms.contains { $0["id"] as? Int == id &&
+            $0["name"] as? String == room && $0["archived"] as? Bool == true })
+        XCTAssertEqual(state.currentRoom, "pack-main")
+        XCTAssertTrue(state.archiveFenced(room))
+        XCTAssertFalse(state.archiveInFlight(room))
+        print("PASS archive fence: real packaged room archived; late ordinary/role text neither stored nor posted")
     }
 
     /// Use the exact owner, packaged Hub and composer from the positive room
