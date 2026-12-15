@@ -331,6 +331,68 @@ async def verify_staging_visibility(work, shared):
     print("PASS attachment isolation: uploader-only orphan, published JPEG visible to room peer")
 
 
+def verify_trial_presence(hub, work):
+    # The Swift client runs against the already running *packaged* Hub.
+    # A separate, independently provisioned owner is not a second credential
+    # for this workspace, even when both trials use the same loopback port.
+    assert settings(work)["ownerToken"] != settings(work.parent / "other-presence-owner")["ownerToken"]
+    env = dict(os.environ, PACK_TEST_LOCAL_PRESENCE=str(work))
+    subprocess.run(["swift", "test", "--package-path", str(Path(__file__).resolve().parent),
+                    "--skip-build", "--filter", "HubPresenceTests.testPackagedHubPresence"],
+                   env=env, check=True, timeout=120)
+    assert (work / "presence-proof").read_bytes() == b"verified"
+    assert not list(work.glob(".pack-presence-*"))
+    assert not list((work.parent / "other-presence-owner").glob(".pack-presence-*"))
+
+    # Deterministic server-side timing checks on the packaged module in a
+    # separate scratch directory. No time-control endpoint on the live Hub.
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from unittest.mock import patch
+    scratch = work.parent / "presence-time"
+    scratch.mkdir(mode=0o700)
+    module = runpy.run_path(str(hub / "workspace_presence.py"))
+    workspace = uuid.uuid4().hex
+    directory = module["Directory"](scratch, workspace, ("fixture",))
+    key = Ed25519PrivateKey.generate()
+
+    def request(action, ticket, now, consent=False):
+        nonce = uuid.uuid4().hex
+        packet = json.dumps({"action": action, "workspace": workspace, "nonce": nonce,
+                             "target": "", "ticket": ticket, "key": key.public_key().public_bytes_raw().hex()})
+        proof = key.sign(b"PackTrialPresenceRequest/v1|" + packet.encode()).hex()
+        if consent:
+            path = scratch / (".pack-presence-" + nonce)
+            path.write_text(hashlib.sha256(packet.encode()).hexdigest())
+            path.chmod(0o600)
+        with patch.object(module["time"], "monotonic", return_value=now), \
+                patch.object(module["time"], "time", return_value=now):
+            result = directory.apply(packet, proof)
+        return json.loads(base64.b64decode(result["payload"]))
+
+    try:
+        request("register", "", 1)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("enrolled without private workspace approval")
+    registration = request("register", "", 2, consent=True)
+    assert registration["devices"][0]["age"] == -1
+    pulse = request("beat", registration["next"], 3)
+    recent = request("read", pulse["next"], 47)
+    assert 44000 <= recent["devices"][0]["age"] < 45000
+    recent = request("read", recent["next"], 90)
+    expired = request("read", recent["next"], 93)
+    assert expired["devices"][0]["age"] == -1
+    for tick in (92, 138):
+        try:
+            request("beat", expired["next"], tick)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("late or backwards-clock beat accepted")
+    print("PASS trial presence clock: private consent required; 90s age unknown; delayed and regressing ticks denied")
+
+
 def verify_chat_destination(work):
     """Exercise the real local transport and verify what room_post actually published."""
     env = dict(os.environ, PACK_TEST_CHAT_ROUTING=str(work))
@@ -363,7 +425,10 @@ def main():
         # The CI invokes us using its isolated, same-version Hub Python. We
         # exercise the packaged Hub, not a historical regression fixture.
         routing = root / "chat-destination"
+        with run_hub(sys.executable, hub, root / "other-presence-owner", log):
+            pass
         with run_hub(sys.executable, hub, routing, log):
+            verify_trial_presence(hub, routing)
             verify_chat_destination(routing)
         with run_hub(sys.executable, hub, work, log):
             original = asyncio.run(reserve(work))

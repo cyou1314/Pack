@@ -52,12 +52,12 @@ def sample(*, app_commit=COMMIT, hub_commit=COMMIT, tamper=False, omit=False, ba
         "trial-launch.py": b"raise RuntimeError()", "trial-upgrade.py": b"raise RuntimeError()",
         "Hub/SOURCE-REVISION": (hub_commit + "\n").encode(),
     }
-    for name in ("hub.py", "room_team.py", "workspace_snapshot.py", "mac-trial.py",
+    for name in ("hub.py", "room_team.py", "workspace_snapshot.py", "workspace_presence.py", "mac-trial.py",
                  "collaboration_policy.py", "collaboration_store.py", "collaboration_task_adapter.py",
                  "requirements-trial.lock", "wheelhouse.zip"):
         files["Hub/" + name] = b"fixture"
     if omit:
-        del files["Hub/room_team.py"]
+        del files["Hub/workspace_presence.py" if omit == "presence" else "Hub/room_team.py"]
     files["SHA256SUMS"] = manifest(files)
     if tamper:
         files["Hub/hub.py"] = b"different bytes"
@@ -86,7 +86,7 @@ class TrialArtifactTest(unittest.TestCase):
                 receipt = json.loads(result.stdout)
                 self.assertEqual(receipt["artifact_sha256"], sha(data))
                 self.assertEqual(receipt["commit"], COMMIT)
-                self.assertEqual(len(receipt["files"]), 16)
+                self.assertEqual(len(receipt["files"]), 17)
                 self.assertFalse(receipt["release_verified"])
                 self.assertFalse(receipt["signature_verified"])
 
@@ -103,6 +103,7 @@ class TrialArtifactTest(unittest.TestCase):
     def test_repacked_but_inconsistent(self):
         self.check(sample(tamper=True), error="Hub/hub.py")
         self.check(sample(omit=True), error="文件目录")
+        self.check(sample(omit="presence"), error="文件目录")
         self.check(sample(app_commit=OTHER), error="App 身份")
         self.check(sample(hub_commit=OTHER), error="Hub 提交")
         self.check(sample(bad_plist=True), error="App 元数据")
