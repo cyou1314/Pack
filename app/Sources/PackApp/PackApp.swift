@@ -2261,6 +2261,7 @@ final class AppState: ObservableObject {
 @main
 struct PackApp: App {
     @NSApplicationDelegateAdaptor(AgentLongTaskAppDelegate.self) private var longTaskLifecycle
+    @Environment(\.openWindow) private var openWindow
 
     init() {
         if !PackTrialLaunch.current.isCandidate { MemberHandoff.cleanupStaleTickets() }
@@ -2279,5 +2280,18 @@ struct PackApp: App {
                 ContentView()
             }
         }.defaultSize(width: 1280, height: 820)
+        .commands {
+            CommandGroup(after: .appInfo) {
+                Button("桌面操作预览（离线）") { openWindow(id: "pack-offline-desktop-preview") }
+                    .disabled(PackTrialLaunch.current == .blocked)
+            }
+        }
+        Window("桌面操作预览", id: "pack-offline-desktop-preview") {
+            if PackTrialLaunch.current == .blocked {
+                Text("请先通过试用启动器打开 Pack。").padding(24)
+            } else {
+                DesktopPreviewDemoView()
+            }
+        }.defaultSize(width: 570, height: 390)
     }
 }
