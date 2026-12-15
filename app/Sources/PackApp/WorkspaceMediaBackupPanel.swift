@@ -31,7 +31,7 @@ struct WorkspaceMediaBackupPanel: View {
         DisclosureGroup("单独备份已选图片和视频（试用）") {
             if let controller {
                 Text("仅手动选择。支持 JPEG、PNG、MP4，单个文件至多 256 MiB、单次至多 512 MiB。不会读取群聊、角色参考或媒体生成草稿。原文件不变，续传在此 Mac 保留一份本机副本。")
-                Text("加密备份与其密钥分开存放在 (drive.identity.email) 的 Google Drive 应用数据。恢复只核验并另存到本机暂存目录，不覆盖工作区。")
+                Text("加密备份与其密钥分开存放在 \(drive.identity.email) 的 Google Drive 应用数据。恢复只核验并另存到本机暂存目录，不覆盖工作区。")
                     .font(.caption).foregroundStyle(.secondary)
                 HStack {
                     Button("选择本机图片或视频…") { choose(controller) }
@@ -67,7 +67,7 @@ struct WorkspaceMediaBackupPanel: View {
                 Text("此试用工作区无法核对，未启动大文件备份。")
             }
         }
-        .confirmationDialog("确认将所选文件备份到 (drive.identity.email)？", isPresented: $approve) {
+        .confirmationDialog("确认将所选文件备份到 \(drive.identity.email)？", isPresented: $approve) {
             Button("确认备份") {
                 guard let controller, !choices.isEmpty, task == nil else { return }
                 let approved = choices
@@ -95,7 +95,7 @@ struct WorkspaceMediaBackupPanel: View {
         } message: { _ in
             Text("仅下载此备份。不会覆盖现有文件、恢复旧任务或打开旧账号。")
         }
-        .onChange(of: drive.identity.subject) { _, _ in clear() }
+        .onChange(of: drive.identity.epoch) { _, _ in clear() }
         .onDisappear { clear() }
     }
 

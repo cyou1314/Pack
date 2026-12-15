@@ -39,6 +39,7 @@ final class WorkspaceMediaBackupController {
         let rootID: String
         let keyID: String
         let subject: String
+        let clientID: String
         let catalog: Catalog
         let plan: MediaArchive.Plan
     }
@@ -121,6 +122,7 @@ final class WorkspaceMediaBackupController {
     /// Caller invokes only after the user confirms names/sizes and account.
     /// The upload plan and Drive IDs are persisted before the first write.
     func prepare(_ chosen: [Choice]) async throws -> UUID {
+        try Self.requireNoRestoreRequest(in: trial)
         let fresh = try review(chosen.map(\.url))
         guard chosen.count == fresh.count, zip(chosen, fresh).allSatisfy({ pair in
             pair.0.url == pair.1.url && pair.0.kind == pair.1.kind && pair.0.length == pair.1.length
@@ -128,6 +130,7 @@ final class WorkspaceMediaBackupController {
                 && pair.0.modifiedSeconds == pair.1.modifiedSeconds
                 && pair.0.modifiedNanoseconds == pair.1.modifiedNanoseconds
         }), Set(chosen.map(\.id)).count == chosen.count else { throw WorkspaceIssue.invalid }
+        let createdRoot = !FileManager.default.fileExists(atPath: root.path)
         try ensureRoot()
         let planID = UUID()
         let directory = root.appendingPathComponent(planID.uuidString, isDirectory: true)
@@ -137,6 +140,7 @@ final class WorkspaceMediaBackupController {
             var entries = [MediaArchive.Asset]()
             for item in chosen {
                 try Task.checkCancellation()
+                try Self.requireNoRestoreRequest(in: trial)
                 let file = Self.assetPath(directory, item.id, kind: item.kind)
                 let task = Task.detached {
                     try Self.copy(item.url, to: file, length: item.length, device: item.device, inode: item.inode,
@@ -148,6 +152,7 @@ final class WorkspaceMediaBackupController {
                 entries.append(.init(id: item.id, room: 0, message: 0, kind: item.kind, length: item.length,
                                      sha256: digest, approvedSelection: planID))
             }
+            try Self.requireNoRestoreRequest(in: trial)
             let plan = try MediaArchive.Plan(id: planID, assets: entries)
             let scope = try MediaArchive.Scope(accountSubject: files.subject, workspace: origin)
             let key = SymmetricKey(size: .bits256)
@@ -159,7 +164,8 @@ final class WorkspaceMediaBackupController {
             let catalog = Catalog(version: 3, archive: plan.id, workspace: origin,
                                   mapping: Dictionary(uniqueKeysWithValues: zip(logical, ids.prefix(logical.count))))
             let record = Pending(rootID: ids[logical.count], keyID: ids[logical.count + 1],
-                                 subject: files.subject, catalog: catalog, plan: plan)
+                                 subject: files.subject, clientID: files.clientID, catalog: catalog, plan: plan)
+            try Self.requireNoRestoreRequest(in: trial)
             try Self.writePrivate(key.withUnsafeBytes { Data($0) }, at: directory.appendingPathComponent("key"))
             try Self.writePrivate(JSONEncoder().encode(record), at: directory.appendingPathComponent("pending"))
             try Self.syncDirectory(directory)
@@ -170,12 +176,18 @@ final class WorkspaceMediaBackupController {
             // Only our freshly created scratch directory, never the originals
             // or any earlier approved plan, is discarded here.
             try? FileManager.default.removeItem(at: directory)
+            if createdRoot { _ = rmdir(root.path) }
             throw error
         }
     }
 
     func pendingPlans() throws -> [UUID] {
-        try ensureRoot()
+        try Self.privateDirectory(trial, create: false)
+        // Checking a blank trial must not create Agents or a media folder,
+        // either of which changes the launcher's full-restore eligibility.
+        guard FileManager.default.fileExists(atPath: root.path) else { return [] }
+        try Self.privateDirectory(root.deletingLastPathComponent(), create: false)
+        try Self.privateDirectory(root, create: false)
         let candidates = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
         return candidates.prefix(500).compactMap { item in
             guard let id = UUID(uuidString: item.lastPathComponent),
@@ -198,13 +210,15 @@ final class WorkspaceMediaBackupController {
         try Self.privateDirectory(folder, create: false)
         let content = try Self.readLocal(folder.appendingPathComponent("pending"), limit: Self.recordMax)
         let pending = try JSONDecoder().decode(Pending.self, from: content)
-        guard pending.subject == files.subject, pending.plan.id == id, pending.catalog.archive == id,
+        guard pending.subject == files.subject, pending.clientID == files.clientID,
+              pending.plan.id == id, pending.catalog.archive == id,
               pending.catalog.workspace == origin, pending.plan.assets.allSatisfy({ $0.approvedSelection == id })
         else { throw WorkspaceIssue.invalid }
         return pending
     }
 
     func resume(_ id: UUID) async throws -> Item {
+        try Self.requireNoRestoreRequest(in: trial)
         let folder = root.appendingPathComponent(id.uuidString, isDirectory: true)
         let pending = try readPending(id)
         let secret = try Self.readLocal(folder.appendingPathComponent("key"), limit: 32)
@@ -214,12 +228,14 @@ final class WorkspaceMediaBackupController {
         try validate(pending.catalog, for: item)
         let scope = try MediaArchive.Scope(accountSubject: files.subject, workspace: origin)
         let archive = try MediaArchive(scope: scope, key: key,
-            transport: WorkspaceMediaMappedTransport(mapping: pending.catalog.mapping, files: files))
+            transport: WorkspaceMediaMappedTransport(mapping: pending.catalog.mapping, files: files,
+                beforeCreate: { [trial] in try Self.requireNoRestoreRequest(in: trial) }))
         let addresses = try archive.logicalObjectIDs(pending.plan)
         guard Set(addresses) == Set(pending.catalog.mapping.keys) else { throw WorkspaceIssue.invalid }
         let source = ApprovedSource(scope: scope, plan: pending.plan, directory: folder)
         try await archive.publish(pending.plan, source: source)
         if try await files.read(id: item.keyID, limit: 32) == nil {
+            try Self.requireNoRestoreRequest(in: trial)
             try await files.create(id: item.keyID, data: secret, properties: [:])
         }
         guard try await files.read(id: item.keyID, limit: 32) == secret else { throw WorkspaceIssue.invalid }
@@ -227,6 +243,7 @@ final class WorkspaceMediaBackupController {
         let catalogBytes = try JSONEncoder().encode(pending.catalog)
         let catalogKey = catalogEncryptionKey(key, item: item)
         if try await files.read(id: item.id, limit: Self.recordMax) == nil {
+            try Self.requireNoRestoreRequest(in: trial)
             guard let sealed = try AES.GCM.seal(catalogBytes, using: catalogKey, authenticating: aad(item)).combined,
                   sealed.count <= Self.recordMax else { throw WorkspaceIssue.size }
             try await files.create(id: item.id, data: sealed, properties: [
@@ -235,6 +252,7 @@ final class WorkspaceMediaBackupController {
             ])
         }
         guard try await readCatalog(item, key: key) == pending.catalog else { throw WorkspaceIssue.invalid }
+        try Self.requireNoRestoreRequest(in: trial)
         let complete = folder.appendingPathComponent("completed")
         if !FileManager.default.fileExists(atPath: complete.path) {
             try Self.writePrivate(Data("confirmed".utf8), at: complete)
@@ -257,6 +275,7 @@ final class WorkspaceMediaBackupController {
     }
 
     func recover(_ item: Item) async throws -> WorkspaceLargeMediaArchive.Stage {
+        try Self.requireNoRestoreRequest(in: trial)
         guard let bytes = try await files.read(id: item.keyID, limit: 32), bytes.count == 32
         else { throw WorkspaceIssue.invalid }
         let key = SymmetricKey(data: bytes)
@@ -269,14 +288,21 @@ final class WorkspaceMediaBackupController {
               plan.assets.allSatisfy({ $0.approvedSelection == item.archive }),
               Set(try archive.logicalObjectIDs(plan)) == Set(catalog.mapping.keys)
         else { throw WorkspaceIssue.invalid }
+        try Self.requireNoRestoreRequest(in: trial)
+        let createdRoot = !FileManager.default.fileExists(atPath: root.path)
         try ensureRoot()
-        return try await archive.restore(item.archive, stagingIn: root)
+        do { return try await archive.restore(item.archive, stagingIn: root) }
+        catch {
+            if createdRoot { _ = rmdir(root.path) } // removes only our empty parent
+            throw error
+        }
     }
 
     private func aad(_ item: Item) -> Data {
         // UUIDs and Drive IDs cannot contain delimiter. Prefix the one
         // variable textual field with its byte count.
-        Data("pack-media-catalog-v3|\(files.subject.utf8.count):\(files.subject)|\(item.workspace)|\(item.archive)|\(item.id)|\(item.keyID)".utf8)
+        Data(("pack-media-catalog-v3|\(files.subject.utf8.count):\(files.subject)|"
+            + "\(files.clientID.utf8.count):\(files.clientID)|\(item.workspace)|\(item.archive)|\(item.id)|\(item.keyID)").utf8)
     }
 
     private func catalogEncryptionKey(_ key: SymmetricKey, item: Item) -> SymmetricKey {
@@ -318,6 +344,13 @@ final class WorkspaceMediaBackupController {
             try handle.seek(toOffset: UInt64(offset))
             return try handle.read(upToCount: count) ?? Data()
         }
+    }
+
+    private nonisolated static func requireNoRestoreRequest(in trial: URL) throws {
+        var info = stat()
+        let path = trial.appendingPathComponent(".pack-restore-request").path
+        guard lstat(path, &info) != 0 else { throw WorkspaceIssue.occupied }
+        guard errno == ENOENT else { throw WorkspaceIssue.invalid }
     }
 
     private nonisolated static func assetPath(_ parent: URL, _ id: UUID,

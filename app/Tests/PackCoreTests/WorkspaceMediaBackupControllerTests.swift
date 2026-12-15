@@ -22,8 +22,8 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
                                                     attributes: [.posixPermissions: 0o700])
         }
 
-        func client(subject: String = "fixture-account") -> WorkspaceMediaDriveFiles {
-            WorkspaceMediaDriveFiles(subject: subject, authorize: {},
+        func client(subject: String = "fixture-account", clientID: String = "fixture-desktop-client") -> WorkspaceMediaDriveFiles {
+            WorkspaceMediaDriveFiles(subject: subject, clientID: clientID, authorize: {},
                 exchange: { request, limit in try self.exchange(request, limit: limit) },
                 list: {
                     self.properties.compactMap { id, tags in
@@ -122,8 +122,8 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         let inputs = try directory(root, "selected-files")
         let trialA = try directory(root, "trial-a")
         let trialB = try directory(root, "trial-b")
-        let backupA = trialA.appendingPathComponent("media", isDirectory: true)
-        let backupB = trialB.appendingPathComponent("media", isDirectory: true)
+        let backupA = trialA.appendingPathComponent("Agents/LargeMediaBackup", isDirectory: true)
+        let backupB = trialB.appendingPathComponent("Agents/LargeMediaBackup", isDirectory: true)
         let actual = inputs.appendingPathComponent("fixture.mp4")
         XCTAssertTrue(fm.createFile(atPath: actual.path, contents: nil, attributes: [.posixPermissions: 0o600]))
         let output = try FileHandle(forWritingTo: actual)
@@ -145,11 +145,22 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
                                             checkContent: { _, _ in })
         }
         let picker = source()
+        XCTAssertEqual(try picker.pendingPlans(), [])
+        XCTAssertFalse(fm.fileExists(atPath: trialA.appendingPathComponent("Agents").path))
         XCTAssertThrowsError(try picker.review([excluded]))
         XCTAssertThrowsError(try picker.review([actual, actual]))
         let picks = try picker.review([actual])
         XCTAssertEqual(cloud.allocations, 0)
         XCTAssertEqual(cloud.creates, 0)
+        let restoreRequest = trialA.appendingPathComponent(".pack-restore-request")
+        try Data("staged full restore".utf8).write(to: restoreRequest, options: .withoutOverwriting)
+        do {
+            _ = try await picker.prepare(picks)
+            XCTFail("media preparation must not run while full restore is staged")
+        } catch WorkspaceIssue.occupied {}
+        XCTAssertEqual(cloud.allocations, 0)
+        XCTAssertFalse(fm.fileExists(atPath: trialA.appendingPathComponent("Agents").path))
+        try fm.removeItem(at: restoreRequest)
         let id = try await picker.prepare(picks)
         XCTAssertEqual(cloud.allocations, 1)
         XCTAssertEqual(cloud.reserved.count, 68) // 65 chunks, archive manifest, secret and discoverable root
@@ -163,6 +174,14 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         let notPublished = try await picker.list()
         XCTAssertTrue(notPublished.isEmpty)
 
+        let wrongClient = WorkspaceMediaBackupController(files: cloud.client(clientID: "other-desktop-client"),
+                                                          origin: a, root: backupA, trial: trialA)
+        XCTAssertEqual(try wrongClient.pendingPlans(), [])
+        do {
+            _ = try await wrongClient.resume(id)
+            XCTFail("same account but a different OAuth client must not take over a staged upload")
+        } catch WorkspaceIssue.invalid {}
+        XCTAssertEqual(cloud.creates, 4)
         let reopened = source()
         XCTAssertEqual(try reopened.pendingPlans(), [id])
         cloud.loseOnCreate = 68
@@ -178,6 +197,8 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         XCTAssertNotEqual(a, b)
 
         let receiver = WorkspaceMediaBackupController(files: cloud.client(), origin: b, root: backupB, trial: trialB)
+        XCTAssertEqual(try receiver.pendingPlans(), [])
+        XCTAssertFalse(fm.fileExists(atPath: trialB.appendingPathComponent("Agents").path))
         let listed = try await receiver.list()
         XCTAssertEqual(listed.map(\.id), [published.id])
         XCTAssertEqual(try Data(contentsOf: existing), Data("independent workspace".utf8))
@@ -203,6 +224,7 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
             XCTFail("foreign account cannot open authenticated root")
         } catch WorkspaceIssue.invalid {}
         XCTAssertEqual(cloud.creates, 68)
+        print("PASS media backup scope: blank listing leaves no files, full restore and different desktop client block writes")
         print("PASS selected 65 MiB Drive fixture: two workspaces, preallocation, lost ACK resume, authenticated staged restore")
     }
 }
