@@ -39,6 +39,34 @@ enum WorkspaceRecovery {
         try stage(data, state: state, session: session)
     }
 
+    struct Authorization {
+        fileprivate let identity: GoogleIdentity
+        fileprivate let validUntil: Date
+        fileprivate let workspace: PackTrialLaunch.Session
+    }
+
+    static func authorize(_ expected: GoogleIdentity, current: @MainActor () -> GoogleIdentity?,
+                          session: PackTrialLaunch.Session, active: @MainActor () -> PackTrialLaunch.Session?,
+                          access: @MainActor () async throws -> GoogleIdentity) async throws -> Authorization {
+        try requireIdentity(expected, current: current(), session: session, active: active())
+        let credential = try await access()
+        guard GoogleOAuth.validToken(credential.token) else { throw WorkspaceIssue.unavailable }
+        let authorization = Authorization(identity: credential.accountLabel, validUntil: credential.expires,
+                                          workspace: session)
+        try validate(authorization, expected: expected, current: current(), session: session, active: active())
+        return authorization
+    }
+
+    static func validate(_ authorization: Authorization, expected: GoogleIdentity, current: GoogleIdentity?,
+                         session: PackTrialLaunch.Session, active: PackTrialLaunch.Session?,
+                         now: Date = Date()) throws {
+        try Task.checkCancellation()
+        try requireIdentity(expected, current: current, session: session, active: active)
+        guard authorization.workspace == session,
+              expected.matchesSession(authorization.identity),
+              authorization.validUntil > now else { throw WorkspaceIssue.unavailable }
+    }
+
     static func confirmManual(_ data: Data, state: AppState, session: PackTrialLaunch.Session,
                                expected: GoogleIdentity,
                                current: @MainActor () -> GoogleIdentity?,
@@ -47,13 +75,10 @@ enum WorkspaceRecovery {
                                authorize: @MainActor () async throws -> GoogleIdentity) async throws {
         try requireIdentity(expected, current: current(), session: session, active: active())
         guard stillReady(), !isOccupied(state, session: session) else { throw WorkspaceIssue.occupied }
-        let access = try await authorize()
-        // Authentication may suspend while a token is renewed. Never stage a
-        // restore based on the pre-await selection, sign-in or local drafts.
-        try Task.checkCancellation()
-        try requireIdentity(expected, current: current(), session: session, active: active())
-        guard expected.matchesSession(access), access.expires > Date(),
-              GoogleOAuth.validToken(access.token), stillReady() else { throw WorkspaceIssue.unavailable }
+        let receipt = try await self.authorize(expected, current: current, session: session, active: active, access: authorize)
+        // Nothing may suspend between this recheck and writing the staged request.
+        guard stillReady() else { throw WorkspaceIssue.unavailable }
+        try validate(receipt, expected: expected, current: current(), session: session, active: active())
         try stage(data, state: state, session: session)
     }
 

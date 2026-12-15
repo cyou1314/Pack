@@ -101,10 +101,15 @@ final class HistoryCoordinator: ObservableObject {
 
     /// The launcher, not the active database, consumes the staged request.
     func stageRestore(_ content: HistoryContent, version: String, history: WorkspaceHistory,
-                      state: AppState, session: PackTrialLaunch.Session) throws {
+                      state: AppState, session: PackTrialLaunch.Session,
+                      authorization: WorkspaceRecovery.Authorization, expected: GoogleIdentity,
+                      current: GoogleIdentity?, active: PackTrialLaunch.Session?) throws {
         guard prefs.launch.session == session else { throw HistoryIssue.invalid }
         let ticket = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
-        try WorkspaceRecovery.stage(content.stageData(ticket: ticket), state: state, session: session)
+        let bytes = try content.stageData(ticket: ticket)
+        try WorkspaceRecovery.validate(authorization, expected: expected, current: current,
+                                       session: session, active: active)
+        try WorkspaceRecovery.stage(bytes, state: state, session: session)
         prefs.set(["ticket": ticket, "version": version], forKey: history.checkpointKey() + ".restore")
     }
 
@@ -236,6 +241,17 @@ final class HistoryCoordinator: ObservableObject {
             // Re-snapshot after the network read. No suspension from the last
             // composer/state check to the actual local write.
             let latest = try await history.list()
+            let authorization: WorkspaceRecovery.Authorization?
+            if action == .resolve {
+                authorization = nil
+            } else {
+                // Read the broker again without forcing another exchange of
+                // a still-valid credential. The snapshot below may suspend.
+                authorization = try await WorkspaceRecovery.authorize(drive.identity,
+                    current: { PackGoogleAccount.shared.drive?.identity },
+                    session: session, active: { PackTrialLaunch.current.session },
+                    access: { try await drive.renewal.access() })
+            }
             let current = try await HistoryContent(export: state.exportWorkspace(session))
             try check(drive, session)
             try preview.validate(graph: latest, current: current, cursor: cursor)
@@ -261,6 +277,10 @@ final class HistoryCoordinator: ObservableObject {
                       state.draftMessage == (current.header.drafts[state.currentRoom] ?? "")
                 else { throw HistoryIssue.changed }
                 let baseline = try preview.content.baseline()
+                guard let authorization else { throw WorkspaceIssue.unavailable }
+                try WorkspaceRecovery.validate(authorization, expected: drive.identity,
+                    current: PackGoogleAccount.shared.drive?.identity, session: session,
+                    active: PackTrialLaunch.current.session)
                 state.roomDrafts = preview.content.header.drafts
                 state.showCurrentDraft()
                 prefs.set(state.roomDrafts, forKey: "pack.roomDrafts")
@@ -268,8 +288,10 @@ final class HistoryCoordinator: ObservableObject {
                 graph = latest
                 status = "已同步核对过的草稿，原版本保留。"
             case .recover:
+                guard let authorization else { throw WorkspaceIssue.unavailable }
                 try stageRestore(preview.content, version: preview.version.id, history: history,
-                                 state: state, session: session)
+                    state: state, session: session, authorization: authorization, expected: drive.identity,
+                    current: PackGoogleAccount.shared.drive?.identity, active: PackTrialLaunch.current.session)
                 stop()
                 status = "已准备恢复，请退出 Pack，让启动器检查空白工作区并重启。"
                 NSApplication.shared.terminate(nil)
