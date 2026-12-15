@@ -1,13 +1,13 @@
 # Shared Hub coordination core (isolated prototype)
 
-This is a standalone, no-spend experiment. It is not connected to the App,
-Hub routes, Drive, task imports, package manifest, or any provider. Paid and
+This is a standalone, no-spend experiment. It runs over a loopback-only HTTPS fixture and is not connected to the App,
+production Hub routes, Drive, task imports, package manifest, or any provider. Paid and
 remote execution remain disabled. Run with Python 3.12 and the Hub's
 cryptography dependency:
 
 ```sh
 cd runtime/shared-coordination
-python -m unittest -v
+python -B -m unittest -v test_coordination test_transport
 ```
 
 One private database represents one independently provisioned owner/workspace
@@ -31,3 +31,17 @@ transport disconnects. Before any billed work, require a separately approved
 sole egress, independent rollback protection, provider-side accounting and
 reconciliation. Copying an older snapshot of this same database is not
 detected by its identity. Do not run against production data.
+
+The fixture uses a temporary CA, an independently configured TLS leaf
+fingerprint, and a separate ledger pin. Bad TLS identity must stop before a
+device signs or sends a request. An operator explicitly approves a public
+key and validates a one-use device-signed challenge out of band; there are no
+remote administrative endpoints. The two test clients keep separate sequence
+databases when reconnecting. A client can recover its unstarted lease with a
+fresh signed request, but neither client can reclaim an unresolved start.
+
+The fixture binds only 127.0.0.1 and sends no provider calls. Client and
+coordinator objects are restarted/reopened in tests; the tests do not use
+two Macs or imply a production network deployment. Production storage
+permissions, certificate rotation, real owner/workspace enrollment and
+Swift App integration remain gated.
