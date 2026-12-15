@@ -19,7 +19,7 @@ FILES = {
     "Pack.app.zip", "SOURCE.txt", "ACCEPTANCE.md", "Start-Pack-Trial.command",
     "trial-launch.py", "trial-upgrade.py", "Hub/hub.py", "Hub/collaboration_policy.py",
     "Hub/collaboration_store.py", "Hub/collaboration_task_adapter.py", "Hub/room_team.py",
-    "Hub/workspace_snapshot.py", "Hub/mac-trial.py", "Hub/requirements-trial.lock",
+    "Hub/workspace_snapshot.py", "Hub/workspace_presence.py", "Hub/mac-trial.py", "Hub/requirements-trial.lock",
     "Hub/wheelhouse.zip", "Hub/SOURCE-REVISION",
 }
 MAX_BYTES = 128 * 1024 * 1024

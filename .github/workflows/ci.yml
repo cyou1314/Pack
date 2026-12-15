@@ -117,7 +117,7 @@ jobs:
           test "$ARCH" = "arm64"
           ditto -c -k --sequesterRsrc --keepParent "$APP" "$KIT/Pack.app.zip"
 
-          cp hub/{hub.py,collaboration_policy.py,collaboration_store.py,collaboration_task_adapter.py,room_team.py,workspace_snapshot.py,mac-trial.py} "$KIT/Hub/"
+          cp hub/{hub.py,collaboration_policy.py,collaboration_store.py,collaboration_task_adapter.py,room_team.py,workspace_snapshot.py,workspace_presence.py,mac-trial.py} "$KIT/Hub/"
           printf '%s\n' "$GITHUB_SHA" > "$KIT/Hub/SOURCE-REVISION"
           python -m venv "$STAGE/hub-venv"
           HUB_PYTHON="$STAGE/hub-venv/bin/python"
