@@ -401,11 +401,12 @@ private struct Sidebar: View {
                         }.buttonStyle(.plain)
                         if room.name != "pack-main" && state.hoveredRoom == room.name {
                             Menu {
-                                Button("重命名") { state.openRoomDialog(rename: room.name) }
+                                let fenced = state.archiveFenced(room.name)
+                                Button("重命名") { state.openRoomDialog(rename: room.name) }.disabled(fenced)
                                 let protected = state.hasCharacterDraft(in: room.name)
-                                Button(protected ? "归档前请在此房说“忘记角色参考”" : "归档") {
+                                Button(protected ? "归档前请在此房说“忘记角色参考”" : (fenced ? "再次确认归档" : "归档")) {
                                     state.archiveRoom(room.name)
-                                }.disabled(protected)
+                                }.disabled(protected || state.archiveInFlight(room.name))
                             } label: { Image(systemName: "ellipsis") }
                                 .menuStyle(.borderlessButton).fixedSize().help("房间操作")
                         }
@@ -867,6 +868,19 @@ private struct RoomAttachmentConfirmation: View {
 private struct Composer: View {
     @ObservedObject var state: AppState
     var body: some View {
+        if state.composerArchiveFenced {
+            HStack(spacing: DesignTokens.composerSpacing) {
+                Text(state.composerArchiveNotice).font(.caption).foregroundStyle(.secondary)
+                if !state.archiveInFlight(state.currentRoom) {
+                    Button("再次确认归档") { state.archiveRoom(state.currentRoom) }
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            editableComposer
+        }
+    }
+
+    private var editableComposer: some View {
         VStack(alignment: .leading, spacing: DesignTokens.composerSpacing) {
                 if let reply = state.replyByRoom[state.currentRoom] {
                     HStack(spacing: DesignTokens.shellGap) {
@@ -898,7 +912,7 @@ private struct Composer: View {
                     Text(CharacterChat.modeNotice + CharacterChat.draftNote)
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
-                MentionTextEditor(state: state)
+                MentionTextEditor(state: state).id(state.currentRoom)
                 if !state.attachments.isEmpty {
                     HStack(spacing: DesignTokens.composerSpacing) {
                         ForEach(state.attachments) { item in
