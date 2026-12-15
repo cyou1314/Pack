@@ -5,14 +5,15 @@ import Network
 import Security
 import PackCore
 
-enum GoogleConnectionError: LocalizedError {
-    case configuration, login, expired, drive, invalid, keychain, unavailable
+enum GoogleConnectionError: LocalizedError, Equatable {
+    case configuration, login, expired, revoked, drive, invalid, keychain, unavailable
 
     var errorDescription: String? {
         switch self {
         case .configuration: return "请先导入 Google Cloud 桌面应用的 OAuth 客户端 JSON。两台 Mac 需使用同一个客户端。"
         case .login: return "Google 登录未完成或已超时，请重新登录并允许访问 Pack 应用数据。"
         case .expired: return "Google 授权已失效，请重新登录。"
+        case .revoked: return "Google 已结束授权，请重新登录。自动备份已停止。"
         case .drive: return "无法访问 Pack 的 Google Drive 应用数据。请核对授权、网络和 Drive API 配置。"
         case .invalid: return "交接资料无效、已损坏或属于另一台设备。"
         case .keychain: return "无法使用本机钥匙串，请解锁后重试。"
@@ -38,13 +39,17 @@ struct GoogleDesktopClient: Codable {
 enum GoogleDeviceVault {
     static let service = PackTrialLaunch.current.service("google", regular: "com.cyou.pack.google.v1")
 
-    private static func query(_ account: String) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-         kSecAttrAccount as String: account, kSecAttrSynchronizable as String: false]
+    private static func query(_ account: String, deviceOnly: Bool) -> [String: Any] {
+        var fields: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+            kSecAttrAccount as String: account, kSecAttrSynchronizable as String: false
+        ]
+        if deviceOnly { fields[kSecUseDataProtectionKeychain as String] = true }
+        return fields
     }
 
-    static func read(_ account: String) throws -> Data? {
-        var fields = query(account)
+    static func read(_ account: String, deviceOnly: Bool = false) throws -> Data? {
+        var fields = query(account, deviceOnly: deviceOnly)
         fields[kSecReturnData as String] = true
         var item: CFTypeRef?
         let status = SecItemCopyMatching(fields as CFDictionary, &item)
@@ -53,14 +58,20 @@ enum GoogleDeviceVault {
         return data
     }
 
-    static func insert(_ data: Data, account: String, replace: Bool = false) throws {
-        var fields = query(account)
+    static func remove(_ account: String, deviceOnly: Bool = false) throws {
+        let status = SecItemDelete(query(account, deviceOnly: deviceOnly) as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw GoogleConnectionError.keychain }
+    }
+
+    static func insert(_ data: Data, account: String, replace: Bool = false, deviceOnly: Bool = false) throws {
+        let attributes = query(account, deviceOnly: deviceOnly)
+        var fields = attributes
         fields[kSecValueData as String] = data
         fields[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         let status = SecItemAdd(fields as CFDictionary, nil)
         if status == errSecSuccess { return }
         if replace, status == errSecDuplicateItem,
-           SecItemUpdate(query(account) as CFDictionary, [kSecValueData as String: data] as CFDictionary) == errSecSuccess {
+           SecItemUpdate(attributes as CFDictionary, [kSecValueData as String: data] as CFDictionary) == errSecSuccess {
             return
         }
         throw GoogleConnectionError.keychain
@@ -84,15 +95,22 @@ enum GoogleHTTP {
         return URLSession(configuration: configuration, delegate: GoogleNoRedirect(), delegateQueue: nil)
     }()
 
-    static func data(_ request: URLRequest, limit: Int = 524_288) async throws -> Data {
+    static func data(_ request: URLRequest, limit: Int = 524_288,
+                     refreshExchange: Bool = false) async throws -> Data {
         let (bytes, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse else { throw GoogleConnectionError.drive }
         if http.statusCode == 401 { throw GoogleConnectionError.expired }
-        guard (200..<300).contains(http.statusCode) else { throw GoogleConnectionError.drive }
+        guard (200..<300).contains(http.statusCode) || (refreshExchange && http.statusCode == 400)
+        else { throw GoogleConnectionError.drive }
         var result = Data()
         for try await byte in bytes {
             guard result.count < limit else { throw GoogleConnectionError.invalid }
             result.append(byte)
+        }
+        if http.statusCode == 400 {
+            struct Rejection: Decodable { let error: String }
+            let code = try? JSONDecoder().decode(Rejection.self, from: result).error
+            throw code == "invalid_grant" ? GoogleConnectionError.revoked : GoogleConnectionError.drive
         }
         return result
     }
@@ -104,11 +122,42 @@ enum GoogleHTTP {
     }
 }
 
-struct GoogleIdentity {
+struct GoogleIdentity: Sendable {
     let subject: String
     let email: String
     let token: String
     let expires: Date
+    let clientID: String
+    let epoch: UUID
+
+    init(subject: String, email: String, token: String, expires: Date, clientID: String = "fixture",
+         epoch: UUID = UUID()) {
+        self.subject = subject
+        self.email = email
+        self.token = token
+        self.expires = expires
+        self.clientID = clientID
+        self.epoch = epoch
+    }
+
+    func matchesSession(_ candidate: Self?) -> Bool {
+        guard let candidate else { return false }
+        return !subject.isEmpty && subject == candidate.subject && clientID == candidate.clientID
+            && epoch == candidate.epoch
+    }
+
+    var accountLabel: Self {
+        Self(subject: subject, email: email, token: "", expires: .distantPast, clientID: clientID, epoch: epoch)
+    }
+
+    func withEpoch(_ epoch: UUID) -> Self {
+        Self(subject: subject, email: email, token: token, expires: expires, clientID: clientID, epoch: epoch)
+    }
+}
+
+struct GoogleGrant: Sendable {
+    let identity: GoogleIdentity
+    let refreshToken: String?
 }
 
 enum GoogleOAuth {
@@ -121,6 +170,19 @@ enum GoogleOAuth {
 
     static func challenge(_ verifier: String) -> String {
         base64URL(Data(SHA256.hash(data: Data(verifier.utf8))))
+    }
+
+    static func authorizationURL(client: GoogleDesktopClient, redirect: String, state: String,
+                                 verifier: String, remember: Bool) -> URL? {
+        var fields = ["client_id": client.client_id, "redirect_uri": redirect,
+            "response_type": "code", "scope": "openid email " + driveScope,
+            "state": state, "prompt": "select_account", "code_challenge": challenge(verifier),
+            "code_challenge_method": "S256"]
+        if remember {
+            fields["access_type"] = "offline"
+            fields["prompt"] = "select_account consent"
+        }
+        return URL(string: "https://accounts.google.com/o/oauth2/v2/auth?" + GoogleHTTP.form(fields))
     }
 
     static func callback(_ raw: String, state: String, port: UInt16) -> String? {
@@ -136,27 +198,64 @@ enum GoogleOAuth {
         return code
     }
 
-    static func exchange(client: GoogleDesktopClient, code: String, verifier: String, redirect: String) async throws -> GoogleIdentity {
-        struct Tokens: Decodable { let access_token: String; let expires_in: Int; let scope: String }
+    static func exchange(client: GoogleDesktopClient, code: String, verifier: String, redirect: String) async throws -> GoogleGrant {
+        try await requestGrant(client: client,
+            fields: ["code": code, "redirect_uri": redirect, "code_verifier": verifier,
+                     "grant_type": "authorization_code"], refreshExchange: false)
+    }
+
+    static func refresh(client: GoogleDesktopClient, token: String) async throws -> GoogleGrant {
+        guard validToken(token) else { throw GoogleConnectionError.revoked }
+        return try await requestGrant(client: client,
+            fields: ["refresh_token": token, "grant_type": "refresh_token"], refreshExchange: true)
+    }
+
+    static func validToken(_ token: String) -> Bool {
+        (1...4096).contains(token.utf8.count) && token.utf8.allSatisfy { (33...126).contains($0) }
+    }
+
+    private static func requestGrant(client: GoogleDesktopClient, fields: [String: String],
+                                     refreshExchange: Bool) async throws -> GoogleGrant {
+        struct Tokens: Decodable {
+            let access_token: String
+            let expires_in: Int
+            let scope: String?
+            let token_type: String
+            let refresh_token: String?
+        }
         struct User: Decodable { let sub: String; let email: String; let email_verified: Bool }
-        var fields = ["client_id": client.client_id, "code": code, "redirect_uri": redirect,
-                      "code_verifier": verifier, "grant_type": "authorization_code"]
+        var fields = fields
+        fields["client_id"] = client.client_id
         fields["client_secret"] = client.client_secret
         var request = URLRequest(url: URL(string: "https://oauth2.googleapis.com/token")!)
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.httpBody = Data(GoogleHTTP.form(fields).utf8)
-        let tokenData = try await GoogleHTTP.data(request)
+        let tokenData = try await GoogleHTTP.data(request, limit: 32_768, refreshExchange: refreshExchange)
         let result = try JSONDecoder().decode(Tokens.self, from: tokenData)
-        guard result.scope.components(separatedBy: " ").contains(driveScope),
-              !result.access_token.isEmpty, result.expires_in > 0 else { throw GoogleConnectionError.login }
+        guard (result.scope?.split(separator: " ").contains(Substring(driveScope)) ?? refreshExchange),
+              result.token_type.lowercased() == "bearer", validToken(result.access_token),
+              (1...86_400).contains(result.expires_in),
+              result.refresh_token.map(validToken) ?? true else {
+            throw refreshExchange ? GoogleConnectionError.revoked : GoogleConnectionError.login
+        }
+        let expires = Date().addingTimeInterval(Double(result.expires_in))
         var userInfo = URLRequest(url: URL(string: "https://openidconnect.googleapis.com/v1/userinfo")!)
         userInfo.setValue("Bearer " + result.access_token, forHTTPHeaderField: "Authorization")
-        let userData = try await GoogleHTTP.data(userInfo)
+        let userData: Data
+        do { userData = try await GoogleHTTP.data(userInfo, limit: 32_768) }
+        catch GoogleConnectionError.expired {
+            throw refreshExchange ? GoogleConnectionError.revoked : GoogleConnectionError.login
+        }
         let user = try JSONDecoder().decode(User.self, from: userData)
-        guard !user.sub.isEmpty, user.email_verified else { throw GoogleConnectionError.login }
-        return GoogleIdentity(subject: user.sub, email: user.email, token: result.access_token,
-                              expires: Date().addingTimeInterval(Double(result.expires_in)))
+        guard (1...255).contains(user.sub.utf8.count), user.email_verified,
+              (1...512).contains(user.email.utf8.count) else {
+            throw refreshExchange ? GoogleConnectionError.revoked : GoogleConnectionError.login
+        }
+        return GoogleGrant(
+            identity: GoogleIdentity(subject: user.sub, email: user.email, token: result.access_token,
+                                     expires: expires, clientID: client.client_id),
+            refreshToken: result.refresh_token)
     }
 }
 
@@ -167,10 +266,12 @@ final class GoogleBrowserLogin {
     private var continuation: CheckedContinuation<String, Error>?
     private var timeout: Task<Void, Never>?
     private var redirect = ""
+    private var remember = false
     private let state = UUID().uuidString
     private let verifier = GoogleOAuth.base64URL(Curve25519.KeyAgreement.PrivateKey().rawRepresentation)
 
-    func login(_ client: GoogleDesktopClient) async throws -> GoogleIdentity {
+    func login(_ client: GoogleDesktopClient, remember: Bool) async throws -> GoogleGrant {
+        self.remember = remember
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         let server = try NWListener(using: parameters)
@@ -207,11 +308,8 @@ final class GoogleBrowserLogin {
 
     private func openBrowser(_ port: UInt16, client: GoogleDesktopClient) {
         redirect = "http://127.0.0.1:\(port)/"
-        let query = GoogleHTTP.form(["client_id": client.client_id, "redirect_uri": redirect,
-            "response_type": "code", "scope": "openid email " + GoogleOAuth.driveScope,
-            "state": state, "prompt": "select_account", "code_challenge": GoogleOAuth.challenge(verifier),
-            "code_challenge_method": "S256"])
-        guard let url = URL(string: "https://accounts.google.com/o/oauth2/v2/auth?" + query),
+        guard let url = GoogleOAuth.authorizationURL(client: client, redirect: redirect, state: state,
+                                                      verifier: verifier, remember: remember),
               NSWorkspace.shared.open(url) else { finish(nil); return }
     }
 

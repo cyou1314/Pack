@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 /// One active journal per signed-in trial. Closing settings does not interrupt a
-/// backup. Signing out (including token expiry), stopping or switching accounts does.
+/// backup. Signing out, revoked credentials, stopping or switching accounts does.
 @MainActor
 final class HistoryCoordinator: ObservableObject {
     @Published private(set) var root: PackDrive.File?
@@ -146,7 +146,6 @@ final class HistoryCoordinator: ObservableObject {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(300)) } catch { return }
                 guard let self, !Task.isCancelled else { return }
-                if drive.identity.expires <= Date() { self.stop(); return }
                 if !self.busy && self.review == nil {
                     self.sync(drive, state, session, scheduled: true)
                 }
@@ -324,6 +323,7 @@ struct WorkspaceHistoryPanel: View {
                         }
                     }.disabled(coordinator.busy)
                 }
+                WorkspaceRetentionStatus(coordinator: coordinator, graph: graph)
                 versions(graph).disabled(coordinator.busy)
             } else {
                 HStack {
@@ -359,7 +359,7 @@ struct WorkspaceHistoryPanel: View {
             case .recover: Text("Pack 将退出并重新打开。启动器将再次检查目录为空，运行中的任务不会自动执行，登录需要重新授权。")
             }
         }
-        .onChange(of: drive.identity.token) { _, _ in
+        .onChange(of: drive.identity.epoch) { _, _ in
             selected = ""; version = ""; confirm = nil; authorize = false
         }
         .onDisappear { confirm = nil; authorize = false; coordinator.dismissReview() }
