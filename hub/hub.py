@@ -3734,10 +3734,43 @@ def build_server():
             conn.close()
 
     @mcp.tool
+    def room_team_launch_status(room_id: int, operation_id: str, expected_hub_id: str = "",
+                                expected_actor_id: int = 0) -> dict:
+        """Read the original room launch number; never sends or authorizes any task."""
+        me = authenticate()
+        require(me)
+        if _is_external(me) or not room_team.administrator(me):
+            raise ValueError("forbidden: room owner or dispatcher required")
+        conn = db()
+        try:
+            conn.execute("BEGIN")
+            return room_team.dispatch_status(conn, me, room_id, operation_id, expected_hub_id, expected_actor_id)
+        finally:
+            conn.close()
+
+    @mcp.tool
     def room_team_launch(room_id: int, title: str, brief: str, lanes: list[dict],
                          operation_id: str, delegate: bool = False, reviewer: dict | None = None,
                          api_members: list[str] | None = None, resume: dict | None = None) -> dict:
-        """Assign parallel work in a selected room. Optionally authorize the first assignee to form one subteam."""
+        """Legacy explicit team dispatch. Not used by a pinned trial dispatcher."""
+        return _room_team_launch(room_id, title, brief, lanes, operation_id, delegate, reviewer, api_members, resume)
+
+    @mcp.tool
+    def room_team_launch_v1(room_id: int, title: str, brief: str, lanes: list[dict],
+                            operation_id: str, expected_hub_id: str, expected_actor_id: int,
+                            delegate: bool = False, reviewer: dict | None = None,
+                            api_members: list[str] | None = None, resume: dict | None = None) -> dict:
+        """Pinned room-team dispatch. Missing or changed original scope never falls back."""
+        if (not isinstance(expected_hub_id, str) or not re.fullmatch(r"[0-9a-f]{32}", expected_hub_id)
+                or type(expected_actor_id) is not int or expected_actor_id <= 0):
+            raise ValueError("valid original room-team dispatch scope required")
+        receipt = _room_team_launch(room_id, title, brief, lanes, operation_id, delegate, reviewer, api_members, resume,
+                                    expected_hub_id=expected_hub_id, expected_actor_id=expected_actor_id)
+        return {"version": 1, "hub_id": expected_hub_id, "actor_id": expected_actor_id,
+                "operation_id": operation_id, **receipt}
+
+    def _room_team_launch(room_id, title, brief, lanes, operation_id, delegate, reviewer, api_members, resume,
+                          *, expected_hub_id="", expected_actor_id=0):
         me = authenticate()
         require(me)
         if not room_team.administrator(me) or _is_external(me):
@@ -3747,6 +3780,9 @@ def build_server():
         conn = db()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            if expected_hub_id or expected_actor_id:
+                pinned = room_team.dispatch_scope(conn, me, room_id)
+                room_team.guard_dispatch_scope(pinned, expected_hub_id, expected_actor_id)
             request = ["launch", room_id, title, brief, lanes, delegate, reviewer]
             if api_members:
                 request.append(sorted(api_members))

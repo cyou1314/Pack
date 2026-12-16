@@ -13,6 +13,11 @@ MAX_LANES = 6
 MAX_BACKUPS = 3
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS room_team_dispatch_identity (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    instance_id TEXT NOT NULL
+);
+INSERT OR IGNORE INTO room_team_dispatch_identity VALUES(1,lower(hex(randomblob(16))));
 CREATE TABLE IF NOT EXISTS room_teams (
     room_id INTEGER PRIMARY KEY REFERENCES rooms(id),
     parent_task_id INTEGER UNIQUE REFERENCES tasks(id),
@@ -138,6 +143,49 @@ def candidate(conn, name, room_id=None):
     else:
         require_room(conn, member, room_id)
     return member
+
+
+def dispatch_scope(conn, me, room_id, *, allow_archived=False):
+    """Read account, installation and target in the same database snapshot."""
+    actor = conn.execute("""
+        SELECT id,name,role,kind,access_mode FROM members
+        WHERE id=? AND token_hash=? AND removed_at IS NULL
+    """, (me["id"], me["token_hash"])).fetchone()
+    if (not actor or actor["kind"] == "external" or actor["access_mode"] == "readonly"
+            or not administrator(dict(actor))):
+        raise ValueError("forbidden: active room owner or dispatcher required")
+    if not allow_archived:
+        active(conn, room_id)
+    team = conn.execute("SELECT parent_task_id FROM room_teams WHERE room_id=?", (room_id,)).fetchone()
+    if not team or team["parent_task_id"] is not None:
+        raise ValueError("select an active explicitly scoped team room")
+    identity = conn.execute("SELECT instance_id FROM room_team_dispatch_identity WHERE singleton=1").fetchone()
+    if not identity or not re.fullmatch(r"[0-9a-f]{32}", identity["instance_id"]):
+        raise ValueError("room-team installation identity unavailable")
+    return {"hub_id": identity["instance_id"], "actor_id": actor["id"], "room_id": room_id}
+
+
+def guard_dispatch_scope(scope, expected_hub_id, expected_actor_id):
+    if scope["hub_id"] != expected_hub_id or scope["actor_id"] != expected_actor_id:
+        raise ValueError("room-team dispatch context changed")
+
+
+def dispatch_status(conn, me, room_id, operation_id, expected_hub_id="", expected_actor_id=0):
+    if not isinstance(operation_id, str) or not re.fullmatch(r"[0-9a-f]{32}", operation_id):
+        raise ValueError("invalid room operation ID")
+    scope = dispatch_scope(conn, me, room_id,
+                           allow_archived=bool(expected_hub_id and expected_actor_id))
+    if expected_hub_id or expected_actor_id:
+        guard_dispatch_scope(scope, expected_hub_id, expected_actor_id)
+    row = conn.execute("""
+        SELECT room_id,task_ids FROM room_team_operations WHERE actor_id=? AND operation_id=?
+    """, (me["id"], operation_id)).fetchone()
+    ids = json.loads(row["task_ids"]) if row else []
+    if row and (row["room_id"] != room_id or not isinstance(ids, list) or not 1 <= len(ids) <= MAX_LANES
+                or any(type(x) is not int or x < 1 for x in ids) or len(set(ids)) != len(ids)):
+        raise ValueError("original operation is not a launch in this room")
+    return {"version": 1, **scope, "operation_id": operation_id,
+            "observed": "recorded" if row else "not_found", "task_ids": ids}
 
 
 def operation(conn, actor_id, operation_id, request):

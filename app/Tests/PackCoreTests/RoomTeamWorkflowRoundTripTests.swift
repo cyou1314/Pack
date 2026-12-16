@@ -15,6 +15,16 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
 
     sys.path.insert(0, sys.argv[1])
     import hub
+    if sys.argv[2] == "legacy":
+        # Simulate an older Hub across the read/write boundary. Leave the old
+        # writer and the read endpoint present; omit only the versioned writer.
+        import fastmcp
+        original_tool = fastmcp.FastMCP.tool
+        def legacy_tool(self, fn, *args, **kwargs):
+            if getattr(fn, "__name__", None) == "room_team_launch_v1":
+                return fn
+            return original_tool(self, fn, *args, **kwargs)
+        fastmcp.FastMCP.tool = legacy_tool
     hub.BASE = os.getcwd()
     hub.DB_PATH = os.path.join(hub.BASE, "pack.db")
     hub.ATTACH_DIR = os.path.join(hub.BASE, "attachments")
@@ -39,7 +49,7 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
                       timeout_graceful_shutdown=2)).run(sockets=[listener])
     """
 
-    private func start(_ directory: URL) throws -> Process {
+    private func start(_ directory: URL, legacy: Bool = false) throws -> Process {
         let hubSource = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("hub")
@@ -47,7 +57,7 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         if FileManager.default.fileExists(atPath: ready.path) { try FileManager.default.removeItem(at: ready) }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["python3", "-c", Self.hubFixture, hubSource.path]
+        process.arguments = ["python3", "-c", Self.hubFixture, hubSource.path, legacy ? "legacy" : "v1"]
         process.currentDirectoryURL = directory
         process.environment = [
             "PATH": ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin",
@@ -267,15 +277,64 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         XCTAssertEqual(handoff.progress?.stage, "等待领取接力；子群尚未回传")
         XCTAssertEqual(handoff.progress?.assignee, "standby")
         XCTAssertEqual(handoff.progress?.dispatch, .uncertain)
+        // Model a lost launch receipt using the same reservation helper and
+        // pinned request form as AppState. No result from this send clears it.
+        let localDir = root.appendingPathComponent("Trial", isDirectory: true)
+        try FileManager.default.createDirectory(at: localDir, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        let localSession = PackTrialLaunch.Session(workspace: localDir, id: "test-only-room-team")
+        let local = RoomTeamDispatchRecovery(session: localSession)
+        let lost = RoomTeamDispatch(roomID: roomID, title: "Lost-receipt fixture", brief: "Local fixture only",
+            work: [.init(member: "script", work: "Use only the fixture data")], reviewer: nil,
+            delegate: false, operation: UUID())
+        let notCalled = try await local.reserve(client: owner, roomID: roomID, operationID: UUID()) { true }
+        XCTAssertEqual(notCalled.stage, .prepared)
+        XCTAssertThrowsError(try notCalled.dispatchArguments(lost.arguments))
+        try local.cancelPrepared(notCalled)
+        XCTAssertThrowsError(try local.markAttempt(notCalled))
+        XCTAssertNil(try local.pending())
+
+        let held = try await local.reserve(client: owner, roomID: roomID, operationID: lost.operation) { true }
+        XCTAssertThrowsError(try local.hold(held))
+        let attempted = try local.markAttempt(held)
+        XCTAssertThrowsError(try local.cancelPrepared(held))
+        XCTAssertThrowsError(try local.cancelPrepared(attempted))
+        _ = try await RoomTeamDispatchRecovery.dispatch(client: owner, pending: attempted, arguments: lost.arguments)
+        XCTAssertEqual(try local.pending(), attempted)
+        let markerData = try Data(contentsOf: localDir.appendingPathComponent("Agents/.room-team-pending-v1"))
+        let file = try XCTUnwrap(JSONSerialization.jsonObject(with: markerData) as? [String: Any])
+        XCTAssertEqual(Set(file.keys), ["version", "operationID", "scope", "stage"])
+        let fileScope = try XCTUnwrap(file["scope"] as? [String: Any])
+        XCTAssertEqual(Set(fileScope.keys), ["hubID", "actorID", "roomID"])
         try await rejected("not the current holder") {
             try await script.roomWorkerCall("task_team_checkpoint", save)
         }
         stop(first)
+        // Offline, the opaque pending marker is readable even with no Hub.
+        let relaunchedLocal = RoomTeamDispatchRecovery(session: localSession)
+        XCTAssertEqual(try relaunchedLocal.pending(), attempted)
+        do {
+            _ = try await relaunchedLocal.reserve(client: owner, roomID: roomID, operationID: UUID()) { true }
+            XCTFail("A pending original dispatch must block even an offline attempt")
+        } catch RoomTeamDispatchRecovery.Problem.unresolved { }
         let restarted = try start(root)
         defer { stop(restarted) }
         url = try await endpoint(root, process: restarted)
         let replacement = try client("standby")
         let currentOwner = try client("owner")
+        let originalReceipt = try await RoomTeamDispatchRecovery.lookup(client: currentOwner, roomID: roomID,
+            operationID: lost.operation, pin: attempted)
+        XCTAssertEqual(originalReceipt.taskIDs.count, 1)
+        let again = try await RoomTeamDispatchRecovery.lookup(client: currentOwner, roomID: roomID,
+            operationID: lost.operation, pin: attempted)
+        XCTAssertEqual(again.taskIDs, originalReceipt.taskIDs)
+        let recoveredBoard = try await currentOwner.roomWorkerCall("task_list", ["room": roomName])
+        let recoveredRows = try XCTUnwrap(recoveredBoard["tasks"] as? [[String: Any]])
+        let onlyOriginal = recoveredRows.filter { ($0["title"] as? String)?.hasPrefix("Lost-receipt fixture") == true }
+        XCTAssertEqual(onlyOriginal.compactMap { $0["id"] as? Int }, originalReceipt.taskIDs)
+        XCTAssertEqual(try relaunchedLocal.pending(), attempted, "Lookup is not permission to unlock")
+        try relaunchedLocal.clear(attempted) // Represents explicit acknowledgment of verified receipt.
+        XCTAssertNil(try relaunchedLocal.pending())
         let reopened = try await RoomTeamProgress.read(currentOwner, room: roomID, task: scriptID)
         XCTAssertEqual(reopened, handoff)
         let accepted = try await replacement.roomWorkerCall("task_accept_transfer", ["task_id": scriptID])
@@ -340,6 +399,16 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         let delivered = try await RoomTeamProgress.read(currentOwner, room: roomID, task: reviewID)
         XCTAssertEqual(delivered.progress?.dispatch, .resultRecorded)
         XCTAssertEqual(delivered.progress?.stage, "已验收")
+        let beforePossible = try await relaunchedLocal.reserve(client: currentOwner, roomID: roomID, operationID: UUID()) { true }
+        let unresolved = try relaunchedLocal.markAttempt(beforePossible)
+        let absent = try await RoomTeamDispatchRecovery.lookup(client: currentOwner, roomID: roomID,
+            operationID: unresolved.operationID, pin: unresolved)
+        XCTAssertTrue(absent.taskIDs.isEmpty)
+        XCTAssertEqual(try relaunchedLocal.pending(), unresolved, "Missing receipt must stay blocked")
+        _ = try await newDispatcher.roomWorkerCall("room_archive", ["room": roomName, "archived": true])
+        let archived = try await RoomTeamDispatchRecovery.lookup(client: currentOwner, roomID: roomID,
+            operationID: attempted.operationID, pin: attempted)
+        XCTAssertEqual(archived.taskIDs, originalReceipt.taskIDs)
         _ = try await newDispatcher.roomWorkerCall("member_token_rotate", ["name": "owner"])
         try await rejected("unauthorized") {
             try await currentOwner.roomWorkerCall("room_team_progress", ["room_id": roomID, "task_id": reviewID])
@@ -347,6 +416,68 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         try await rejected("not in review") {
             try await newDispatcher.roomWorkerCall("task_review", ["task_id": reviewID, "approve": true])
         }
+
+        // Same 127.0.0.1 URL and recycled account/room IDs; different Hub DB.
+        stop(restarted)
+        let otherRoot = root.appendingPathComponent("OtherHub", isDirectory: true)
+        try FileManager.default.createDirectory(at: otherRoot, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        let other = try start(otherRoot)
+        defer { stop(other) }
+        let sameURL = try await endpoint(otherRoot, process: other)
+        XCTAssertEqual(sameURL, url)
+        let otherDispatcherToken = try String(contentsOf: otherRoot.appendingPathComponent(".dispatcher_token"),
+            encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let otherDispatcher = HubClient(cfg: .init(hubUrl: sameURL, token: otherDispatcherToken, ownerToken: nil))
+        let otherOwnerRegistration = try await otherDispatcher.roomWorkerCall("member_register", ["name": "owner"])
+        let otherOwnerToken = try XCTUnwrap(otherOwnerRegistration["token"] as? String)
+        _ = try await otherDispatcher.roomWorkerCall("member_register", ["name": "script"])
+        let otherOwner = HubClient(cfg: .init(hubUrl: sameURL, token: otherOwnerToken, ownerToken: otherOwnerToken))
+        let otherRoom = try await otherOwner.roomWorkerCall("room_team_create", ["name": roomName, "member_names": ["script"],
+            "operation_id": String(repeating: "e", count: 32)])
+        XCTAssertEqual(otherRoom["room_id"] as? Int, roomID)
+        XCTAssertEqual(otherOwnerRegistration["member_id"] as? Int, unresolved.scope.actorID)
+        try await rejected("dispatch context changed") {
+            try await otherOwner.roomWorkerCall("room_team_launch_status", unresolved.pin([
+                "room_id": roomID, "operation_id": unresolved.operationKey]))
+        }
+        let unsafeReissue = RoomTeamDispatch(roomID: roomID, title: "Must not be sent to the replacement Hub",
+            brief: "Duplicate fixture", work: [.init(member: "script", work: "No work should be created")],
+            reviewer: nil, delegate: false, operation: unresolved.operationID)
+        try await rejected("dispatch context changed") {
+            try await RoomTeamDispatchRecovery.dispatch(client: otherOwner, pending: unresolved, arguments: unsafeReissue.arguments)
+        }
+        let emptyBoard = try await otherOwner.roomWorkerCall("task_list", ["room": roomName])
+        XCTAssertEqual((emptyBoard["tasks"] as? [[String: Any]])?.count, 0)
+        XCTAssertEqual(try relaunchedLocal.pending(), unresolved)
+
+        // An old writer must not be selected even when it would accept the
+        // room, credentials, assignment and UUID. Reopen that same DB/URL
+        // with only its v1 writer absent, after taking a valid local marker.
+        let legacyTrial = root.appendingPathComponent("CompatibilityTrial", isDirectory: true)
+        try FileManager.default.createDirectory(at: legacyTrial, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        let compatibility = RoomTeamDispatchRecovery(session: .init(workspace: legacyTrial, id: "fixture"))
+        let legacyOp = UUID()
+        let legacyPlan = RoomTeamDispatch(roomID: roomID, title: "Compatibility-only", brief: "No live action",
+            work: [.init(member: "script", work: "Fixture")], reviewer: nil, delegate: false, operation: legacyOp)
+        let readyForSwap = try await compatibility.reserve(client: otherOwner, roomID: roomID, operationID: legacyOp) { true }
+        let swapTicket = try compatibility.markAttempt(readyForSwap)
+        stop(other)
+        let legacyHub = try start(otherRoot, legacy: true)
+        defer { stop(legacyHub) }
+        let oldURL = try await endpoint(otherRoot, process: legacyHub)
+        let oldClient = HubClient(cfg: .init(hubUrl: oldURL, token: otherOwnerToken, ownerToken: otherOwnerToken))
+        try await rejected("room_team_launch_v1") {
+            try await RoomTeamDispatchRecovery.dispatch(client: oldClient, pending: swapTicket, arguments: legacyPlan.arguments)
+        }
+        let oldBoard = try await oldClient.roomWorkerCall("task_list", ["room": roomName])
+        XCTAssertEqual((oldBoard["tasks"] as? [[String: Any]])?.count, 0, "No fallback to legacy writer")
+        XCTAssertEqual(try compatibility.pending(), swapTicket)
+        let oldToolStillExists = try await oldClient.roomWorkerCall("room_team_launch", legacyPlan.arguments)
+        XCTAssertEqual(try legacyPlan.taskIDs(oldToolStillExists).count, 1)
+        print("PASS legacy floor: v1 absent never falls back to existing legacy write tool")
+        print("PASS unresolved team launch: prepared cancel, offline no retry, archived receipt, same-URL replacement denied; zero provider calls")
         print("PASS room-team progress: safe same-room metadata and revoked credentials; wait for child, handoff, and independent review; zero provider calls")
     }
 }
