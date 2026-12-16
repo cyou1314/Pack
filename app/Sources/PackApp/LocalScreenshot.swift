@@ -11,7 +11,7 @@ enum LocalScreenshot {
     static let maxSide = 4096
     static let maxPixels = 8_000_000
 
-    enum Rejected: Error { case notLocal, badFile, limits, format }
+    enum Rejected: Error { case notLocal, badFile, limits, format, openFailed(Int32) }
 
     private enum Kind: String {
         case png, jpeg
@@ -57,8 +57,13 @@ enum LocalScreenshot {
 
         // No symlink at any component, no waiting for a named pipe, and no fd
         // passed to future processes. Recheck both descriptor and local volume.
-        let fd = Darwin.open(selected.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK)
-        guard fd >= 0 else { throw Rejected.badFile }
+        let literal = selected.path
+        // Foundation may spell even a canonical /private/var or /private/tmp
+        // URL using one of macOS's two system-owned aliases. Expand only those
+        // exact leading components; never realpath a user-selected filename.
+        let openPath = literal.hasPrefix("/var/") || literal.hasPrefix("/tmp/") ? "/private" + literal : literal
+        let fd = Darwin.open(openPath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK)
+        guard fd >= 0 else { throw Rejected.openFailed(errno) }
         defer { Darwin.close(fd) }
         var openedStat = stat()
         var volume = statfs()

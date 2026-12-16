@@ -89,6 +89,30 @@ final class LocalScreenshotGuardTests: XCTestCase {
         }
     }
 
+    func testLiteralSystemAliasWorksButUserMadeLookalikesAreRefused() throws {
+        let fm = FileManager.default
+        let physical = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent("Pack literal alias \(UUID())", isDirectory: true)
+        try fm.createDirectory(at: physical, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: physical) }
+        let alias = URL(fileURLWithPath: "/tmp", isDirectory: true)
+            .appendingPathComponent(physical.lastPathComponent, isDirectory: true)
+        let subdir = physical.appendingPathComponent("target", isDirectory: true)
+        try fm.createDirectory(at: subdir, withIntermediateDirectories: false)
+        let real = subdir.appendingPathComponent("sample.png")
+        try bytes(Fixture.png).write(to: real)
+        let fromAlias = alias.appendingPathComponent("target").appendingPathComponent("sample.png")
+        XCTAssertEqual(try LocalScreenshot.load(fromAlias).height, 2)
+
+        let lookalike = alias.appendingPathComponent("var-private", isDirectory: true)
+        try fm.createSymbolicLink(at: lookalike, withDestinationURL: subdir)
+        XCTAssertThrowsError(try LocalScreenshot.load(lookalike.appendingPathComponent("sample.png")))
+
+        let fileAlias = alias.appendingPathComponent("other.png")
+        try fm.createSymbolicLink(at: fileAlias, withDestinationURL: real)
+        XCTAssertThrowsError(try LocalScreenshot.load(fileAlias))
+    }
+
     private enum Fixture {
         static let png = """
         iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAGklEQVR4nGP8p8Tzn4GBgYGJgYGBge2WLQMAJPoDTMQE
