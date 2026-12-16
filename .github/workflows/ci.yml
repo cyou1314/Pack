@@ -113,6 +113,9 @@ jobs:
 
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           PACK_TRIAL_REVISION="$GITHUB_SHA" bash app/make-bundle.sh "$APP"
+          cmp app/FreefallFixture/freefall-preview.py "$APP/Contents/Resources/freefall-preview.py"
+          RECEIPT="$(env -i "$(command -v python3)" -I -S -B "$APP/Contents/Resources/freefall-preview.py")"
+          test "$RECEIPT" = '{"mode":"synthetic-read-only","provider":"fake:demo","point":[80,48],"executed":false}'
           ARCH="$(lipo -archs "$APP/Contents/MacOS/PackApp")"
           test "$ARCH" = "arm64"
           ditto -c -k --sequesterRsrc --keepParent "$APP" "$KIT/Pack.app.zip"
