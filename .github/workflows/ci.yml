@@ -124,6 +124,7 @@ jobs:
           printf '%s\n' "$GITHUB_SHA" > "$KIT/Hub/SOURCE-REVISION"
           python -m venv "$STAGE/hub-venv"
           HUB_PYTHON="$STAGE/hub-venv/bin/python"
+          "$HUB_PYTHON" -I app/test-freefall-acceptance.py --require-bound --app-zip "$KIT/Pack.app.zip"
           "$HUB_PYTHON" -m pip install --disable-pip-version-check -r hub/requirements-ci.txt
           "$HUB_PYTHON" -m pip freeze --local > "$KIT/Hub/requirements-trial.lock"
           test -s "$KIT/Hub/requirements-trial.lock"
