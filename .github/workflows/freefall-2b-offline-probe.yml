@@ -2,25 +2,15 @@ name: Freefall pinned 2B offline inference (operator approval required)
 
 on:
   workflow_dispatch:
-    inputs:
-      reviewed_sha:
-        description: Exact already-reviewed parent commit at the dedicated execution ref
-        required: true
-        type: string
-  push:
-    branches: [fixtures/freefall-2b-offline-execute-20261216]
 
 permissions:
   contents: read
 
 jobs:
   measure:
-    if: >-
-      github.repository == 'cyou1314/Pack' &&
-      github.ref == 'refs/heads/fixtures/freefall-2b-offline-execute-20261216' &&
-      github.run_attempt == '1' && github.run_number == '1' &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event_name == 'push' && github.event.created && !github.event.deleted))
+    # Permanently inert in this diagnostic review branch. No push trigger,
+    # no reuse of the already-consumed 2B execution ref.
+    if: ${{ false }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     concurrency:

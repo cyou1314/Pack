@@ -19,6 +19,11 @@ import sysconfig
 from unittest.mock import patch
 
 ROOT = Path("/probe")
+sys.path.insert(0, str(ROOT))
+from freefall_offline_2b_diagnostics import (  # noqa: E402
+    PROBE_SSE_LIMIT, Refused, need, require_layout, require_response, strict_json,
+    verify_local_capabilities, verify_ollama_sse,
+)
 PINS = json.loads((ROOT / "freefall-offline-2b-pins.json").read_bytes())
 BASE = "http://127.0.0.1:11434/v1"
 URL = BASE + "/chat/completions"
@@ -28,17 +33,7 @@ PROMPT = (
     "key label whose value is the uppercase code. Do not add any other content."
 )
 ALPHABET = "ACDEHJKMNPRSTWX234679"
-SSE_LIMIT = 16384
 IMAGE_SIZE = (640, 360)
-
-
-class Refused(Exception):
-    pass
-
-
-def need(ok, stage) -> None:
-    if not ok:
-        raise Refused(stage)
 
 
 def isolation() -> None:
@@ -58,6 +53,7 @@ def isolation() -> None:
 
 
 def review_model_inputs() -> None:
+    require_layout(Path("/models"), {digest for _, digest, _ in PINS["manifest_items"]})
     manifest = Path("/models/manifests/registry.ollama.ai/library/qwen3-vl/2b").read_bytes()
     need(hashlib.sha256(manifest).hexdigest() == PINS["manifest"]["sha256"], "wrong mounted manifest")
     for digest, size in {digest: size for _, digest, size in PINS["manifest_items"]}.items():
@@ -87,51 +83,6 @@ def build_fixture(code):
     return data
 
 
-def strict_json(raw):
-    def unique(pairs):
-        result = {}
-        for key, value in pairs:
-            need(key not in result, "duplicate response field")
-            result[key] = value
-        return result
-    try:
-        return json.loads(raw, object_pairs_hook=unique)
-    except (ValueError, UnicodeError) as error:
-        raise Refused("malformed model response") from error
-
-
-def verify_ollama_sse(raw):
-    # Deliberately narrow candidate acceptance, not a generic SSE parser.
-    normalized = raw.replace(b"\r\n", b"\n")
-    events = normalized.split(b"\n\n")
-    need(len(events) >= 3 and events[-2:] == [b"data: [DONE]", b""], "missing final SSE termination")
-    stopped = False
-    saw_text = False
-    for part in events[:-2]:
-        need(part.startswith(b"data: ") and b"\n" not in part and part != b"data: [DONE]",
-             "unexpected SSE framing")
-        value = strict_json(part[6:])
-        allowed = {"id", "object", "created", "model", "choices", "system_fingerprint", "usage"}
-        need(isinstance(value, dict) and set(value) <= allowed and value.get("model") == PINS["name"],
-             "unexpected response or model identity")
-        choices = value.get("choices")
-        if stopped and choices == [] and isinstance(value.get("usage"), dict):
-            continue
-        need(not stopped and isinstance(choices, list) and len(choices) == 1, "unexpected stream choices")
-        choice = choices[0]
-        need(isinstance(choice, dict) and set(choice) <= {"index", "delta", "finish_reason", "logprobs"}
-             and choice.get("index") == 0 and choice.get("logprobs") is None, "unexpected choice")
-        delta = choice.get("delta")
-        need(isinstance(delta, dict) and set(delta) <= {"role", "content"}
-             and delta.get("role") in (None, "assistant") and isinstance(delta.get("content", ""), str),
-             "tools, mixed fields or reasoning are disallowed")
-        saw_text = saw_text or bool(delta.get("content", ""))
-        reason = choice.get("finish_reason")
-        need(reason in (None, "stop"), "truncated or nontext result")
-        stopped = reason == "stop"
-    need(stopped and saw_text, "no complete text result")
-
-
 async def one_fixture(jpeg, answer):
     import httpx
     from freefall.providers import _http
@@ -148,7 +99,7 @@ async def one_fixture(jpeg, answer):
             length = 0
             async for block in self.delegate:
                 length += len(block)
-                need(length <= SSE_LIMIT, "response exceeded its byte budget")
+                need(length <= PROBE_SSE_LIMIT, "response exceeded its byte budget")
                 yield block
 
         async def aclose(self):
@@ -174,12 +125,9 @@ async def one_fixture(jpeg, answer):
         need(body == expected, "unexpected image, tool or request body")
 
     async def incoming(response):
-        need(response.status_code == 200
-             and response.headers.get("content-type", "").split(";")[0].lower() == "text/event-stream"
-             and response.headers.get("content-encoding", "identity").lower() == "identity",
-             "non-200, redirect or unexpected response type")
+        require_response(response, "text/event-stream", "chat-refused")
         response.stream = ByteLimit(response.stream)
-        verify_ollama_sse(await response.aread())
+        verify_ollama_sse(await response.aread(), PINS["name"])
 
     async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=100.0,
                                 headers={"accept-encoding": "identity"},
@@ -210,7 +158,8 @@ async def one_fixture(jpeg, answer):
 async def serve_cases():
     import httpx
 
-    async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=2.0) as client:
+    async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=5.0,
+                                 headers={"accept-encoding": "identity"}) as client:
         for _ in range(30):
             try:
                 answer = await client.get("http://127.0.0.1:11434/api/version")
@@ -222,6 +171,8 @@ async def serve_cases():
             break
         else:
             raise Refused("loopback model runtime did not become ready")
+        await verify_local_capabilities(client, PINS["name"])
+        print("PASS pinned local model metadata declares vision and completion (not inference)")
 
     positives = set()
     while len(positives) < 2:
@@ -254,6 +205,7 @@ def run():
         "OLLAMA_HOST": "127.0.0.1:11434",
         "OLLAMA_MODELS": "/models",
         "OLLAMA_NO_CLOUD": "1",
+        "OLLAMA_NOPRUNE": "1",
         "OLLAMA_NUM_PARALLEL": "1",
         "OLLAMA_MAX_LOADED_MODELS": "1",
         "OLLAMA_CONTEXT_LENGTH": "2048",

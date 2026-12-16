@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 from urllib.request import (Request, ProxyHandler, HTTPRedirectHandler, build_opener)
 
 from freefall_provider_mock_gate import git_blob, validate_sources
+from freefall_offline_2b_diagnostics import precreate_v2_root, require_layout
 
 HERE = Path(__file__).resolve().parent
 PINS = json.loads((HERE / "freefall-offline-2b-pins.json").read_bytes())
@@ -145,11 +146,13 @@ def prepare(upstream, stage):
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(data)
         out.chmod(0o444)
-    for filename in ("freefall_offline_2b_probe.py", "freefall-offline-2b-pins.json"):
+    for filename in ("freefall_offline_2b_probe.py", "freefall_offline_2b_diagnostics.py",
+                     "freefall-offline-2b-pins.json"):
         path = program / filename
         shutil.copyfile(HERE / filename, path)
         path.chmod(0o444)
 
+    precreate_v2_root(models)
     tag = models / "manifests/registry.ollama.ai/library/qwen3-vl/2b"
     tag.parent.mkdir(parents=True)
     fetch(PINS["manifest"], tag)
@@ -168,6 +171,7 @@ def prepare(upstream, stage):
                "bytes": size, "sha256": value}, target)
         target.chmod(0o444)
     tag.chmod(0o444)
+    require_layout(models, set(sizes))
     archive = stage / "ollama.tar.zst"
     fetch(PINS["linux"], archive)
     unpack_verified_runtime(archive, runtime)
@@ -178,7 +182,7 @@ def prepare(upstream, stage):
     identity.chmod(0o444)
     archive.unlink()
     need(shutil.disk_usage(stage).free >= 2 * GB, "remaining-disk-budget")
-    print("PASS preparation only: pinned manifest, four unique layers, exact Ollama archive and source locks")
+    print("PASS preparation only: pinned manifest, four unique blobs, legacy and empty v2 roots, exact archive and source locks")
 
 
 def main():
