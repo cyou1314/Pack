@@ -621,6 +621,40 @@ def progress(conn, room_id, task_id, now):
     return output
 
 
+def _frozen_text_state(conn, room_id, task_id, status, snapshot):
+    """Compare only the frozen title and result text, never approval or attachments."""
+    if status not in ("review", "done"):
+        return "not_delivered"
+    if not isinstance(snapshot, str) or len(snapshot) > 16384:
+        return "unknown"
+    try:
+        snap = json.loads(snapshot)
+        if (not isinstance(snap, dict) or set(snap) != {"task_id", "title", "excerpt", "truncated"}
+                or type(snap["task_id"]) is not int or snap["task_id"] != task_id
+                or not isinstance(snap["title"], str) or not isinstance(snap["excerpt"], str)
+                or type(snap["truncated"]) is not bool or len(snap["excerpt"]) > 1000
+                or (snap["truncated"] and len(snap["excerpt"]) != 1000)
+                or json.dumps(snap, ensure_ascii=False) != snapshot):
+            return "unknown"
+        # Compare the exact prefix as bytes, including embedded NUL. Read at
+        # most one extra byte beyond it, even for an arbitrarily large result.
+        current = conn.execute("""
+            SELECT title, substr(CAST(result AS BLOB), 1, length(CAST(:excerpt AS BLOB)) + 1) AS sample,
+                   CAST(:excerpt AS BLOB) AS frozen
+            FROM tasks WHERE id=:task_id AND room_id=:room_id AND typeof(result)='text'
+        """, {"excerpt": snap["excerpt"], "task_id": task_id, "room_id": room_id}).fetchone()
+    except (ValueError, RecursionError):
+        return "unknown"
+    if not current:
+        return "unknown"
+    sample, frozen = current["sample"] or b"", current["frozen"]
+    if current["title"] != snap["title"] or not sample.startswith(frozen):
+        return "changed"
+    if snap["truncated"] != (len(sample) > len(frozen)):
+        return "changed"
+    return "excerpt_only" if snap["truncated"] else "same_text"
+
+
 def batch_progress(conn, room_id, task_id, now, ids):
     """Report an already verified originating receipt in this read snapshot."""
     if (not isinstance(ids, list) or not 1 <= len(ids) <= MAX_LANES
@@ -642,11 +676,16 @@ def batch_progress(conn, room_id, task_id, now, ids):
             (reviewers[0]["task_id"] != ids[-1] or reviewers[0]["progress"]["review_total"] != len(ids) - 1))):
         raise ValueError("unverified room team review linkage")
     if reviewers:
-        actual = {row["source_task_id"] for row in conn.execute("""
-            SELECT source_task_id FROM room_team_review_inputs WHERE reviewer_task_id=?
+        inputs = {row["source_task_id"]: row["snapshot"] for row in conn.execute("""
+            SELECT source_task_id,snapshot FROM room_team_review_inputs WHERE reviewer_task_id=?
         """, (reviewers[0]["task_id"],))}
-        if actual != set(ids[:-1]):
+        if set(inputs) != set(ids[:-1]):
             raise ValueError("unverified room team review linkage")
+        if all(snapshot is not None for snapshot in inputs.values()):
+            for item in output[:-1]:
+                source = item["task_id"]
+                item["frozen_text"] = _frozen_text_state(
+                    conn, room_id, source, item["progress"]["status"], inputs[source])
     return output
 
 
