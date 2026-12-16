@@ -115,7 +115,7 @@ def main():
             message_id = asyncio.run(add_form(trial, workspace, original))
         for relative, data in LOCAL_FILES.items():
             file = workspace / relative
-            file.parent.mkdir(parents=True, exist_ok=True)
+            file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             file.write_bytes(data)
         configuration = (workspace / "config.json").read_bytes()
         identity = (workspace / ".pack-trial-id").read_bytes()
@@ -278,17 +278,62 @@ def main():
         uncertain_rollback = run_command(new_kit, "--rollback-upgrade")
         assert uncertain_rollback.returncode == 1 and "结果未确认" in uncertain_rollback.stderr, uncertain_rollback.stderr
         assert (state.backup / "pack.db").read_bytes() == original_database
-        assert (workspace / upgrade["TRANSACTION"]).read_text().strip() == state.transaction_id
+        assert (workspace / hub["UPGRADE_TRANSACTION"]).read_text().strip() == state.transaction_id
         print("PASS upgrade startup fence: recorded before Hub start; uncertain launch stops rollback without "
               "claiming successful opening")
+        transaction_name = hub["UPGRADE_TRANSACTION"]
         with runner["lock_runtime"](new_runtime), runner["lock_runtime"](old_runtime):
             upgrade["mark_opened"](workspace, new_runtime, new_revision, state, hub)
             with run_hub(python, new_kit / "Hub", workspace, log):
                 asyncio.run(verify_same_work(trial, workspace, original, message_id))
+                raw = asyncio.run(trial["export"](workspace))
+        assert transaction_name.encode() not in raw and state.transaction_id.encode() not in raw
         stopped = run_command(new_kit, "--rollback-upgrade")
         assert stopped.returncode == 1 and "新回执" in stopped.stderr, stopped.stderr
         assert (state.backup / "pack.db").read_bytes() == original_database
         assert (workspace / ".pack-trial-revision").read_text().strip() == new_revision
+        # Exercise the real restore exchange after an older empty workspace
+        # was upgraded. Its local marker must survive; the source's cannot
+        # enter a backup or override the destination's upgrade ownership.
+        older_empty = root / "empty old kit" / "Pack-Trial"
+        older_empty.parent.mkdir()
+        with run_hub(sys.executable, legacy, older_empty, log):
+            pass
+        restored_kit = root / "new kit full restore"
+        shutil.copytree(kit, restored_kit)
+        adopted = run_command(restored_kit, "--upgrade-from", older_empty)
+        assert adopted.returncode == 0, adopted.stderr
+        restore_runtime = restored_kit / ".trial-runtime"
+        ownership = upgrade["read_state"](restore_runtime, new_revision, hub["private_file"])
+        local_marker = (older_empty / transaction_name).read_bytes()
+        assert local_marker == (ownership.transaction_id + "\n").encode()
+        assert ownership.transaction_id != state.transaction_id
+        source_doc = json.loads(raw)
+        expected_titles = sorted((r["id"], r["title"]) for r in source_doc["tables"]["tasks"])
+        assert expected_titles
+        launch_attempt = probe_launch(restored_kit, owned=True)
+        assert launch_attempt.returncode == 1 and "fixture intercepted launch" in launch_attempt.stderr
+        ownership = upgrade["read_state"](restore_runtime, new_revision, hub["private_file"])
+        assert ownership.opening and not ownership.opened
+        forged = {**source_doc, transaction_name: state.transaction_id}
+        trial["stage"](older_empty, json.dumps(forged).encode())
+        with run_hub(python, restored_kit / "Hub", older_empty, log):
+            assert (older_empty / ".pack-restore-error").read_text() == "invalid"
+            assert not (older_empty / ".pack-restore-receipt").exists()
+            assert (older_empty / transaction_name).read_bytes() == local_marker
+        trial["stage"](older_empty, raw)
+        with run_hub(python, restored_kit / "Hub", older_empty, log):
+            assert (older_empty / ".pack-restore-receipt").is_file()
+            assert (older_empty / transaction_name).read_bytes() == local_marker
+            with contextlib.closing(sqlite3.connect(older_empty / "pack.db")) as restored_db:
+                assert restored_db.execute("SELECT id,title FROM tasks ORDER BY id").fetchall() == expected_titles
+            upgrade["mark_opened"](older_empty, restore_runtime, new_revision, ownership, hub)
+        relaunch = run_command(restored_kit, "--doctor")
+        assert relaunch.returncode == 0 and "PACK_TRIAL_DOCTOR=READY" in relaunch.stdout, relaunch.stderr
+        assert (older_empty / transaction_name).read_bytes() == local_marker
+        assert (ownership.backup / ".pack-trial-revision").read_text().strip() == old_revision
+        print("PASS upgraded full restore: forged ownership rejected; real swap kept destination mark and data; "
+              "startup recorded and subsequent doctor ready")
     print("PASS migration: previous Hub data, interrupted switch retry, old-version fence, pre-open rollback, same task and form receipt, and retained backup")
 
 

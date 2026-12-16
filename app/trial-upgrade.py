@@ -17,7 +17,6 @@ WORKSPACE = "Pack-Trial"
 MARKER = ".pack-trial-revision"
 LAYOUT = ".pack-trial-layout"
 SNAPSHOT_PREFIX = ".Pack-Trial.upgrade-"
-TRANSACTION = ".pack-trial-upgrade-transaction"
 # Published pre-layout trial candidates with the same single-owner workspace contract.
 LEGACY_REVISIONS = {
     "f14000ff7a05db2489b8dc2bed3a2a084a8c3c0e",
@@ -201,12 +200,12 @@ def copy_workspace(source, target):
     shutil.copytree(source, target, ignore=check_entries, dirs_exist_ok=True)
 
 
-def check_transaction(path, state, private_file):
+def check_transaction(path, state, hub):
     message = "当前工作区不属于这份试用包的升级记录。已保留原数据和升级副本，请从完成切换的试用包打开。"
     try:
-        owner = private_file(path / TRANSACTION)
+        owner = hub["private_file"](path / hub["UPGRADE_TRANSACTION"])
         if (not state.transaction_id or owner.stat().st_size != 33
-                or owner.read_text(encoding="ascii") != state.transaction_id + "\n"):
+                or owner.read_bytes() != (state.transaction_id + "\n").encode("ascii")):
             raise ValueError
     except (OSError, ValueError):
         raise ValueError(message) from None
@@ -215,7 +214,7 @@ def check_transaction(path, state, private_file):
 def check_switched(workspace, revision, state, hub, *, verify_backup=False):
     validate = hub["validate_workspace"]
     check_identity(validate, workspace, revision, state.instance_id)
-    check_transaction(workspace, state, hub["private_file"])
+    check_transaction(workspace, state, hub)
     if verify_backup or not (state.opened or state.opening):
         check_identity(validate, state.backup, state.source_revision, state.instance_id)
     if verify_backup and (not state.source_digest or workspace_digest(state.backup) != state.source_digest):
@@ -243,7 +242,7 @@ def upgrade(root, runtime, workspace, revision, state, hub, prepare):
                 check_identity(validate, snapshot, revision, identity)
                 check_identity(validate, workspace, previous, identity)
                 transaction = uuid.uuid4().hex
-                private_replace(snapshot / TRANSACTION, transaction + "\n")
+                private_replace(snapshot / hub["UPGRADE_TRANSACTION"], transaction + "\n")
                 state = Handover(str(workspace), snapshot.name, previous, revision, identity,
                                  source_digest=source_digest, prepared_digest=workspace_digest(snapshot),
                                  transaction_id=transaction)
@@ -268,7 +267,7 @@ def upgrade(root, runtime, workspace, revision, state, hub, prepare):
                     or workspace_digest(workspace) != state.source_digest):
                 raise ValueError("升级前后内容已变化或缺少核对记录，未切换工作区。"
                                  "请保留原目录和升级副本，核对旧版后将新版解压到新目录，重新升级。")
-            check_transaction(state.backup, state, private_file)
+            check_transaction(state.backup, state, hub)
             exchange(state.backup, workspace)
         check_switched(workspace, revision, state, hub)
         return state
