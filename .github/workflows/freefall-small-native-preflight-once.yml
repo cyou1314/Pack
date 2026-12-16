@@ -1,7 +1,7 @@
 name: Freefall small hosted source and sandbox preflight only
 on:
   push:
-    branches: [evidence/freefall-small-native-preflight-execute-20261216-once]
+    branches: [evidence/freefall-small-native-preflight-prefix-execute-20261216-once]
 permissions: {}
 jobs:
   no-installer:
@@ -15,7 +15,7 @@ jobs:
           set -euo pipefail
           [ "$(uname -m)" = arm64 ] && [ -x /usr/bin/python3 ] && [ -x /usr/bin/sandbox-exec ] ||
             { echo "PREFLIGHT: unsupported hosted runner"; exit 1; }
-          root="$(mktemp -d "$RUNNER_TEMP/freefall-e2e.XXXXXX")" || { echo "PREFLIGHT: unique root creation refused"; exit 1; }
+          root="$(mktemp -d "$RUNNER_TEMP/freefall-e2e-XXXXXX")" || { echo "PREFLIGHT: unique root creation refused"; exit 1; }
           root="$(cd "$root" && pwd -P)" || { echo "PREFLIGHT: cannot canonicalize private root"; exit 1; }
           chmod 700 "$root" || { echo "PREFLIGHT: cannot set private root mode"; exit 1; }
           /usr/bin/python3 -I -B - "$root" <<'PY'
