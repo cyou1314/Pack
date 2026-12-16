@@ -76,6 +76,9 @@ final class AgentExtensionChatComposerTests: XCTestCase {
         let first = try XCTUnwrap(state.extensionChatPreview)
         XCTAssertTrue(state.isCurrentExtensionChatPreview(first))
         XCTAssertTrue(first.rehearsal.delivery.contains("群提醒草稿"))
+        let plan = try XCTUnwrap(first.planDemo)
+        XCTAssertEqual(plan.sources.map(\.connector), ["Notion", "Google Drive"])
+        XCTAssertTrue(plan.deliverySample.contains("未发送到任何群聊"))
         XCTAssertTrue(first.template.extensionConfig?.skillNames.isEmpty == true)
         XCTAssertNil(first.template.extensionConfig?.preparationSteps)
         state.editLocalExtensionText("晚到的输入不应替换预览", composerID: slot.id)
@@ -136,6 +139,10 @@ final class AgentExtensionChatComposerTests: XCTestCase {
         XCTAssertNil(state.extensionChatPreview)
         XCTAssertEqual(state.extensionChatComposer?.text, assets)
         XCTAssertEqual(state.attachments.map(\.id), [item.id])
+        state.attachmentsByRoom[state.currentRoom] = []
+        state.submitLocalExtensionDraft(composerID: slot.id)
+        let assetPreview = try XCTUnwrap(state.extensionChatPreview)
+        XCTAssertNil(assetPreview.planDemo)
     }
 
     @MainActor
