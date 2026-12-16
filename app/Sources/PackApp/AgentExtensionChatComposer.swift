@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import PackCore
 
@@ -22,6 +23,37 @@ struct AgentExtensionChatPreview: Identifiable {
 }
 
 enum AgentExtensionChatIntent {
+    /// Render only the bundled blueprint, never the original brief, editor
+    /// contents, synthetic/source values, release data or run settings.
+    static func clipboardDescription(for brief: String) -> String? {
+        guard let draft = draft(for: brief), draft.skillNames.isEmpty, draft.preparationSteps.isEmpty,
+              draft.githubReview == nil, draft.inputFields.allSatisfy({ $0.defaultValue.isEmpty }),
+              let instruction = draft.instructions["answer"] else { return nil }
+        let fields = draft.inputFields.map { field in
+            let kind: String
+            switch field.kind {
+            case .shortText: kind = "短文本"
+            case .paragraph: kind = "段落"
+            case .choice: kind = "选项"
+            }
+            return "- \(field.label)（\(kind)、\(field.required ? "必填" : "选填")）"
+        }.joined(separator: "\n")
+        let sections = draft.outputSections.map { "- \($0.title)" }.joined(separator: "\n")
+        return """
+            Pack 扩展模板说明（仅供手动留存，不可直接导入）
+            功能：\(draft.name)
+
+            表单字段：
+            \(fields)
+
+            交付栏目：
+            \(sections)
+
+            角色说明：
+            \(instruction)
+            """
+    }
+
     static func draft(for text: String) -> AgentExtensionDraft? {
         guard text.utf8.count <= 160, !text.contains(where: \.isNewline),
               !text.contains("@"), !text.contains("＠") else { return nil }
@@ -40,7 +72,56 @@ enum AgentExtensionChatIntent {
     }
 }
 
+struct AgentExtensionClipboardCheck {
+    fileprivate let previewID: UUID
+    fileprivate let target: AgentRoomReplyTarget
+    fileprivate let scope: AgentExtensionSubmissionScope
+
+    var room: String { target.room }
+    var ownerID: Int { scope.ownerID }
+}
+
+enum AgentExtensionClipboardError: Error { case stale, unavailable }
+
 extension AppState {
+    typealias ExtensionClipboardScopeRead = @MainActor (AgentRoomReplyTarget) async throws -> AgentExtensionSubmissionScope
+
+    private func extensionClipboardTarget(_ preview: AgentExtensionChatPreview) -> AgentRoomReplyTarget? {
+        guard isCurrentExtensionChatPreview(preview), let target = agentReplyTarget(),
+              target.hubURL == PackTrialLaunch.hubURL, target.room == extensionChatComposer?.room else { return nil }
+        return target
+    }
+
+    private func extensionClipboardScope(_ target: AgentRoomReplyTarget,
+                                         read: ExtensionClipboardScopeRead?) async throws -> AgentExtensionSubmissionScope {
+        if let read { return try await read(target) }
+        let client = try collaborationClient(for: target)
+        let (_, scope) = try await client.scopedRoomExtensions(roomID: target.roomID, requireReleaseChecks: true)
+        return scope
+    }
+
+    func prepareExtensionClipboard(_ preview: AgentExtensionChatPreview,
+                                   read: ExtensionClipboardScopeRead? = nil) async throws -> AgentExtensionClipboardCheck {
+        guard let target = extensionClipboardTarget(preview) else { throw AgentExtensionClipboardError.stale }
+        let scope = try await extensionClipboardScope(target, read: read)
+        guard !Task.isCancelled, extensionClipboardTarget(preview) == target,
+              scope.isValid, scope.roomID == target.roomID else { throw AgentExtensionClipboardError.stale }
+        return .init(previewID: preview.id, target: target, scope: scope)
+    }
+
+    func copyExtensionClipboard(_ preview: AgentExtensionChatPreview, checked: AgentExtensionClipboardCheck,
+                                read: ExtensionClipboardScopeRead? = nil, write: (String) -> Bool) async throws {
+        guard checked.previewID == preview.id, extensionClipboardTarget(preview) == checked.target else {
+            throw AgentExtensionClipboardError.stale
+        }
+        let observed = try await extensionClipboardScope(checked.target, read: read)
+        guard !Task.isCancelled, extensionClipboardTarget(preview) == checked.target, observed == checked.scope,
+              let text = AgentExtensionChatIntent.clipboardDescription(for: preview.text) else {
+            throw AgentExtensionClipboardError.stale
+        }
+        guard write(text) else { throw AgentExtensionClipboardError.unavailable }
+    }
+
     var showsLocalExtensionEntry: Bool {
         mediaTrialSession != nil && selection == "room" && !composerArchiveFenced
     }
@@ -158,6 +239,10 @@ struct AgentExtensionChatReviewView: View {
     @ObservedObject var state: AppState
     let preview: AgentExtensionChatPreview
     @State private var editing = false
+    @State private var copyBusy = false
+    @State private var confirmCopy = false
+    @State private var clipboardCheck: AgentExtensionClipboardCheck?
+    @State private var copyNote = ""
 
     var body: some View {
         if !state.isCurrentExtensionChatPreview(preview) {
@@ -184,13 +269,58 @@ struct AgentExtensionChatReviewView: View {
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
                 HStack {
+                    Button("复制模板说明…") { Task { await reviewCopy() } }
+                        .disabled(copyBusy || state.agentReplyTarget() == nil)
+                    Text(copyNote.isEmpty
+                         ? (state.agentReplyTarget() == nil
+                            ? "连接当前试用房间并确认房主后可复制。"
+                            : "只复制模板结构，不含资料或授权；不会保存扩展。")
+                         : copyNote)
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                HStack {
                     Button("关闭，保留描述") { state.closeLocalExtensionPreview(preview, clearText: false) }
                         .keyboardShortcut(.cancelAction)
                     Button("关闭并清除描述") { state.closeLocalExtensionPreview(preview, clearText: true) }
                     Spacer()
-                    Button("在编辑器继续…") { editing = true }.buttonStyle(.borderedProminent)
+                    Button("在编辑器继续…") { editing = true }.buttonStyle(.borderedProminent).disabled(copyBusy)
                 }
-            }.padding(18).frame(width: 570, height: preview.planDemo == nil ? 360 : 530)
+            }.padding(18).frame(width: 570, height: preview.planDemo == nil ? 388 : 558)
+                .confirmationDialog("复制模板说明？", isPresented: $confirmCopy, titleVisibility: .visible,
+                                    presenting: clipboardCheck) { check in
+                    Button("复制到系统剪贴板") { Task { await copy(check) } }
+                    Button("取消", role: .cancel) { clipboardCheck = nil }
+                } message: { check in
+                    Text("房间「\(check.room)」，房主 #\(check.ownerID)。仅复制模板说明；不包含资料、账号、令牌、连接或批准。")
+                }
+        }
+    }
+
+    private func reviewCopy() async {
+        guard !copyBusy else { return }
+        copyBusy = true
+        defer { copyBusy = false }
+        do {
+            clipboardCheck = try await state.prepareExtensionClipboard(preview)
+            confirmCopy = true
+        } catch {
+            copyNote = "未复制。请确认已连接当前试用房间并以房主重新打开预览。"
+        }
+    }
+
+    private func copy(_ check: AgentExtensionClipboardCheck) async {
+        guard !copyBusy else { return }
+        copyBusy = true
+        defer { copyBusy = false; clipboardCheck = nil }
+        do {
+            try await state.copyExtensionClipboard(preview, checked: check) { text in
+                let clipboard = NSPasteboard.general
+                clipboard.clearContents()
+                return clipboard.setString(text, forType: .string)
+            }
+            copyNote = "模板说明已复制，尚未保存或启用。"
+        } catch {
+            copyNote = "复制未完成。请重新核对房间和预览后再试。"
         }
     }
 }
