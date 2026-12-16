@@ -22,6 +22,14 @@ package protocol WorkspaceLargeMediaTransport: Sendable {
     func createIfAbsent(_ data: Data, id: String) async throws
 }
 
+/// Optional, restore-only. A checkpoint is not authority to read any object:
+/// each hit must be revalidated online and pass the usual AEAD and file hash.
+/// Only accepted sealed chunks (never a key, manifest or plaintext) are saved.
+package protocol WorkspaceMediaRestoreCheckpoint: Sendable {
+    func candidate(_ id: String, count: Int) async throws -> Data?
+    func appendAuthenticated(_ sealed: Data) async throws
+}
+
 package struct WorkspaceLargeMediaArchive {
     package struct Scope: Equatable, Sendable, Codable {
         package let accountSubject: String
@@ -167,14 +175,34 @@ package struct WorkspaceLargeMediaArchive {
     }
 
     private func read(_ address: Address, limit: Int) async throws -> Data? {
+        let result = try await readAuthenticated(address, limit: limit, checkpoint: nil)
+        return result?.value
+    }
+
+    private func readAuthenticated(_ address: Address, limit: Int,
+                                   checkpoint: (any WorkspaceMediaRestoreCheckpoint)?) async throws
+        -> (value: Data, reused: Bool)? {
         try Task.checkCancellation()
         let (id, aad) = try locator(address)
-        guard let sealed = try await transport.read(id, limit: limit + Self.overhead) else { return nil }
+        let count = limit + Self.overhead
+        let sealed: Data
+        let reused = try await checkpoint?.candidate(id, count: count)
+        if let reused {
+            sealed = reused
+        } else {
+            guard let remote = try await transport.read(id, limit: count) else { return nil }
+            sealed = remote
+        }
+        try Task.checkCancellation()
         guard (Self.overhead...(limit + Self.overhead)).contains(sealed.count),
               let box = try? AES.GCM.SealedBox(combined: sealed),
               let value = try? AES.GCM.open(box, using: archiveKey(address.archive), authenticating: aad),
               value.count <= limit else { throw Issue.invalid }
-        return value
+        if let checkpoint {
+            guard value.count == limit else { throw Issue.invalid }
+            if reused == nil { try await checkpoint.appendAuthenticated(sealed) }
+        }
+        return (value, reused != nil)
     }
 
     /// Verify what actually became durable. A retry after a lost successful
@@ -257,11 +285,28 @@ package struct WorkspaceLargeMediaArchive {
         return manifest.plan
     }
 
+    /// Chunk authentication and a successful staging write are not a final
+    /// file hash, fsync, account recheck or delivery receipt.
+    package struct RestoreProgress: Sendable {
+        package let checkedBytes: Int
+        package let totalBytes: Int
+        package let reused: Int
+        package let downloaded: Int
+    }
+
     /// Restore under a private caller-owned scratch parent. Never replace an
     /// existing file or live workspace. Partial stages are discarded on error;
     /// no remote objects or previously staged content are removed.
-    package func restore(_ id: UUID, stagingIn root: URL) async throws -> Stage {
+    package func restore(_ id: UUID, stagingIn root: URL, approvedPlan: Plan? = nil,
+                         checkpoint: (any WorkspaceMediaRestoreCheckpoint)? = nil,
+                         progress: (@MainActor @Sendable (RestoreProgress) -> Void)? = nil) async throws -> Stage {
         guard let plan = try await publishedPlan(id) else { throw Issue.missing }
+        // Check the second manifest read before consulting a retry file.
+        if let approvedPlan {
+            guard approvedPlan == plan else { throw Issue.invalid }
+        } else if checkpoint != nil {
+            throw Issue.invalid
+        }
         try Task.checkCancellation()
         let fm = FileManager.default
         let attrs = try fm.attributesOfItem(atPath: root.path)
@@ -273,6 +318,8 @@ package struct WorkspaceLargeMediaArchive {
         try fm.createDirectory(at: folder, withIntermediateDirectories: false,
                                attributes: [.posixPermissions: 0o700])
         let stage = Stage(directory: folder, plan: plan)
+        let total = plan.assets.reduce(0) { $0 + $1.length }
+        var checked = 0, reused = 0, downloaded = 0
         do {
             for asset in plan.assets {
                 guard let file = stage.file(for: asset),
@@ -283,11 +330,19 @@ package struct WorkspaceLargeMediaArchive {
                 var hash = SHA256()
                 for offset in chunks(asset) {
                     let count = min(Self.chunkBytes, asset.length - offset)
-                    guard let bytes = try await read(chunkAddress(for: plan, asset: asset, offset: offset),
-                                                     limit: count) else { throw Issue.missing }
-                    guard bytes.count == count else { throw Issue.invalid }
-                    hash.update(data: bytes)
-                    try handle.write(contentsOf: bytes)
+                    let address = chunkAddress(for: plan, asset: asset, offset: offset)
+                    guard let result = try await readAuthenticated(address, limit: count, checkpoint: checkpoint)
+                    else { throw Issue.missing }
+                    guard result.value.count == count else { throw Issue.invalid }
+                    hash.update(data: result.value)
+                    try handle.write(contentsOf: result.value)
+                    if let progress {
+                        try Task.checkCancellation()
+                        checked += result.value.count
+                        if result.reused { reused += 1 } else { downloaded += 1 }
+                        await progress(RestoreProgress(checkedBytes: checked, totalBytes: total,
+                                                       reused: reused, downloaded: downloaded))
+                    }
                 }
                 guard Self.hex(hash.finalize()) == asset.sha256 else { throw Issue.invalid }
                 try handle.synchronize()

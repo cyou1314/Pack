@@ -25,16 +25,21 @@ final class WorkspaceMediaDriveFiles: WorkspaceMediaCloudFiles {
     private let exchange: Exchange
     private let listFiles: @MainActor () async throws -> [PackDrive.File]
 
-    convenience init(drive: PackDrive) {
-        let subject = drive.identity.subject
-        self.init(subject: subject, clientID: drive.identity.clientID, authorize: {
-            guard let active = PackGoogleAccount.shared.drive,
+    convenience init(drive: PackDrive, currentTrial: @escaping @MainActor () -> Bool = { true }) {
+        self.init(drive: drive, currentTrial: currentTrial, currentDrive: { PackGoogleAccount.shared.drive },
+                  transport: { request, limit in try await Self.http(request, limit: limit) })
+    }
+
+    /// The production and fixture paths share broker, epoch and active trial
+    /// checks. Only the session source and final HTTP exchange are injectable.
+    convenience init(drive: PackDrive, currentTrial: @escaping @MainActor () -> Bool,
+                     currentDrive: @escaping @MainActor () -> PackDrive?, transport: @escaping Exchange) {
+        self.init(subject: drive.identity.subject, clientID: drive.identity.clientID, authorize: {
+            guard currentTrial(), let active = currentDrive(), drive.renewal.active,
                   drive.identity.matchesSession(active.identity),
                   active.renewal === drive.renewal else { throw WorkspaceIssue.unavailable }
         }, exchange: { request, limit in
-            try await drive.renewal.send(request, limit: limit) { request, limit in
-                try await Self.http(request, limit: limit)
-            }
+            try await drive.renewal.send(request, limit: limit, transport: transport)
         }, list: { try await drive.list(namespace: Self.catalog) })
     }
 
@@ -49,6 +54,10 @@ final class WorkspaceMediaDriveFiles: WorkspaceMediaCloudFiles {
         self.listFiles = list
     }
 
+    /// Controller calls this synchronously at the final handoff too, not
+    /// only from inside the last network request.
+    func requireCurrentSession() throws { try check() }
+
     private func check() throws {
         try Task.checkCancellation()
         try authorize()
@@ -58,7 +67,7 @@ final class WorkspaceMediaDriveFiles: WorkspaceMediaCloudFiles {
                          limit: Int) async throws -> Data {
         try check()
         guard let url = URL(string: "https://www.googleapis.com" + path) else { throw WorkspaceIssue.invalid }
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
         if let body, let boundary {
             request.httpMethod = "POST"
             request.httpBody = body
@@ -105,6 +114,28 @@ final class WorkspaceMediaDriveFiles: WorkspaceMediaCloudFiles {
         else { throw WorkspaceIssue.invalid }
         do { return try await request("/drive/v3/files/" + id + "?alt=media", limit: limit) }
         catch Response.missing { return nil }
+    }
+
+    /// A retry buffer must never turn a removed object or revoked login into
+    /// a successful restore. Ask the live session about this exact Drive ID.
+    /// If SHA-256 is unavailable, use a fresh, authenticated media download.
+    func confirmsChunk(id: String, size: Int, sha256: String) async throws -> Bool {
+        struct Access: Decodable { let canDownload: Bool? }
+        struct Metadata: Decodable {
+            let id: String
+            let trashed: Bool?
+            let capabilities: Access?
+            let size: String?
+            let sha256Checksum: String?
+        }
+        guard PackDrive.validDriveID(id) else { throw WorkspaceIssue.invalid }
+        let fields = "?fields=id,trashed,capabilities(canDownload),size,sha256Checksum"
+        let raw = try await request("/drive/v3/files/" + id + fields, limit: 4096)
+        let row = try JSONDecoder().decode(Metadata.self, from: raw)
+        guard row.id == id, row.trashed != true, row.capabilities?.canDownload != false
+        else { throw WorkspaceIssue.unavailable }
+        return row.trashed == false && row.capabilities?.canDownload == true
+            && row.size == String(size) && row.sha256Checksum?.lowercased() == sha256
     }
 
     func create(id: String, data: Data, properties: [String: String]) async throws {
