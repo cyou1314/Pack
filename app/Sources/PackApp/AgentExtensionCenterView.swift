@@ -128,8 +128,8 @@ struct AgentExtensionCenterView: View {
             }
         }
         .sheet(item: $releaseSheet) { item in
-            AgentExtensionReleaseSheet(review: item.review, seconds: item.proof.seconds,
-                                       deadline: item.proof.deadline) { checked in
+            AgentExtensionReleaseSheet(state: state, target: item.target, review: item.review,
+                                       seconds: item.proof.seconds, deadline: item.proof.deadline) { checked in
                 releaseSheet = nil
                 Task { await applyRelease(item, checked: checked) }
             }.id(item.id)
@@ -545,6 +545,8 @@ private struct AgentPrivateExtensionRepositoryView: View {
 
 @MainActor
 private struct AgentExtensionReleaseSheet: View {
+    @ObservedObject var state: AppState
+    let target: AgentRoomReplyTarget
     let review: AgentExtensionReleaseReview
     let seconds: Int
     let deadline: ContinuousClock.Instant
@@ -553,12 +555,15 @@ private struct AgentExtensionReleaseSheet: View {
     @State private var checked: Set<Int> = []
     @State private var expired = false
 
+    private var targetChanged: Bool { state.agentReplyTarget() != target }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("\(review.action)前核对").font(.headline)
             Text("房间 #\(review.scope.roomID) · 所有者 #\(review.scope.ownerID)")
-            Text(expired ? "本次审阅已过期。关闭后重新核对，不会沿用此次勾选。"
-                         : "此审阅只在 \(seconds) 秒内有效。更新版本或重连后，请重新核对。")
+            Text(targetChanged ? "房间或连接已变化。关闭后重新核对，不会沿用此次勾选。"
+                 : expired ? "本次审阅已过期。关闭后重新核对，不会沿用此次勾选。"
+                           : "此审阅只在 \(seconds) 秒内有效。更新版本或重连后，请重新核对。")
                 .font(.caption).foregroundStyle(.secondary)
             ScrollView {
                 VStack(alignment: .leading, spacing: 9) {
@@ -594,9 +599,10 @@ private struct AgentExtensionReleaseSheet: View {
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                 Spacer()
                 Button("确认\(review.action)") {
+                    guard !targetChanged else { return }
                     if ContinuousClock.now < deadline { apply(checked) } else { expired = true }
                 }
-                    .disabled(expired || checked != Set(review.acknowledgements.indices))
+                    .disabled(targetChanged || expired || checked != Set(review.acknowledgements.indices))
                     .buttonStyle(.borderedProminent)
             }
         }.padding(18).frame(width: 600, height: 550)
