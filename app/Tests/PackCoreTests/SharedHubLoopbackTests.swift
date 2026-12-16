@@ -37,7 +37,7 @@ final class SharedHubLoopbackTests: XCTestCase {
             .appendingPathComponent("runtime/shared-coordination/swift_readiness_fixture.py")
         let child = Process()
         child.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        child.arguments = ["python3", "-B", "-E", "-s", script.path, scenario.rawValue]
+        child.arguments = ["python3", "-B", "-E", "-s", script.path, scenario.rawValue, root.path]
         child.currentDirectoryURL = root
         child.environment = ["PATH": ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin",
                              "HOME": root.path, "TMPDIR": root.path, "NO_PROXY": "*"]
@@ -54,6 +54,11 @@ final class SharedHubLoopbackTests: XCTestCase {
         while !fm.fileExists(atPath: file("provision.json").path), child.isRunning,
               started.duration(to: clock.now) < .seconds(15) {
             try await Task.sleep(for: .milliseconds(25))
+        }
+        guard fm.fileExists(atPath: file("provision.json").path) else {
+            let state = child.isRunning ? "timeout" : "exit \(child.terminationStatus)"
+            let ledger = fm.fileExists(atPath: file("ledger.db").path)
+            return XCTFail("Missing fixture provision: \(scenario.rawValue) \(state), ledger=\(ledger)")
         }
         let value = try JSONDecoder().decode(Provision.self, from: Data(contentsOf: file("provision.json")))
         let before = try Data(contentsOf: file("ledger.db"))
