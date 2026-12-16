@@ -375,7 +375,7 @@ private struct RoomTeamComposer: View {
                     self.draftPlan = fresh
                     draftTarget = state.agentReplyTarget()
                 }
-                Text("本机规则 · \(plan.tasks.count) 项分工 + 1 位独立复核 · 仅填草稿，不选账号")
+                Text("本机规则 · \(plan.tasks.count) 项分工，另留 1 个复核位置 · 仅填草稿，不选账号")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -440,7 +440,7 @@ private struct RoomTeamComposer: View {
                     ForEach(eligible) { Text(label($0)).tag($0.name) }
                 }
                 if !reviewer.isEmpty {
-                    Text("收齐本批成果后，将结果摘录交给该 AI 复核。").font(.caption)
+                    Text("收齐本批成果后，将结果摘录交给另一个 Hub 成员复核。成员不同不等于模型、账号或人员已独立核实。").font(.caption)
                 }
             }
             if delegationAvailable && transfer == nil {

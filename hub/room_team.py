@@ -404,6 +404,61 @@ def lane(conn, task_id):
     return conn.execute("SELECT * FROM room_team_lanes WHERE task_id=?", (task_id,)).fetchone()
 
 
+def _reserved_actors(conn, task_id):
+    """Stable Hub member IDs, including actors from already recorded handoffs."""
+    row = conn.execute("""
+        SELECT l.primary_id,l.backup_ids,t.assignee FROM room_team_lanes l
+        JOIN tasks t ON t.id=l.task_id WHERE l.task_id=?
+    """, (task_id,)).fetchone()
+    if not row:
+        return set()
+    reserved = {row["primary_id"], *json.loads(row["backup_ids"])}
+    if row["assignee"] is not None:
+        reserved.add(row["assignee"])
+    reserved.update(r["member_id"] for r in conn.execute("SELECT member_id FROM runs WHERE task_id=?", (task_id,)))
+    reserved.update(r["id"] for r in conn.execute("""
+        SELECT m.id FROM task_transfers x
+        JOIN members m ON m.name=x.from_member OR m.name=x.to_member WHERE x.task_id=?
+    """, (task_id,)))
+    return reserved
+
+
+def review_role_compatible(conn, task_id, member_id):
+    """Keep work and review seats disjoint inside their explicit Hub dependency graph.
+
+    This does not infer identity from names, provider configurations or model
+    text, and never grants an assignment or permission on its own.
+    """
+    sources = conn.execute("""
+        SELECT source_task_id FROM room_team_review_inputs WHERE reviewer_task_id=?
+    """, (task_id,)).fetchall()
+    if sources:
+        for source in sources:
+            source_id = source["source_task_id"]
+            if member_id in _reserved_actors(conn, source_id):
+                return False
+            children = conn.execute("""
+                SELECT t.id FROM room_teams x JOIN tasks t ON t.room_id=x.room_id
+                JOIN room_team_lanes l ON t.id=l.task_id WHERE x.parent_task_id=?
+            """, (source_id,)).fetchall()
+            if any(member_id in _reserved_actors(conn, row["id"]) for row in children):
+                return False
+    parent = conn.execute("""
+        SELECT x.parent_task_id FROM tasks t JOIN room_teams x ON x.room_id=t.room_id
+        WHERE t.id=?
+    """, (task_id,)).fetchone()
+    source_id = (parent["parent_task_id"] if parent else None) or task_id
+    reviewers = conn.execute("""
+        SELECT reviewer_task_id FROM room_team_review_inputs WHERE source_task_id=?
+    """, (source_id,)).fetchall()
+    return not any(member_id in _reserved_actors(conn, row["reviewer_task_id"]) for row in reviewers)
+
+
+def require_review_role(conn, task_id, member_id):
+    if not review_role_compatible(conn, task_id, member_id):
+        raise ValueError("this task's work and review assignments must remain separate")
+
+
 def live_holder(conn, task, now):
     active(conn, task["room_id"])
     if task["lease_expires"] is None or task["lease_expires"] <= now:
@@ -439,7 +494,8 @@ def standby(conn, task, now, heartbeat_fresh, quota_fresh, threshold):
         member = conn.execute("SELECT * FROM members WHERE id=? AND removed_at IS NULL", (member_id,)).fetchone()
         if (not member or member["id"] == task["assignee"] or member["name"] in used
                 or member["role"] != "member" or member["kind"] == "external"
-                or member["access_mode"] == "readonly" or not allowed(conn, dict(member), task["room_id"])):
+                or member["access_mode"] == "readonly" or not allowed(conn, dict(member), task["room_id"])
+                or not review_role_compatible(conn, task["id"], member_id)):
             continue
         if local_api(dict(member)):
             # API providers need not expose account balance. Use explicit, task-scoped
