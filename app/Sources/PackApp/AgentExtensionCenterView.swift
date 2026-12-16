@@ -15,6 +15,14 @@ struct AgentExtensionCenterView: View {
     @State private var localPending: [AgentExtensionSubmissionStore.Pending] = []
     @State private var target: AgentRoomReplyTarget?
     @State private var editor: Edit?
+    @State private var releaseSheet: ReleaseSheet?
+
+    private struct ReleaseSheet: Identifiable {
+        let id = UUID()
+        let target: AgentRoomReplyTarget
+        let review: AgentExtensionReleaseReview
+    }
+
     @State private var authoring = false
     @State private var showPrivateRepository = false
     @State private var authoredDraft: AgentExtensionDraft?
@@ -106,6 +114,12 @@ struct AgentExtensionCenterView: View {
                 status = "已保存 \(saved.template.name) v\(saved.template.version) 到私有 GitHub 仓库。"
             }
         }
+        .sheet(item: $releaseSheet) { item in
+            AgentExtensionReleaseSheet(review: item.review) { checked in
+                releaseSheet = nil
+                Task { await applyRelease(item, checked: checked) }
+            }.id(item.id)
+        }
         .sheet(item: $launch, onDismiss: openConfirmed) { item in
             AgentExtensionRunView(state: state, version: item.version, target: item.target,
                                   scope: item.scope, pending: item.pending) { source in
@@ -150,7 +164,7 @@ struct AgentExtensionCenterView: View {
                                 if let previous = release.previousReference, previous != release.activeReference {
                                     Button("恢复至 v\(referenceVersion(previous))") {
                                         Task { await activate(reference: previous, family: template.familyKey,
-                                                              replacing: release.activeReference) }
+                                                              replacing: release.activeReference, restoring: true) }
                                     }
                                 }
                             }
@@ -280,29 +294,72 @@ struct AgentExtensionCenterView: View {
         if pending == nil, status.isEmpty { status = "当前 Hub 暂时无法读取待继续的表单。" }
     }
 
-    private func activate(reference: String?, family: String, replacing expected: String?) async {
-        guard !busy, let target, let scope = submissionScope, state.agentReplyTarget() == target else { return }
-        let previous = roomVersions.first { $0.familyKey == family }?.previousReference
+    private func activate(reference: String?, family: String, replacing expected: String?,
+                          restoring: Bool = false) async {
+        guard !busy, let target, let scope = submissionScope, target.roomID == scope.roomID,
+              state.agentReplyTarget() == target else { return }
+        let current = roomVersions.first { $0.familyKey == family }
+        guard current?.activeReference == expected else {
+            status = "当前版本已变化，请刷新后重试。"
+            return
+        }
         busy = true
         defer { busy = false }
         do {
-            if let reference {
-                let version = try await state.workflowVersion(reference: reference)
-                guard version.template.extensionConfig != nil, version.template.familyKey == family else {
-                    throw AgentWorkflowCatalogError.invalidDraft
-                }
-            }
             let client = try state.collaborationClient(for: target)
-            let saved = try await client.setRoomExtension(roomID: target.roomID, familyKey: family,
-                                                         reference: reference, expected: expected,
-                                                         expectedPrevious: previous, reviewScope: scope)
-            guard state.agentReplyTarget() == target else { return }
-            roomVersions.removeAll { $0.familyKey == family }
-            roomVersions.append(saved)
-            status = reference == nil ? "已在当前房间停用。" : "当前房间已启用所选版本。"
-            await refreshSubmissions(client, in: target)
+            let (entries, fresh) = try await client.scopedRoomExtensions(roomID: target.roomID, requireReleaseChecks: true)
+            guard fresh == scope, entries.first(where: { $0.familyKey == family }) == current,
+                  state.agentReplyTarget() == target, !Task.isCancelled else {
+                status = "房间身份或版本已变化，请刷新后重试。"
+                return
+            }
+            var version: AgentWorkflowVersion?
+            if let reference {
+                version = try await state.workflowVersion(reference: reference)
+                guard version?.id == reference else { throw AgentWorkflowCatalogError.invalidDraft }
+            }
+            guard state.agentReplyTarget() == target, submissionScope == scope, !Task.isCancelled else { return }
+            let review = try AgentExtensionReleaseReview(scope: scope, family: family, current: current,
+                                                         version: version, restoring: restoring)
+            releaseSheet = ReleaseSheet(target: target, review: review)
         } catch {
-            status = "启用状态待核对。请刷新后确认当前版本。"
+            status = "未改动房间。请核对扩展版本及演练结果，并确认 Hub 支持新版身份校验。"
+        }
+    }
+
+    private func applyRelease(_ item: ReleaseSheet, checked: Set<Int>) async {
+        let review = item.review
+        guard !busy, target == item.target, state.agentReplyTarget() == item.target,
+              submissionScope == review.scope else {
+            status = "确认已失效，请刷新后重试。"
+            return
+        }
+        busy = true
+        defer { busy = false }
+        var requesting = false
+        do {
+            var version: AgentWorkflowVersion?
+            if let reference = review.version?.id {
+                version = try await state.workflowVersion(reference: reference)
+            }
+            let current = roomVersions.first { $0.familyKey == review.family }
+            guard !Task.isCancelled, let scope = submissionScope, state.agentReplyTarget() == item.target,
+                  review.canApply(checked: checked, scope: scope, current: current, version: version) else {
+                status = "确认已失效，请重新核对版本和权限。"
+                return
+            }
+            let client = try state.collaborationClient(for: item.target)
+            requesting = true
+            let saved = try await client.setRoomExtension(roomID: scope.roomID, familyKey: review.family,
+                reference: version?.id, expected: current?.activeReference,
+                expectedPrevious: current?.previousReference, reviewScope: scope)
+            guard state.agentReplyTarget() == item.target, submissionScope == scope, !Task.isCancelled else { return }
+            roomVersions.removeAll { $0.familyKey == review.family }
+            roomVersions.append(saved)
+            status = "已在当前房间\(review.action)。未运行模型。"
+            await refreshSubmissions(client, in: item.target)
+        } catch {
+            status = requesting ? "版本变更未确认。请刷新后核对，不会自动重试。" : "无法核对所选版本，未改动房间。"
         }
     }
 
@@ -418,6 +475,81 @@ private struct AgentPrivateExtensionRepositoryView: View {
 }
 
 @MainActor
+private struct AgentExtensionReleaseSheet: View {
+    let review: AgentExtensionReleaseReview
+    let apply: (Set<Int>) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var checked: Set<Int> = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("\(review.action)前核对").font(.headline)
+            Text("房间 #\(review.scope.roomID) · 所有者 #\(review.scope.ownerID)")
+            ScrollView {
+                VStack(alignment: .leading, spacing: 9) {
+                    Group {
+                        Text(verbatim: "Hub 实例：\(review.scope.instanceID)")
+                        Text(verbatim: "当前：\(review.current?.activeReference ?? "未启用")")
+                        Text(verbatim: "上次：\(review.current?.previousReference ?? "无")")
+                        Text(verbatim: "目标：\(review.version?.id ?? "停用")")
+                    }.font(.caption.monospaced()).textSelection(.enabled)
+                    if let version = review.version, let preview = review.rehearsal {
+                        Text(verbatim: version.template.name).bold()
+                        Text("本机模拟已通过。以下为合成样例，不代表真实模型结果或外部服务已连接。")
+                            .font(.caption).foregroundStyle(.secondary)
+                        extensionRequestPreview(version.template, source: preview.source)
+                        Text(verbatim: preview.delivery).font(.callout).textSelection(.enabled)
+                    }
+                    Divider()
+                    Text("逐项确认").bold()
+                    ForEach(review.acknowledgements.indices, id: \.self) { index in
+                        Toggle(isOn: Binding(
+                            get: { checked.contains(index) },
+                            set: { value in
+                                if value { checked.insert(index) } else { checked.remove(index) }
+                            })) {
+                                Text(verbatim: review.acknowledgements[index]).fixedSize(horizontal: false, vertical: true)
+                            }
+                    }
+                    Text("仅更新此房间的版本记录。不会自动读取外部资料、运行代码或授予账号权限。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            HStack {
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("确认\(review.action)") { apply(checked) }
+                    .disabled(checked != Set(review.acknowledgements.indices))
+                    .buttonStyle(.borderedProminent)
+            }
+        }.padding(18).frame(width: 600, height: 550)
+    }
+}
+
+@MainActor
+private struct AgentExtensionRehearsalView: View {
+    let template: AgentWorkflowTemplate
+
+    var body: some View {
+        if let preview = try? AgentExtensionRehearsal(template: template) {
+            DisclosureGroup("本机演练通过 · 查看权限与模拟交付") {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("仅用合成表单和模拟回执检查流程，不读外部资料、不调用模型。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    ForEach(preview.disclosures.indices, id: \.self) { index in
+                        Text(verbatim: preview.disclosures[index])
+                    }
+                    extensionRequestPreview(template, source: preview.source)
+                    Text(verbatim: preview.delivery).textSelection(.enabled)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+        } else {
+            Text("本机演练未通过，无法保存。请检查表单、资料步骤和交付栏目。")
+        }
+    }
+}
+
+@MainActor
 private struct AgentExtensionEditorView: View {
     @ObservedObject var state: AppState
     let knownSkills: [String]
@@ -511,6 +643,7 @@ private struct AgentExtensionEditorView: View {
                 }
                 Section("试填与预览") {
                     if let configured, let template = try? configured.definition() {
+                        AgentExtensionRehearsalView(template: template)
                         AgentExtensionFormFields(config: template.extensionConfig,
                                                  legacyInput: $previewInput, values: $previewValues)
                         if let plan = try? template.extensionPreparationPlan(values: previewValues) {
@@ -566,7 +699,7 @@ private struct AgentExtensionEditorView: View {
                 Spacer()
                 Button("保存到私有仓库") { Task { await save() } }
                     .buttonStyle(.borderedProminent)
-                    .disabled(busy || catalog == nil || configured.flatMap { try? $0.definition() } == nil)
+                    .disabled(busy || catalog == nil || !canRehearse)
             }
         }.padding(16).frame(minWidth: 560, minHeight: 490)
             .interactiveDismissDisabled(busy)
@@ -694,8 +827,13 @@ private struct AgentExtensionEditorView: View {
         draft.outputSections.swapAt(index, index - 1)
     }
 
+    private var canRehearse: Bool {
+        guard let configured, let template = try? configured.definition() else { return false }
+        return (try? AgentExtensionRehearsal(template: template)) != nil
+    }
+
     private func save() async {
-        guard !busy, let configured, let catalog else { return }
+        guard !busy, let configured, let catalog, canRehearse else { return }
         busy = true
         status = "正在提交 GitHub 版本…"
         defer { busy = false }
