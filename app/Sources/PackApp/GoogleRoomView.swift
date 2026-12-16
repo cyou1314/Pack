@@ -16,6 +16,7 @@ final class PackGoogleAccount: ObservableObject {
     @Published private(set) var message = ""
     @Published var name = "Pack Mac " + String(UUID().uuidString.prefix(6))
     @Published private(set) var registration: GoogleHandoffDirectory.State = .unknown
+    @Published private(set) var directoryStatus = GoogleHandoffCatalogStatus()
     private let handoff = GoogleHandoffDirectory()
     @Published var rememberLogin = false
     let loginPersistence = GoogleLoginPersistencePreflight.current
@@ -168,14 +169,25 @@ final class PackGoogleAccount: ObservableObject {
         catch { if operation == id { message = "设备列表更新失败，请核对登录和 Drive 授权。" } }
     }
 
+    func handoffDirectoryReview() -> GoogleHandoffCatalogStatus.Review {
+        directoryStatus.review(epoch: drive?.identity.epoch, uptime: ProcessInfo.processInfo.systemUptime)
+    }
+
+    func readyRecipient(_ id: String, in identity: GoogleIdentity) -> PackMac? {
+        guard !busy, identity.matchesSession(drive?.identity) else { return nil }
+        return handoffDirectoryReview().recipient(id: id, in: devices)
+    }
+
     func prepareHandoff() -> GoogleHandoffDirectory.Offer? {
-        guard !busy, let drive else { return nil }
+        guard !busy, let drive, handoffDirectoryReview().canSelectListedDevice else { return nil }
         return handoff.prepare(drive, alias: name)
     }
 
     func registerHandoff(_ offer: GoogleHandoffDirectory.Offer) async {
-        guard !busy, let service = drive, offer.account.matchesSession(service.identity), name == offer.alias else { return }
+        guard !busy, let service = drive, offer.account.matchesSession(service.identity),
+              name == offer.alias, handoffDirectoryReview().canSelectListedDevice else { return }
         let id = operation
+        let check = directoryStatus.begin(epoch: service.identity.epoch)
         busy = true
         defer { if operation == id { busy = false } }
         do {
@@ -183,8 +195,9 @@ final class PackGoogleAccount: ObservableObject {
                 self.operation == id && self.name == offer.alias && service.identity.matchesSession(self.drive?.identity)
             }
             guard operation == id else { return }
-            accept(files, service: service)
+            try accept(files, service: service, check: check)
         } catch {
+            directoryStatus.reject(check)
             guard operation == id else { return }
             registration = .unknown
             message = "本次登记结果未确认。请先刷新设备列表，不会自动重发。"
@@ -192,20 +205,31 @@ final class PackGoogleAccount: ObservableObject {
     }
 
     private func reload(_ service: PackDrive) async throws {
+        let check = directoryStatus.begin(epoch: service.identity.epoch)
         registration = .unknown
-        let files = try await handoff.list(service) { service.identity.matchesSession(self.drive?.identity) }
-        accept(files, service: service)
+        do {
+            let files = try await handoff.list(service) { service.identity.matchesSession(self.drive?.identity) }
+            try accept(files, service: service, check: check)
+        } catch {
+            directoryStatus.reject(check)
+            throw error
+        }
     }
 
-    private func accept(_ files: [PackDrive.File], service: PackDrive) {
-        guard service.identity.matchesSession(drive?.identity) else { return }
-        registration = handoff.state
+    private func accept(_ files: [PackDrive.File], service: PackDrive,
+                        check: GoogleHandoffCatalogStatus.Request) throws {
+        guard service.identity.matchesSession(drive?.identity) else { throw GoogleConnectionError.unavailable }
         let me = PackMac(name: "", key: service.cipher.publicKey)
         var seen = Set<String>()
         let all = files.compactMap(\.device).filter { seen.insert($0.id).inserted }
+        let peers = all.filter { $0.id != me.id }
+        guard directoryStatus.accepted(check, count: peers.count, at: Date(),
+                                       uptime: ProcessInfo.processInfo.systemUptime)
+        else { throw GoogleConnectionError.unavailable }
+        registration = handoff.state
         histories = files.filter { $0.appProperties?["kind"] == "journal-v2" }
         backups = files.filter { $0.appProperties?["kind"] == "workspace-v1" }
-        devices = all.filter { $0.id != me.id }
+        devices = peers
         var names = Set<String>()
         inbox = files.filter {
             $0.appProperties?["kind"] == "transfer-v1" && $0.appProperties?["receiver"] == me.id
@@ -235,6 +259,7 @@ final class PackGoogleAccount: ObservableObject {
         expiry = nil
         history.stop()
         handoff.clear()
+        directoryStatus.clear()
         registration = .unknown
         name = "Pack Mac " + String(UUID().uuidString.prefix(6))
         histories = []
@@ -257,22 +282,34 @@ struct GoogleAccountPanel: View {
             VStack(alignment: .leading, spacing: 8) {
                 if let drive = account.drive {
                     Text(verbatim: drive.identity.email)
-                    switch account.registration {
-                    case .listed(let alias):
-                        Text(verbatim: "交接名录已登记 · " + alias)
-                    case .absent:
-                        HStack {
-                            TextField("交接别名", text: $account.name)
-                            Button("登记这台 Mac…") { offer = account.prepareHandoff() }
-                                .disabled(!GoogleHandoffDirectory.validAlias(account.name))
-                        }.disabled(account.busy)
-                        Text("别名可用 1–32 个字母、汉字、数字、空格、短横或下划线。请勿填写隐私信息。").font(.caption)
-                    case .unknown:
-                        Text("交接登记状态待核对，请刷新设备列表。").font(.caption)
+                    TimelineView(.periodic(from: .now, by: 10)) { _ in
+                        let directory = account.handoffDirectoryReview()
+                        Text(verbatim: directory.title)
+                        if let evidence = directory.evidence {
+                            Text(verbatim: evidence).font(.caption).foregroundStyle(.secondary)
+                        }
+                        if directory.canSelectListedDevice {
+                            switch account.registration {
+                            case .listed(let alias):
+                                Text(verbatim: "本机在名录中 · " + alias)
+                            case .absent:
+                                HStack {
+                                    TextField("交接别名", text: $account.name)
+                                    Button("登记这台 Mac…") { offer = account.prepareHandoff() }
+                                        .disabled(!GoogleHandoffDirectory.validAlias(account.name))
+                                }.disabled(account.busy)
+                                Text("本次未列出本机，不等于已撤销。别名用 1–32 个字母、汉字、数字、空格、短横或下划线。勿填隐私信息。")
+                                    .font(.caption)
+                            case .unknown:
+                                Text("本机登记待核对。").font(.caption)
+                            }
+                            Text("待接手 \(account.inbox.count) 批")
+                        } else {
+                            Text("本机登记及其他 Mac 未重新核对。刷新前不提供接收方选择。").font(.caption)
+                        }
                     }
-                    Text("登记只发布交接别名和公钥，不代表设备在线。退出本机不会撤销已有登记。")
+                    Text(verbatim: GoogleHandoffCatalogStatus.Review.limits)
                         .font(.caption).foregroundStyle(.secondary)
-                    Text("其他 Mac \(account.devices.count) 台 · 待接手 \(account.inbox.count) 批")
                     HStack {
                         Button("刷新设备和任务") { Task { await account.refresh() } }
                             .disabled(account.busy)
@@ -337,6 +374,16 @@ struct GoogleRoomView: View {
 
     private var target: PackMac? { account.devices.first { $0.id == recipient } }
 
+    private func requireCurrentRecipient(_ id: String, drive: PackDrive) throws -> PackMac {
+        guard let current = account.readyRecipient(id, in: drive.identity) else {
+            message = preview?.moved == true
+                ? "原批次已停止，但尚未上传资料。请刷新名录并核对原接收方，再选择补发。"
+                : "接收方登记未重新核对。请刷新交接名录并重新选择；未发送资料。"
+            throw GoogleConnectionError.unavailable
+        }
+        return current
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -347,64 +394,78 @@ struct GoogleRoomView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     GoogleAccountPanel().disabled(busy)
-                    if let drive = account.drive {
-                        if let incoming {
-                            details(incoming)
-                            Button("带入当前群，重新选择执行账号") {
-                                guard drive.identity.matchesSession(account.drive?.identity) else { return }
-                                receive(incoming, drive.identity.subject)
-                                dismiss()
-                            }
-                            Button("返回") { self.incoming = nil }
-                        } else if let preview, let target {
-                            Text("接收设备 · " + target.label).font(.headline)
-                            details(preview.snapshot)
-                            Text(preview.moved ? "原批次已移交。可重新上传至同一设备。" :
-                                "确认后将停止原批次未完成的分工，再向指定 Mac 上传加密资料。若上传中断，可选择原卡和同一设备补发。")
-                            Button(preview.moved ? "重新上传" : "停止原批次并交接") {
-                                perform {
-                                    guard drive.identity.matchesSession(account.drive?.identity)
-                                    else { throw GoogleConnectionError.unavailable }
-                                    let sealed = try drive.cipher.seal(preview.snapshot, to: target)
-                                    let receipt = try await state.moveTeam(room: roomID, task: taskID,
-                                        recipient: target.id, confirm: preview.digest)
-                                    guard receipt.moved, receipt.digest == preview.digest else { throw GoogleConnectionError.invalid }
-                                    self.preview = receipt
-                                    try await drive.send(receipt.snapshot, to: target, sealed: sealed)
-                                    self.preview = nil
-                                    message = "已上传。请在接收 Mac 刷新待接手任务。"
-                                    await state.refresh()
+                    TimelineView(.periodic(from: .now, by: 10)) { _ in
+                        let checked = account.handoffDirectoryReview()
+                        if let drive = account.drive {
+                            if let incoming {
+                                details(incoming)
+                                Button("带入当前群，重新选择执行账号") {
+                                    guard drive.identity.matchesSession(account.drive?.identity) else { return }
+                                    receive(incoming, drive.identity.subject)
+                                    dismiss()
                                 }
-                            }.buttonStyle(.borderedProminent)
-                            Button("返回") { self.preview = nil }
-                        } else {
-                            Text("待接手").font(.headline)
-                            if account.inbox.isEmpty { Text("暂无发给这台 Mac 的任务。").foregroundStyle(.secondary) }
-                            ForEach(account.inbox) { file in
-                                Button("预览交接 · " + (file.createdTime ?? file.name)) {
-                                    perform { incoming = try await drive.receive(file) }
+                                Button("返回") { self.incoming = nil }
+                            } else if let preview {
+                                if let target, checked.canSelectListedDevice {
+                                    Text("名录中的接收设备 · " + target.label).font(.headline)
+                                    Text("只核对登记，不代表接收 Mac 在线。").font(.caption).foregroundStyle(.secondary)
+                                    details(preview.snapshot)
+                                    Text(preview.moved ? "原批次已移交。可重新上传至同一设备。" :
+                                        "确认后将停止原批次未完成的分工，再向指定 Mac 上传加密资料。若上传中断，可选择原卡和同一设备补发。")
+                                    Button(preview.moved ? "重新上传" : "停止原批次并交接") {
+                                        perform {
+                                            let confirmed = try requireCurrentRecipient(target.id, drive: drive)
+                                            guard confirmed == target else { throw GoogleConnectionError.unavailable }
+                                            let sealed = try drive.cipher.seal(preview.snapshot, to: target)
+                                            let receipt = try await state.moveTeam(room: roomID, task: taskID,
+                                                recipient: target.id, confirm: preview.digest)
+                                            guard receipt.moved, receipt.digest == preview.digest else { throw GoogleConnectionError.invalid }
+                                            self.preview = receipt
+                                            guard try requireCurrentRecipient(target.id, drive: drive) == target
+                                            else { throw GoogleConnectionError.unavailable }
+                                            try await drive.send(receipt.snapshot, to: target, sealed: sealed)
+                                            self.preview = nil
+                                            message = "已上传。请在接收 Mac 刷新待接手任务。"
+                                            await state.refresh()
+                                        }
+                                    }.buttonStyle(.borderedProminent)
+                                } else {
+                                    Text("原接收方目前未核对。请刷新名录；名单缺失不等于确认撤销。无法发送本批。")
+                                        .foregroundStyle(.orange)
                                 }
-                            }
-                            Divider()
-                            Text("交给另一台 Mac").font(.headline)
-                            if account.devices.isEmpty {
-                                Text("先在另一台 Mac 登录同一 Google 账号，确认登记后再刷新设备列表。")
+                                Button("返回") { self.preview = nil }
                             } else {
-                                Picker("接收设备", selection: $recipient) {
-                                    Text("选择 Mac").tag("")
-                                    ForEach(account.devices) { Text($0.label).tag($0.id) }
-                                }
-                                Picker("原群任务", selection: $taskID) {
-                                    Text("选择本批任意任务卡").tag(0)
-                                    ForEach(state.tasks.filter { !$0.isCollaborationTask }) { task in
-                                        Text("#\(task.id) · \(task.title)").tag(task.id)
+                                Text("待接手").font(.headline)
+                                if account.inbox.isEmpty { Text("暂无发给这台 Mac 的任务。").foregroundStyle(.secondary) }
+                                ForEach(account.inbox) { file in
+                                    Button("预览交接 · " + (file.createdTime ?? file.name)) {
+                                        perform { incoming = try await drive.receive(file) }
                                     }
                                 }
-                                Button("预览整批交接") {
-                                    perform {
-                                        preview = try await state.moveTeam(room: roomID, task: taskID, recipient: recipient)
+                                Divider()
+                                Text("交给另一台 Mac").font(.headline)
+                                if !checked.canSelectListedDevice {
+                                    Text("请先刷新交接名录。未核对的旧登记不能选择为接收方。")
+                                } else if account.devices.isEmpty {
+                                    Text("本次名录未列出其他 Mac，不能判断离线或撤销。可让对方核对登记，然后刷新。")
+                                } else {
+                                    Picker("从交接名录选择 Mac", selection: $recipient) {
+                                        Text("选择 Mac").tag("")
+                                        ForEach(account.devices) { Text($0.label).tag($0.id) }
                                     }
-                                }.disabled(target == nil || taskID <= 0)
+                                    Picker("原群任务", selection: $taskID) {
+                                        Text("选择本批任意任务卡").tag(0)
+                                        ForEach(state.tasks.filter { !$0.isCollaborationTask }) { task in
+                                            Text("#\(task.id) · \(task.title)").tag(task.id)
+                                        }
+                                    }
+                                    Button("预览整批交接") {
+                                        perform {
+                                            let selected = try requireCurrentRecipient(recipient, drive: drive)
+                                            preview = try await state.moveTeam(room: roomID, task: taskID, recipient: selected.id)
+                                        }
+                                    }.disabled(target == nil || taskID <= 0)
+                                }
                             }
                         }
                     }
@@ -449,8 +510,10 @@ struct GoogleRoomView: View {
             do { try await action() }
             catch HubError.toolError(let detail) { message = detail }
             catch {
-                message = (error as? GoogleConnectionError)?.localizedDescription
-                    ?? "操作回执未确认。请用同一设备和原任务卡重新检查。"
+                if message.isEmpty {
+                    message = (error as? GoogleConnectionError)?.localizedDescription
+                        ?? "操作回执未确认。请用同一设备和原任务卡重新检查。"
+                }
             }
         }
     }
