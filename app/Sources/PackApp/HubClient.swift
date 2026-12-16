@@ -412,10 +412,15 @@ actor HubClient {
         return id
     }
 
-    func setRoomExtension(roomID: Int, familyKey: String, reference: String?, expected: String?,
-                          expectedPrevious: String?, reviewScope: AgentExtensionSubmissionScope)
-        async throws -> AgentRoomExtension {
-        // Never issue a write to a legacy Hub that might silently ignore extra arguments.
+    func setRoomExtension(_ ticket: AgentExtensionReleaseTicket) async throws -> AgentRoomExtension {
+        let reviewScope = ticket.scope
+        let roomID = reviewScope.roomID
+        let familyKey = ticket.family
+        let reference = ticket.reference
+        let expected = ticket.current?.activeReference
+        let expectedPrevious = ticket.current?.previousReference
+        // Use a distinct tool name as well: a legacy Hub could replace the
+        // preflighted endpoint and silently ignore additional arguments.
         let (entries, scope) = try await scopedRoomExtensions(roomID: roomID, requireReleaseChecks: true)
         let current = entries.first { $0.familyKey == familyKey }
         guard scope == reviewScope, current?.activeReference == expected,

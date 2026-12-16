@@ -176,3 +176,29 @@ package struct AgentExtensionReleaseReview: Sendable {
             && current == self.current && version == self.version
     }
 }
+
+/// Client writes accept only the result of reviewing one pinned transition.
+/// There is intentionally no public initializer or persistence format.
+package struct AgentExtensionReleaseTicket: Sendable {
+    package let scope: AgentExtensionSubmissionScope
+    package let family: String
+    package let current: AgentRoomExtension?
+    package let reference: String?
+
+    fileprivate init(review: AgentExtensionReleaseReview) {
+        scope = review.scope
+        family = review.family
+        current = review.current
+        reference = review.version?.id
+    }
+}
+
+extension AgentExtensionReleaseReview {
+    package func approve(checked: Set<Int>, scope: AgentExtensionSubmissionScope,
+                         current: AgentRoomExtension?, version: AgentWorkflowVersion?) throws -> AgentExtensionReleaseTicket {
+        guard canApply(checked: checked, scope: scope, current: current, version: version) else {
+            throw AgentWorkflowCatalogError.invalidDraft
+        }
+        return AgentExtensionReleaseTicket(review: self)
+    }
+}

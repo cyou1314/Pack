@@ -661,6 +661,16 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         } catch is HubError { }
     }
 
+    private func reviewedRelease(scope: AgentExtensionSubmissionScope, current: AgentRoomExtension?,
+                                 version: AgentWorkflowVersion?, restoring: Bool = false) throws -> AgentExtensionReleaseTicket {
+        let family = try XCTUnwrap(version?.template.familyKey ?? current?.familyKey)
+        let review = try AgentExtensionReleaseReview(scope: scope, family: family,
+                                                     current: current, version: version, restoring: restoring)
+        XCTAssertThrowsError(try review.approve(checked: [], scope: scope, current: current, version: version))
+        return try review.approve(checked: Set(review.acknowledgements.indices), scope: scope,
+                                  current: current, version: version)
+    }
+
     private func verifyExtensionRoomFlow(owner: HubClient, dispatcher: HubClient,
                                          pair: @escaping AgentCollaborationWorkspace.Pair,
                                          roomID: Int, directory: URL, secrets: CollaborationFixtureSecrets,
@@ -680,9 +690,8 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
             XCTFail("A saved extension must be enabled before a user can launch it")
         } catch is HubError { }
 
-        let active = try await owner.setRoomExtension(roomID: roomID, familyKey: original.familyKey,
-                                                      reference: first.id, expected: nil,
-                                                      expectedPrevious: nil, reviewScope: submissionScope)
+        let firstTicket = try reviewedRelease(scope: submissionScope, current: nil, version: first)
+        let active = try await owner.setRoomExtension(firstTicket)
         XCTAssertEqual(active.activeReference, first.id)
         let intent = try await AgentExtensionSubmissionStore(directory: directory)
             .stage(scope: submissionScope, reference: first.id, body: body)
@@ -712,9 +721,12 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
 
         // An inactive version vanishes from the normal list, but the local
         // intent can still find the exact receipt without posting another form.
-        _ = try await owner.setRoomExtension(roomID: roomID, familyKey: original.familyKey,
-                                            reference: nil, expected: first.id,
-                                            expectedPrevious: nil, reviewScope: submissionScope)
+        let stopTicket = try reviewedRelease(scope: submissionScope, current: active, version: nil)
+        let disabled = try await owner.setRoomExtension(stopTicket)
+        do {
+            _ = try await owner.setRoomExtension(firstTicket)
+            XCTFail("An old approval cannot overwrite a changed rollback slot")
+        } catch is HubError { }
         let inactive = try await owner.roomExtensionSubmissions(roomID: roomID)
         XCTAssertTrue(inactive.isEmpty)
         let pendingLocal = try await reopened.intents(scope: submissionScope)
@@ -730,9 +742,9 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
                 reference: first.id, scope: wrongOwner)
             XCTFail("A receipt must stay scoped to its original owner")
         } catch is HubError {}
-        _ = try await owner.setRoomExtension(roomID: roomID, familyKey: original.familyKey,
-                                            reference: first.id, expected: nil,
-                                            expectedPrevious: first.id, reviewScope: submissionScope)
+        let reenableTicket = try reviewedRelease(scope: submissionScope, current: disabled, version: first,
+                                                  restoring: true)
+        let reenabled = try await owner.setRoomExtension(reenableTicket)
 
         // Recover the committed message from the Hub without using the launch's operation ID.
         let listed = try await owner.roomExtensionSubmissions(roomID: roomID)
@@ -782,9 +794,8 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         revision.inputFields[2].defaultValue = "English"
         revision.outputSections[1].title = "Sources"
         let second = try await privateCatalog.savePrivate(revision)
-        let switched = try await owner.setRoomExtension(roomID: roomID, familyKey: original.familyKey,
-                                                        reference: second.id, expected: first.id,
-                                                        expectedPrevious: first.id, reviewScope: submissionScope)
+        let switchTicket = try reviewedRelease(scope: submissionScope, current: reenabled, version: second)
+        let switched = try await owner.setRoomExtension(switchTicket)
         XCTAssertEqual(switched.previousReference, first.id)
         let whileInactive = try await owner.roomExtensionSubmissions(roomID: roomID)
         XCTAssertTrue(whileInactive.isEmpty)
@@ -842,10 +853,9 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let returned = try await owner.readCollaboration(runID: malformed.runID)
         XCTAssertTrue(returned.returnedForRevision)
 
-        let restored = try await owner.setRoomExtension(roomID: roomID, familyKey: original.familyKey,
-                                                        reference: switched.previousReference, expected: second.id,
-                                                        expectedPrevious: switched.previousReference,
-                                                        reviewScope: submissionScope)
+        let rollbackTicket = try reviewedRelease(scope: submissionScope, current: switched, version: first,
+                                                  restoring: true)
+        let restored = try await owner.setRoomExtension(rollbackTicket)
         XCTAssertEqual(restored.activeReference, first.id)
         let resumed = try await owner.roomExtensionSubmissions(roomID: roomID)
         XCTAssertEqual(resumed.map(\.id), [waitingID])
@@ -882,9 +892,8 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let schemas = await repository.writtenSchemas
         XCTAssertEqual(schemas, [4])
         let (_, scope) = try await owner.scopedRoomExtensions(roomID: roomID, requireReleaseChecks: true)
-        _ = try await owner.setRoomExtension(roomID: roomID, familyKey: pinned.template.familyKey,
-                                            reference: pinned.id, expected: nil, expectedPrevious: nil,
-                                            reviewScope: scope)
+        let ticket = try reviewedRelease(scope: scope, current: nil, version: pinned)
+        _ = try await owner.setRoomExtension(ticket)
 
         let fixture = AgentGitHubReviewFixture()
         let linkField = try XCTUnwrap(pinned.template.extensionConfig?.githubReview?.linkFieldID)

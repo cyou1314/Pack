@@ -81,7 +81,12 @@ struct AgentExtensionCenterView: View {
                     if !localPending.isEmpty, state.agentReplyTarget() == target { localPendingSubmissions }
                     if !submissions.isEmpty, state.agentReplyTarget() == target { pendingSubmissions }
                     ForEach(latest) { entry in extensionRow(entry) }
-                    if latest.isEmpty, !busy { Text("暂无已加载的模板").foregroundStyle(.secondary) }
+                    if state.agentReplyTarget() == target {
+                        ForEach(unlistedActive) { release in unavailableRelease(release) }
+                    }
+                    if latest.isEmpty, unlistedActive.isEmpty, !busy {
+                        Text("暂无已加载的模板").foregroundStyle(.secondary)
+                    }
                 }
             }
         }
@@ -126,6 +131,25 @@ struct AgentExtensionCenterView: View {
                 readyToOpen = (item, source)
                 launch = nil
             }
+        }
+    }
+
+    // A disconnected private catalog must not strand an active release.
+    // Disabling depends on the scoped room record only, never a catalog read.
+    private var unlistedActive: [AgentRoomExtension] {
+        let families = Set(entries.filter { $0.template.extensionConfig != nil }.map { $0.template.familyKey })
+        return roomVersions.filter { $0.activeReference != nil && !families.contains($0.familyKey) }
+    }
+
+    private func unavailableRelease(_ release: AgentRoomExtension) -> some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("已启用的版本不在当前目录").font(.headline)
+                Text(verbatim: release.activeReference ?? "").font(.caption.monospaced()).textSelection(.enabled)
+                Button("核对并停用…") {
+                    Task { await activate(reference: nil, family: release.familyKey, replacing: release.activeReference) }
+                }.disabled(busy)
+            }.frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -344,15 +368,13 @@ struct AgentExtensionCenterView: View {
             }
             let current = roomVersions.first { $0.familyKey == review.family }
             guard !Task.isCancelled, let scope = submissionScope, state.agentReplyTarget() == item.target,
-                  review.canApply(checked: checked, scope: scope, current: current, version: version) else {
+                  let ticket = try? review.approve(checked: checked, scope: scope, current: current, version: version) else {
                 status = "确认已失效，请重新核对版本和权限。"
                 return
             }
             let client = try state.collaborationClient(for: item.target)
             requesting = true
-            let saved = try await client.setRoomExtension(roomID: scope.roomID, familyKey: review.family,
-                reference: version?.id, expected: current?.activeReference,
-                expectedPrevious: current?.previousReference, reviewScope: scope)
+            let saved = try await client.setRoomExtension(ticket)
             guard state.agentReplyTarget() == item.target, submissionScope == scope, !Task.isCancelled else { return }
             roomVersions.removeAll { $0.familyKey == review.family }
             roomVersions.append(saved)

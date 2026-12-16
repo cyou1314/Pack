@@ -79,8 +79,13 @@ final class AgentExtensionReleaseReviewTests: XCTestCase {
         let all = Set(review.acknowledgements.indices)
         XCTAssertGreaterThanOrEqual(all.count, 2)
         XCTAssertTrue(review.canApply(checked: all, scope: scope, current: nil, version: version))
+        let ticket = try review.approve(checked: all, scope: scope, current: nil, version: version)
+        XCTAssertEqual(ticket.reference, version.id)
+        XCTAssertEqual(ticket.scope, scope)
+        XCTAssertNil(ticket.current)
         for index in all {
-            XCTAssertFalse(review.canApply(checked: all.subtracting([index]), scope: scope, current: nil, version: version))
+            XCTAssertThrowsError(try review.approve(checked: all.subtracting([index]), scope: scope,
+                                                    current: nil, version: version))
         }
         for other in [
             AgentExtensionSubmissionScope(instanceID: scope.instanceID, ownerID: 8, roomID: 11),
@@ -109,7 +114,7 @@ final class AgentExtensionReleaseReviewTests: XCTestCase {
                                                         version: original, restoring: true)
         let all = Set(rollback.acknowledgements.indices)
         XCTAssertTrue(rollback.canApply(checked: all, scope: scope, current: pair, version: original))
-        XCTAssertFalse(rollback.canApply(checked: all, scope: scope, current: stale, version: original))
+        XCTAssertThrowsError(try rollback.approve(checked: all, scope: scope, current: stale, version: original))
         XCTAssertThrowsError(try AgentExtensionReleaseReview(scope: scope, family: family,
                                                             current: pair, version: next, restoring: true))
         let stop = try AgentExtensionReleaseReview(scope: scope, family: family, current: pair, version: nil)
