@@ -115,18 +115,30 @@ struct WorkspaceMediaBackupPanel: View {
         .confirmationDialog("恢复到独立本机暂存目录？", isPresented: Binding(
             get: { restore != nil }, set: { if !$0 { restore = nil } }
         ), presenting: restore) { selection in
-            Button("确认下载并校验") {
-                guard let controller, preview == selection else { return }
-                run(controller) {
-                    recovered = try await $0.recover(selection)
-                    status = "文件已验证并暂存。可单独保存每个副本，工作区未被覆盖。"
-                }
-            }
+            Button("下载或断点续传并校验") { download(selection, resumable: true) }
+            Button("从头下载，不新建续传缓存") { download(selection, resumable: false) }
         } message: { selection in
-            Text("下载清单中的 \(selection.assets.count) 个文件到本机暂存。不会覆盖现有文件、恢复旧任务或打开旧账号。")
+            Text("仅暂存清单中的 \(selection.assets.count) 个文件，不覆盖工作区。断点续传会额外保留一份加密分块，成功后清理。中断后请用同一账号重新核对该版本，联网校验后继续。")
         }
         .onChange(of: drive.identity.epoch) { _, _ in clear() }
         .onDisappear { clear() }
+    }
+
+    private func download(_ selection: WorkspaceMediaRecoveryPreview, resumable: Bool) {
+        guard let controller, preview == selection else { return }
+        run(controller) { client in
+            do {
+                let result = try await client.recover(selection, resumable: resumable)
+                guard !Task.isCancelled, preview == selection else { return }
+                recovered = result
+                status = "文件已验证并暂存。可单独保存每个副本，工作区未被覆盖。"
+            } catch {
+                guard preview == selection else { return }
+                status = resumable
+                    ? "恢复未完成，未覆盖工作区。请检查账号、网络和磁盘空间，重新核对此版本后继续。"
+                    : "恢复未完成，未覆盖工作区。请重新核对账号和备份。"
+            }
+        }
     }
 
     private func clear() {
