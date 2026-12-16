@@ -3708,7 +3708,7 @@ def build_server():
                 WHERE id=? AND token_hash=? AND removed_at IS NULL
             """, (me["id"], me["token_hash"])).fetchone()
             if (not owner or not room_team.administrator(dict(owner))
-                    or owner["access_mode"] == "readonly"):
+                    or owner["kind"] == "external" or owner["access_mode"] == "readonly"):
                 raise ValueError("forbidden: active room owner or dispatcher required")
             room_team.require_room(conn, dict(owner), room_id)
             room_team.active(conn, room_id)

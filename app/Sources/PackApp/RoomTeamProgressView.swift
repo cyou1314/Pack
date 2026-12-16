@@ -36,6 +36,7 @@ struct RoomTeamProgress: Decodable, Equatable {
             if reviewTotal > 0 && reviewReady < reviewTotal {
                 return "等待独立复核材料 · \(reviewReady)/\(reviewTotal) 已冻结"
             }
+            if child == .waiting && handoffAwaiting { return "等待领取接力；子群尚未回传" }
             if child == .waiting { return "等待子群回传" }
             if handoffAwaiting { return "等待已指派成员领取接力" }
             if status == "blocked" { return "已阻塞，需检查原任务" }

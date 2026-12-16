@@ -264,6 +264,7 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         XCTAssertEqual(blocked["relayed_to"] as? String, "standby")
         let handoff = try await RoomTeamProgress.read(owner, room: roomID, task: scriptID)
         XCTAssertEqual(handoff.progress?.handoffAwaiting, true)
+        XCTAssertEqual(handoff.progress?.stage, "等待领取接力；子群尚未回传")
         XCTAssertEqual(handoff.progress?.assignee, "standby")
         XCTAssertEqual(handoff.progress?.dispatch, .uncertain)
         try await rejected("not the current holder") {
