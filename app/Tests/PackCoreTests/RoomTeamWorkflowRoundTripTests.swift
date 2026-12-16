@@ -28,9 +28,17 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
     hub.BASE = os.getcwd()
     hub.DB_PATH = os.path.join(hub.BASE, "pack.db")
     hub.ATTACH_DIR = os.path.join(hub.BASE, "attachments")
+    pack_fixture_log("sqlite-init-begin")
     hub.init()
 
     class FixtureServer(uvicorn.Server):
+        async def on_tick(self, counter):
+            if pack_fixture_stopping.is_set():
+                pack_fixture_log("server-stop-requested")
+                self.should_exit = True
+                return True
+            return await super().on_tick(counter)
+
         async def startup(self, sockets=None):
             await super().startup(sockets=sockets)
             if self.started:
@@ -42,48 +50,29 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         # Match the production loopback allowlist. Never connect if our own
         # fixture cannot bind it first. REUSEADDR handles TIME_WAIT on restart.
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        pack_fixture_log("bind-fixed-loopback")
         listener.bind(("127.0.0.1", 8794))
         listener.listen(socket.SOMAXCONN)
         app = hub.build_server().http_app(path="/mcp", transport="streamable-http")
         FixtureServer(uvicorn.Config(app, log_level="warning",
                       timeout_graceful_shutdown=2)).run(sockets=[listener])
+    if not pack_fixture_stopping.is_set():
+        raise RuntimeError("owned Hub exited without parent shutdown")
+    pack_fixture_log("server-run-returned")
     """
 
-    private func start(_ directory: URL, legacy: Bool = false) throws -> Process {
+    private func start(_ directory: URL, phase: String, legacy: Bool = false) throws -> OwnedTemporaryHubFixture {
         let hubSource = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("hub")
         let ready = directory.appendingPathComponent("ready")
         if FileManager.default.fileExists(atPath: ready.path) { try FileManager.default.removeItem(at: ready) }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["python3", "-c", Self.hubFixture, hubSource.path, legacy ? "legacy" : "v1"]
-        process.currentDirectoryURL = directory
-        process.environment = [
-            "PATH": ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin",
-            "HOME": directory.path,
-            "PYTHONDONTWRITEBYTECODE": "1"
-        ]
-        try process.run()
-        return process
-    }
-
-    private func stop(_ process: Process) {
-        if process.isRunning { process.terminate() }
-        process.waitUntilExit()
-    }
-
-    private func endpoint(_ directory: URL, process: Process) async throws -> String {
-        let ready = directory.appendingPathComponent("ready")
-        for _ in 0..<150 {
-            if let text = try? String(contentsOf: ready, encoding: .utf8),
-               let port = Int(text), port == 8794 {
-                return "http://127.0.0.1:\(port)/mcp"
-            }
-            guard process.isRunning else { break }
-            try await Task.sleep(for: .milliseconds(100))
-        }
-        throw HubError.badResponse("Temporary team Hub did not start; verify Python Hub dependencies")
+        return try OwnedTemporaryHubFixture(directory: directory, label: "team-" + phase, python: Self.hubFixture,
+            args: [hubSource.path, legacy ? "legacy" : "v1"], environment: [
+                "PATH": ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin",
+                "HOME": directory.path,
+                "PYTHONDONTWRITEBYTECODE": "1"
+            ])
     }
 
     private func rejected(_ reason: String, _ action: () async throws -> [String: Any],
@@ -149,10 +138,11 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
             "PackRoomTeamWorkflow-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: root) }
-        let first = try start(root)
-        defer { stop(first) }
-        var url = try await endpoint(root, process: first)
+        var retainFixture = false
+        defer { if !retainFixture { try? FileManager.default.removeItem(at: root) } }
+        let first = try start(root, phase: "initial")
+        defer { if !first.stopReportingFailure() { retainFixture = true } }
+        var url = try await first.endpoint(marker: root.appendingPathComponent("ready"))
         let dispatcherToken = try String(contentsOf: root.appendingPathComponent(".dispatcher_token"),
                                          encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
         var tokens = ["dispatcher": dispatcherToken]
@@ -348,6 +338,7 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         XCTAssertEqual(handoff.progress?.dispatch, .uncertain)
         XCTAssertEqual(handoff.batch?.map { $0.progress.dispatch }, [.uncertain, .resultRecorded, .resultRecorded, .uncertain])
         XCTAssertTrue(handoff.deliveryText?.contains("分工 #\(scriptID)：等待领取接力；子群尚未回传") == true)
+        first.note("lost-launch-receipt-fixture")
         // Model a lost launch receipt using the same reservation helper and
         // pinned request form as AppState. No result from this send clears it.
         let lost = RoomTeamDispatch(roomID: roomID, title: "Lost-receipt fixture", brief: "Local fixture only",
@@ -375,7 +366,7 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         try await rejected("not the current holder") {
             try await script.roomWorkerCall("task_team_checkpoint", save)
         }
-        stop(first)
+        try first.stop()
         // Offline, the opaque pending marker is readable even with no Hub.
         let relaunchedLocal = RoomTeamDispatchRecovery(session: localSession)
         XCTAssertEqual(try relaunchedLocal.pending(), attempted)
@@ -383,9 +374,9 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
             _ = try await relaunchedLocal.reserve(client: owner, roomID: roomID, operationID: UUID()) { true }
             XCTFail("A pending original dispatch must block even an offline attempt")
         } catch RoomTeamDispatchRecovery.Problem.unresolved { }
-        let restarted = try start(root)
-        defer { stop(restarted) }
-        url = try await endpoint(root, process: restarted)
+        let restarted = try start(root, phase: "restarted")
+        defer { if !restarted.stopReportingFailure() { retainFixture = true } }
+        url = try await restarted.endpoint(marker: root.appendingPathComponent("ready"))
         let replacement = try client("standby")
         let currentOwner = try client("owner")
         let originalReceipt = try await RoomTeamDispatchRecovery.lookup(client: currentOwner, roomID: roomID,
@@ -454,6 +445,7 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         XCTAssertNil(frozen.reviewWarning)
         XCTAssertEqual(frozen.batch?.map(\.frozenText), [.sameText, .sameText, .sameText, nil])
 
+        restarted.note("frozen-review-fixture")
         // Do not rewrite the earlier review evidence if an earlier task is
         // sent back and delivers a newer result after this review has started.
         let newDispatcher = try client("dispatcher")
@@ -517,13 +509,13 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         }
 
         // Same 127.0.0.1 URL and recycled account/room IDs; different Hub DB.
-        stop(restarted)
+        try restarted.stop()
         let otherRoot = root.appendingPathComponent("OtherHub", isDirectory: true)
         try FileManager.default.createDirectory(at: otherRoot, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
-        let other = try start(otherRoot)
-        defer { stop(other) }
-        let sameURL = try await endpoint(otherRoot, process: other)
+        let other = try start(otherRoot, phase: "alternate")
+        defer { if !other.stopReportingFailure() { retainFixture = true } }
+        let sameURL = try await other.endpoint(marker: otherRoot.appendingPathComponent("ready"))
         XCTAssertEqual(sameURL, url)
         let otherDispatcherToken = try String(contentsOf: otherRoot.appendingPathComponent(".dispatcher_token"),
             encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -575,10 +567,10 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
             work: [.init(member: "script", work: "Fixture")], reviewer: nil, delegate: false, operation: legacyOp)
         let readyForSwap = try await compatibility.reserve(client: otherOwner, roomID: roomID, operationID: legacyOp) { true }
         let swapTicket = try compatibility.markAttempt(readyForSwap)
-        stop(other)
-        let legacyHub = try start(otherRoot, legacy: true)
-        defer { stop(legacyHub) }
-        let oldURL = try await endpoint(otherRoot, process: legacyHub)
+        try other.stop()
+        let legacyHub = try start(otherRoot, phase: "legacy", legacy: true)
+        defer { if !legacyHub.stopReportingFailure() { retainFixture = true } }
+        let oldURL = try await legacyHub.endpoint(marker: otherRoot.appendingPathComponent("ready"))
         let oldClient = HubClient(cfg: .init(hubUrl: oldURL, token: otherOwnerToken, ownerToken: otherOwnerToken))
         try await rejected("room_team_launch_v1") {
             try await RoomTeamDispatchRecovery.dispatch(client: oldClient, pending: swapTicket, arguments: legacyPlan.arguments)

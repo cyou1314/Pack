@@ -104,9 +104,17 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
     hub.BASE = os.getcwd()
     hub.DB_PATH = os.path.join(hub.BASE, "pack.db")
     hub.ATTACH_DIR = os.path.join(hub.BASE, "attachments")
+    pack_fixture_log("sqlite-init-begin")
     hub.init()
 
     class FixtureServer(uvicorn.Server):
+        async def on_tick(self, counter):
+            if pack_fixture_stopping.is_set():
+                pack_fixture_log("server-stop-requested")
+                self.should_exit = True
+                return True
+            return await super().on_tick(counter)
+
         async def startup(self, sockets=None):
             await super().startup(sockets=sockets)
             if self.started:
@@ -118,10 +126,14 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         # Adjacent XCTest cases use the same pinned trial port after full
         # shutdown. Allow TIME_WAIT reuse, never a second listening socket.
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        pack_fixture_log("bind-fixed-loopback")
         listener.bind(("127.0.0.1", 8794))
         app = hub.build_server().http_app(path="/mcp", transport="streamable-http")
         config = uvicorn.Config(app, log_level="warning", timeout_graceful_shutdown=2)
         FixtureServer(config).run(sockets=[listener])
+    if not pack_fixture_stopping.is_set():
+        raise RuntimeError("owned Hub exited without parent shutdown")
+    pack_fixture_log("server-run-returned")
     """
 
     func testApprovedSingleProviderRunRecoversAndPublishesOnlyOnce() async throws {
@@ -135,7 +147,8 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let workspaceDirectory = directory.appendingPathComponent("Workspace", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: directory) }
+        var retainFixture = false
+        defer { if !retainFixture { try? FileManager.default.removeItem(at: directory) } }
         for child in [hubDirectory, workspaceDirectory] {
             try FileManager.default.createDirectory(at: child, withIntermediateDirectories: false,
                                                     attributes: [.posixPermissions: 0o700])
@@ -144,22 +157,15 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let hubSource = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("hub")
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["python3", "-c", Self.hubFixture, hubSource.path]
-        process.currentDirectoryURL = hubDirectory
-        process.environment = [
-            "PATH": environment["PATH"] ?? "/usr/bin:/bin",
-            "HOME": hubDirectory.path,
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "PACK_COLLABORATION_EXECUTOR_TRANSPORT": "1"
-        ]
-        try process.run()
-        defer {
-            if process.isRunning { process.terminate() }
-            process.waitUntilExit()
-        }
-        let endpoint = try await fixtureEndpoint(hubDirectory, process: process)
+        let process = try OwnedTemporaryHubFixture(directory: hubDirectory, label: #function,
+            python: Self.hubFixture, args: [hubSource.path], environment: [
+                "PATH": environment["PATH"] ?? "/usr/bin:/bin",
+                "HOME": hubDirectory.path,
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PACK_COLLABORATION_EXECUTOR_TRANSPORT": "1"
+            ])
+        defer { if !process.stopReportingFailure() { retainFixture = true } }
+        let endpoint = try await process.endpoint(marker: hubDirectory.appendingPathComponent("port"))
         let dispatcherToken = try String(contentsOf: hubDirectory.appendingPathComponent(".dispatcher_token"),
                                          encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
         let dispatcher = HubClient(cfg: .init(hubUrl: endpoint, token: dispatcherToken, ownerToken: nil))
@@ -224,6 +230,7 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
             try await owner.pairCollaborationExecutor(executorID: id, publicKey: publicKey, hubURL: endpoint)
         }
 
+        process.note("claim-lost-response-fixture")
         // Hub commits the claim, but the executor never receives the fence.
         do {
             _ = try await workspace.executeApproved(review, pair: pair) { signed in
@@ -240,6 +247,7 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let callsBeforeRecovery = await provider.calls
         XCTAssertEqual(callsBeforeRecovery, 0)
 
+        process.note("recover-claim-fixture")
         // Reopen the task, recover the claim, then interrupt after the result
         // is durable but before the Hub receives finish.
         let newPrice = try PricingCatalogFixture.rate(input: 20_000_000, output: 100_000_000)
@@ -305,6 +313,7 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let publication = try await recovered.preparePublication(complete, stepKey: "answer", receiptBacked: true)
         XCTAssertTrue(publication.publication.body.contains(CollaborationFixtureProvider.result))
         XCTAssertFalse(publication.publication.body.contains("LOCAL_REQUEST_FIXTURE"))
+        process.note("publication-lost-response-fixture")
         // Crash after writing the local intent, before sending anything to the Hub.
         _ = try await recovered.authorizePublication(publication, preview: complete)
         let reopened = try openWorkspace(workspaceDirectory, secrets: secrets, provider: provider)
@@ -1016,9 +1025,10 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let trial = directory.appendingPathComponent("Trial", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
+        var retainFixture = false
         defer {
             UserDefaults(suiteName: id)?.removePersistentDomain(forName: id)
-            try? FileManager.default.removeItem(at: directory)
+            if !retainFixture { try? FileManager.default.removeItem(at: directory) }
         }
         for folder in [hubDirectory, trial] {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
@@ -1027,18 +1037,15 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let hubSource = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("hub")
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["python3", "-c", Self.hubFixture, hubSource.path]
-        process.currentDirectoryURL = hubDirectory
-        process.environment = ["PATH": environment["PATH"] ?? "/usr/bin:/bin", "HOME": hubDirectory.path,
-                               "PYTHONDONTWRITEBYTECODE": "1", "PACK_COLLABORATION_EXECUTOR_TRANSPORT": "1"]
-        try process.run()
-        defer {
-            if process.isRunning { process.terminate() }
-            process.waitUntilExit()
-        }
-        let endpoint = try await fixtureEndpoint(hubDirectory, process: process)
+        let process = try OwnedTemporaryHubFixture(directory: hubDirectory, label: #function,
+            python: Self.hubFixture, args: [hubSource.path], environment: [
+                "PATH": environment["PATH"] ?? "/usr/bin:/bin",
+                "HOME": hubDirectory.path,
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PACK_COLLABORATION_EXECUTOR_TRANSPORT": "1"
+            ])
+        defer { if !process.stopReportingFailure() { retainFixture = true } }
+        let endpoint = try await process.endpoint(marker: hubDirectory.appendingPathComponent("port"))
         XCTAssertEqual(endpoint, PackTrialLaunch.hubURL)
         let dispatcherToken = try String(contentsOf: hubDirectory.appendingPathComponent(".dispatcher_token"),
                                          encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1075,6 +1082,7 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         XCTAssertTrue(preview.rehearsal.disclosures.contains { $0.contains("另行确认模型与费用") })
         XCTAssertEqual(state.workspaceHeader("offline-customer").drafts, [target.room: ordinary])
 
+        process.note("extension-clipboard-fixture")
         // Clipboard is explicitly requested twice (prepare, then copy).
         // Exercise the actual local Hub opening check, never NSPasteboard.
         var copied: [String] = []
@@ -1110,6 +1118,7 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         }
         XCTAssertNil(AgentExtensionChatIntent.clipboardDescription(for: preview.text + "：带真实客户资料"))
 
+        process.note("extension-catalog-fixture")
         // The catalog's injected in-memory transport replaces all GitHub
         // I/O. No connector credentials, provider or reminder are configured.
         let fixtureCatalog = PrivateExtensionGitHubFixture()
@@ -1186,6 +1195,7 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         XCTAssertEqual(afterTaskIDs, beforeTaskIDs, "Release management must create no provider or scheduler tasks")
         print("PASS offline customer journey: chat draft, two synthetic sources, manual approval, pinned update, rollback and disable; no messages or tasks")
 
+        process.note("short-drama-copy-fixture")
         // A second, independent positive case uses the actual short-drama
         // blueprint and the same clipboard entry point. These are sentinels
         // in the ordinary draft, not supplied to the template or read from disk.
@@ -1242,19 +1252,6 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         XCTAssertEqual(copied.count, 2)
         XCTAssertEqual(copied.last, shortDrama)
         print("PASS extension clipboard: known template only; explicit scope check; changed room, instance, owner or closed preview do not write")
-    }
-
-    private func fixtureEndpoint(_ directory: URL, process: Process) async throws -> String {
-        for _ in 0..<150 {
-            if let value = try? String(contentsOf: directory.appendingPathComponent("port"), encoding: .utf8),
-               let port = Int(value), (1...65_535).contains(port) {
-                return "http://127.0.0.1:\(port)/mcp"
-            }
-            guard process.isRunning else { break }
-            try await Task.sleep(for: .milliseconds(100))
-        }
-        throw NSError(domain: "PackCollaborationFixture", code: 1,
-                      userInfo: [NSLocalizedDescriptionKey: "Isolated Hub did not start; check Hub CI dependencies"])
     }
 
     private func openWorkspace(_ directory: URL, secrets: CollaborationFixtureSecrets,
