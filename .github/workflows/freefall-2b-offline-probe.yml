@@ -1,0 +1,170 @@
+name: Freefall pinned 2B offline inference (operator approval required)
+
+on:
+  workflow_dispatch:
+    inputs:
+      reviewed_sha:
+        description: Exact already-reviewed parent commit at the dedicated execution ref
+        required: true
+        type: string
+  push:
+    branches: [fixtures/freefall-2b-offline-execute-20261216]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    if: >-
+      github.repository == 'cyou1314/Pack' &&
+      github.ref == 'refs/heads/fixtures/freefall-2b-offline-execute-20261216' &&
+      github.run_attempt == '1' && github.run_number == '1' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'push' && github.event.created && !github.event.deleted))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    concurrency:
+      group: pack-freefall-approved-2b-once
+      cancel-in-progress: false
+    env:
+      IMAGE: docker.io/library/python@sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217
+      IMAGE_ID: sha256:d497f3e5689c500c07dd6c13dee73cd21ed4da604e09ecd99059843c09ab8cd6
+    steps:
+      - name: Read exact approved execution revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Validate one-run authorization before any assets are fetched
+        env:
+          REQUESTED_PARENT: ${{ inputs.reviewed_sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          parent="$(git rev-parse HEAD^)"
+          test "$(git diff --name-only "$parent" HEAD)" = tools/freefall-offline-2b-approved.json
+          test -f tools/freefall-offline-2b-approved.json
+          test ! -L tools/freefall-offline-2b-approved.json
+          test "$(wc -c < tools/freefall-offline-2b-approved.json)" -le 400
+          EXPECTED_PARENT="$parent" python3 - <<'PY'
+          import datetime as dt
+          import json, os, pathlib, re
+          path = pathlib.Path("tools/freefall-offline-2b-approved.json")
+          config = json.loads(path.read_bytes())
+          parent = os.environ["EXPECTED_PARENT"]
+          assert re.fullmatch("[0-9a-f]{40}", parent)
+          expiry = config.get("expires_utc", "")
+          assert re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", expiry)
+          assert config == {
+              "approval": "ONE_PUBLIC_2B_SYNTHETIC_CPU_PROBE",
+              "reviewed_sha": parent,
+              "max_model_and_runtime_bytes": 3600000000,
+              "expires_utc": expiry,
+          }, "wrong one-run approval marker"
+          end = dt.datetime.strptime(expiry, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+          remaining = (end - dt.datetime.now(dt.timezone.utc)).total_seconds()
+          assert 1500 <= remaining <= 3600, "approval must cover the 25-minute job and last at most 60 minutes"
+          with open(os.environ["GITHUB_ENV"], "a", encoding="ascii") as job_env:
+              job_env.write("FREEFALL_APPROVAL_EXPIRES_UTC=" + expiry + "\n")
+          if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
+              assert os.environ["REQUESTED_PARENT"] == parent, "dispatch did not specify the reviewed parent"
+          PY
+      - name: Read fixed public provider source, no upstream program executed
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: walidboulanouar/freefall
+          ref: 3353e6265c6103ae8f437257df86f4077e17bda8
+          path: ff-source
+          persist-credentials: false
+      - name: Connected preparation only (verified public downloads; no inference)
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          test "$(git -C ff-source rev-parse HEAD)" = 3353e6265c6103ae8f437257df86f4077e17bda8
+          stage="$RUNNER_TEMP/freefall-2b-stage"
+          require_preparation_window() {
+            python3 - <<'PY'
+          import datetime as dt, os
+          end = dt.datetime.strptime(os.environ["FREEFALL_APPROVAL_EXPIRES_UTC"],
+                                     "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+          assert (end - dt.datetime.now(dt.timezone.utc)).total_seconds() >= 900, (
+              "approval cannot cover the 15-minute preparation; no model download"
+          )
+          PY
+          }
+          require_preparation_window
+          test "$(id -u)" -ne 0
+          docker info >/dev/null
+          docker pull --platform linux/amd64 "$IMAGE"
+          test "$(docker image inspect --format '{{.Id}}' "$IMAGE")" = "$IMAGE_ID"
+          # Stop before the multi-GB downloads if the runtime/ABI or basic isolation is unavailable.
+          docker run --rm --pull never --platform linux/amd64 --network none \
+            --read-only --user 65532:65532 --cap-drop ALL --security-opt no-new-privileges \
+            "$IMAGE" python3 -I -B -c 'import platform,sys,sysconfig; assert sys.implementation.name == "cpython" and sys.version_info[:3] == (3,12,16) and platform.machine() == "x86_64" and sysconfig.get_config_var("SOABI") == "cpython-312-x86_64-linux-gnu"'
+          require_preparation_window
+          python3 -B tools/freefall_offline_2b_prepare.py ff-source "$stage"
+          mkdir "$stage/wheels" "$stage/locks" "$stage/program/vendor"
+          cp tools/freefall-provider-httpx.lock tools/freefall-offline-2b-pillow.lock "$stage/locks/"
+          # Use the exact inference image even when preparing ABI-specific wheels.
+          # This temporary connected container sees neither model files nor the checkout.
+          docker run --rm --pull never --platform linux/amd64 --network bridge \
+            --read-only --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
+            --memory 1g --cpus 1 --pids-limit 64 \
+            --tmpfs /tmp:rw,nosuid,nodev,noexec,size=134217728,mode=1777 \
+            --env HOME=/tmp --env PIP_CONFIG_FILE=/dev/null \
+            --mount "type=bind,src=$stage/locks,dst=/locks,readonly" \
+            --mount "type=bind,src=$stage/wheels,dst=/wheels" \
+            --mount "type=bind,src=$stage/program/vendor,dst=/vendor" \
+            "$IMAGE" /bin/sh -eu -c '
+            python3 -I -c "import platform,sys,sysconfig; assert sys.implementation.name == \"cpython\" and sys.version_info[:3] == (3,12,16) and platform.machine() == \"x86_64\" and sysconfig.get_config_var(\"SOABI\") == \"cpython-312-x86_64-linux-gnu\""
+            python3 -I -m pip --isolated download --disable-pip-version-check --no-input --no-deps --only-binary=:all: --require-hashes \
+              --index-url https://pypi.org/simple --dest /wheels \
+              -r /locks/freefall-provider-httpx.lock -r /locks/freefall-offline-2b-pillow.lock
+            test "$(du -sb /wheels | cut -f1)" -le 20000000
+            python3 -I -m pip --isolated install --disable-pip-version-check --no-input --no-index --no-deps --only-binary=:all: --require-hashes \
+              --find-links /wheels --target /vendor -r /locks/freefall-provider-httpx.lock -r /locks/freefall-offline-2b-pillow.lock
+            '
+          test "$(du -sb "$stage" | cut -f1)" -le 6600000000
+      - name: "Inference only: no external network, no host sockets or secrets"
+        timeout-minutes: 9
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/freefall-2b-stage"
+          python3 - <<'PY'
+          import datetime as dt, os
+          end = dt.datetime.strptime(os.environ["FREEFALL_APPROVAL_EXPIRES_UTC"],
+                                     "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+          assert (end - dt.datetime.now(dt.timezone.utc)).total_seconds() >= 480, (
+              "approval cannot cover the capped inference step"
+          )
+          PY
+          cid="$(docker create --pull never --platform linux/amd64 --network none \
+            --read-only --user 65532:65532 --cap-drop ALL --security-opt no-new-privileges \
+            --ipc=private --cpus 3 --memory 9g --memory-swap 9g --pids-limit 200 \
+            --tmpfs /tmp:rw,nosuid,nodev,noexec,size=536870912,mode=1777 \
+            --mount "type=bind,src=$stage/program,dst=/probe,readonly" \
+            --mount "type=bind,src=$stage/runtime,dst=/runtime,readonly" \
+            --mount "type=bind,src=$stage/models,dst=/models,readonly" \
+            "$IMAGE" python3 -I -B /probe/freefall_offline_2b_probe.py)"
+          trap 'docker rm -f "$cid" >/dev/null' EXIT
+          docker inspect "$cid" | STAGE="$stage" python3 -c '
+          import json, os, sys
+          item = json.load(sys.stdin)[0]
+          host, config = item["HostConfig"], item["Config"]
+          assert host["NetworkMode"] == "none" and host["ReadonlyRootfs"]
+          assert not host["Privileged"] and not host["PortBindings"] and not host["Devices"]
+          assert not host["PublishAllPorts"] and "ALL" in host["CapDrop"]
+          assert any(x in ("no-new-privileges", "no-new-privileges=true") for x in host["SecurityOpt"])
+          assert config["User"] == "65532:65532" and item["Image"] == os.environ["IMAGE_ID"]
+          expected = {"/probe": "program", "/runtime": "runtime", "/models": "models"}
+          binds = [m for m in item["Mounts"] if m["Type"] == "bind"]
+          assert len(binds) == len(expected)
+          assert {m["Destination"]: m["Source"] for m in binds} == {
+              mount: os.path.join(os.environ["STAGE"], src) for mount, src in expected.items()
+          }
+          assert all(not m["RW"] for m in binds)
+          assert all(m["Type"] == "bind" or (m["Type"] == "tmpfs" and m["Destination"] == "/tmp")
+                     for m in item["Mounts"])
+          assert set(host["Tmpfs"]) == {"/tmp"} and "noexec" in host["Tmpfs"]["/tmp"]
+          print("PASS container inspection: no network, non-root, read-only stage, no host socket")
+          '
+          timeout --signal=TERM --kill-after=10s 7m docker start -a "$cid"
