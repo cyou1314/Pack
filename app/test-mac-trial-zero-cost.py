@@ -111,8 +111,8 @@ async def verify_handoff_adapter(work, team, earlier=None):
     config = settings(work)
     params = {"room_id": team["room_id"], "task_id": team["task_ids"][0], "recipient": "a"*64}
 
-    async def reject(dispatcher, args):
-        denied = await dispatcher.call_tool("room_team_move", args, raise_on_error=False)
+    async def reject(dispatcher, args, *, tool="room_team_move_v1"):
+        denied = await dispatcher.call_tool(tool, args, raise_on_error=False)
         assert denied.is_error
 
     async with client(config["token"]) as dispatcher:
@@ -131,15 +131,17 @@ async def verify_handoff_adapter(work, team, earlier=None):
         assert not seen["moved"]
         approved = dict(params, confirm=seen["digest"], expected_instance=proof["instance"],
                         expected_actor=proof["actor"])
+        await reject(dispatcher, dict(params, confirm=seen["digest"]), tool="room_team_move")
+        await reject(dispatcher, dict(params, confirm=seen["digest"]))  # v1 requires both independent pins
         await reject(dispatcher, dict(approved, expected_actor=proof["actor"] + 1))
         await reject(dispatcher, dict(approved, expected_instance="0"*32))
         async with client(config["ownerToken"]) as owner:
             rows = await call(owner, "task_list", {"room": "trial-team"})
             assert [row["status"] for row in rows["tasks"]] == ["open", "blocked"]
-        committed = await call(dispatcher, "room_team_move", approved)
+        committed = await call(dispatcher, "room_team_move_v1", approved)
         assert committed["moved"] and committed["handoff"]["fresh_stop"]
         assert committed["digest"] == seen["digest"]
-        replay = await call(dispatcher, "room_team_move", approved)
+        replay = await call(dispatcher, "room_team_move_v1", approved)
         assert replay["moved"] and not replay["handoff"]["fresh_stop"]
         await reject(dispatcher, dict(approved, recipient="b"*64))
         return committed
@@ -470,7 +472,7 @@ def main():
             stopped = asyncio.run(verify_handoff_adapter(handoff, handoff_team))
         with run_hub(sys.executable, hub, handoff, log):
             asyncio.run(verify_handoff_adapter(handoff, handoff_team, earlier=stopped))
-        print("PASS packaged handoff source: same actor and Hub instance, one new stop, replay and restart never recreate upload permission")
+        print("PASS packaged handoff source: legacy read only, versioned actor/Hub hold, one new stop, no replay or restart grant")
         routing = root / "chat-destination"
         with run_hub(sys.executable, hub, root / "other-presence-owner", log):
             pass

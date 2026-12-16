@@ -3721,25 +3721,16 @@ def build_server():
     # workspace. Deliberately not portable or resumed after a restart.
     handoff_instance = secrets.token_hex(16)
 
-    @mcp.tool
-    def room_team_move(room_id: int, task_id: int, recipient: str, confirm: str = "",
-                       expected_instance: str = "", expected_actor: int = 0) -> dict:
-        """Preview a batch or commit the reviewed snapshot to one recipient fingerprint."""
-        me = authenticate()
-        require(me, "dispatcher")
-        if expected_instance or expected_actor:
-            if expected_instance != handoff_instance or expected_actor != me["id"]:
-                raise ValueError("交接预览的 Hub 或操作身份已变化，请回原群核对")
+    def _execute_room_handoff(me, room_id, task_id, recipient, confirm, expected_instance, expected_actor):
         conn = db()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            if confirm and (expected_instance != handoff_instance or expected_actor != me["id"]):
+                raise ValueError("交接预览的 Hub 或操作身份已变化，请回原群核对")
             result = room_team.move_batch(conn, room_id, task_id, recipient, confirm, _now(), _is_executor_pinned)
-            # Older clients may only get the legacy moved indicator. A fresh
-            # outbound capability requires an explicitly bound modern call.
             fresh = result.pop("fresh_stop")
             result["handoff"] = {"instance": handoff_instance, "actor": me["id"], "room": room_id,
-                                 "task": task_id, "recipient": recipient,
-                                 "fresh_stop": bool(fresh and expected_instance and expected_actor)}
+                                 "task": task_id, "recipient": recipient, "fresh_stop": fresh}
             if confirm:
                 audit(conn, me["name"], "room_team_move",
                       f"task {task_id} room {room_id} transfer={result['snapshot']['id']}")
@@ -3747,6 +3738,25 @@ def build_server():
             return result
         finally:
             conn.close()
+
+    @mcp.tool
+    def room_team_move(room_id: int, task_id: int, recipient: str, confirm: str = "") -> dict:
+        """Inspect the source batch without freezing it."""
+        me = authenticate()
+        require(me, "dispatcher")
+        if confirm:
+            raise ValueError("当前 Hub 的旧交接入口只能预览，请使用匹配版本的 Pack 确认")
+        return _execute_room_handoff(me, room_id, task_id, recipient, "", "", 0)
+
+    @mcp.tool
+    def room_team_move_v1(room_id: int, task_id: int, recipient: str, confirm: str,
+                          expected_instance: str, expected_actor: int) -> dict:
+        """Freeze only the bound source, returning a one-use fresh-stop receipt."""
+        me = authenticate()
+        require(me, "dispatcher")
+        if not confirm:
+            raise ValueError("交接需要核对过的停源确认")
+        return _execute_room_handoff(me, room_id, task_id, recipient, confirm, expected_instance, expected_actor)
 
     @mcp.tool
     def room_team_launch(room_id: int, title: str, brief: str, lanes: list[dict],

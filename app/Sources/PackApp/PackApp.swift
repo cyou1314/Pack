@@ -1163,14 +1163,10 @@ final class AppState: ObservableObject {
             throw GoogleConnectionError.unavailable
         }
         let scope = collaborationScope
-        var arguments: [String: Any] = ["room_id": room, "task_id": task, "recipient": recipient, "confirm": confirm]
-        if !confirm.isEmpty {
-            guard let source, source.matches(room: room, task: task, recipient: recipient), !source.freshStop
-            else { throw GoogleConnectionError.unavailable }
-            arguments["expected_instance"] = source.instance
-            arguments["expected_actor"] = source.actor
+        let result = try await GoogleRoomHandoffRoute.call(room: room, task: task, recipient: recipient,
+                                                          confirm: confirm, source: source) { tool, arguments in
+            try await client.roomWorkerCall(tool, arguments)
         }
-        let result = try await client.roomWorkerCall("room_team_move", arguments)
         guard scope == collaborationScope else { throw GoogleConnectionError.unavailable }
         let receipt = try JSONDecoder().decode(GoogleRoomReceipt.self, from: JSONSerialization.data(withJSONObject: result))
         try receipt.snapshot.validate()

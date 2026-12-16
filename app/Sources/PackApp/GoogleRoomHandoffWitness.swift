@@ -1,5 +1,22 @@
 import Foundation
 
+/// The old API may stop a source even if it ignores unknown arguments.
+/// Looking at it is permitted; confirmation never sends any legacy write.
+@MainActor
+enum GoogleRoomHandoffRoute {
+    static func call(room: Int, task: Int, recipient: String, confirm: String,
+                     source: GoogleRoomReceipt.HandoffProof?,
+                     invoke: @MainActor (String, [String: Any]) async throws -> [String: Any]) async throws -> [String: Any] {
+        var args: [String: Any] = ["room_id": room, "task_id": task, "recipient": recipient, "confirm": confirm]
+        if confirm.isEmpty { return try await invoke("room_team_move", args) }
+        guard let source, source.matches(room: room, task: task, recipient: recipient), !source.freshStop
+        else { throw GoogleConnectionError.unavailable }
+        args["expected_instance"] = source.instance
+        args["expected_actor"] = source.actor
+        return try await invoke("room_team_move_v1", args)
+    }
+}
+
 /// One presentation and one origin. This is not a Drive transaction or a
 /// portable capability; a reopened receipt never reconstructs a POST permit.
 struct GoogleRoomHandoffWitness {

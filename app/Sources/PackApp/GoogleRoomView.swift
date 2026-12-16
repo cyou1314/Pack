@@ -532,6 +532,7 @@ struct GoogleRoomView: View {
     }
 
     private func perform(_ action: @escaping @MainActor () async throws -> Void) {
+        guard !busy else { return }
         busy = true
         message = ""
         let token = account.drive?.identity.epoch

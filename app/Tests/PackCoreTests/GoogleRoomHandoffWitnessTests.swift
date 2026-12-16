@@ -52,6 +52,37 @@ final class GoogleRoomHandoffWitnessTests: XCTestCase {
     }
 
     @MainActor
+    func testVersionedConfirmationNeverUsesOldWriteEvenIfItWouldStopSource() async throws {
+        enum OldHub: Error { case missingTool }
+        let review = receipt(moved: false)
+        let proof = try XCTUnwrap(review.handoff)
+        var calls = [String]()
+        var stopped = false
+        @MainActor func oldOnly(_ tool: String, _ args: [String: Any]) async throws -> [String: Any] {
+            calls.append(tool)
+            guard tool == "room_team_move" else { throw OldHub.missingTool }
+            if let confirm = args["confirm"] as? String, !confirm.isEmpty { stopped = true }
+            return ["moved": stopped]
+        }
+        // A compatible read is safe; switching to an old server between
+        // preview and confirm must not feed the legacy irreversible route.
+        _ = try await GoogleRoomHandoffRoute.call(room: room, task: task, recipient: peer.id, confirm: "",
+                                                source: nil, invoke: oldOnly)
+        do {
+            _ = try await GoogleRoomHandoffRoute.call(room: room, task: task, recipient: peer.id, confirm: review.digest,
+                                                    source: proof, invoke: oldOnly)
+            XCTFail("an old Hub cannot perform the versioned stop")
+        } catch OldHub.missingTool {}
+        XCTAssertEqual(calls, ["room_team_move", "room_team_move_v1"])
+        XCTAssertFalse(stopped)
+        // Prove the fixture actually has the older unsafe mutating path,
+        // not one that merely rejects all writes.
+        _ = try await oldOnly("room_team_move", ["confirm": review.digest])
+        XCTAssertTrue(stopped)
+        print("PASS old Hub contract: preview allowed, versioned stop missing, legacy mutation would stop but was never used")
+    }
+
+    @MainActor
     func testOnlyNewBoundStopCanSendOnceEvenIf401RedirectOrLostResponse() async throws {
         for failure in ["unauthorized", "redirect", "redirected-success", "lost-response"] {
             let current = binding(epoch: UUID())
