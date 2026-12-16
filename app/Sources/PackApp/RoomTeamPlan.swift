@@ -76,26 +76,96 @@ struct RoomTeamPlan {
         let used: Double
     }
 
-    static func suggest(roster: [PackRoomTeam.Member], statuses: [Status], now: Double) -> [Suggestion] {
-        guard now.isFinite else { return [] }
+    enum QueueExclusion: String, Equatable {
+        case memberUnverified = "群内成员身份不明确"
+        case readOnly = "只读成员，不能承担队列分工"
+        case external = "外部成员，不纳入队列推荐"
+        case providerMissing = "未配置队列成员来源"
+        case observationMissing = "没有该成员的 Hub 观测记录"
+        case observationConflicts = "Hub 观测与成员身份或来源不一致"
+        case heartbeatUnknown = "心跳缺失或时间无效"
+        case heartbeatStale = "心跳超过 45 秒"
+        case quotaUnknown = "周用量未知或数据无效"
+        case quotaTimeUnknown = "周用量更新时间缺失或无效"
+        case quotaStale = "周用量超过 4 分钟未更新"
+        case quotaAtThreshold = "已见周用量达到 95% 提示阈值"
+        case quotaReset = "周额度重置时间已到或无法核实"
+        case unavailable = "本房间未确认空闲，或接入状态未就绪"
+    }
+
+    struct QueueEvidence: Equatable {
+        let name: String
+        let heartbeat: Double?
+        let quotaUpdated: Double?
+        let used: Double?
+        let exclusion: QueueExclusion?
+
+        var reason: String {
+            exclusion?.rawValue ?? "近期心跳和周用量有效，且本房间未见执行中任务"
+        }
+    }
+
+    struct QueueAdvice: Equatable {
+        let suggestions: [Suggestion]
+        let evidence: [QueueEvidence]
+    }
+
+    static func queueAdvice(roster: [PackRoomTeam.Member], statuses: [Status], now: Double) -> QueueAdvice {
+        guard now.isFinite else { return .init(suggestions: [], evidence: []) }
         let rows = Dictionary(grouping: statuses, by: \.name)
         let names = Dictionary(grouping: roster, by: \.name)
         let ids = Dictionary(grouping: roster, by: \.id)
         var suggestions: [Suggestion] = []
-        for member in roster {
-            guard member.id > 0, member.name != "owner", !member.name.isEmpty,
-                  names[member.name]?.count == 1, ids[member.id]?.count == 1,
-                  !member.localAPI, member.kind != "external", member.accessMode != "readonly",
-                  let provider = member.provider, !provider.isEmpty,
-                  let observed = rows[member.name], observed.count == 1, let row = observed.first,
-                  row.name.utf8.elementsEqual(member.name.utf8), row.provider == provider, row.idle,
-                  let heartbeat = row.heartbeat, heartbeat.isFinite, (0.0...45.0).contains(now - heartbeat),
-                  let updated = row.updated, updated.isFinite, (0.0...240.0).contains(now - updated),
-                  let used = row.used, used.isFinite, used >= 0, used < 95,
-                  row.reset.map({ $0.isFinite && $0 > now }) ?? true else { continue }
-            suggestions.append(Suggestion(name: member.name, used: used))
+        var evidence: [QueueEvidence] = []
+
+        func timestamp(_ value: Double?) -> Double? {
+            // An invalid display timestamp never becomes positive evidence.
+            guard let value, value.isFinite, value >= 0, value <= now else { return nil }
+            return value
         }
-        return suggestions.sorted { $0.used == $1.used ? $0.name < $1.name : $0.used < $1.used }
+
+        // API estimates are separate and not part of queue advice.
+        for member in roster where !member.localAPI {
+            var observed: Status?
+            func exclusion() -> QueueExclusion? {
+                guard member.id > 0, member.name != "owner", !member.name.isEmpty,
+                      names[member.name]?.count == 1, ids[member.id]?.count == 1 else { return .memberUnverified }
+                if member.accessMode == "readonly" { return .readOnly }
+                if member.kind == "external" { return .external }
+                guard let provider = member.provider, !provider.isEmpty else { return .providerMissing }
+                guard let reports = rows[member.name] else { return .observationMissing }
+                guard reports.count == 1, let row = reports.first,
+                      row.name.utf8.elementsEqual(member.name.utf8), row.provider == provider
+                else { return .observationConflicts }
+                observed = row
+                guard let heartbeat = row.heartbeat, heartbeat.isFinite, now - heartbeat >= 0
+                else { return .heartbeatUnknown }
+                guard (0.0...45.0).contains(now - heartbeat) else { return .heartbeatStale }
+                guard let used = row.used, used.isFinite, used >= 0, used <= 100 else { return .quotaUnknown }
+                guard let updated = row.updated, updated.isFinite, now - updated >= 0
+                else { return .quotaTimeUnknown }
+                guard (0.0...240.0).contains(now - updated) else { return .quotaStale }
+                guard used < 95 else { return .quotaAtThreshold }
+                guard row.reset.map({ $0.isFinite && $0 > now }) ?? true else { return .quotaReset }
+                guard row.idle else { return .unavailable }
+                return nil
+            }
+
+            let reason = exclusion()
+            let rawUsed = observed?.used
+            let used = rawUsed.flatMap { $0.isFinite && (0.0...100.0).contains($0) ? $0 : nil }
+            evidence.append(.init(name: member.name, heartbeat: timestamp(observed?.heartbeat),
+                                  quotaUpdated: timestamp(observed?.updated), used: used, exclusion: reason))
+            if reason == nil, let used {
+                suggestions.append(Suggestion(name: member.name, used: used))
+            }
+        }
+        return .init(suggestions: suggestions.sorted { $0.used == $1.used ? $0.name < $1.name : $0.used < $1.used },
+                     evidence: evidence)
+    }
+
+    static func suggest(roster: [PackRoomTeam.Member], statuses: [Status], now: Double) -> [Suggestion] {
+        queueAdvice(roster: roster, statuses: statuses, now: now).suggestions
     }
 }
 
