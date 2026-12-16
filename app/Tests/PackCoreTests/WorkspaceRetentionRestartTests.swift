@@ -149,8 +149,8 @@ final class WorkspaceRetentionRestartTests: XCTestCase {
                                withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         let interrupted = try await nodeA.auditCatalog(in: session, validate: {})
         XCTAssertEqual(interrupted.observation, .noReference)
-        let saved = try await nodeA.auditCatalog(in: session, recording: initial.graph, validate: {})
-        XCTAssertEqual(saved.observation, .remembered(count: 4))
+        let initialPin = try await nodeA.auditCatalog(in: session, recording: initial.graph, validate: {})
+        XCTAssertEqual(initialPin.observation, .remembered(count: 4))
         XCTAssertEqual(drive.appendAttempts, before, "remembering is not a Drive write")
         let evidence = Evidence(historyRoot: historyRoot, knownRows: try await drive.versions(in: namespace),
             duplicate: duplicate, base: base.id, nodeA: a.id, nodeB: b.id, bytes: try drive.fingerprints())
