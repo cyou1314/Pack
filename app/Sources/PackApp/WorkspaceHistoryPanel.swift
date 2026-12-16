@@ -15,6 +15,9 @@ final class HistoryCoordinator: ObservableObject {
     @Published private(set) var status = ""
     @Published private(set) var health = WorkspaceSyncHealth()
     @Published private(set) var catalogNeedsCheck = false
+    @Published private(set) var catalogAuditStatus = ""
+    @Published private(set) var canRememberVisibleCatalog = false
+    @Published private(set) var auditingCatalog = false
     // A later list cannot prove an unacknowledged publication or its uploads
     // never happened. Keep the warning for this opened space.
     @Published private(set) var possibleUnconfirmedWrites = false
@@ -22,6 +25,8 @@ final class HistoryCoordinator: ObservableObject {
     private var history: WorkspaceHistory?
     private var catalogScope: String?
     private var operation: Task<Void, Never>?
+    private var catalogAudit: Task<Void, Never>?
+    private var catalogReview: HistoryGraph?
     private var timer: Task<Void, Never>?
     private var generation = UUID()
     private var reviewGeneration = UUID()
@@ -33,6 +38,12 @@ final class HistoryCoordinator: ObservableObject {
         reviewGeneration = UUID()
         timer?.cancel()
         operation?.cancel()
+        catalogAudit?.cancel()
+        catalogAudit = nil
+        catalogReview = nil
+        catalogAuditStatus = ""
+        canRememberVisibleCatalog = false
+        auditingCatalog = false
         timer = nil
         operation = nil
         busy = false
@@ -249,6 +260,53 @@ final class HistoryCoordinator: ObservableObject {
         status = possibleUnconfirmedWrites
             ? "已重新读取云端目录，未上传。仍无法确认上次上传的全部结果。请核对版本；如需继续，请重新开启。"
             : "已重新读取云端目录，未上传。请核对版本；如需继续备份，请重新开启。"
+    }
+
+    /// Independent from sync/restore. A local receipt cannot clear any other
+    /// safety gate or grant a newly approved backup, import or rollback.
+    func auditVisibleCatalog(_ drive: PackDrive, _ session: PackTrialLaunch.Session, remember: Bool = false) {
+        guard !busy, !automatic, !auditingCatalog, prefs.launch.session == session, let history
+        else { return }
+        let reviewed = remember && canRememberVisibleCatalog ? catalogReview : nil
+        guard !remember || reviewed != nil else { return }
+        let epoch = generation
+        catalogReview = nil
+        canRememberVisibleCatalog = false
+        auditingCatalog = true
+        catalogAuditStatus = "正在只读核对历史目录…"
+        catalogAudit = Task {
+            defer {
+                if generation == epoch { auditingCatalog = false; catalogAudit = nil }
+            }
+            do {
+                let result = try await history.auditCatalog(in: session, recording: reviewed) {
+                    guard generation == epoch else { throw CancellationError() }
+                    try check(drive, session)
+                }
+                guard generation == epoch else { return }
+                if remember {
+                    catalogAuditStatus = "已记住本次可见的 \(result.graph.recordCount) 条记录，仅作以后本机对照。不能证明过去记录完整或内容可恢复。"
+                    return
+                }
+                switch result.observation {
+                case .noReference:
+                    catalogAuditStatus = "本机没有可核实的旧对照。只能看到当前 \(result.graph.recordCount) 条记录，历史完整性未知。"
+                case .preserved(let prior, let added):
+                    catalogAuditStatus = "仍可看到本机曾记住的 \(prior) 条记录，另见 \(added) 条。没有检查版本内容是否可恢复。"
+                }
+                catalogReview = result.graph
+                canRememberVisibleCatalog = true
+            } catch {
+                guard generation == epoch else { return }
+                if let failure = error as? HistoryCatalogPinIssue {
+                    catalogAuditStatus = failure.localizedDescription
+                } else if let failure = error as? HistoryIssue, failure == .changed {
+                    catalogAuditStatus = "可见目录已变化。未更新本机对照，请重新核对。"
+                } else {
+                    catalogAuditStatus = "未能核对。请检查原账号和连接；历史完整性未知。"
+                }
+            }
+        }
     }
 
     /// The production refresh button and the safety recheck use the same
@@ -516,6 +574,18 @@ struct WorkspaceHistoryPanel: View {
                     }.disabled(coordinator.busy)
                 }
                 WorkspaceRetentionStatus(coordinator: coordinator, graph: graph)
+                HStack {
+                    Button("核对曾见目录（不上传）") { coordinator.auditVisibleCatalog(drive, session) }
+                    if coordinator.canRememberVisibleCatalog {
+                        Button("记住本次可见清单（仅本机）") {
+                            coordinator.auditVisibleCatalog(drive, session, remember: true)
+                        }
+                    }
+                }.disabled(coordinator.busy || coordinator.automatic || coordinator.auditingCatalog
+                           || coordinator.review != nil)
+                if !coordinator.catalogAuditStatus.isEmpty {
+                    Text(coordinator.catalogAuditStatus).font(.caption).textSelection(.enabled)
+                }
                 versions(graph).disabled(coordinator.busy || coordinator.requiresCheck)
             } else {
                 HStack {

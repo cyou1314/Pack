@@ -10,17 +10,22 @@ private final class RetentionDiskFixture: HistoryTransport {
         case current, previouslyObserved([PackDrive.File]), missingPhysicalCopy(String), offline
     }
 
-    let historySubject = "anonymous-retention-restart-fixture"
+    let historySubject: String
+    let historyClientID: String?
     let root: URL
+    var swappedRoot: String?
     let setupWritesAllowed: Bool
     var listing: Listing = .current
     var corruptBlockReads = false
     private(set) var appendAttempts = 0
     private(set) var corruptedBlocksServed = 0
 
-    init(root: URL, setupWritesAllowed: Bool = false) {
+    init(root: URL, setupWritesAllowed: Bool = false,
+         subject: String = "anonymous-retention-restart-fixture", client: String? = "synthetic-client") {
         self.root = root
         self.setupWritesAllowed = setupWritesAllowed
+        historySubject = subject
+        historyClientID = client
     }
 
     func versions(in namespace: String) async throws -> [PackDrive.File] {
@@ -44,6 +49,7 @@ private final class RetentionDiskFixture: HistoryTransport {
         guard PackDrive.validDriveID(id) else { throw HistoryIssue.invalid }
         var bytes = try Data(contentsOf: root.appendingPathComponent(id + ".sealed"))
         guard bytes.count <= limit else { throw HistoryIssue.invalid }
+        if id == swappedRoot, bytes.count == 32 { bytes[bytes.startIndex] ^= 1 }
         if corruptBlockReads {
             let meta = try Data(contentsOf: root.appendingPathComponent(id + ".meta"))
             if try JSONDecoder().decode(PackDrive.File.self, from: meta).appProperties?["kind"] == "block-v2" {
@@ -102,6 +108,12 @@ final class WorkspaceRetentionRestartTests: XCTestCase {
         return try HistoryContent(export: data)
     }
 
+    private func localSession(_ root: URL) -> PackTrialLaunch.Session {
+        .init(workspace: root.appendingPathComponent("pack-local", isDirectory: true),
+              id: String(repeating: "f", count: 32))
+    }
+
+    @MainActor
     private func seed(_ root: URL) async throws {
         let folder = root.appendingPathComponent("synthetic-drive", isDirectory: true)
         try fm.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -124,6 +136,16 @@ final class WorkspaceRetentionRestartTests: XCTestCase {
         let known = try await nodeA.list()
         XCTAssertEqual(known.recordCount, 4)
         XCTAssertEqual(known.tips, [a.id, b.id])
+        let session = localSession(root)
+        try fm.createDirectory(at: session.workspace, withIntermediateDirectories: false,
+                               attributes: [.posixPermissions: 0o700])
+        let before = drive.appendAttempts
+        let initial = try await nodeA.auditCatalog(in: session, validate: {})
+        XCTAssertEqual(initial.observation, .noReference)
+        XCTAssertFalse(fm.fileExists(atPath: session.workspace.appendingPathComponent(WorkspaceHistoryCatalogPin.directory).path),
+                       "comparing without a pin creates no local record")
+        _ = try await nodeA.auditCatalog(in: session, recording: initial.graph, validate: {})
+        XCTAssertEqual(drive.appendAttempts, before, "remembering is not a Drive write")
         let evidence = Evidence(historyRoot: historyRoot, knownRows: try await drive.versions(in: namespace),
             duplicate: duplicate, base: base.id, nodeA: a.id, nodeB: b.id, bytes: try drive.fingerprints())
         let path = root.appendingPathComponent("prior-evidence.json")
@@ -206,9 +228,120 @@ final class WorkspaceRetentionRestartTests: XCTestCase {
             let restored = try await history.content(row)
             XCTAssertEqual(restored.header.drafts["pack-main"], draft)
         }
+        try await checkProductPin(history, drive: drive, evidence: evidence, session: localSession(root))
         XCTAssertEqual(drive.appendAttempts, 0)
         XCTAssertEqual(try drive.fingerprints(), evidence.bytes, "same objects and bytes were retained")
         try Data(String(getpid()).utf8).write(to: root.appendingPathComponent("audit-ok"), options: .withoutOverwriting)
+    }
+
+    @MainActor
+    private func checkProductPin(_ history: WorkspaceHistory, drive: RetentionDiskFixture,
+                                 evidence: Evidence, session: PackTrialLaunch.Session) async throws {
+        let local = session.workspace.appendingPathComponent(WorkspaceHistoryCatalogPin.directory)
+        let files = try fm.contentsOfDirectory(at: local, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "pin" }
+        XCTAssertEqual(files.count, 1)
+        let pin = try XCTUnwrap(files.first)
+        let original = try Data(contentsOf: pin)
+        XCTAssertEqual(original.count, 40 + 32 * 4)
+        XCTAssertEqual((try fm.attributesOfItem(atPath: pin.path)[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        for secret in [evidence.historyRoot.id, drive.historySubject, try XCTUnwrap(drive.historyClientID),
+                       evidence.nodeA, evidence.duplicate] {
+            XCTAssertNil(original.range(of: Data(secret.utf8)))
+            XCTAssertFalse(pin.lastPathComponent.contains(secret))
+        }
+
+        let preserved = try await history.auditCatalog(in: session, validate: {})
+        XCTAssertEqual(preserved.observation, .preserved(prior: 4, added: 0))
+        let substitution = evidence.knownRows.map { file in
+            file.id == evidence.duplicate
+                ? PackDrive.File(id: UUID().uuidString, name: file.name, appProperties: file.appProperties,
+                                 createdTime: file.createdTime) : file
+        }
+        drive.listing = .previouslyObserved(substitution)
+        let sameCounts = try await history.list()
+        XCTAssertEqual(sameCounts.recordCount, preserved.graph.recordCount)
+        XCTAssertEqual(sameCounts.tips, preserved.graph.tips)
+        do {
+            _ = try await history.auditCatalog(in: session, validate: {})
+            XCTFail("physical substitution must fail after a fresh process")
+        } catch HistoryCatalogPinIssue.incomplete {}
+        do {
+            _ = try await history.auditCatalog(in: session, recording: preserved.graph, validate: {})
+            XCTFail("old review cannot adopt a changed physical catalog")
+        } catch HistoryIssue.changed {}
+        XCTAssertEqual(try Data(contentsOf: pin), original)
+        drive.listing = .current
+
+        // Same directory and physical root, changed client or subject. The
+        // scope cannot reuse the old record, even if the current listing is valid.
+        let otherClient = RetentionDiskFixture(root: drive.root, client: "alternate-client")
+        let other = try await WorkspaceHistory(drive: otherClient, root: evidence.historyRoot)
+        let clientResult = try await other.auditCatalog(in: session, validate: {})
+        XCTAssertEqual(clientResult.observation, .noReference)
+        try await assertOtherSubjectDoesNotSharePin(drive, evidence: evidence, session: session)
+        let restoredClient = try await history.auditCatalog(in: session, validate: {})
+        XCTAssertEqual(restoredClient.observation, .preserved(prior: 4, added: 0))
+
+        // A missing Google client/session cannot borrow authorization or read
+        // the receipt, including a late session loss after a successful listing.
+        let anonymous = RetentionDiskFixture(root: drive.root, client: nil)
+        let noAccount = try await WorkspaceHistory(drive: anonymous, root: evidence.historyRoot)
+        do {
+            _ = try await noAccount.auditCatalog(in: session, recording: preserved.graph, validate: {})
+            XCTFail("cannot borrow a different account's authorization")
+        } catch HistoryCatalogPinIssue.unavailable {}
+        var identityChecks = 0
+        do {
+            _ = try await history.auditCatalog(in: session, recording: preserved.graph) {
+                identityChecks += 1
+                if identityChecks == 2 { throw CancellationError() }
+            }
+            XCTFail("late cancellation must prevent local confirmation")
+        } catch is CancellationError {}
+        XCTAssertEqual(identityChecks, 2)
+
+        // Replacing the journal secret at the same identifier does not make
+        // the stable local locator disappear or establish a blank baseline.
+        let changedRoot = RetentionDiskFixture(root: drive.root)
+        changedRoot.swappedRoot = evidence.historyRoot.id
+        changedRoot.listing = .previouslyObserved([])
+        let changed = try await WorkspaceHistory(drive: changedRoot, root: evidence.historyRoot)
+        do {
+            _ = try await changed.auditCatalog(in: session, validate: {})
+            XCTFail("same locator with different key must fail authentication")
+        } catch HistoryCatalogPinIssue.damaged {}
+
+        // Deliberately spoil only the private fixture's receipt. An explicit
+        // remember must not overwrite a damaged record.
+        var corrupt = original
+        corrupt[corrupt.index(before: corrupt.endIndex)] ^= 1
+        try corrupt.write(to: pin)
+        do {
+            _ = try await history.auditCatalog(in: session, recording: preserved.graph, validate: {})
+            XCTFail("bad record must remain isolated")
+        } catch HistoryCatalogPinIssue.damaged {}
+        XCTAssertEqual(try Data(contentsOf: pin), corrupt)
+        try fm.removeItem(at: pin) // only our disposable local test receipt
+        let deleted = try await history.auditCatalog(in: session, validate: {})
+        XCTAssertEqual(deleted.observation, .noReference)
+        XCTAssertFalse(fm.fileExists(atPath: pin.path), "absence is not repaired implicitly or treated as complete")
+        try original.write(to: pin)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: pin.path)
+        let restored = try await history.auditCatalog(in: session, validate: {})
+        XCTAssertEqual(restored.observation, .preserved(prior: 4, added: 0))
+        XCTAssertEqual(otherClient.appendAttempts + anonymous.appendAttempts + changedRoot.appendAttempts, 0)
+    }
+
+    @MainActor
+    private func assertOtherSubjectDoesNotSharePin(_ drive: RetentionDiskFixture, evidence: Evidence,
+                                                   session: PackTrialLaunch.Session) async throws {
+        let switched = RetentionDiskFixture(root: drive.root, subject: "anonymous-other-subject")
+        switched.listing = .previouslyObserved([])
+        let account = try await WorkspaceHistory(drive: switched, root: evidence.historyRoot)
+        let report = try await account.auditCatalog(in: session, validate: {})
+        XCTAssertEqual(report.observation, .noReference)
+        XCTAssertEqual(switched.appendAttempts, 0)
     }
 
     private func runChild(_ id: UUID, _ phase: String) async throws {
@@ -284,5 +417,6 @@ final class WorkspaceRetentionRestartTests: XCTestCase {
         try await runChild(id, "seed")
         try await runChild(id, "audit")
         print("PASS retention restart: two branch drafts after hard restart; cold catalog cannot prove completeness; prior evidence detects missing physical copy; metadata and manifest alone miss corrupt block; audit writes/deletes 0")
+        print("PASS local catalog pin restart: same-count physical swap rejected; lost or damaged receipt not auto-written, root/client/subject isolated; read-only audit, Drive mutations 0")
     }
 }
