@@ -4,6 +4,7 @@ import Foundation
 /// exercises the same header and byte policies with an injected fixture I/O.
 final class FreefallPinnedDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let pin: FreefallDeploymentPin
+    private let scope: FreefallNativeInstallScope
     private let cancelled: () -> Bool
     private let condition = NSCondition()
     private let deadline = DispatchTime.now().uptimeNanoseconds + 180_000_000_000
@@ -15,8 +16,9 @@ final class FreefallPinnedDownload: NSObject, URLSessionDataDelegate, @unchecked
     private var finished = false
     private var failure: FreefallDeploymentError?
 
-    init(pin: FreefallDeploymentPin, cancelled: @escaping () -> Bool) {
+    init(pin: FreefallDeploymentPin, scope: FreefallNativeInstallScope, cancelled: @escaping () -> Bool) {
         self.pin = pin
+        self.scope = scope
         self.cancelled = cancelled
     }
 
@@ -32,8 +34,7 @@ final class FreefallPinnedDownload: NSObject, URLSessionDataDelegate, @unchecked
     func start() throws -> FreefallDeploymentHTTPHead {
         condition.lock()
         defer { condition.unlock() }
-        guard FreefallDeploymentPin.ReleaseGate.isEnabled, FreefallDeploymentPin.ReleaseGate.supportsThisHost,
-              pin == .auditedRelease, session == nil else { throw FreefallDeploymentError.badTransport }
+        guard scope.allowsPinnedHTTPS(pin), session == nil else { throw FreefallDeploymentError.badTransport }
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
