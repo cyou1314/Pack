@@ -54,12 +54,21 @@ struct RoomTeamProgress: Decodable, Equatable {
         }
     }
 
+    enum FrozenText: String, Decodable {
+        case sameText = "same_text"
+        case changed
+        case notDelivered = "not_delivered"
+        case excerptOnly = "excerpt_only"
+        case unknown
+    }
+
     struct BatchRow: Decodable, Equatable, Identifiable {
         let taskID: Int
         let progress: Observation
+        let frozenText: FrozenText?
         var id: Int { taskID }
         enum CodingKeys: String, CodingKey {
-            case taskID = "task_id", progress
+            case taskID = "task_id", progress, frozenText = "frozen_text"
         }
     }
 
@@ -81,6 +90,30 @@ struct RoomTeamProgress: Decodable, Equatable {
     let batch: [BatchRow]?
     let batchScope: BatchScope?
 
+    /// A frozen review can predate a revision. Never promote a text
+    /// comparison to approval; older Hubs provide no comparison at all.
+    var reviewWarning: String? {
+        guard let batch, let review = batch.last?.progress,
+              review.reviewTotal > 0 else { return nil }
+        guard review.reviewReady == review.reviewTotal else {
+            if review.reviewReady > 0 || ["review", "done"].contains(review.status) {
+                return "复核材料记录不完整，无法比对本批交稿。"
+            }
+            return nil
+        }
+        let warnings = batch.dropLast().compactMap { row -> String? in
+            let item = "分工 #\(row.taskID)"
+            switch row.frozenText ?? .unknown {
+            case .changed: return "\(item) 与复核时的文字不同，请核对新版。"
+            case .notDelivered: return "\(item) 当前未交稿，不能沿用旧复核。"
+            case .excerptOnly: return "\(item) 复核材料仅有节选，全文未比对。"
+            case .unknown: return "\(item) 无法比对复核时的文字。"
+            case .sameText: return nil
+            }
+        }
+        return warnings.isEmpty ? nil : warnings.joined(separator: "\n")
+    }
+
     /// Copyable metadata only. Never interpret an AI result as a command,
     /// reconstruct a missing receipt, or report a prior review as new approval.
     var deliveryText: String? {
@@ -90,13 +123,14 @@ struct RoomTeamProgress: Decodable, Equatable {
         let accepted = work.filter { $0.progress.status == "done" }.count
         let waiting = work.filter { $0.progress.status == "review" }.count
         var lines = ["分工 \(work.count) 项 · \(accepted) 项已验收 · \(waiting) 项已交稿，待验收"]
+        if let reviewWarning { lines.append(reviewWarning) }
         for row in batch {
             let label = row.progress.reviewTotal > 0 ? "另设复核" : "分工"
             let status = row.progress.status == "done" ? "Hub 标记已验收" : row.progress.stage
             lines.append("\(label) #\(row.taskID)：\(status)\n\(row.progress.dispatchNote)")
         }
         if let reviewer, reviewer.progress.reviewReady == reviewer.progress.reviewTotal {
-            lines.append("复核材料是当时冻结的版本，后续改稿不能视为已复核。")
+            lines.append("复核材料是当时冻结的版本，后续改稿不能视为已复核。比对仅限任务标题和交稿文字，不含附件，也不代表验收。")
         } else if reviewer == nil {
             lines.append("本批未另设复核。")
         }
@@ -192,6 +226,11 @@ struct RoomTeamProgressCard: View {
                             if let revision = p.checkpointRevision { Text("已保存检查点 · 第 \(revision) 版") }
                             if p.child == .returned { Text("子群已回传") }
                             Text(p.dispatchNote).foregroundStyle(.secondary)
+                            if let warning = receipt.reviewWarning {
+                                Label(warning, systemImage: "exclamationmark.triangle")
+                                    .foregroundStyle(.orange)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                             if let report = receipt.deliveryText {
                                 DisclosureGroup("本批交付单") {
                                     Text(verbatim: report)
