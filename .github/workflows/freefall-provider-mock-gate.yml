@@ -1,0 +1,48 @@
+name: Freefall mock provider boundary
+
+on:
+  push:
+    branches: [fixtures/freefall-mock-transport-20261216]
+
+permissions:
+  contents: read
+
+jobs:
+  mock-provider:
+    name: Pinned adapter / synthetic JPEG / no real network
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Check out Pack fixture (no credentials retained)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Read fixed MIT source only; do not install Freefall
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: walidboulanouar/freefall
+          ref: 3353e6265c6103ae8f437257df86f4077e17bda8
+          path: ff-source
+          persist-credentials: false
+      - name: Verify upstream sources, licenses, lock and synthetic JPEG
+        run: |
+          test "$(git -C ff-source rev-parse HEAD)" = 3353e6265c6103ae8f437257df86f4077e17bda8
+          env -i PATH="$PATH" python3 -I -B -S tools/freefall_provider_mock_gate.py ff-source --static-only
+      - name: Provision only upstream hash-pinned HTTPX wheels
+        run: |
+          python3 -c 'import sys; assert sys.version_info[:2] == (3, 12)'
+          python3 -m venv "$RUNNER_TEMP/freefall-httpx-venv"
+          mkdir "$RUNNER_TEMP/freefall-httpx-wheels"
+          PYTHON="$RUNNER_TEMP/freefall-httpx-venv/bin/python"
+          env -i PATH="$PATH" PIP_CONFIG_FILE=/dev/null "$PYTHON" -I -m pip --isolated download \
+            --disable-pip-version-check --no-input --no-deps --only-binary=:all: --require-hashes \
+            --index-url https://pypi.org/simple --dest "$RUNNER_TEMP/freefall-httpx-wheels" \
+            -r tools/freefall-provider-httpx.lock
+          env -i PATH="$PATH" PIP_CONFIG_FILE=/dev/null "$PYTHON" -I -m pip --isolated install \
+            --disable-pip-version-check --no-input --no-cache-dir --no-index --no-deps --only-binary=:all: --require-hashes \
+            --find-links "$RUNNER_TEMP/freefall-httpx-wheels" -r tools/freefall-provider-httpx.lock
+          env -i PATH="$PATH" "$PYTHON" -I -m pip --isolated check
+      - name: Run real upstream adapter against MockTransport only
+        run: |
+          env -i PATH="$PATH" "$RUNNER_TEMP/freefall-httpx-venv/bin/python" -I -B \
+            tools/freefall_provider_mock_gate.py ff-source
