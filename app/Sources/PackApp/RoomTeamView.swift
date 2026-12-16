@@ -64,6 +64,7 @@ struct RoomTeamButton: View {
     @State private var selected: PackRoomTeam?
 
     var body: some View {
+        TrialTeamAuditLauncher(state: state)
         Group {
             if let roster, roster.scoped, !roster.archived {
                 Button("群内分工…") { selected = roster }
