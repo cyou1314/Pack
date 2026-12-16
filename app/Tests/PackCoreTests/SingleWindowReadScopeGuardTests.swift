@@ -134,4 +134,77 @@ final class SingleWindowReadScopeGuardTests: XCTestCase {
         XCTAssertEqual(count, 1)
         if case .publish = scope.finish(pass, now: t) {} else { XCTFail("only winning read may complete") }
     }
+
+    func testCopiesMadeBeforeAcceptanceStillShareOneConsent() throws {
+        var scope = Scope()
+        let t = ContinuousClock().now
+        let source = UUID(), request = UUID(), frame = UUID()
+        scope.choose(1, sourceID: source)
+        let ticket = try XCTUnwrap(scope.start(requestID: request, now: t))
+        var alias = scope
+        let accepted = try XCTUnwrap(scope.accept(ticket, actualWindow: 1, sourceID: source, frameID: frame, now: t))
+        XCTAssertNil(alias.accept(ticket, actualWindow: 1, sourceID: source, frameID: frame, now: t))
+        XCTAssertTrue(accepted.claim(window: 1, sourceID: source, frameID: frame, requestID: request, now: t))
+        if case .publish = scope.finish(accepted, now: t) {} else { XCTFail("legitimate single result did not publish") }
+        if case .publish = alias.finish(accepted, now: t) { XCTFail("copy published after consumption") }
+    }
+
+    func testRevocationFromCopyInvalidatesIssuedPass() throws {
+        var scope = Scope()
+        let t = ContinuousClock().now
+        let source = UUID(), request = UUID(), frame = UUID()
+        scope.choose(1, sourceID: source)
+        let ticket = try XCTUnwrap(scope.start(requestID: request, now: t))
+        var alias = scope
+        let accepted = try XCTUnwrap(scope.accept(ticket, actualWindow: 1, sourceID: source, frameID: frame, now: t))
+        XCTAssertTrue(alias.deny(ticket))
+        XCTAssertFalse(accepted.claim(window: 1, sourceID: source, frameID: frame, requestID: request, now: t))
+        if case .publish = scope.finish(accepted, now: t) { XCTFail("copy published after revocation") }
+    }
+
+    func testAdaptersRacingFromScopeCopiesShareOneIssueFrameAndPublication() async throws {
+        var scope = Scope()
+        let t = ContinuousClock().now, source = UUID(), request = UUID(), frame = UUID()
+        scope.choose(1, sourceID: source)
+        let shared = scope
+        let tickets = await withTaskGroup(of: Optional<Scope.Ticket>.self, returning: [Scope.Ticket].self) { group in
+            for _ in 0..<12 {
+                group.addTask {
+                    var adapter = shared
+                    return adapter.start(requestID: request, now: t)
+                }
+            }
+            var found: [Scope.Ticket] = []
+            for await ticket in group { if let ticket { found.append(ticket) } }
+            return found
+        }
+        XCTAssertEqual(tickets.count, 1)
+        let ticket = try XCTUnwrap(tickets.first)
+        let passes = await withTaskGroup(of: Optional<Scope.FramePass>.self, returning: [Scope.FramePass].self) { group in
+            for _ in 0..<12 {
+                group.addTask {
+                    var adapter = shared
+                    return adapter.accept(ticket, actualWindow: 1, sourceID: source, frameID: frame, now: t)
+                }
+            }
+            var found: [Scope.FramePass] = []
+            for await pass in group { if let pass { found.append(pass) } }
+            return found
+        }
+        XCTAssertEqual(passes.count, 1)
+        let pass = try XCTUnwrap(passes.first)
+        XCTAssertTrue(pass.claim(window: 1, sourceID: source, frameID: frame, requestID: request, now: t))
+        let releases = await withTaskGroup(of: Scope.Finish.self, returning: Int.self) { group in
+            for _ in 0..<12 {
+                group.addTask {
+                    var adapter = shared
+                    return adapter.finish(pass, now: t)
+                }
+            }
+            var count = 0
+            for await finish in group { if finish == .publish { count += 1 } }
+            return count
+        }
+        XCTAssertEqual(releases, 1)
+    }
 }

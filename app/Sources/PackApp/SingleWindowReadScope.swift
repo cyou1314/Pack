@@ -5,7 +5,7 @@ import os
 /// This value type knows nothing about the OS, images, providers or controls.
 /// The trusted adapter must associate each delivery with its actual registered
 /// source; it must not reconstruct the identity from the requested window.
-struct SingleWindowReadScope<Window: Hashable & Sendable> {
+struct SingleWindowReadScope<Window: Hashable & Sendable>: Sendable {
     struct Selection: Equatable, Sendable {
         let window: Window
         let sourceID: UUID
@@ -24,7 +24,7 @@ struct SingleWindowReadScope<Window: Hashable & Sendable> {
         let frameID: UUID
         var deadline: ContinuousClock.Instant { ticket.deadline }
 
-        private enum State: Sendable { case ready, claimed, revoked }
+        private enum State: Sendable { case ready, claimed, consumed, revoked }
         private let use = OSAllocatedUnfairLock(initialState: State.ready)
 
         static func == (lhs: Self, rhs: Self) -> Bool {
@@ -51,6 +51,14 @@ struct SingleWindowReadScope<Window: Hashable & Sendable> {
             now < deadline && use.withLock { $0 == .claimed }
         }
 
+        fileprivate func consume() -> Bool {
+            use.withLock {
+                guard $0 == .claimed else { return false }
+                $0 = .consumed
+                return true
+            }
+        }
+
         fileprivate func revoke() { use.withLock { $0 = .revoked } }
 
         func admits(window: Window, sourceID: UUID, frameID: UUID, requestID: UUID) -> Bool {
@@ -59,9 +67,9 @@ struct SingleWindowReadScope<Window: Hashable & Sendable> {
         }
     }
 
-    enum Finish: Equatable { case publish, expired, ignored }
+    enum Finish: Equatable, Sendable { case publish, expired, ignored }
 
-    private enum Active {
+    private enum Active: Sendable {
         case waiting(Ticket)
         case recognizing(FramePass)
 
@@ -73,58 +81,78 @@ struct SingleWindowReadScope<Window: Hashable & Sendable> {
         }
     }
 
-    private(set) var selected: Selection?
-    private var active: Active?
+    private struct Storage: Sendable {
+        var selected: Selection?
+        var active: Active?
+    }
+
+    // Deliberately one shared owner even when SwiftUI or an adapter copies this
+    // handle. No independent waiting slot or frame pass can be minted by a copy.
+    private let table = OSAllocatedUnfairLock(initialState: Storage())
+
+    var selected: Selection? { table.withLock { $0.selected } }
 
     mutating func choose(_ window: Window, sourceID: UUID) {
-        clear()
-        selected = Selection(window: window, sourceID: sourceID)
+        table.withLock { state in
+            Self.reset(&state)
+            state.selected = Selection(window: window, sourceID: sourceID)
+        }
     }
 
-    mutating func clear() {
-        selected = nil
-        cancelRequest()
-    }
+    mutating func clear() { table.withLock { Self.reset(&$0) } }
 
     /// User changed their question without changing source.
-    mutating func cancelRequest() {
-        if case .some(.recognizing(let pass)) = active { pass.revoke() }
-        active = nil
+    mutating func cancelRequest() { table.withLock { Self.cancel(&$0) } }
+
+    private static func reset(_ state: inout Storage) {
+        state.selected = nil
+        cancel(&state)
+    }
+
+    private static func cancel(_ state: inout Storage) {
+        if case .some(.recognizing(let pass)) = state.active { pass.revoke() }
+        state.active = nil
     }
 
     mutating func start(requestID: UUID, now: ContinuousClock.Instant) -> Ticket? {
-        guard active == nil, let selected else { return nil }
-        let ticket = Ticket(selection: selected, requestID: requestID, deadline: now.advanced(by: .seconds(8)))
-        active = .waiting(ticket)
-        return ticket
+        table.withLock { state in
+            guard state.active == nil, let selected = state.selected else { return nil }
+            let ticket = Ticket(selection: selected, requestID: requestID, deadline: now.advanced(by: .seconds(8)))
+            state.active = .waiting(ticket)
+            return ticket
+        }
     }
 
     /// An old callback cannot invalidate a newer attempt. A delivery bearing the
     /// current ticket but from the wrong source invalidates this selection.
     mutating func accept(_ ticket: Ticket, actualWindow: Window, sourceID: UUID,
                          frameID: UUID, now: ContinuousClock.Instant) -> FramePass? {
-        guard case .some(.waiting(let expected)) = active, ticket == expected else { return nil }
-        guard now < ticket.deadline, ticket.selection == selected,
-              ticket.selection.window == actualWindow, ticket.selection.sourceID == sourceID else {
-            clear()
-            return nil
+        table.withLock { state in
+            guard case .some(.waiting(let expected)) = state.active, ticket == expected else { return nil }
+            guard now < ticket.deadline, ticket.selection == state.selected,
+                  ticket.selection.window == actualWindow, ticket.selection.sourceID == sourceID else {
+                Self.reset(&state)
+                return nil
+            }
+            let pass = FramePass(ticket: ticket, frameID: frameID)
+            state.active = .recognizing(pass)
+            return pass
         }
-        let pass = FramePass(ticket: ticket, frameID: frameID)
-        active = .recognizing(pass)
-        return pass
     }
 
     /// Separately check the active pass before showing even a positive result.
     /// The pass is consumed regardless of whether the local engine found text.
     mutating func finish(_ pass: FramePass, now: ContinuousClock.Instant) -> Finish {
-        guard case .some(.recognizing(let expected)) = active, pass == expected else { return .ignored }
-        guard now < pass.ticket.deadline else {
-            clear()
-            return .expired
+        table.withLock { state in
+            guard case .some(.recognizing(let expected)) = state.active, pass == expected else { return .ignored }
+            guard now < pass.ticket.deadline else {
+                Self.reset(&state)
+                return .expired
+            }
+            guard pass.consume() else { return .ignored }
+            state.active = nil
+            return .publish
         }
-        guard pass.canDeliver(at: now) else { return .ignored }
-        cancelRequest()
-        return .publish
     }
 
     @discardableResult
@@ -135,8 +163,10 @@ struct SingleWindowReadScope<Window: Hashable & Sendable> {
 
     @discardableResult
     mutating func deny(_ ticket: Ticket) -> Bool {
-        guard active?.ticket == ticket else { return false }
-        clear()
-        return true
+        table.withLock { state in
+            guard state.active?.ticket == ticket else { return false }
+            Self.reset(&state)
+            return true
+        }
     }
 }
