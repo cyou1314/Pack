@@ -172,6 +172,9 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         let unclaimed = try await RoomTeamProgress.read(owner, room: roomID, task: ids[0])
         XCTAssertEqual(unclaimed.progress?.dispatch, .notClaimed)
         XCTAssertEqual(unclaimed.progress?.assignee, "script")
+        XCTAssertEqual(unclaimed.batch?.map(\.taskID), ids, "Original launch membership and order")
+        XCTAssertTrue(unclaimed.deliveryText?.contains("分工 3 项 · 0 项已验收 · 0 项已交稿") == true)
+        XCTAssertTrue(unclaimed.deliveryText?.contains("独立复核 #\(ids[3])：等待独立复核材料") == true)
         XCTAssertNil(unclaimed.progress?.checkpointRevision)
         let unopened = try await RoomTeamProgress.read(owner, room: roomID, task: ids[3])
         XCTAssertEqual(unopened.progress?.reviewTotal, 3)
@@ -217,6 +220,14 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         XCTAssertEqual(Set(visible.keys), ["status", "assignee", "handoff_awaiting", "checkpoint_revision",
                                          "dispatch", "review_total", "review_ready", "child"])
         XCTAssertFalse(visible.values.contains { ($0 as? String)?.contains(text) == true })
+        let batchRows = try XCTUnwrap(progressPayload["batch"] as? [[String: Any]])
+        XCTAssertEqual(batchRows.compactMap { $0["task_id"] as? Int }, ids)
+        for row in batchRows {
+            XCTAssertEqual(Set(row.keys), ["task_id", "progress"])
+            let state = try XCTUnwrap(row["progress"] as? [String: Any])
+            XCTAssertEqual(Set(state.keys), Set(visible.keys).subtracting(["assignee"]))
+        }
+        XCTAssertTrue(pendingProgress.deliveryText?.contains("不要重新派发") == true)
         var stale = save
         stale["body"] = "不得覆盖已经确认的检查点"
         try await rejected("revision changed") { try await script.roomWorkerCall("task_team_checkpoint", stale) }
@@ -277,6 +288,8 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         XCTAssertEqual(handoff.progress?.stage, "等待领取接力；子群尚未回传")
         XCTAssertEqual(handoff.progress?.assignee, "standby")
         XCTAssertEqual(handoff.progress?.dispatch, .uncertain)
+        XCTAssertEqual(handoff.batch?.map { $0.progress.dispatch }, [.uncertain, .resultRecorded, .resultRecorded, .uncertain])
+        XCTAssertTrue(handoff.deliveryText?.contains("分工 #\(scriptID)：等待领取接力；子群尚未回传") == true)
         // Model a lost launch receipt using the same reservation helper and
         // pinned request form as AppState. No result from this send clears it.
         let localDir = root.appendingPathComponent("Trial", isDirectory: true)
@@ -399,6 +412,10 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         let delivered = try await RoomTeamProgress.read(currentOwner, room: roomID, task: reviewID)
         XCTAssertEqual(delivered.progress?.dispatch, .resultRecorded)
         XCTAssertEqual(delivered.progress?.stage, "已验收")
+        XCTAssertEqual(delivered.batch?.map(\.taskID), ids, "A different launch must not contaminate this delivery")
+        XCTAssertTrue(delivered.deliveryText?.contains("独立复核 #\(reviewID)：已验收") == true)
+        XCTAssertTrue(delivered.deliveryText?.contains("分工 3 项 · 0 项已验收 · 3 项已交稿，待验收") == true)
+        XCTAssertTrue(delivered.deliveryText?.contains("后续改稿不能视为已复核") == true)
         let beforePossible = try await relaunchedLocal.reserve(client: currentOwner, roomID: roomID, operationID: UUID()) { true }
         let unresolved = try relaunchedLocal.markAttempt(beforePossible)
         let absent = try await RoomTeamDispatchRecovery.lookup(client: currentOwner, roomID: roomID,
@@ -478,6 +495,7 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         XCTAssertEqual(try legacyPlan.taskIDs(oldToolStillExists).count, 1)
         print("PASS legacy floor: v1 absent never falls back to existing legacy write tool")
         print("PASS unresolved team launch: prepared cancel, offline no retry, archived receipt, same-URL replacement denied; zero provider calls")
+        print("PASS room-team delivery: original batch only, metadata redaction, held task status, independent review separate from work acceptance")
         print("PASS room-team progress: safe same-room metadata and revoked credentials; wait for child, handoff, and independent review; zero provider calls")
     }
 }

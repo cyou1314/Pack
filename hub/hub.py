@@ -3781,7 +3781,11 @@ def build_server():
                 raise ValueError("forbidden: active room owner or dispatcher required")
             room_team.require_room(conn, dict(owner), room_id)
             room_team.active(conn, room_id)
-            return room_team.progress(conn, room_id, task_id, _now())
+            now = _now()
+            receipt = room_team.progress(conn, room_id, task_id, now)
+            if receipt["progress"] is not None:
+                receipt["batch"] = room_team.batch_progress(conn, room_id, task_id, now)
+            return receipt
         finally:
             conn.close()
 

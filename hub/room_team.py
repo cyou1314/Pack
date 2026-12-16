@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS room_team_moves (
     digest TEXT NOT NULL,
     snapshot TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_room_team_operations_room ON room_team_operations(room_id);
 CREATE TABLE IF NOT EXISTS room_team_lanes (
     task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
     primary_id INTEGER NOT NULL REFERENCES members(id),
@@ -562,6 +563,41 @@ def progress(conn, room_id, task_id, now):
         "checkpoint_revision": row["revision"], "dispatch": dispatch, "review_total": total, "review_ready": ready,
         "child": ("returned" if row["returned"] is not None else "waiting") if row["child_id"] else "none",
     }
+    return output
+
+
+def batch_progress(conn, room_id, task_id, now):
+    """The original operation's bounded exact membership, not a search by title."""
+    rows = conn.execute("""
+        SELECT o.task_ids
+        FROM room_team_operations o
+        JOIN json_each(CASE WHEN json_valid(o.task_ids) THEN o.task_ids ELSE '[]' END) j
+        WHERE o.room_id=? AND j.type='integer' AND j.value=?
+        LIMIT 2
+    """, (room_id, task_id)).fetchall()
+    if not rows:
+        return None
+    if len(rows) != 1:
+        raise ValueError("ambiguous room team delivery")
+    ids = json.loads(rows[0]["task_ids"])
+    if (not isinstance(ids, list) or not 1 <= len(ids) <= MAX_LANES
+            or any(type(i) is not int or i <= 0 for i in ids)
+            or len(set(ids)) != len(ids) or task_id not in ids):
+        raise ValueError("invalid room team delivery")
+    output = []
+    for other_id in ids:
+        info = progress(conn, room_id, other_id, now)["progress"]
+        if info is None:
+            raise ValueError("delivery includes an unmanaged task")
+        # Do not return any result, checkpoint text, routing notes or member
+        # identities in the batch. The per-task card retains its normal view.
+        state = dict(info)
+        del state["assignee"]
+        output.append({"task_id": other_id, "progress": state})
+    reviewers = [r for r in output if r["progress"]["review_total"]]
+    if (len(reviewers) > 1 or (reviewers and
+            (reviewers[0]["task_id"] != ids[-1] or reviewers[0]["progress"]["review_total"] != len(ids) - 1))):
+        raise ValueError("unverified room team review linkage")
     return output
 
 

@@ -54,13 +54,44 @@ struct RoomTeamProgress: Decodable, Equatable {
         }
     }
 
+    struct BatchRow: Decodable, Equatable, Identifiable {
+        let taskID: Int
+        let progress: Observation
+        var id: Int { taskID }
+        enum CodingKeys: String, CodingKey {
+            case taskID = "task_id", progress
+        }
+    }
+
     let version: Int
     let roomID: Int
     let taskID: Int
     let progress: Observation?
+    let batch: [BatchRow]?
+
+    /// Copyable metadata only. Never interpret an AI result as a command,
+    /// reconstruct a missing receipt, or report a prior review as new approval.
+    var deliveryText: String? {
+        guard let batch, !batch.isEmpty else { return nil }
+        let work = batch.filter { $0.progress.reviewTotal == 0 }
+        let reviewer = batch.first { $0.progress.reviewTotal > 0 }
+        let accepted = work.filter { $0.progress.status == "done" }.count
+        let waiting = work.filter { $0.progress.status == "review" }.count
+        var lines = ["分工 \(work.count) 项 · \(accepted) 项已验收 · \(waiting) 项已交稿，待验收"]
+        for row in batch {
+            let label = row.progress.reviewTotal > 0 ? "独立复核" : "分工"
+            lines.append("\(label) #\(row.taskID)：\(row.progress.stage)\n\(row.progress.dispatchNote)")
+        }
+        if let reviewer, reviewer.progress.reviewReady == reviewer.progress.reviewTotal {
+            lines.append("复核材料是当时冻结的版本，后续改稿不能视为已复核。")
+        } else if reviewer == nil {
+            lines.append("本批未设独立复核。")
+        }
+        return lines.joined(separator: "\n\n")
+    }
 
     enum CodingKeys: String, CodingKey {
-        case version, progress
+        case version, progress, batch
         case roomID = "room_id", taskID = "task_id"
     }
 
@@ -74,12 +105,24 @@ struct RoomTeamProgress: Decodable, Equatable {
               data.keys.contains("progress") else {
             throw HubError.badResponse("invalid team progress receipt")
         }
+        func valid(_ p: Observation) -> Bool {
+            p.reviewTotal >= 0 && p.reviewTotal <= 5 && (0...p.reviewTotal).contains(p.reviewReady)
+                && (p.checkpointRevision.map({ $0 > 0 }) ?? true)
+        }
         if let p = value.progress {
-            guard p.reviewTotal >= 0, p.reviewTotal <= 5, (0...p.reviewTotal).contains(p.reviewReady),
-                  p.checkpointRevision.map({ $0 > 0 }) ?? true,
-                  !p.handoffAwaiting || p.assignee?.isEmpty == false else {
+            guard valid(p), !p.handoffAwaiting || p.assignee?.isEmpty == false else {
                 throw HubError.badResponse("invalid team progress fields")
             }
+        }
+        if let batch = value.batch {
+            let ids = batch.map(\.taskID)
+            let reviewers = batch.filter { $0.progress.reviewTotal > 0 }
+            guard value.progress != nil, (1...6).contains(ids.count), ids.contains(task),
+                  ids.allSatisfy({ $0 > 0 }), ids.count == Set(ids).count,
+                  batch.allSatisfy({ $0.progress.assignee == nil && valid($0.progress) }),
+                  reviewers.count <= 1,
+                  reviewers.first.map({ $0.taskID == ids.last && $0.progress.reviewTotal == ids.count - 1 }) ?? true
+            else { throw HubError.badResponse("invalid team delivery") }
         }
         return value
     }
@@ -118,6 +161,13 @@ struct RoomTeamProgressCard: View {
                             if let revision = p.checkpointRevision { Text("已保存检查点 · 第 \(revision) 版") }
                             if p.child == .returned { Text("子群已回传") }
                             Text(p.dispatchNote).foregroundStyle(.secondary)
+                            if let report = receipt.deliveryText {
+                                DisclosureGroup("本批交付单") {
+                                    Text(verbatim: report)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .textSelection(.enabled)
+                                }
+                            }
                         } else {
                             Text("普通任务，没有群内分工记录。").foregroundStyle(.secondary)
                         }
