@@ -37,8 +37,9 @@ private final class CoordinatorDrive: HistoryTransport {
 }
 
 final class WorkspaceCoordinatorTests: XCTestCase {
-    private func snapshot() throws -> HistoryContent {
-        let header = WorkspaceHeader(id: String(repeating: "d", count: 32), drafts: [:], seen: [:],
+    private func snapshot(_ draft: String? = nil) throws -> HistoryContent {
+        let header = WorkspaceHeader(id: String(repeating: "d", count: 32),
+                                     drafts: draft.map { ["main": $0] } ?? [:], seen: [:],
                                      room: "main", repository: nil)
         var data = try JSONEncoder().encode(header)
         data.append(10)
@@ -104,6 +105,98 @@ final class WorkspaceCoordinatorTests: XCTestCase {
         XCTAssertEqual(exports, 2)
         coordinator.stop()
         print("PASS sync coordinator: offline GET backoff, lost manifest ACK paused, read-only retry, one revision")
+    }
+
+    @MainActor
+    func testRetentionReadRecheckPinsBothBranchesAndPhysicalCopies() async throws {
+        let key = "pack-test-retention-" + UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: key))
+        defer { store.removePersistentDomain(forName: key) }
+        let coordinator = HistoryCoordinator(preferences: PackPreferences(launch: .regular, store: store))
+        let drive = CoordinatorDrive()
+        let journal = try await WorkspaceHistory(drive: drive, root: drive.root)
+        let original = try snapshot("common")
+        let base = try await journal.backup(original, cursor: nil, graph: journal.list())
+        let selected = try await journal.backup(snapshot("local"), cursor: base, graph: journal.list())
+        let remote = try await journal.backup(snapshot("offline edit elsewhere"), cursor: base, graph: journal.list())
+        coordinator.save(selected, journal)
+        let outside = try XCTUnwrap(drive.catalog.first { $0.name == remote.id })
+        let copied = PackDrive.File(id: "duplicate-physical-file", name: outside.name,
+                                    appProperties: outside.appProperties, createdTime: nil)
+        drive.catalog.append(copied)
+        drive.data[copied.id] = try XCTUnwrap(drive.data[outside.id])
+        try await coordinator.refreshListing(journal, validate: {})
+        func plan() throws -> WorkspaceRetentionPlan {
+            WorkspaceRetentionPlan(graph: try XCTUnwrap(coordinator.graph), cursor: coordinator.cursor,
+                review: coordinator.review, busy: coordinator.busy, needsCheck: coordinator.requiresCheck,
+                possibleUnconfirmedWrites: coordinator.possibleUnconfirmedWrites)
+        }
+        let known = try plan()
+        XCTAssertEqual(known.versions, 3)
+        XCTAssertEqual(known.branches, 2)
+        XCTAssertEqual(known.ancestors, 1)
+        XCTAssertEqual(known.repeatedRecords, 1)
+        XCTAssertEqual(known.estimatedSlots, HistoryGraph.writeLimit - 4)
+
+        let records = drive.catalog
+        let files = drive.data
+        drive.catalog.removeAll { $0.id == copied.id }
+        let paging = try await journal.list()
+        XCTAssertEqual(paging.tips, [selected.id, remote.id])
+        XCTAssertEqual(paging.byID.count, known.versions)
+        do {
+            try await coordinator.refreshListing(journal, validate: {})
+            XCTFail("same logical heads may not hide a previously seen physical record")
+        } catch HistoryIssue.changed {}
+        XCTAssertEqual(try plan().state, .needsCheck)
+        XCTAssertNil(try plan().estimatedSlots)
+        XCTAssertEqual(coordinator.cursor, selected)
+
+        // Reappearance under a different file ID does not reestablish the old
+        // receipt, even if logical topology and number of records now match.
+        drive.catalog.append(.init(id: "replacement-file", name: copied.name,
+                                   appProperties: copied.appProperties, createdTime: nil))
+        let replacement = try await journal.list()
+        XCTAssertEqual(replacement.recordCount, 4)
+        do {
+            try await coordinator.recheckListing(journal, validate: {})
+            XCTFail("replacing a known physical copy cannot acknowledge it")
+        } catch HistoryIssue.changed {}
+        XCTAssertNil(try plan().estimatedSlots)
+        XCTAssertFalse(coordinator.automatic)
+
+        drive.catalog = Array(records.reversed())
+        try await coordinator.recheckListing(journal, validate: {})
+        XCTAssertEqual(try plan().estimatedSlots, known.estimatedSlots)
+        XCTAssertEqual(coordinator.cursor, selected)
+        XCTAssertEqual(drive.data, files, "refresh and recheck must be read-only and must not publish")
+        XCTAssertEqual(drive.catalog.map(\.id), Array(records.map(\.id).reversed()))
+
+        // A lost write receipt keeps the last pinned catalog. A fresh complete
+        // listing may restore an estimate, but must not imply no old writes.
+        let local = try snapshot("unconfirmed")
+        drive.loseAck = true
+        await coordinator.runBackup(journal, scheduled: false, validate: {}, snapshot: { local })
+        XCTAssertEqual(try plan().state, .needsCheck)
+        XCTAssertTrue(try plan().possibleUnconfirmedWrites)
+        XCTAssertNil(try plan().estimatedSlots)
+        let acknowledged = drive.catalog
+        let acknowledgedBytes = drive.data
+        drive.loseAck = false
+        try await coordinator.recheckListing(journal, validate: {})
+        XCTAssertTrue(try plan().possibleUnconfirmedWrites)
+        XCTAssertTrue(try plan().detail.contains("不能证明未发布分块不存在"))
+        XCTAssertEqual(coordinator.cursor, selected, "readonly recheck cannot move a local baseline")
+        XCTAssertFalse(coordinator.automatic)
+        XCTAssertEqual(drive.data, acknowledgedBytes)
+        XCTAssertEqual(drive.catalog.map(\.id), acknowledged.map(\.id))
+        for version in [base, selected, remote] {
+            let graph = try XCTUnwrap(coordinator.graph)
+            let entry = try XCTUnwrap(graph.byID[version.id])
+            let content = try await journal.content(entry)
+            XCTAssertEqual(try content.baseline(), version.baseline)
+        }
+        print("PASS retention entry: fork, base, duplicate receipt, lost ACK and offline revisions preserved; incomplete list blocks estimate; read-only recheck never writes")
     }
 
     @MainActor

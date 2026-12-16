@@ -96,6 +96,36 @@ final class WorkspaceRetentionPlanTests: XCTestCase {
         }
     }
 
+    func testUnconfirmedSyncWithholdsEstimateUntilReadOnlyRecheck() throws {
+        let base = revision("base", file: "private-original")
+        let copy = revision("base", file: "private-duplicate")
+        let left = revision("left", ["base"])
+        let right = revision("right", ["base"])
+        let graph = try HistoryGraph([left, right, base, copy])
+        let reordered = try HistoryGraph([right, left, copy, base])
+        XCTAssertTrue(reordered.preservesCatalog(graph))
+        let substitute = try HistoryGraph([right, left, base, revision("base", file: "replacement")])
+        XCTAssertEqual(substitute.tips, graph.tips)
+        XCTAssertEqual(substitute.recordCount, graph.recordCount)
+        XCTAssertFalse(substitute.preservesCatalog(graph))
+        let missing = try HistoryGraph([left, right, base])
+        XCTAssertFalse(missing.preservesCatalog(graph))
+        XCTAssertThrowsError(try HistoryGraph([base, revision("foreign", file: "private-original")]))
+
+        let held = WorkspaceRetentionPlan(graph: graph, cursor: nil, review: nil, busy: false,
+                                         needsCheck: true, possibleUnconfirmedWrites: true)
+        XCTAssertEqual(held.state, .needsCheck)
+        XCTAssertNil(held.estimatedSlots)
+        XCTAssertTrue(held.detail.contains("未确认"))
+        XCTAssertTrue(held.detail.contains("本预览不会上传或删除"))
+        let confirmedList = WorkspaceRetentionPlan(graph: reordered, cursor: nil, review: nil, busy: false,
+                                                  needsCheck: false, possibleUnconfirmedWrites: true)
+        XCTAssertEqual(confirmedList.state, .cached)
+        XCTAssertEqual(confirmedList.estimatedSlots, HistoryGraph.writeLimit - 4)
+        XCTAssertTrue(confirmedList.detail.contains("不能证明未发布分块不存在"))
+        XCTAssertFalse((confirmedList.title + confirmedList.detail + held.detail).contains("private-"))
+    }
+
     func testEmptyCatalogAndScopeCopy() throws {
         let empty = plan(try HistoryGraph([]))
         XCTAssertEqual(empty.versions, 0)
