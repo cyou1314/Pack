@@ -670,7 +670,7 @@ def move_batch(conn, room_id, task_id, recipient, confirm, now, pinned):
     if saved:
         if saved["recipient"] != recipient or (confirm and confirm != saved["digest"]):
             raise ValueError("已移交的批次只能补发给原设备")
-        return {"snapshot": json.loads(saved["snapshot"]), "digest": saved["digest"], "moved": True}
+        return {"snapshot": json.loads(saved["snapshot"]), "digest": saved["digest"], "moved": True, "fresh_stop": False}
 
     summary = conn.execute("SELECT data FROM room_summaries WHERE room_id=?", (room_id,)).fetchone()
     prior_memory = origin(conn, ids[0])
@@ -723,4 +723,6 @@ def move_batch(conn, room_id, task_id, recipient, confirm, now, pinned):
                 raise ValueError("任务状态已变化，请重新预览")
         conn.execute("INSERT INTO room_team_moves VALUES(?,?,?,?)",
                      (ids[0], recipient, digest, json.dumps(snapshot, ensure_ascii=False)))
-    return {"snapshot": snapshot, "digest": digest, "moved": bool(confirm)}
+    # Set only for the call that atomically stopped the source. A replay is
+    # never authority to issue another external Drive POST.
+    return {"snapshot": snapshot, "digest": digest, "moved": bool(confirm), "fresh_stop": bool(confirm)}

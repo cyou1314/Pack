@@ -147,6 +147,7 @@ final class HubPresenceSession {
               Set(receipt.devices.map(\.id)).count == receipt.devices.count,
               receipt.devices.allSatisfy({ Self.valid($0.id) && (-1...90_000).contains($0.age) }),
               receipt.devices.contains(where: { $0.id == self.id }) == (action != "disconnect"),
+              action != "revoke" || !receipt.devices.contains(where: { $0.id == target }),
               (action == "disconnect" ? receipt.next.isEmpty : Self.valid(receipt.next))
         else { throw Problem.invalid }
         ticket = receipt.next
@@ -215,7 +216,7 @@ final class HubPresenceMonitor: ObservableObject {
                 try Task.checkCancellation()
                 guard let self, self.active === channel else { return }
                 self.busy = false
-                self.note = ""
+                self.note = action == "revoke" ? "本机 Hub 已回执：该试用会话的心跳资格已撤销。Google 名录未作更改。" : ""
                 try await Task.sleep(for: .seconds(30))
                 guard !Task.isCancelled, self.active === channel else { return }
                 self.update(channel, action: "beat")
@@ -273,10 +274,14 @@ struct HubPresencePanel: View {
                 .font(.caption).foregroundStyle(.secondary)
             if let channel = monitor.active {
                 TimelineView(.periodic(from: .now, by: 2)) { _ in
+                    let age = channel.observed.duration(to: ContinuousClock().now)
+                    let recent = channel.devices.contains { $0.id == channel.id && $0.recent(elapsed: age) }
+                    Text(recent ? "本机 Hub：近 90 秒的心跳已核对" : "本机 Hub：心跳未核对或已过期")
+                        .font(.caption)
                     ForEach(channel.devices) { peer in
                         HStack {
                             Text((peer.id == channel.id ? "本次 " : "会话 ") + String(peer.id.prefix(8)))
-                            Text(peer.recent(elapsed: channel.observed.duration(to: ContinuousClock().now))
+                            Text(peer.recent(elapsed: age)
                                  ? "近 90 秒有心跳" : "已登记 · 活跃未知")
                             if peer.id != channel.id {
                                 Button("撤销此会话") { selection = Selection(peer: peer.id, channel: channel) }
@@ -287,6 +292,8 @@ struct HubPresencePanel: View {
                 }
                 Button("停止并退出") { monitor.stop() }
             } else {
+                Text(currentScope == nil ? "本机 Hub：连接或群主身份未核对" : "本机 Hub：尚未核对本次心跳")
+                    .font(.caption)
                 Button("确认开启本机心跳…") { requested = monitor.prepare(currentScope) }
                     .disabled(currentScope == nil)
             }

@@ -101,7 +101,12 @@ async def main():
     # ---------- 工具面 ----------
     entries = await tools_of(disp)
     tools = [tool.name for tool in entries]
-    check("工具数 90", len(tools) == 90 and len(set(tools)) == 90, f"got {len(tools)}")
+    check("工具数 91", len(tools) == 91 and len(set(tools)) == 91, f"got {len(tools)}")
+    move = next((tool for tool in entries if tool.name == "room_team_move_v1"), None)
+    move_schema = move.inputSchema if move else {}
+    check("新版停源需要全部原范围字段",
+          set(move_schema.get("properties", {})) == set(move_schema.get("required", []))
+          == {"room_id", "task_id", "recipient", "confirm", "expected_instance", "expected_actor"})
     entry = next((tool for tool in entries if tool.name == "room_team_progress"), None)
     schema = entry.inputSchema if entry else {}
     fields = schema.get("properties", {})
