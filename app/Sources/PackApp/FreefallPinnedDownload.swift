@@ -32,7 +32,8 @@ final class FreefallPinnedDownload: NSObject, URLSessionDataDelegate, @unchecked
     func start() throws -> FreefallDeploymentHTTPHead {
         condition.lock()
         defer { condition.unlock() }
-        guard pin == .auditedRelease, session == nil else { throw FreefallDeploymentError.badTransport }
+        guard FreefallDeploymentPin.ReleaseGate.isEnabled, FreefallDeploymentPin.ReleaseGate.supportsThisHost,
+              pin == .auditedRelease, session == nil else { throw FreefallDeploymentError.badTransport }
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false

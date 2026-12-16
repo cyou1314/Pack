@@ -1,8 +1,8 @@
 import Darwin
 import Foundation
 
-/// Adapter contract under review. None of its live transport, DiskImages
-/// attachment or user-home operations are wired to Pack in this draft.
+/// Adapter contract. The native driver is compiled but impossible to activate
+/// while the source-controlled Freefall release gate is closed.
 protocol FreefallDeploymentIO {
     func checkDestinationIsAbsent() throws
     func makePrivateSameVolumeStage() throws -> FreefallDeploymentTransaction.Stage
@@ -63,8 +63,8 @@ struct FreefallDeploymentTransaction {
         }
     }
 
-    // The calling application must not dispatch this to a live adapter until
-    // the release gate is satisfied. Current callers are fixture tests only.
+    // Fixture tests inject their own I/O. The real service and driver each
+    // enforce the independently held source-controlled release gate.
     static func run(confirmed: ExplicitConfirmation, pin: FreefallDeploymentPin,
                     io: any FreefallDeploymentIO, isCancelled: () -> Bool = { false }) throws {
         func checkCancellation() throws {
@@ -121,9 +121,9 @@ struct FreefallDeploymentTransaction {
     }
 }
 
-/// Pure argv plan for the native adapter. No shell and no call to hdiutil in
-/// this draft. Only the adapter's owned stage URLs may be passed after its
-/// descriptor/volume checks; it must independently inspect the mounted volume.
+/// Pure argv plan for the dormant native adapter. No shell. Only the adapter's
+/// owned stage URLs may be passed after descriptor/volume checks; its native
+/// result must independently prove the expected mount.
 enum FreefallDeploymentMacPrimitives {
     static let hdiutil = "/usr/bin/hdiutil"
 
@@ -145,5 +145,28 @@ enum FreefallDeploymentMacPrimitives {
             if errno == EEXIST || errno == ENOTEMPTY { throw FreefallDeploymentError.targetExists }
             throw FreefallDeploymentError.unsafeStage
         }
+    }
+}
+
+/// An attempted native command stays unresolved until the operation's positive
+/// evidence is checked. A thrown process result or cancellation cannot clear
+/// it; cleanup must leave the private on-disk marker alone in that case.
+struct FreefallDeploymentStageSafety {
+    enum Operation: Equatable { case attach, copy, detach }
+    private(set) var pending: Operation?
+    var mayCleanupKnownLeaves: Bool { pending == nil }
+
+    func mayRemoveOnlyKnownLeaves(_ observedNames: Set<String>) -> Bool {
+        mayCleanupKnownLeaves && observedNames.isSubset(of: ["release.dmg", "mounted"])
+    }
+
+    mutating func begin(_ operation: Operation) throws {
+        guard pending == nil else { throw FreefallDeploymentError.cleanupBeforeCommit }
+        pending = operation
+    }
+
+    mutating func resolveAfterPositiveEvidence(_ operation: Operation) throws {
+        guard pending == operation else { throw FreefallDeploymentError.cleanupBeforeCommit }
+        pending = nil
     }
 }

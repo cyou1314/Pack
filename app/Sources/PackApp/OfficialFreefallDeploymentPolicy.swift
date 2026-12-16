@@ -25,6 +25,13 @@ struct FreefallDeploymentPin: Equatable {
     /// acceptance establish the no-launch, quarantine and atomic-copy gates.
     enum ReleaseGate {
         static let isEnabled = false
+        static var supportsThisHost: Bool {
+            #if arch(arm64)
+            ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 14
+            #else
+            false
+            #endif
+        }
         static let holdExplanation = "发行校验值已核对。实际安装、隔离挂载和系统安全标记还未在获准环境验收，暂不开放安装。"
     }
 }
@@ -32,7 +39,7 @@ struct FreefallDeploymentPin: Equatable {
 enum FreefallDeploymentError: Error, Equatable {
     case invalidConsent, targetExists, unsafeStage, badTransport, oversize
     case assetMismatch, unsafeMount, invalidBundle, cleanupBeforeCommit
-    case cancelled, committedButUnverified
+    case cancelled, committedButUnverified, previousStageNeedsAttention
 }
 
 struct FreefallDeploymentHTTPHead {

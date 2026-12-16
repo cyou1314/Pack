@@ -239,6 +239,40 @@ final class OfficialFreefallDeploymentTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath: source.path))
     }
 
+    func testUncertainAttachCopyOrDetachRetainsTheStageWithoutRetrying() throws {
+        for command: FreefallDeploymentStageSafety.Operation in [.attach, .copy, .detach] {
+            var safety = FreefallDeploymentStageSafety()
+            XCTAssertTrue(safety.mayRemoveOnlyKnownLeaves(["release.dmg", "mounted"]))
+            try safety.begin(command)
+            // Cancellation/process timeout leaves this unresolved. A stale
+            // or different acknowledgement cannot clear the barrier.
+            XCTAssertFalse(safety.mayRemoveOnlyKnownLeaves(["release.dmg", "mounted"]))
+            let wrong: FreefallDeploymentStageSafety.Operation = command == .attach ? .detach : .attach
+            XCTAssertThrowsError(try safety.resolveAfterPositiveEvidence(wrong))
+            XCTAssertThrowsError(try safety.begin(command))
+            XCTAssertEqual(safety.pending, command)
+            try safety.resolveAfterPositiveEvidence(command)
+            XCTAssertTrue(safety.mayRemoveOnlyKnownLeaves(["release.dmg", "mounted"]))
+            XCTAssertFalse(safety.mayRemoveOnlyKnownLeaves(["release.dmg", "Freefall.app"]))
+            XCTAssertFalse(safety.mayRemoveOnlyKnownLeaves(["unexpected"]))
+        }
+    }
+
+    func testUncertainResultBlocksASecondWindowOrReopenedPaneInTheSameProcess() {
+        for outcome: FreefallDeploymentOutcome in [.cleanupPending, .installedCleanupPending, .unableToConfirmInstall] {
+            XCTAssertTrue(outcome.blocksRetry)
+            let lock = FreefallDeploymentInterlock()
+            XCTAssertTrue(lock.tryStart())
+            XCTAssertFalse(lock.tryStart())
+            lock.finish(as: outcome)
+            XCTAssertFalse(lock.tryStart())
+        }
+        let ordinaryCancel = FreefallDeploymentInterlock()
+        XCTAssertTrue(ordinaryCancel.tryStart())
+        ordinaryCancel.finish(as: .cancelled)
+        XCTAssertTrue(ordinaryCancel.tryStart())
+    }
+
     func testBundleRelativeLinksRefuseEscapeAbsoluteDanglingAndLoop() {
         let items: [String: FreefallNativeBundleAudit.Entry] = [
             "bin": .directory, "bin/real": .regular(size: 3, mode: 0o755, digest: "synthetic"),

@@ -50,8 +50,9 @@ struct OfficialFreefallView: View {
         Text("固定下载官方 Freefall 0.2.0（Apple 芯片，约 151 MB），只安装到当前用户的 ~/Applications。不会覆盖、启动或替你授予权限；首次打开仍由 macOS 检查。")
         HStack {
             Button("下载安装 Freefall 0.2.0") { startDeployment() }
-                .disabled(!FreefallDeploymentPin.ReleaseGate.isEnabled ||
-                          deploymentCancellation != nil || status != .notFoundInStandardFolders)
+                .disabled(!FreefallDeploymentPin.ReleaseGate.isEnabled || !FreefallDeploymentPin.ReleaseGate.supportsThisHost ||
+                          deploymentCancellation != nil || deploymentResult?.blocksRetry == true ||
+                          status != .notFoundInStandardFolders)
             if let cancellation = deploymentCancellation {
                 Button("取消") { cancellation.cancel() }
             }
@@ -81,8 +82,9 @@ struct OfficialFreefallView: View {
     }
 
     private func startDeployment() {
-        guard FreefallDeploymentPin.ReleaseGate.isEnabled,
-              deploymentCancellation == nil, status == .notFoundInStandardFolders else { return }
+        guard FreefallDeploymentPin.ReleaseGate.isEnabled, FreefallDeploymentPin.ReleaseGate.supportsThisHost,
+              deploymentCancellation == nil, deploymentResult?.blocksRetry != true,
+              status == .notFoundInStandardFolders else { return }
         let cancellation = FreefallDeploymentCancellation()
         deploymentCancellation = cancellation
         deploymentResult = nil

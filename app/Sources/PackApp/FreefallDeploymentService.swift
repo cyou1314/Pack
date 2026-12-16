@@ -20,13 +20,53 @@ final class FreefallDeploymentCancellation: @unchecked Sendable {
 enum FreefallDeploymentOutcome: Sendable {
     case waitingForNativeAcceptance, installed, installedCleanupPending
     case existingInstall, cancelled, notInstalled, cleanupPending, unableToConfirmInstall
+
+    var blocksRetry: Bool {
+        switch self {
+        case .cleanupPending, .unableToConfirmInstall, .installedCleanupPending: true
+        default: false
+        }
+    }
+}
+
+final class FreefallDeploymentInterlock: @unchecked Sendable {
+    private let lock = NSLock()
+    private enum State: Equatable { case idle, active, hold }
+    private var state: State = .idle
+
+    func tryStart() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard state == .idle else { return false }
+        state = .active
+        return true
+    }
+
+    func finish(as outcome: FreefallDeploymentOutcome) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard state == .active else { return }
+        state = outcome.blocksRetry ? .hold : .idle
+    }
 }
 
 enum FreefallDeploymentService {
+    private static let interlock = FreefallDeploymentInterlock()
+
     static func afterExplicitClick(cancellation: FreefallDeploymentCancellation) -> FreefallDeploymentOutcome {
-        guard FreefallDeploymentPin.ReleaseGate.isEnabled else { return .waitingForNativeAcceptance }
+        guard FreefallDeploymentPin.ReleaseGate.isEnabled, FreefallDeploymentPin.ReleaseGate.supportsThisHost
+        else { return .waitingForNativeAcceptance }
+        guard interlock.tryStart() else { return .cleanupPending }
+        let outcome = perform(cancellation: cancellation)
+        interlock.finish(as: outcome)
+        return outcome
+    }
+
+    private static func perform(cancellation: FreefallDeploymentCancellation) -> FreefallDeploymentOutcome {
         let pin = FreefallDeploymentPin.auditedRelease
-        let io = FreefallNativeDeployment(cancelled: { cancellation.isCancelled })
+        guard let io = try? FreefallNativeDeployment(cancelled: { cancellation.isCancelled }) else {
+            return .waitingForNativeAcceptance
+        }
         do {
             try FreefallDeploymentTransaction.run(
                 confirmed: .init(version: pin.version, destination: FreefallDeploymentPin.destinationLabel, appWillNotOpen: true),
@@ -41,6 +81,7 @@ enum FreefallDeploymentService {
             switch error {
             case FreefallDeploymentError.targetExists: return .existingInstall
             case FreefallDeploymentError.cancelled: return .cancelled
+            case FreefallDeploymentError.previousStageNeedsAttention: return .cleanupPending
             default: return .notInstalled
             }
         }
