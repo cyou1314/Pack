@@ -353,10 +353,18 @@ async def scenario(port, dispatcher):
     move = dict(room_id=room_id, task_id=remaining, recipient="a" * 64)
     denied(await send("outsider", "room_team_move", **move))
     denied(await send("owner", "room_team_move", **move))
+    async def stop_handoff(preview, caller="dispatcher"):
+        scope = preview["handoff"]
+        return await send(caller, "room_team_move_v1", **move, confirm=preview["digest"],
+                          expected_instance=scope["instance"], expected_actor=scope["actor"])
+
     before = confirmed(await send("dispatcher", "room_team_move", **move))
-    assert not before["moved"] and len(before["snapshot"]["items"]) == 3
+    assert not before["moved"] and not before["handoff"]["fresh_stop"] and len(before["snapshot"]["items"]) == 3
+    denied(await stop_handoff(before, "owner"))
+    denied(await stop_handoff(before, "outsider"))
+    denied(await send("dispatcher", "room_team_move", **move, confirm=before["digest"]))  # legacy is read-only
     akey = confirmed(await send("muse-a", "task_claim", task_id=finished))["claim_token"]
-    denied(await send("dispatcher", "room_team_move", **move, confirm=before["digest"]))
+    denied(await stop_handoff(before))
     confirmed(await send("muse-a", "task_complete", task_id=finished, claim_token=akey, result="Accepted evidence"))
     denied(await send("dispatcher", "room_team_move", **move))
     confirmed(await send("dispatcher", "task_review", task_id=finished, approve=True))
@@ -366,16 +374,19 @@ async def scenario(port, dispatcher):
     await quota("muse-b", 100)
     confirmed(await send("muse-b", "task_block", task_id=remaining, claim_token=bkey, reason="quota",
                          fail_class="quota", verified_not_sent=True))
-    denied(await send("dispatcher", "room_team_move", **move, confirm=before["digest"]))
+    denied(await stop_handoff(before))
     preview = confirmed(await send("dispatcher", "room_team_move", **move))
     batch = preview["snapshot"]
     assert len(batch["items"]) == 2 and batch["items"][1]["review"]
     assert batch["items"][0]["checkpoint"] == "Resume at section 4"
     assert "Accepted evidence" in batch["memory"] and "Room-only decision" in batch["memory"]
     assert "Global legacy" not in str(batch) and bkey not in str(batch)
-    committed = confirmed(await send("dispatcher", "room_team_move", **move, confirm=preview["digest"]))
-    assert committed["moved"] and committed["snapshot"] == batch
-    assert confirmed(await send("dispatcher", "room_team_move", **move)) == committed
+    committed = confirmed(await stop_handoff(preview))
+    assert committed["moved"] and committed["snapshot"] == batch and committed["handoff"]["fresh_stop"]
+    replay = confirmed(await stop_handoff(preview))
+    readonly = confirmed(await send("dispatcher", "room_team_move", **move))
+    assert replay == readonly == {**committed, "handoff": {**committed["handoff"], "fresh_stop": False}}
+    print("PASS handoff stop contract: legacy readonly, original guarded stop, replay yields no fresh upload proof")
     denied(await send("dispatcher", "room_team_move", **{**move, "recipient": "b" * 64}))
     denied(await send("dispatcher", "task_release", task_id=remaining))
     denied(await send("muse-c", "task_claim", task_id=waiting))

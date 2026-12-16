@@ -1157,14 +1157,16 @@ final class AppState: ObservableObject {
         return response
     }
 
-    func moveTeam(room: Int, task: Int, recipient: String, confirm: String = "") async throws -> GoogleRoomReceipt {
+    func moveTeam(room: Int, task: Int, recipient: String, confirm: String = "",
+                  source: GoogleRoomReceipt.HandoffProof? = nil) async throws -> GoogleRoomReceipt {
         guard let client, rooms.contains(where: { $0.id == room && $0.name == currentRoom }) else {
             throw GoogleConnectionError.unavailable
         }
         let scope = collaborationScope
-        let result = try await client.roomWorkerCall("room_team_move", [
-            "room_id": room, "task_id": task, "recipient": recipient, "confirm": confirm
-        ])
+        let result = try await GoogleRoomHandoffRoute.call(room: room, task: task, recipient: recipient,
+                                                          confirm: confirm, source: source) { tool, arguments in
+            try await client.roomWorkerCall(tool, arguments)
+        }
         guard scope == collaborationScope else { throw GoogleConnectionError.unavailable }
         let receipt = try JSONDecoder().decode(GoogleRoomReceipt.self, from: JSONSerialization.data(withJSONObject: result))
         try receipt.snapshot.validate()
