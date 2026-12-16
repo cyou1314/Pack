@@ -549,11 +549,12 @@ private struct AgentExtensionReleaseSheet: View {
 }
 
 @MainActor
-private struct AgentExtensionRehearsalView: View {
+struct AgentExtensionRehearsalView: View {
     let template: AgentWorkflowTemplate
+    var rehearsal: AgentExtensionRehearsal? = nil
 
     var body: some View {
-        if let preview = try? AgentExtensionRehearsal(template: template) {
+        if let preview = rehearsal ?? (try? AgentExtensionRehearsal(template: template)) {
             DisclosureGroup("本机演练通过 · 查看权限与模拟交付") {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("仅用合成表单和模拟回执检查流程，不读外部资料、不调用模型。")
@@ -572,7 +573,7 @@ private struct AgentExtensionRehearsalView: View {
 }
 
 @MainActor
-private struct AgentExtensionEditorView: View {
+struct AgentExtensionEditorView: View {
     @ObservedObject var state: AppState
     let knownSkills: [String]
     let expectedRepositoryID: Int64?
