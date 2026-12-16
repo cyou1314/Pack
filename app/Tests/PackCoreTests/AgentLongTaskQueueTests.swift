@@ -535,6 +535,8 @@ final class AgentLongTaskQueueTests: XCTestCase {
         try await reopened.skipUncertain(id)
         let skipped = try await reopened.report(id)
         XCTAssertTrue(skipped.contains("1. Source-01.md（已跳过） · 发送前已取消"))
+        XCTAssertFalse(skipped.contains("第 1 项已跳过，费用仍待核"))
+        XCTAssertFalse(skipped.contains("可从第 2 项继续"))
         let calls = await fixture.provider.calls
         XCTAssertTrue(calls.isEmpty)
     }
@@ -562,6 +564,19 @@ final class AgentLongTaskQueueTests: XCTestCase {
         XCTAssertEqual(skipped.snapshot.phase, .paused)
         XCTAssertTrue(skipped.next.contains("从第 3 项继续") && skipped.next.contains("可能产生费用"))
         XCTAssertEqual(skipped.items.map(\.evidence), [.saved, .uncertain, .notSent])
+        XCTAssertTrue(skipped.next.contains("第 2 项已跳过，费用仍待核"))
+        XCTAssertTrue(skipped.next.contains("查服务商记录和账单") && skipped.next.contains("不要重发该项"))
+        XCTAssertTrue(skipped.next.contains("从第 3 项继续（尚未发送）"))
+        let afterSkip = try fixture.workspace().queue
+        await afterSkip.restore()
+        let restoredSheet = try await afterSkip.delivery(id)
+        XCTAssertEqual(restoredSheet.next, skipped.next)
+        let exported = try await afterSkip.report(id)
+        XCTAssertTrue(exported.contains(skipped.next))
+        let beforeResumeCalls = await fixture.provider.calls
+        XCTAssertEqual(beforeResumeCalls, prior)
+        let beforeResumeCosts = await afterSkip.costs(jobID: id)
+        XCTAssertEqual(beforeResumeCosts.filter { $0.state == .unknown }.count, 1)
         try await reopened.resume(id)
         await reopened.waitForWorker()
         let final = try await snapshot(reopened)
