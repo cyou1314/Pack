@@ -1179,11 +1179,9 @@ final class AppState: ObservableObject {
             throw HubError.badResponse("Room changed")
         }
         let scope = collaborationScope
-        var arguments: [String: Any] = [
-            "room_id": roomID, "title": title, "brief": brief, "lanes": work.map(\.arguments),
-            "delegate": delegate, "operation_id": operation.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        ]
-        if let reviewer { arguments["reviewer"] = reviewer.arguments }
+        let dispatch = RoomTeamDispatch(roomID: roomID, title: title, brief: brief, work: work,
+                                        reviewer: reviewer, delegate: delegate, operation: operation)
+        var arguments = dispatch.arguments
         if let transfer {
             try transfer.validate()
             guard operation == transfer.operation, work.count + (reviewer == nil ? 0 : 1) == transfer.items.count else {
@@ -1196,10 +1194,10 @@ final class AppState: ObservableObject {
             arguments["api_members"] = workers.map { $0.target.binding.memberName }
         }
         let response = try await client.call(name: "room_team_launch", args: arguments)
-        guard scope == collaborationScope, intVal(response["room_id"]) == roomID,
-              let taskIDs = response["task_ids"] as? [Int], taskIDs.count == work.count + (reviewer == nil ? 0 : 1) else {
+        guard scope == collaborationScope else {
             throw HubError.badResponse("Team operation receipt could not be verified")
         }
+        let taskIDs = try dispatch.taskIDs(response)
         let batch = RoomAPIBatch(operation: operation, roomID: roomID, title: title, brief: brief,
                                  budget: budget, deadline: Date().addingTimeInterval(7200))
         let items = work + (reviewer.map { [$0] } ?? [])
