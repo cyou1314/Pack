@@ -1,0 +1,74 @@
+name: Verify Freefall v0.2.0 checksum list only (one time)
+on:
+  push:
+    branches: [evidence/freefall-v020-checksum-20261216-once]
+permissions: {}
+jobs:
+  checksum-text-only:
+    if: github.event.created && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Verify official 363-byte SHA256SUMS asset, never the DMG
+        run: |
+          python3 -I - <<'PY'
+          import hashlib, http.client, re, ssl, sys
+          from urllib.parse import urlsplit
+
+          ORIGIN = "https://github.com/walidboulanouar/freefall/releases/download/v0.2.0/SHA256SUMS"
+          SIZE = 363
+          SUMS_DIGEST = "4c900bbd101381747b3ebbcca7121540ff9348785d152abe9af80daa7c2ffc20"
+          DMG_DIGEST = "f0b67141e14a2848ac3d886cc4d5a43937eef42269bdf50be07e1dd6ce6d0eb2"
+          REPOSITORY_ID = "1497050842"
+
+          def fetch_once(parts):
+              if parts.scheme != "https" or parts.port is not None or parts.username is not None or parts.password is not None or parts.fragment:
+                  raise ValueError("bad authority")
+              if parts.hostname not in {"github.com", "release-assets.githubusercontent.com"}:
+                  raise ValueError("unknown host")
+              conn = http.client.HTTPSConnection(parts.hostname, timeout=10, context=ssl.create_default_context())
+              try:
+                  target = parts.path + ("?" + parts.query if parts.query else "")
+                  conn.request("GET", target, headers={
+                      "Accept": "text/plain, application/octet-stream",
+                      "Accept-Encoding": "identity",
+                      "User-Agent": "Pack-public-checksum-verification/1",
+                  })
+                  response = conn.getresponse()
+                  if parts.hostname == "github.com":
+                      locations = [v for k, v in response.getheaders() if k.lower() == "location"]
+                      if response.status != 302 or len(locations) != 1 or len(locations[0]) > 8192:
+                          raise ValueError("unexpected official response")
+                      return urlsplit(locations[0])
+                  if response.status != 200:
+                      raise ValueError("unexpected CDN response")
+                  headers = {}
+                  for key, value in response.getheaders():
+                      headers.setdefault(key.lower(), []).append(value)
+                  if headers.get("content-length") != [str(SIZE)] or headers.get("content-encoding", ["identity"]) != ["identity"]:
+                      raise ValueError("unexpected size or coding")
+                  if headers.get("transfer-encoding"):
+                      raise ValueError("unexpected transfer coding")
+                  return response.read(SIZE + 1)
+              finally:
+                  conn.close()
+
+          try:
+              cdn = fetch_once(urlsplit(ORIGIN))
+              if cdn.netloc != "release-assets.githubusercontent.com" or not re.fullmatch(
+                  r"/github-production-release-asset(?:-[0-9a-f]{6})?/" + REPOSITORY_ID + r"/[0-9a-f-]{36}", cdn.path
+              ) or not cdn.query:
+                  raise ValueError("unexpected official CDN path")
+              data = fetch_once(cdn)
+              if len(data) != SIZE or hashlib.sha256(data).hexdigest() != SUMS_DIGEST:
+                  raise ValueError("checksum text not pinned")
+              rows = [line for line in data.decode("ascii").splitlines() if line.split()[-1:] == ["Freefall-macOS.dmg"]]
+              if len(rows) != 1 or rows[0].split() != [DMG_DIGEST, "Freefall-macOS.dmg"]:
+                  raise ValueError("DMG row differed")
+          except Exception:
+              print("FAIL: official checksum-text evidence not verified; no installer download attempted")
+              sys.exit(1)
+          print("PASS: official SHA256SUMS asset 887424159 (363 bytes) matched its metadata SHA-256")
+          print("PASS: the one Freefall-macOS.dmg row matched official asset 887410912 metadata SHA-256")
+          print("No disk image was downloaded, mounted, installed or executed.")
+          PY
