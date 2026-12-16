@@ -469,6 +469,54 @@ def release_ready_reviews(conn, source_task_id, now):
                      (now, reviewer["id"]))
 
 
+def progress(conn, room_id, task_id, now):
+    """Snapshot metadata only; never include checkpoint text or dispatch authority."""
+    row = conn.execute("""
+        SELECT t.id,t.status,t.attempts,m.name AS assignee,l.task_id AS lane,
+               c.revision,x.room_id AS child_id,x.return_message_id AS returned
+        FROM tasks t
+        LEFT JOIN room_team_lanes l ON l.task_id=t.id
+        LEFT JOIN members m ON m.id=t.assignee AND m.removed_at IS NULL
+        LEFT JOIN room_task_checkpoints c ON c.task_id=t.id
+        LEFT JOIN room_teams x ON x.parent_task_id=t.id
+        WHERE t.id=? AND t.room_id=?
+    """, (task_id, room_id)).fetchone()
+    if not row:
+        raise ValueError("task is not in the selected room")
+    output = {"version": 1, "room_id": room_id, "task_id": task_id, "progress": None}
+    if row["lane"] is None:
+        return output
+    total, ready = conn.execute("""
+        SELECT COUNT(*),COUNT(snapshot) FROM room_team_review_inputs
+        WHERE reviewer_task_id=?
+    """, (task_id,)).fetchone()
+    pending = row["status"] == "claimed" and conn.execute("""
+        SELECT 1 FROM task_transfers WHERE task_id=? AND to_member=? AND status='pending'
+        AND (expires_at IS NULL OR expires_at>?)
+    """, (task_id, row["assignee"], now)).fetchone()
+    recorded = conn.execute("""
+        SELECT 1 FROM runs WHERE task_id=?
+        UNION ALL SELECT 1 FROM room_team_api_slots WHERE task_id=? AND dispatched_at IS NOT NULL
+        LIMIT 1
+    """, (task_id, task_id)).fetchone()
+    # Old/non-API workers need not register runs. Only never-claimed work is
+    # marked so; after any claim, missing receipts cannot imply no dispatch.
+    if row["status"] in ("review", "done"):
+        dispatch = "result_recorded"
+    elif recorded:
+        dispatch = "execution_recorded"
+    elif row["status"] == "open" and row["attempts"] == 0 and not pending:
+        dispatch = "not_claimed"
+    else:
+        dispatch = "uncertain"
+    output["progress"] = {
+        "status": row["status"], "assignee": row["assignee"], "handoff_awaiting": bool(pending),
+        "checkpoint_revision": row["revision"], "dispatch": dispatch, "review_total": total, "review_ready": ready,
+        "child": ("returned" if row["returned"] is not None else "waiting") if row["child_id"] else "none",
+    }
+    return output
+
+
 def child_result_pending(conn, task_id):
     """The same write transaction must guard the parent completion."""
     return conn.execute(

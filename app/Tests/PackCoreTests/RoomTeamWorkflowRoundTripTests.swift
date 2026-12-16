@@ -159,6 +159,16 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         }
         let launched = try await owner.call(name: "room_team_launch", args: args)
         let ids = try dispatch.taskIDs(launched)
+        let unclaimed = try await RoomTeamProgress.read(owner, room: roomID, task: ids[0])
+        XCTAssertEqual(unclaimed.progress?.dispatch, .notClaimed)
+        XCTAssertEqual(unclaimed.progress?.assignee, "script")
+        XCTAssertNil(unclaimed.progress?.checkpointRevision)
+        let unopened = try await RoomTeamProgress.read(owner, room: roomID, task: ids[3])
+        XCTAssertEqual(unopened.progress?.reviewTotal, 3)
+        XCTAssertEqual(unopened.progress?.reviewReady, 0)
+        try await rejected("room owner or dispatcher") {
+            try await outsider.roomWorkerCall("room_team_progress", ["room_id": roomID, "task_id": ids[0]])
+        }
         let replay = try await owner.call(name: "room_team_launch", args: args)
         XCTAssertEqual(try dispatch.taskIDs(replay), ids)
         XCTAssertEqual(replay["replayed"] as? Bool, true)
@@ -188,6 +198,15 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         let repeated = try await script.roomWorkerCall("task_team_checkpoint", save)
         XCTAssertEqual(saved["revision"] as? Int, 1)
         XCTAssertEqual(repeated["revision"] as? Int, 1)
+        let pendingProgress = try await RoomTeamProgress.read(owner, room: roomID, task: scriptID)
+        XCTAssertEqual(pendingProgress.progress?.dispatch, .uncertain)
+        XCTAssertEqual(pendingProgress.progress?.checkpointRevision, 1)
+        XCTAssertTrue(pendingProgress.progress?.dispatchNote.contains("不要重新派发") == true)
+        let progressPayload = try await owner.roomWorkerCall("room_team_progress", ["room_id": roomID, "task_id": scriptID])
+        let visible = try XCTUnwrap(progressPayload["progress"] as? [String: Any])
+        XCTAssertEqual(Set(visible.keys), ["status", "assignee", "handoff_awaiting", "checkpoint_revision",
+                                         "dispatch", "review_total", "review_ready", "child"])
+        XCTAssertFalse(visible.values.contains { ($0 as? String)?.contains(text) == true })
         var stale = save
         stale["body"] = "不得覆盖已经确认的检查点"
         try await rejected("revision changed") { try await script.roomWorkerCall("task_team_checkpoint", stale) }
@@ -199,6 +218,11 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         let childReceipt = try await script.roomWorkerCall("task_team_child_create", childArgs)
         let childRoomID = try XCTUnwrap(childReceipt["room_id"] as? Int)
         let childTaskID = try XCTUnwrap((childReceipt["task_ids"] as? [Int])?.first)
+        let awaitingChild = try await RoomTeamProgress.read(owner, room: roomID, task: scriptID)
+        XCTAssertEqual(awaitingChild.progress?.child, .waiting)
+        try await rejected("not in the selected room") {
+            try await owner.roomWorkerCall("room_team_progress", ["room_id": childRoomID, "task_id": scriptID])
+        }
         let duplicateChild = try await script.roomWorkerCall("task_team_child_create", childArgs)
         XCTAssertEqual(duplicateChild["room_id"] as? Int, childRoomID)
         XCTAssertEqual(duplicateChild["task_ids"] as? [Int], [childTaskID])
@@ -212,6 +236,10 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         for (name, id) in zip(["continuity", "format"], ids.dropFirst().prefix(2)) {
             let worker = try client(name)
             let token = try await claim(worker, id)
+            _ = try await worker.roomWorkerCall("run_start", ["task_id": id, "claim_token": token])
+            let observed = try await RoomTeamProgress.read(owner, room: roomID, task: id)
+            XCTAssertEqual(observed.progress?.dispatch, .executionRecorded)
+            XCTAssertTrue(observed.progress?.dispatchNote.contains("不要重新派发") == true)
             _ = try await complete(worker, id, token, name + " v1 evidence")
         }
         try await rejected("wait for the child") {
@@ -234,6 +262,10 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         let blocked = try await script.roomWorkerCall("task_block", ["task_id": scriptID, "claim_token": lease,
             "reason": "fake quota", "fail_class": "quota", "verified_not_sent": true])
         XCTAssertEqual(blocked["relayed_to"] as? String, "standby")
+        let handoff = try await RoomTeamProgress.read(owner, room: roomID, task: scriptID)
+        XCTAssertEqual(handoff.progress?.handoffAwaiting, true)
+        XCTAssertEqual(handoff.progress?.assignee, "standby")
+        XCTAssertEqual(handoff.progress?.dispatch, .uncertain)
         try await rejected("not the current holder") {
             try await script.roomWorkerCall("task_team_checkpoint", save)
         }
@@ -242,6 +274,9 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         defer { stop(restarted) }
         url = try await endpoint(root, process: restarted)
         let replacement = try client("standby")
+        let currentOwner = try client("owner")
+        let reopened = try await RoomTeamProgress.read(currentOwner, room: roomID, task: scriptID)
+        XCTAssertEqual(reopened, handoff)
         let accepted = try await replacement.roomWorkerCall("task_accept_transfer", ["task_id": scriptID])
         let resumedToken = try XCTUnwrap(accepted["claim_token"] as? String)
         let restored = try await context(replacement, scriptID, resumedToken)
@@ -267,6 +302,9 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         let messages = try XCTUnwrap(reports["messages"] as? [[String: Any]])
         let returns = messages.filter { ($0["body"] as? String)?.contains("Child evidence") == true }
         XCTAssertEqual(returns.compactMap { $0["id"] as? Int }, [returnID])
+        let returned = try await RoomTeamProgress.read(currentOwner, room: roomID, task: scriptID)
+        XCTAssertEqual(returned.progress?.child, .returned)
+        XCTAssertEqual(returned.progress?.handoffAwaiting, false)
 
         let finalEvidence = "原文第 2 镜：¡No!；待核 No.；证据消息 #\(returnID)"
         _ = try await complete(replacement, scriptID, resumedToken, finalEvidence)
@@ -277,6 +315,9 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         XCTAssertEqual(inputs.compactMap { $0["task_id"] as? Int }, Array(ids.prefix(3)))
         let expectedExcerpts = [finalEvidence, "continuity v1 evidence", "format v1 evidence"]
         XCTAssertEqual(inputs.compactMap { $0["excerpt"] as? String }, expectedExcerpts)
+        let frozen = try await RoomTeamProgress.read(currentOwner, room: roomID, task: reviewID)
+        XCTAssertEqual(frozen.progress?.reviewReady, 3)
+        XCTAssertEqual(frozen.progress?.reviewTotal, 3)
 
         // Do not rewrite the earlier review evidence if an earlier task is
         // sent back and delivers a newer result after this review has started.
@@ -295,9 +336,16 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         }
         let confirmed = try await newDispatcher.roomWorkerCall("task_review", ["task_id": reviewID, "approve": true])
         XCTAssertEqual(confirmed["status"] as? String, "done")
+        let delivered = try await RoomTeamProgress.read(currentOwner, room: roomID, task: reviewID)
+        XCTAssertEqual(delivered.progress?.dispatch, .resultRecorded)
+        XCTAssertEqual(delivered.progress?.stage, "已验收")
+        _ = try await newDispatcher.roomWorkerCall("member_token_rotate", ["name": "owner"])
+        try await rejected("unauthorized") {
+            try await currentOwner.roomWorkerCall("room_team_progress", ["room_id": roomID, "task_id": reviewID])
+        }
         try await rejected("not in review") {
             try await newDispatcher.roomWorkerCall("task_review", ["task_id": reviewID, "approve": true])
         }
-        print("PASS room-team: planned lanes, exact replay, durable handoff, child return gate, frozen independent review, explicit acceptance; zero provider calls")
+        print("PASS room-team progress: safe same-room metadata and revoked credentials; wait for child, handoff, and independent review; zero provider calls")
     }
 }

@@ -1104,6 +1104,7 @@ private struct ChatTaskDetail: View {
             Divider()
             Text("执行者：\(task.assignee ?? "未指派") · 尝试次数：\(task.attempts)").font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.subText)
             if let lease = task.leaseExpires { Text("租约到期：\(Date(timeIntervalSince1970: lease).formatted())").font(DesignTokens.fontSmall) }
+            RoomTeamProgressCard(state: state, task: task)
             Text("五步时间线").font(DesignTokens.fontTitle)
             ForEach([("创建", "task_create"), ("认领", "task_claim"), ("执行", "run_start"), ("交活", "task_complete"), ("验收", "task_review")], id: \.1) { label, action in
                 let event = state.taskEvents.last { ($0["action"] as? String) == action }
