@@ -301,6 +301,11 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         XCTAssertThrowsError(try local.cancelPrepared(attempted))
         _ = try await RoomTeamDispatchRecovery.dispatch(client: owner, pending: attempted, arguments: lost.arguments)
         XCTAssertEqual(try local.pending(), attempted)
+        let markerData = try Data(contentsOf: localDir.appendingPathComponent("Agents/.room-team-pending-v1"))
+        let file = try XCTUnwrap(JSONSerialization.jsonObject(with: markerData) as? [String: Any])
+        XCTAssertEqual(Set(file.keys), ["version", "operationID", "scope", "stage"])
+        let fileScope = try XCTUnwrap(file["scope"] as? [String: Any])
+        XCTAssertEqual(Set(fileScope.keys), ["hubID", "actorID", "roomID"])
         try await rejected("not the current holder") {
             try await script.roomWorkerCall("task_team_checkpoint", save)
         }
@@ -327,7 +332,7 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         let recoveredRows = try XCTUnwrap(recoveredBoard["tasks"] as? [[String: Any]])
         let onlyOriginal = recoveredRows.filter { ($0["title"] as? String)?.hasPrefix("Lost-receipt fixture") == true }
         XCTAssertEqual(onlyOriginal.compactMap { $0["id"] as? Int }, originalReceipt.taskIDs)
-        XCTAssertEqual(try relaunchedLocal.pending(), held, "Lookup is not permission to unlock")
+        XCTAssertEqual(try relaunchedLocal.pending(), attempted, "Lookup is not permission to unlock")
         try relaunchedLocal.clear(attempted) // Represents explicit acknowledgment of verified receipt.
         XCTAssertNil(try relaunchedLocal.pending())
         let reopened = try await RoomTeamProgress.read(currentOwner, room: roomID, task: scriptID)
