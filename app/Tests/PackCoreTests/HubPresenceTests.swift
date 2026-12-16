@@ -12,6 +12,50 @@ final class HubPresenceTests: XCTestCase {
     }
 
     @MainActor
+    private func scope(_ session: PackTrialLaunch.Session, roomGeneration: Int = 1, clientGeneration: Int = 1,
+                       url: String = PackTrialLaunch.hubURL) -> HubPresenceMonitor.StartScope {
+        .init(session: session, target: AgentRoomReplyTarget(roomID: 1, room: "fixture",
+            hubURL: url, clientGeneration: clientGeneration, roomGeneration: roomGeneration))
+    }
+
+    @MainActor
+    func testStartConfirmationCannotCrossRoomConnectionOrTrial() throws {
+        let trial = PackTrialLaunch.Session(workspace: URL(fileURLWithPath: "/isolation"), id: "trial")
+        let other = PackTrialLaunch.Session(workspace: URL(fileURLWithPath: "/another"), id: "other")
+        let monitor = HubPresenceMonitor()
+        let original = scope(trial)
+        var opens = 0
+        @MainActor func open(_ scope: HubPresenceMonitor.StartScope) throws -> HubPresenceSession {
+            opens += 1
+            throw HubPresenceSession.Problem.inactive
+        }
+        XCTAssertNil(monitor.prepare(nil))
+        XCTAssertNil(monitor.prepare(scope(trial, url: "https://example.invalid")))
+        let changed: [HubPresenceMonitor.StartScope?] = [
+            nil, scope(other), scope(trial, roomGeneration: 2), scope(trial, clientGeneration: 2)
+        ]
+        for target in changed {
+            let consent = try XCTUnwrap(monitor.prepare(original))
+            monitor.start(consent, current: target, open: open)
+            monitor.start(consent, current: original, open: open) // ABA cannot revive the consumed ticket.
+        }
+        XCTAssertEqual(opens, 0)
+        let superseded = try XCTUnwrap(monitor.prepare(original))
+        let current = try XCTUnwrap(monitor.prepare(original))
+        XCTAssertNotEqual(superseded, current)
+        monitor.start(superseded, current: original, open: open)
+        XCTAssertEqual(opens, 0)
+        monitor.stop()
+        monitor.start(current, current: original, open: open)
+        XCTAssertEqual(opens, 0, "disconnect/disappearance clears unconsumed consent")
+        let fresh = try XCTUnwrap(monitor.prepare(original))
+        monitor.start(fresh, current: original, open: open)
+        monitor.start(fresh, current: original, open: open)
+        XCTAssertEqual(opens, 1)
+        print("PASS local presence consent: stale room/trial/connection, superseded review, cancellation and replay rejected")
+    }
+
+    @MainActor
     func testPackagedHubPresence() async throws {
         guard let folder = ProcessInfo.processInfo.environment["PACK_TEST_LOCAL_PRESENCE"] else {
             throw XCTSkip("requires temporary packaged trial Hub")
@@ -103,6 +147,68 @@ final class HubPresenceTests: XCTestCase {
         try await fresh.perform("register")
         try await fresh.perform("disconnect")
         XCTAssertTrue(fresh.devices.isEmpty)
+        // Drive the real monitor and short-lived local Hub lease. Simulate
+        // one accepted heartbeat whose reply never reached the App.
+        let monitor = HubPresenceMonitor()
+        let approvedScope = scope(selected)
+        var actions: [String] = []
+        var lost: [String: String] = [:]
+        var registrations = 0
+        var loseBeat = true
+        @MainActor func channel(_ scope: HubPresenceMonitor.StartScope) -> HubPresenceSession {
+            HubPresenceSession(session: scope.session) { packet, proof in
+                let json = try JSONSerialization.jsonObject(with: Data(packet.utf8)) as? [String: String]
+                let action = try XCTUnwrap(json?["action"])
+                actions.append(action)
+                if action == "register" { registrations += 1 }
+                let args = ["packet": packet, "proof": proof]
+                let answer = try await first.roomWorkerCall(tool, args)
+                if action == "beat", loseBeat {
+                    lost = args
+                    throw URLError(.networkConnectionLost)
+                }
+                return answer
+            }
+        }
+        @MainActor func settled() async throws {
+            let deadline = ContinuousClock().now.advanced(by: .seconds(5))
+            while monitor.busy && ContinuousClock().now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertFalse(monitor.busy, "presence monitor did not settle")
+        }
+        let ended = try XCTUnwrap(monitor.prepare(approvedScope))
+        monitor.start(ended, current: approvedScope, open: channel)
+        let uncertain = try XCTUnwrap(monitor.active)
+        try await settled()
+        XCTAssertNil(monitor.active)
+        XCTAssertEqual(actions, ["register", "beat"])
+        XCTAssertEqual(registrations, 1)
+        XCTAssertTrue(monitor.note.contains("不会自动重连"))
+        XCTAssertTrue(uncertain.devices.isEmpty)
+        await reject(first, lost) // The first heartbeat was in fact committed.
+        monitor.start(ended, current: approvedScope, open: channel)
+        XCTAssertNil(monitor.active)
+        XCTAssertEqual(registrations, 1, "lost receipt cannot cause implicit re-enrollment")
+        loseBeat = false
+        let inspected = try XCTUnwrap(monitor.prepare(approvedScope))
+        monitor.start(inspected, current: approvedScope, open: channel)
+        let replacement = try XCTUnwrap(monitor.active)
+        XCTAssertNotEqual(replacement.id, uncertain.id)
+        try await settled()
+        XCTAssertEqual(actions, ["register", "beat", "register", "beat"])
+        XCTAssertEqual(registrations, 2)
+        XCTAssertTrue(replacement.devices.contains { $0.id == replacement.id && $0.recent(elapsed: .zero) })
+        monitor.stop()
+        XCTAssertNil(monitor.active)
+        let exitDeadline = ContinuousClock().now.advanced(by: .seconds(5))
+        while !replacement.devices.isEmpty && ContinuousClock().now < exitDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(replacement.devices.isEmpty)
+        XCTAssertEqual(actions.last, "disconnect")
+        XCTAssertEqual(registrations, 2)
+        print("PASS local presence reconnect: packaged Hub, committed heartbeat without ACK, old consent not replayed; explicit fresh identity")
         let marker = work.appendingPathComponent("presence-proof")
         try Data("verified".utf8).write(to: marker)
         print("PASS trial presence: actual packaged Hub; two signing clients; replay, foreign owner/workspace, dispatcher and revoked device denied")
