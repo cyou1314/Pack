@@ -206,6 +206,48 @@ def swift_fixture(root, phase):
     print("PASS journal phase:", phase, flush=True)
 
 
+def uncertain_dispatch_copy(root, hub, log, run_hub):
+    """Connect a real A queue's unknown receipt to a separately restored B."""
+    source = root / "uncertain-source"
+    destination = root / "uncertain-destination"
+    for workspace in (source, destination):
+        with run_hub(sys.executable, hub, workspace, log):
+            pass
+    identities = [settings(workspace) for workspace in (source, destination)]
+    assert all(identities[0][key] != identities[1][key] for key in ("token", "ownerToken"))
+
+    def queue(phase):
+        env = dict(os.environ, PACK_TEST_JOURNAL_ROOT=str(root), PACK_TEST_UNCERTAIN_PHASE=phase)
+        subprocess.run(["swift", "test", "--package-path", str(Path(__file__).resolve().parent),
+                        "--skip-build", "--filter",
+                        "AgentLongTaskQueueTests.testPackagedUncertainDispatchCopy"],
+                       env=env, check=True, timeout=120)
+        return json.loads((root / ("uncertain-" + phase + ".json")).read_bytes())
+
+    a = queue("source")
+    assert a["ordinals"] == [1, 2] and a["heldMicros"] > 0
+    with run_hub(sys.executable, hub, source, log):
+        raw = asyncio.run(export(source))
+    emitted = json.loads(raw)["agents"]
+    assert {"agent-execution-journal.json", "agent-cost-ledger.json"} <= set(emitted)
+    swift_fixture(root, "uncertain-publish")
+    swift_fixture(root, "uncertain-stage")
+    with run_hub(sys.executable, hub, destination, log):
+        receipt = json.loads((destination / ".pack-restore-receipt").read_bytes())
+        assert receipt["room"] == "pack-main" and "journalBody" in receipt
+        assert settings(destination) == identities[1]
+    with run_hub(sys.executable, hub, destination, log):
+        assert json.loads((destination / ".pack-restore-receipt").read_bytes()) == receipt
+        assert settings(destination) == identities[1]
+    b = queue("destination")
+    assert a["workspace"] != b["workspace"] and a["job"] == b["job"] and a["steps"] == b["steps"]
+    assert b["ordinals"] == [] and b["keyReads"] == 0
+    assert b["heldMicros"] == a["heldMicros"]
+    assert settings(source) == identities[0]
+    print("PASS restored uncertain dispatch: source calls [1,2], distinct restored workspace same origin/steps; "
+          "destination calls [], credential reads 0, unknown reservation preserved; no provider calls", flush=True)
+
+
 async def change_local_name(work):
     async with client(settings(work)["token"]) as dispatcher:
         result = await call(dispatcher, "member_rename", {"name": "owner", "display_name": "Keep local name"})
@@ -440,6 +482,7 @@ def main():
         with run_hub(sys.executable, hub, work, log):
             raw = asyncio.run(export(work))
         journal_round_trip(root, hub, log, run_hub, work, raw, digest)
+        uncertain_dispatch_copy(root, hub, log, run_hub)
         target = root / "clean"
         with run_hub(sys.executable, hub, target, log):
             own = settings(target)
