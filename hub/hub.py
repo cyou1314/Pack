@@ -75,6 +75,8 @@ ATTACH_MIME_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"
 LEASE_SECONDS = int(os.environ.get("PACK_LEASE_SECONDS", "1800"))
 MAX_ATTEMPTS = 3
 TRANSFER_CAP = 3  # 规格 §4.8/§4.7：同一任务转交链（接力）上限，含转交在内
+EXTENSION_RELEASE_REVIEW_TTL_SECONDS = 120
+_extension_release_clock_ns = time.monotonic_ns
 TRANSFER_ACCEPT_TTL = 1800  # 转交待接受有效期（秒）：接收方须在此内 task_accept_transfer 领令牌，过期由 sweeper 回收
 # 消息软删占位文本（全角括号用转义构建，避开含全角符号源码落盘的编码坑）：
 # 渲染出来是「（已删除）」。删除即把 body 替换为它、原正文不留存。
@@ -3265,13 +3267,15 @@ def build_server():
             try:
                 _extension_room(conn, me, room_id)
                 rows = conn.execute(
-                    "SELECT family_id,active_ref,previous_ref FROM collaboration_room_extensions "
-                    "WHERE room_id=? ORDER BY family_id", (room_id,),
+                    """SELECT e.family_id,e.active_ref,e.previous_ref,r.revision AS release_revision
+                       FROM collaboration_room_extensions e
+                       LEFT JOIN collaboration_extension_release_revisions r USING(room_id,family_id)
+                       WHERE e.room_id=? ORDER BY e.family_id""", (room_id,),
                 )
                 result = {"room_id": room_id, "extensions": [dict(row) for row in rows]}
                 if include_submission_scope:
                     result["submission_scope"] = _extension_submission_scope(conn, me, room_id)
-                    result["scoped_release_version"] = 1
+                    result["scoped_release_version"] = 2
                     result["scoped_submission_version"] = 1
                 return result
             finally:
@@ -3336,49 +3340,113 @@ def build_server():
             finally:
                 conn.close()
 
-        @mcp.tool
-        def collaboration_extension_set_v1(room_id: int, family_id: str, workflow_ref: str,
-                                           expected_ref: str, expected_previous_ref: str,
-                                           expected_instance_id: str, expected_owner_id: int) -> dict:
-            """Change a pinned release only for the reviewed identity and exact version pair."""
+        # Deliberately not persisted or shared across server processes. A
+        # restarted/replaced Hub cannot honor an earlier review token.
+        extension_release_review_key = secrets.token_bytes(32)
+
+        def _extension_release_values(conn, room_id, family_id):
+            item = conn.execute(
+                """SELECT e.active_ref,e.previous_ref,r.revision
+                   FROM collaboration_room_extensions e
+                   LEFT JOIN collaboration_extension_release_revisions r USING(room_id,family_id)
+                   WHERE e.room_id=? AND e.family_id=?""",
+                (room_id, family_id),
+            ).fetchone()
+            if item is None:
+                return None, None, 0
+            if type(item["revision"]) is not int or item["revision"] <= 0:
+                raise ValueError("extension release revision unavailable")
+            return item["active_ref"], item["previous_ref"], item["revision"]
+
+        def _extension_check_review(conn, me, room_id, family_id, workflow_ref, expected_ref,
+                                    expected_previous_ref, expected_instance_id, expected_owner_id,
+                                    expected_revision):
             if (not re.fullmatch(r"[a-f0-9]{32}", family_id)
-                    or (workflow_ref and not _extension_ref(workflow_ref, family_id))
-                    or (expected_ref and not _extension_ref(expected_ref, family_id))
-                    or (expected_previous_ref and not _extension_ref(expected_previous_ref, family_id))):
-                raise ValueError("invalid extension reference")
+                    or any(ref and not _extension_ref(ref, family_id)
+                           for ref in (workflow_ref, expected_ref, expected_previous_ref))
+                    or type(expected_revision) is not int or not 0 <= expected_revision < 2**63 - 1):
+                raise ValueError("invalid extension release review")
+            _extension_room(conn, me, room_id)
+            scope = _extension_submission_scope(conn, me, room_id)
+            if expected_instance_id != scope["instance_id"] or expected_owner_id != scope["owner_id"]:
+                raise ValueError("extension release scope changed")
+            active, previous, revision = _extension_release_values(conn, room_id, family_id)
+            if ((active or "") != expected_ref or (previous or "") != expected_previous_ref
+                    or revision != expected_revision):
+                raise ValueError("extension release changed; reopen review")
+            if workflow_ref == expected_ref:
+                raise ValueError("extension release would not change")
+            return scope, active, previous, revision
+
+        def _extension_review_digest(scope, family, ref, active, previous, revision, issued):
+            fields = [scope["instance_id"], scope["owner_id"], scope["room_id"],
+                      family, ref, active, previous, revision, issued]
+            data = json.dumps(fields, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+            return hmac.new(extension_release_review_key, data, hashlib.sha256).hexdigest()
+
+        @mcp.tool
+        def collaboration_extension_review_v2(room_id: int, family_id: str, workflow_ref: str,
+                                              expected_ref: str, expected_previous_ref: str,
+                                              expected_instance_id: str, expected_owner_id: int,
+                                              expected_revision: int) -> dict:
+            """Capture this exact version transition for a short-lived review, without changing it."""
+            me = authenticate()
+            conn = db()
+            try:
+                conn.execute("BEGIN")
+                scope, active, previous, revision = _extension_check_review(
+                    conn, me, room_id, family_id, workflow_ref, expected_ref, expected_previous_ref,
+                    expected_instance_id, expected_owner_id, expected_revision)
+                issued = _extension_release_clock_ns()
+                signature = _extension_review_digest(scope, family_id, workflow_ref, active, previous, revision, issued)
+                return {"room_id": room_id, "family_id": family_id, "workflow_ref": workflow_ref,
+                        "release_revision": revision, "submission_scope": scope,
+                        "review_proof": f"{issued}.{signature}", "expires_in": EXTENSION_RELEASE_REVIEW_TTL_SECONDS}
+            finally:
+                conn.close()
+
+        @mcp.tool
+        def collaboration_extension_set_v2(room_id: int, family_id: str, workflow_ref: str,
+                                           expected_ref: str, expected_previous_ref: str, expected_instance_id: str,
+                                           expected_owner_id: int, expected_revision: int, review_proof: str) -> dict:
+            """Consume a current review and change the pinned release under the same write lock."""
+            if not re.fullmatch(r"[0-9]{1,24}\.[a-f0-9]{64}", review_proof):
+                raise ValueError("invalid extension release proof")
             me = authenticate()
             from collaboration_store import write_transaction
             conn = db()
             try:
                 with write_transaction(conn):
-                    _extension_room(conn, me, room_id)
-                    scope = _extension_submission_scope(conn, me, room_id)
-                    if expected_instance_id != scope["instance_id"] or expected_owner_id != scope["owner_id"]:
-                        raise ValueError("extension release scope changed")
-                    item = conn.execute(
-                        "SELECT active_ref,previous_ref FROM collaboration_room_extensions "
-                        "WHERE room_id=? AND family_id=?", (room_id, family_id),
-                    ).fetchone()
-                    active = item["active_ref"] if item else None
-                    previous = item["previous_ref"] if item else None
+                    scope, active, previous, revision = _extension_check_review(
+                        conn, me, room_id, family_id, workflow_ref, expected_ref, expected_previous_ref,
+                        expected_instance_id, expected_owner_id, expected_revision)
+                    # Deadline checked only AFTER acquiring the same lock
+                    # protecting the version comparison and change.
+                    issued_text, signature = review_proof.split(".", 1)
+                    issued = int(issued_text)
+                    age = _extension_release_clock_ns() - issued
+                    expected = _extension_review_digest(scope, family_id, workflow_ref, active, previous, revision, issued)
+                    if (not hmac.compare_digest(expected, signature)
+                            or not 0 <= age < EXTENSION_RELEASE_REVIEW_TTL_SECONDS * 1_000_000_000):
+                        raise ValueError("extension release review expired; reopen review")
+                    if revision == 0 and conn.execute(
+                        "SELECT COUNT(*) FROM collaboration_room_extensions WHERE room_id=?", (room_id,),
+                    ).fetchone()[0] >= 256:
+                        raise ValueError("extension activation limit reached")
                     next_ref = workflow_ref or None
-                    if (active or "") != expected_ref or (previous or "") != expected_previous_ref:
-                        raise ValueError("extension release changed")
-                    if next_ref != active:
-                        if item is None and conn.execute(
-                            "SELECT COUNT(*) FROM collaboration_room_extensions WHERE room_id=?", (room_id,),
-                        ).fetchone()[0] >= 256:
-                            raise ValueError("extension activation limit reached")
-                        previous = active or previous
-                        conn.execute(
-                            """INSERT INTO collaboration_room_extensions(room_id,family_id,active_ref,previous_ref)
-                               VALUES(?,?,?,?) ON CONFLICT(room_id,family_id)
-                               DO UPDATE SET active_ref=excluded.active_ref,previous_ref=excluded.previous_ref""",
-                            (room_id, family_id, next_ref, previous),
-                        )
-                        audit(conn, me["name"], "collaboration_extension_set", f"room_id={room_id} family_id={family_id}")
+                    previous = active or previous
+                    conn.execute(
+                        """INSERT INTO collaboration_room_extensions(room_id,family_id,active_ref,previous_ref)
+                           VALUES(?,?,?,?) ON CONFLICT(room_id,family_id)
+                           DO UPDATE SET active_ref=excluded.active_ref,previous_ref=excluded.previous_ref""",
+                        (room_id, family_id, next_ref, previous),
+                    )
+                    _, _, new_revision = _extension_release_values(conn, room_id, family_id)
+                    if new_revision != revision + 1:
+                        raise ValueError("extension release revision did not advance")
+                    audit(conn, me["name"], "collaboration_extension_set", f"room_id={room_id} family_id={family_id}")
                 return {"room_id": room_id, "family_id": family_id, "active_ref": next_ref,
-                        "previous_ref": previous, "submission_scope": scope}
+                        "previous_ref": previous, "release_revision": new_revision, "submission_scope": scope}
             finally:
                 conn.close()
 

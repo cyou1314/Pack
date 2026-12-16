@@ -260,7 +260,8 @@ actor HubClient {
         "collaboration_run_cancel", "collaboration_executor_pair", "collaboration_executor_revoke",
         "collaboration_executor_command", "collaboration_run_publish", "collaboration_run_return",
         "collaboration_run_skills", "collaboration_extension_list",
-        "collaboration_extension_set_v1", "collaboration_extension_input_v1", "collaboration_extension_submissions"
+        "collaboration_extension_review_v2", "collaboration_extension_set_v2",
+        "collaboration_extension_input_v1", "collaboration_extension_submissions"
     ]
 
     func isolatedCollaborationCommand(_ command: AgentSignedExecutorCommand) async throws
@@ -328,7 +329,7 @@ actor HubClient {
         let result = try await canonicalCallOnce(name: "collaboration_extension_list",
                                                  args: ["room_id": roomID, "include_submission_scope": true])
         let scope = try extensionSubmissionScope(result, roomID: roomID)
-        if requireReleaseChecks && optIntVal(result["scoped_release_version"]) != 1 {
+        if requireReleaseChecks && optIntVal(result["scoped_release_version"]) != 2 {
             throw HubError.badResponse("Hub does not support scoped extension releases")
         }
         let list = try JSONDecoder().decode(List.self, from: JSONSerialization.data(withJSONObject: result))
@@ -412,31 +413,75 @@ actor HubClient {
         return id
     }
 
-    func setRoomExtension(_ ticket: AgentExtensionReleaseTicket) async throws -> AgentRoomExtension {
-        let reviewScope = ticket.scope
-        let roomID = reviewScope.roomID
-        let familyKey = ticket.family
-        let reference = ticket.reference
-        let expected = ticket.current?.activeReference
-        let expectedPrevious = ticket.current?.previousReference
-        // Use a distinct tool name as well: a legacy Hub could replace the
-        // preflighted endpoint and silently ignore additional arguments.
-        let (entries, scope) = try await scopedRoomExtensions(roomID: roomID, requireReleaseChecks: true)
-        let current = entries.first { $0.familyKey == familyKey }
-        guard scope == reviewScope, current?.activeReference == expected,
-              current?.previousReference == expectedPrevious else {
-            throw HubError.badResponse("extension release review expired")
+    struct ExtensionReleaseProof: Sendable {
+        fileprivate let value: String
+        fileprivate let scope: AgentExtensionSubmissionScope
+        fileprivate let family: String
+        fileprivate let reference: String?
+        fileprivate let revision: Int
+        let deadline: ContinuousClock.Instant
+        let seconds: Int
+    }
+
+    private func releaseArguments(scope: AgentExtensionSubmissionScope, family: String,
+                                  current: AgentRoomExtension?, reference: String?) throws -> ([String: Any], Int) {
+        let revision: Int
+        if let current {
+            guard let value = current.releaseRevision, value > 0, value < Int.max else {
+                throw HubError.badResponse("extension release revision unavailable")
+            }
+            revision = value
+        } else {
+            revision = 0
         }
-        let result = try await canonicalCallOnce(name: "collaboration_extension_set_v1", args: [
-            "room_id": roomID, "family_id": familyKey, "workflow_ref": reference ?? "", "expected_ref": expected ?? "",
-            "expected_previous_ref": expectedPrevious ?? "", "expected_instance_id": reviewScope.instanceID,
-            "expected_owner_id": reviewScope.ownerID
-        ])
+        return ([
+            "room_id": scope.roomID, "family_id": family, "workflow_ref": reference ?? "",
+            "expected_ref": current?.activeReference ?? "", "expected_previous_ref": current?.previousReference ?? "",
+            "expected_instance_id": scope.instanceID, "expected_owner_id": scope.ownerID,
+            "expected_revision": revision
+        ], revision)
+    }
+
+    func prepareRoomExtension(_ review: AgentExtensionReleaseReview) async throws -> ExtensionReleaseProof {
+        let scope = review.scope
+        let reference = review.version?.id
+        let (args, revision) = try releaseArguments(scope: scope, family: review.family,
+                                                    current: review.current, reference: reference)
+        let started = ContinuousClock.now
+        let response = try await canonicalCallOnce(name: "collaboration_extension_review_v2", args: args)
+        guard try extensionSubmissionScope(response, roomID: scope.roomID) == scope,
+              response["family_id"] as? String == review.family,
+              response["workflow_ref"] as? String == (reference ?? ""),
+              optIntVal(response["release_revision"]) == revision,
+              let seconds = optIntVal(response["expires_in"]), (1...120).contains(seconds),
+              let value = response["review_proof"] as? String,
+              value.range(of: #"^[0-9]{1,24}\.[a-f0-9]{64}$"#, options: .regularExpression) != nil else {
+            throw HubError.badResponse("extension release review receipt differs")
+        }
+        let deadline = started.advanced(by: .seconds(seconds))
+        guard ContinuousClock.now < deadline else { throw HubError.badResponse("extension release review expired") }
+        return .init(value: value, scope: scope, family: review.family, reference: reference, revision: revision,
+                     deadline: deadline, seconds: seconds)
+    }
+
+    func setRoomExtension(_ ticket: AgentExtensionReleaseTicket, proof: ExtensionReleaseProof) async throws -> AgentRoomExtension {
+        let scope = ticket.scope
+        let (base, revision) = try releaseArguments(scope: scope, family: ticket.family,
+                                                    current: ticket.current, reference: ticket.reference)
+        guard proof.scope == scope, proof.family == ticket.family, proof.reference == ticket.reference,
+              proof.revision == revision, ContinuousClock.now < proof.deadline else {
+            throw HubError.badResponse("extension release review expired or changed")
+        }
+        var args = base
+        args["review_proof"] = proof.value
+        // No fallback to the v1 or legacy setters. Only the server can
+        // consume a current revision and a still-valid proof atomically.
+        let result = try await canonicalCallOnce(name: "collaboration_extension_set_v2", args: args)
         let entry = try JSONDecoder().decode(AgentRoomExtension.self, from: JSONSerialization.data(withJSONObject: result))
-        let returned = try extensionSubmissionScope(result, roomID: roomID)
-        let previous = reference == expected ? expectedPrevious : (expected ?? expectedPrevious)
-        guard returned == reviewScope, entry.familyKey == familyKey, entry.activeReference == reference,
-              entry.previousReference == previous else {
+        let returned = try extensionSubmissionScope(result, roomID: scope.roomID)
+        guard returned == scope, entry.familyKey == ticket.family, entry.activeReference == ticket.reference,
+              entry.previousReference == (ticket.current?.activeReference ?? ticket.current?.previousReference),
+              entry.releaseRevision == revision + 1 else {
             throw HubError.badResponse("extension activation receipt differs")
         }
         return entry

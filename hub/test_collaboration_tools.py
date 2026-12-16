@@ -2,6 +2,7 @@
 """Owner-scoped collaboration reservation MCP tool regressions."""
 import asyncio
 import json
+import multiprocessing
 import os
 import socket
 import sqlite3
@@ -9,7 +10,7 @@ import tempfile
 import threading
 import time
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager
 from unittest.mock import patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -18,6 +19,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from fastmcp import Client, FastMCP
 from fastmcp.client.transports import StreamableHttpTransport
 
+import collaboration_store
 import collaboration_task_adapter
 import hub
 
@@ -75,74 +77,140 @@ def copy_database(source, target):
         src.backup(dst)
 
 
+async def extension_listing(port, token, room_id):
+    return await call(port, token, "collaboration_extension_list",
+                      {"room_id": room_id, "include_submission_scope": True})
+
+
+async def extension_review(port, token, room_id, family, target):
+    listing = await extension_listing(port, token, room_id)
+    assert listing["scoped_release_version"] == 2, listing
+    scope = listing["submission_scope"]
+    release = next((x for x in listing["extensions"] if x["family_id"] == family), {})
+    args = {"room_id": room_id, "family_id": family, "workflow_ref": target,
+            "expected_ref": release.get("active_ref") or "", "expected_previous_ref": release.get("previous_ref") or "",
+            "expected_revision": release.get("release_revision", 0),
+            "expected_instance_id": scope["instance_id"], "expected_owner_id": scope["owner_id"]}
+    proof = await call(port, token, "collaboration_extension_review_v2", args)
+    assert proof["submission_scope"] == scope and proof["release_revision"] == args["expected_revision"], proof
+    assert proof["expires_in"] == hub.EXTENSION_RELEASE_REVIEW_TTL_SECONDS
+    return {**args, "review_proof": proof["review_proof"]}
+
+
+def start_release_replacement(base, port):
+    # Own process, same synthetic database, with no inherited signing key.
+    hub.BASE = base
+    hub.DB_PATH = os.path.join(base, "pack.db")
+    hub.ATTACH_DIR = os.path.join(base, "attachments")
+    hub.init()
+    with patch.dict(os.environ, {"PACK_COLLABORATION_EXECUTOR_TRANSPORT": "1"}):
+        server = hub.build_server()
+    server.run(transport="http", host="127.0.0.1", port=port, path="/mcp")
+
+
 async def verify_scoped_releases(port, token, room_id):
-    listing = {"room_id": room_id, "include_submission_scope": True}
-
-    async def snapshot():
-        return await call(port, token, "collaboration_extension_list", listing)
-
-    initial = await snapshot()
-    assert initial["scoped_release_version"] == 1, initial
-    scope = initial["submission_scope"]
     family = uuid.uuid4().hex
-    first = f"{family}:1@" + "a" * 40
-    second = f"{family}:2@" + "b" * 40 + "~42"
-    legacy = {"room_id": room_id, "family_id": family, "workflow_ref": first, "expected_ref": ""}
-    args = {**legacy, "expected_instance_id": scope["instance_id"], "expected_owner_id": scope["owner_id"],
-            "expected_previous_ref": ""}
+    first, second, third = [f"{family}:{i}@" + c * 40 for i, c in enumerate("abc", 1)]
+    write_name = "collaboration_extension_set_v2"
 
-    # A legacy endpoint might ignore unknown arguments. If the Hub switches
-    # between the successful scope read and the write, never address that tool.
-    write_name = "collaboration_extension_set_v1"
-    old = FastMCP("legacy-extension-fixture")
-    legacy_writes = []
+    async def set_release(args, endpoint=port):
+        return await call(endpoint, token, write_name, args)
 
-    @old.tool
-    def collaboration_extension_set(room_id: int, family_id: str, workflow_ref: str, expected_ref: str = "") -> dict:
-        legacy_writes.append(workflow_ref)
-        return {"active_ref": workflow_ref}
-
-    async with Client(old) as legacy_client:
-        names = {tool.name for tool in await legacy_client.list_tools()}
-        assert "collaboration_extension_set" in names and write_name not in names
-        try:
-            reply = await legacy_client.call_tool(write_name, args)
-        except Exception:
-            rejected = True
-        else:
-            rejected = getattr(reply, "isError", False)
-        assert rejected and not legacy_writes
-    assert await snapshot() == initial
-    assert "error" in await call(port, token, "collaboration_extension_set", legacy)
-    assert await snapshot() == initial
-    print("PASS extension release: legacy Hub swap cannot reach unscoped setter")
-
-    async def change(params):
-        return await call(port, token, write_name, params)
-
-    for rejected in [legacy, {**args, "expected_instance_id": uuid.uuid4().hex},
-                     {**args, "expected_owner_id": scope["owner_id"] + 1}]:
-        assert "error" in await change(rejected)
-        assert await snapshot() == initial
-
-    async def apply(target, active, previous):
-        result = await change({**args, "workflow_ref": target, "expected_ref": active,
-                               "expected_previous_ref": previous})
-        assert result["submission_scope"] == scope and result["family_id"] == family, result
+    async def change(target):
+        review = await extension_review(port, token, room_id, family, target)
+        result = await set_release(review)
         assert result["active_ref"] == (target or None), result
-        assert result["previous_ref"] == ((active if target != active else "") or previous or None), result
+        assert result["release_revision"] == review["expected_revision"] + 1, result
+        return result
 
-    await apply(first, "", "")
-    await apply(second, first, "")
-    upgraded = await snapshot()
-    for target in [first, second, ""]:
-        assert "error" in await change({**args, "workflow_ref": target, "expected_ref": second})
-        assert await snapshot() == upgraded
-    await apply(first, second, first)
-    await apply("", first, second)
-    await apply(first, "", first)
-    await apply(first, first, first)
-    print("PASS extension scoped release: owner, instance, stale pair, enable, switch, rollback, disable")
+    initial = await extension_listing(port, token, room_id)
+    first_review = await extension_review(port, token, room_id, family, first)
+    assert await extension_listing(port, token, room_id) == initial  # issuing a proof is read-only
+    for legacy in ["collaboration_extension_set", "collaboration_extension_set_v1"]:
+        assert "error" in await call(port, token, legacy, first_review)
+    for override in [{"workflow_ref": second}, {"expected_owner_id": first_review["expected_owner_id"] + 1},
+                     {"expected_instance_id": uuid.uuid4().hex}, {"expected_revision": 1},
+                     {"review_proof": "0." + "0" * 64}]:
+        assert "error" in await set_release({**first_review, **override})
+        assert await extension_listing(port, token, room_id) == initial
+
+    enabled = await set_release(first_review)
+    assert enabled["release_revision"] == 1 and enabled["active_ref"] == first
+    assert "error" in await set_release(first_review)
+    await change(second)
+    pair = await change(first)
+    old_review = await extension_review(port, token, room_id, family, third)
+    await change(second)
+    restored = await change(first)
+    assert (pair["active_ref"], pair["previous_ref"]) == (restored["active_ref"], restored["previous_ref"])
+    assert restored["release_revision"] == pair["release_revision"] + 2
+    assert "error" in await set_release(old_review)
+
+    # Legacy-shaped UPDATEs never went through the v2 API, but must still
+    # invalidate v2 approvals even when they restore the same visible pair.
+    old_review = await extension_review(port, token, room_id, family, third)
+    with closing(hub.db()) as conn:
+        for active, previous in [(second, first), (first, second)]:
+            conn.execute("UPDATE collaboration_room_extensions SET active_ref=?,previous_ref=? WHERE room_id=? AND family_id=?",
+                         (active, previous, room_id, family))
+        conn.commit()
+    before_race = await extension_review(port, token, room_id, family, third)
+    assert before_race["expected_revision"] == old_review["expected_revision"] + 2
+    assert "error" in await set_release(old_review)
+    print("PASS extension release ABA: stale review refused after visible pair and legacy-shaped writes")
+
+    one, two = await asyncio.gather(set_release(before_race), set_release(before_race))
+    accepted = [x for x in (one, two) if "error" not in x]
+    assert len(accepted) == 1 and accepted[0]["release_revision"] == before_race["expected_revision"] + 1
+    print("PASS extension release contention: one token consumed once across two MCP sessions")
+
+    # Delay lock acquisition until the TTL expires. Success would indicate
+    # checking the clock outside the transaction or checking it only at issue.
+    entered = threading.Event()
+    real_write = collaboration_store.write_transaction
+
+    @contextmanager
+    def observe_lock(conn):
+        entered.set()
+        with real_write(conn):
+            yield
+
+    with patch.object(hub, "_extension_release_clock_ns", return_value=1_000_000_000) as clock:
+        expires = await extension_review(port, token, room_id, family, second)
+        before_expiry = await extension_listing(port, token, room_id)
+        with patch.object(collaboration_store, "write_transaction", observe_lock), closing(hub.db()) as blocker:
+            blocker.execute("BEGIN IMMEDIATE")
+            contender = asyncio.create_task(set_release(expires))
+            try:
+                assert await asyncio.to_thread(entered.wait, 5)
+                clock.return_value += hub.EXTENSION_RELEASE_REVIEW_TTL_SECONDS * 1_000_000_000
+            finally:
+                blocker.rollback()
+            assert "error" in await contender
+        assert await extension_listing(port, token, room_id) == before_expiry
+    print("PASS extension release expiry: expired while waiting for SQLite write lock; no mutation")
+
+    same_scope = await extension_review(port, token, room_id, family, "")
+    replacement_port = free_port()
+    process = multiprocessing.get_context("spawn").Process(target=start_release_replacement,
+                                                             args=(hub.BASE, replacement_port))
+    process.start()
+    try:
+        assert await asyncio.to_thread(wait_port, replacement_port), "replacement Hub did not start"
+        before = await extension_listing(port, token, room_id)
+        assert await extension_listing(replacement_port, token, room_id) == before
+        assert "error" in await set_release(same_scope, endpoint=replacement_port)
+        fresh = await extension_review(replacement_port, token, room_id, family, "")
+        disabled = await set_release(fresh, endpoint=replacement_port)
+        assert disabled["active_ref"] is None and disabled["previous_ref"] == third
+        assert disabled["release_revision"] == fresh["expected_revision"] + 1
+    finally:
+        process.terminate()
+        process.join(timeout=5)
+        if process.is_alive():
+            process.kill()
+            process.join(timeout=5)
+    print("PASS extension release process replacement: same durable scope and revision cannot reuse proof")
 
 
 async def verify_scoped_form_publish(port, token, room_id):
@@ -154,9 +222,8 @@ async def verify_scoped_form_publish(port, token, room_id):
     version = f"{family}:1@" + "c" * 40
     operation = uuid.uuid4().hex
     owner_scope = {"expected_instance_id": scope["instance_id"], "expected_owner_id": scope["owner_id"]}
-    release = {"room_id": room_id, "family_id": family, "workflow_ref": version,
-               "expected_ref": "", "expected_previous_ref": "", **owner_scope}
-    activated = await call(port, token, "collaboration_extension_set_v1", release)
+    release = await extension_review(port, token, room_id, family, version)
+    activated = await call(port, token, "collaboration_extension_set_v2", release)
     assert activated["active_ref"] == version
     form = {"room_id": room_id, "workflow_ref": version, "operation_id": operation,
             "body": "SYNTHETIC_FORM_SCOPE_TEST " + operation}
@@ -215,8 +282,8 @@ async def verify_scoped_form_publish(port, token, room_id):
     assert repeated["workflow_ref"] == version and repeated["message_id"] == previous["message_id"]
     assert "error" in await publish({**exact, "body": form["body"] + " changed"})
 
-    disabled = await call(port, token, "collaboration_extension_set_v1",
-                          {**release, "workflow_ref": "", "expected_ref": version})
+    disable_review = await extension_review(port, token, room_id, family, "")
+    disabled = await call(port, token, "collaboration_extension_set_v2", disable_review)
     assert disabled["active_ref"] is None
     assert "error" in await publish({**exact, "operation_id": uuid.uuid4().hex})
     assert await publish(exact) == repeated  # reconciliation, not a second send

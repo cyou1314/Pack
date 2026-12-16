@@ -78,6 +78,31 @@ CREATE TABLE IF NOT EXISTS collaboration_room_extensions (
     previous_ref TEXT,
     PRIMARY KEY(room_id,family_id)
 );
+-- Stamp all actual version-pair writes, not only those coming from the new
+-- MCP handler. A migration must not reset the stamp on a second open.
+CREATE TABLE IF NOT EXISTS collaboration_extension_release_revisions (
+    room_id INTEGER NOT NULL,
+    family_id TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK(typeof(revision)='integer' AND revision>0),
+    PRIMARY KEY(room_id,family_id),
+    FOREIGN KEY(room_id,family_id)
+        REFERENCES collaboration_room_extensions(room_id,family_id) ON DELETE RESTRICT
+);
+INSERT OR IGNORE INTO collaboration_extension_release_revisions(room_id,family_id,revision)
+    SELECT room_id,family_id,1 FROM collaboration_room_extensions;
+CREATE TRIGGER IF NOT EXISTS collaboration_extension_release_insert
+    AFTER INSERT ON collaboration_room_extensions
+BEGIN
+    INSERT INTO collaboration_extension_release_revisions(room_id,family_id,revision)
+        VALUES(NEW.room_id,NEW.family_id,1);
+END;
+CREATE TRIGGER IF NOT EXISTS collaboration_extension_release_update
+    AFTER UPDATE OF active_ref,previous_ref ON collaboration_room_extensions
+    WHEN NEW.active_ref IS NOT OLD.active_ref OR NEW.previous_ref IS NOT OLD.previous_ref
+BEGIN
+    UPDATE collaboration_extension_release_revisions SET revision=revision+1
+        WHERE room_id=NEW.room_id AND family_id=NEW.family_id;
+END;
 -- Recovery is scoped to this canonical Hub database, not to a legacy executor identity.
 CREATE TABLE IF NOT EXISTS collaboration_extension_identity (
     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
