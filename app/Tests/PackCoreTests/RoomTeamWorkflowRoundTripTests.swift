@@ -29,7 +29,11 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
                 ready.replace("ready")
 
     with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
+        # Match the production loopback allowlist. Never connect if our own
+        # fixture cannot bind it first. REUSEADDR handles TIME_WAIT on restart.
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 8794))
+        listener.listen(socket.SOMAXCONN)
         app = hub.build_server().http_app(path="/mcp", transport="streamable-http")
         FixtureServer(uvicorn.Config(app, log_level="warning",
                       timeout_graceful_shutdown=2)).run(sockets=[listener])
@@ -63,7 +67,7 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         let ready = directory.appendingPathComponent("ready")
         for _ in 0..<150 {
             if let text = try? String(contentsOf: ready, encoding: .utf8),
-               let port = Int(text), (1...65535).contains(port) {
+               let port = Int(text), port == 8794 {
                 return "http://127.0.0.1:\(port)/mcp"
             }
             guard process.isRunning else { break }
