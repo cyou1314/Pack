@@ -170,6 +170,48 @@ package struct AgentExtensionReleaseReview: Sendable {
         self.version = version
     }
 
+    /// Read-only projection of collaboration_extension_set_v2. The Hub stores
+    /// one previous pin, not a stack. This is not a receipt or a catalog read.
+    package struct RecoveryPreview: Equatable, Sendable {
+        package let candidate: String?
+        package let displaced: String?
+        private let retainingActive: Bool
+
+        fileprivate init(review: AgentExtensionReleaseReview) {
+            let active = review.current?.activeReference
+            let previous = review.current?.previousReference
+            let target = review.version?.id
+            let retained = active ?? previous
+            retainingActive = active != nil
+            // Restoring the disabled version can leave equal pins. As in
+            // the room menu, there is then no distinct version to restore.
+            candidate = retained == target ? nil : retained
+            displaced = previous != retained && previous != target ? previous : nil
+        }
+
+        private func label(_ pin: String) -> String {
+            // Use exact pins for all comparisons, including two releases
+            // that share a version number but have different blobs or repos.
+            guard let parts = AgentWorkflowVersion.split(pin),
+                  let number = parts.templateID.split(separator: ":").last else { return "版本待核对" }
+            return "v\(number) · \(parts.blob.prefix(8))"
+                + (parts.repositoryID.map { " · 仓库 #\($0)" } ?? " · 示例目录")
+        }
+
+        package var summary: String {
+            guard let candidate else { return "没有其他版本可直接恢复。" }
+            let slot = retainingActive ? "当前" : "上次"
+            return "恢复目标：上方「\(slot)」版本（\(label(candidate))）。恢复时仍需能读取该版本，并重新核对权限。"
+        }
+
+        package var warning: String? {
+            guard let displaced else { return nil }
+            return "上方「上次」版本（\(label(displaced))）将不再列为恢复目标。不会删除目录版本或房间历史。"
+        }
+    }
+
+    package var recoveryPreview: RecoveryPreview { .init(review: self) }
+
     package func canApply(checked: Set<Int>, scope: AgentExtensionSubmissionScope,
                           current: AgentRoomExtension?, version: AgentWorkflowVersion?) -> Bool {
         checked == Set(acknowledgements.indices) && scope == self.scope

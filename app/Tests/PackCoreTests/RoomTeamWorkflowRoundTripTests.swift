@@ -111,6 +111,35 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
             ["task_id": taskID, "claim_token": token, "result": result])
     }
 
+    func testFrozenReviewWarnsOnExcerptsAndMissingLegacyComparison() throws {
+        let item: [String: Any] = ["status": "review", "handoff_awaiting": false, "dispatch": "result_recorded",
+                                  "review_total": 0, "review_ready": 0, "child": "none"]
+        var review = item
+        review["review_total"] = 2
+        review["review_ready"] = 2
+        let rows: [[String: Any]] = [
+            ["task_id": 11, "progress": item, "frozen_text": "excerpt_only"],
+            ["task_id": 12, "progress": item], // A legacy Hub did not compare text.
+            ["task_id": 13, "progress": review]
+        ]
+        let json = try JSONSerialization.data(withJSONObject: [
+            "version": 1, "room_id": 8, "task_id": 13, "progress": review, "batch": rows
+        ] as [String: Any])
+        let observed = try JSONDecoder().decode(RoomTeamProgress.self, from: json)
+        let warning = try XCTUnwrap(observed.reviewWarning)
+        XCTAssertTrue(warning.contains("#11 复核材料仅有节选，全文未比对"))
+        XCTAssertTrue(warning.contains("#12 无法比对复核时的文字"))
+        XCTAssertTrue(observed.deliveryText?.contains(warning) == true)
+        var partial = rows
+        review["review_ready"] = 1
+        partial[2]["progress"] = review
+        let incomplete = try JSONSerialization.data(withJSONObject: [
+            "version": 1, "room_id": 8, "task_id": 13, "progress": review, "batch": partial
+        ] as [String: Any])
+        XCTAssertEqual(try JSONDecoder().decode(RoomTeamProgress.self, from: incomplete).reviewWarning,
+                       "复核材料记录不完整，无法比对本批交稿。")
+    }
+
     func testLiveHubDraftCheckpointsHandoffAndImmutableReview() async throws {
         let environment = ProcessInfo.processInfo.environment
         guard environment["GITHUB_ACTIONS"] == "true" || environment["PACK_TEST_COLLABORATION_E2E"] == "1" else {
@@ -191,6 +220,7 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         let unopened = try await RoomTeamProgress.read(owner, room: roomID, task: ids[3], proof: batchProof)
         XCTAssertEqual(unopened.progress?.reviewTotal, 3)
         XCTAssertEqual(unopened.progress?.reviewReady, 0)
+        XCTAssertNil(unopened.reviewWarning)
         try await rejected("room owner or dispatcher") {
             try await outsider.roomWorkerCall("room_team_progress", ["room_id": roomID, "task_id": ids[0]])
         }
@@ -421,11 +451,15 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         let frozen = try await RoomTeamProgress.read(currentOwner, room: roomID, task: reviewID, proof: batchProof)
         XCTAssertEqual(frozen.progress?.reviewReady, 3)
         XCTAssertEqual(frozen.progress?.reviewTotal, 3)
+        XCTAssertNil(frozen.reviewWarning)
+        XCTAssertEqual(frozen.batch?.map(\.frozenText), [.sameText, .sameText, .sameText, nil])
 
         // Do not rewrite the earlier review evidence if an earlier task is
         // sent back and delivers a newer result after this review has started.
         let newDispatcher = try client("dispatcher")
         _ = try await newDispatcher.roomWorkerCall("task_review", ["task_id": scriptID, "approve": false])
+        let withdrawn = try await RoomTeamProgress.read(currentOwner, room: roomID, task: reviewID, proof: batchProof)
+        XCTAssertEqual(withdrawn.reviewWarning, "分工 #\(scriptID) 当前未交稿，不能沿用旧复核。")
         _ = try await newDispatcher.roomWorkerCall("task_clear_backoff", ["task_id": scriptID])
         let revisionToken = try await claim(replacement, scriptID)
         _ = try await complete(replacement, scriptID, revisionToken, "Later revision (not current review input)")
@@ -446,6 +480,24 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         XCTAssertTrue(delivered.deliveryText?.contains("另设复核 #\(reviewID)：Hub 标记已验收") == true)
         XCTAssertTrue(delivered.deliveryText?.contains("分工 3 项 · 0 项已验收 · 3 项已交稿，待验收") == true)
         XCTAssertTrue(delivered.deliveryText?.contains("后续改稿不能视为已复核") == true)
+        let expectedWarning = "分工 #\(scriptID) 与复核时的文字不同，请核对新版。"
+        XCTAssertEqual(delivered.reviewWarning, expectedWarning)
+        let copy = try XCTUnwrap(delivered.deliveryText)
+        XCTAssertTrue(copy.contains(expectedWarning))
+        XCTAssertFalse(copy.contains("Later revision"))
+        XCTAssertFalse(copy.contains(finalEvidence))
+        let raw = try await currentOwner.roomWorkerCall("room_team_progress", ["room_id": roomID, "task_id": reviewID,
+            "expected_hub_id": batchProof.scope.hubID, "expected_actor_id": batchProof.scope.actorID,
+            "expected_operation_id": batchProof.operationKey])
+        let compared = try XCTUnwrap(raw["batch"] as? [[String: Any]])
+        XCTAssertEqual(compared.compactMap { $0["frozen_text"] as? String }, ["changed", "same_text", "same_text"])
+        for row in compared {
+            let keys = (row["task_id"] as? Int) == reviewID ? ["task_id", "progress"] : ["task_id", "progress", "frozen_text"]
+            XCTAssertEqual(Set(row.keys), Set(keys))
+            let detail = try XCTUnwrap(row["progress"] as? [String: Any])
+            XCTAssertEqual(Set(detail.keys), Set(visible.keys).subtracting(["assignee"]))
+        }
+        print("PASS frozen review: prior reviewer accepted, revised item flagged without result text or new dispatch")
         let beforePossible = try await relaunchedLocal.reserve(client: currentOwner, roomID: roomID, operationID: UUID()) { true }
         let unresolved = try relaunchedLocal.markAttempt(beforePossible)
         let absent = try await RoomTeamDispatchRecovery.lookup(client: currentOwner, roomID: roomID,

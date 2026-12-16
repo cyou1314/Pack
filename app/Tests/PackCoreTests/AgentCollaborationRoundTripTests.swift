@@ -698,7 +698,8 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
 
     private func reviewedRelease(owner: HubClient, scope: AgentExtensionSubmissionScope, current: AgentRoomExtension?,
                                  version: AgentWorkflowVersion?, restoring: Bool = false)
-        async throws -> (ticket: AgentExtensionReleaseTicket, proof: HubClient.ExtensionReleaseProof) {
+        async throws -> (ticket: AgentExtensionReleaseTicket, proof: HubClient.ExtensionReleaseProof,
+                         preview: AgentExtensionReleaseReview.RecoveryPreview) {
         let family = try XCTUnwrap(version?.template.familyKey ?? current?.familyKey)
         let review = try AgentExtensionReleaseReview(scope: scope, family: family,
                                                      current: current, version: version, restoring: restoring)
@@ -706,7 +707,7 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let proof = try await owner.prepareRoomExtension(review)
         let ticket = try review.approve(checked: Set(review.acknowledgements.indices), scope: scope,
                                         current: current, version: version)
-        return (ticket, proof)
+        return (ticket, proof, review.recoveryPreview)
     }
 
     private func verifyExtensionRoomFlow(owner: HubClient, dispatcher: HubClient,
@@ -786,6 +787,9 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let reenableTicket = try await reviewedRelease(owner: owner, scope: submissionScope, current: disabled, version: first,
                                                   restoring: true)
         let reenabled = try await owner.setRoomExtension(reenableTicket.ticket, proof: reenableTicket.proof)
+        XCTAssertEqual(reenabled.activeReference, reenabled.previousReference)
+        XCTAssertNil(reenableTicket.preview.candidate, "Equal pins do not yield another rollback target")
+        XCTAssertNil(reenableTicket.preview.warning)
 
         // Recover the committed message from the Hub without using the launch's operation ID.
         let listed = try await owner.roomExtensionSubmissions(roomID: roomID)
@@ -1148,17 +1152,25 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let updated = try await owner.setRoomExtension(switchReview.ticket, proof: switchReview.proof)
         XCTAssertEqual(updated.activeReference, second.id)
         XCTAssertEqual(updated.previousReference, first.id)
+        XCTAssertEqual(switchReview.preview.candidate, updated.previousReference)
+        XCTAssertNil(switchReview.preview.warning)
         let reopened = try await catalog.version(reference: first.id)
         let restore = try await reviewedRelease(owner: owner, scope: scope, current: updated,
                                                 version: reopened, restoring: true)
         let restored = try await owner.setRoomExtension(restore.ticket, proof: restore.proof)
         XCTAssertEqual(restored.activeReference, first.id)
         XCTAssertEqual(restored.previousReference, second.id)
+        XCTAssertEqual(restore.preview.candidate, restored.previousReference)
+        XCTAssertNil(restore.preview.displaced)
         let stop = try await reviewedRelease(owner: owner, scope: scope, current: restored, version: nil)
         let disabled = try await owner.setRoomExtension(stop.ticket, proof: stop.proof)
         XCTAssertNil(disabled.activeReference)
         XCTAssertEqual(disabled.previousReference, first.id)
         XCTAssertEqual(disabled.releaseRevision, 4)
+        XCTAssertEqual(stop.preview.candidate, disabled.previousReference)
+        XCTAssertEqual(stop.preview.displaced, second.id)
+        XCTAssertNotNil(stop.preview.warning)
+        print("PASS extension recovery preview: predicted upgrade, rollback and disable match Hub v2 receipts")
 
         // Retraction changes the room pin, not the catalog or history.
         let original = try await catalog.version(reference: first.id)

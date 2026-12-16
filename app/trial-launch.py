@@ -229,7 +229,7 @@ def doctor(root, scratch):
     workspace = link.live if link else (root / "Pack-Trial")
     if workspace.exists() or workspace.is_symlink():
         if link:
-            upgrade["check_identity"](hub["validate_workspace"], workspace, revision, link.instance_id)
+            upgrade["check_switched"](workspace, revision, link, hub)
         else:
             hub["validate_workspace"](workspace, revision)
         check_private_writable_dir(workspace, "试用数据目录不可写。请保留旧目录，并在新目录中解压。")
@@ -326,9 +326,9 @@ def main():
                         restored = upgrade["rollback"](runtime, revision, link, hub)
                         print(f"已恢复原版工作区：{restored}")
                         return 0
-                    python = hub_python(runtime, root / "Hub/requirements-trial.lock")
                     if args.upgrade_from:
                         def prepare(snapshot):
+                            python = hub_python(runtime, root / "Hub/requirements-trial.lock")
                             checked([python, "-B", "-E", "-s", hub_path, "--prepare-upgrade", snapshot],
                                     "副本升级校验失败，原试用数据未切换。")
                         receipt = upgrade["upgrade"](root, runtime, workspace, revision, link, hub, prepare)
@@ -336,7 +336,11 @@ def main():
                         print(f"旧版快照：{receipt.backup}")
                         print("现在可以打开本试用包。首次打开前可执行 --rollback-upgrade。")
                         return 0
+                    if link:
+                        upgrade["check_switched"](workspace, revision, link, hub)
+                    python = hub_python(runtime, root / "Hub/requirements-trial.lock")
                     app = runtime_app(verified, runtime)
+                    link = upgrade["mark_starting"](workspace, runtime, revision, link, hub)
                     launch(python, root / "Hub", workspace, app, runtime,
                            lambda: upgrade["mark_opened"](workspace, runtime, revision, link, hub))
     except KeyboardInterrupt:

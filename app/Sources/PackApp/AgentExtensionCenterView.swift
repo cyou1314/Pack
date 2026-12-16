@@ -579,6 +579,19 @@ private struct AgentExtensionReleaseSheet: View {
                         Text(verbatim: "上次：\(review.current?.previousReference ?? "无")")
                         Text(verbatim: "目标：\(review.version?.id ?? "停用")")
                     }.font(.caption.monospaced()).textSelection(.enabled)
+                    GroupBox("若变更成功 · 本房间最多保留一个恢复目标") {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(verbatim: review.recoveryPreview.summary)
+                            if let warning = review.recoveryPreview.warning {
+                                Label {
+                                    Text(verbatim: warning)
+                                } icon: {
+                                    Image(systemName: "exclamationmark.triangle")
+                                }
+                            }
+                        }.font(.callout).fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                     if let version = review.version, let preview = review.rehearsal {
                         Text(verbatim: version.template.name).bold()
                         Text("本机模拟已通过。以下为合成样例，不代表真实模型结果或外部服务已连接。")
