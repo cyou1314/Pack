@@ -2371,10 +2371,19 @@ struct PackApp: App {
         }.defaultSize(width: 1280, height: 820)
         .commands {
             CommandGroup(after: .appInfo) {
+                Button("官方 Freefall（本机检测）") { openWindow(id: "pack-official-freefall") }
+                    .disabled(PackTrialLaunch.current == .blocked)
                 Button("桌面操作预览（离线）") { openWindow(id: "pack-offline-desktop-preview") }
                     .disabled(PackTrialLaunch.current == .blocked)
             }
         }
+        Window("官方 Freefall", id: "pack-official-freefall") {
+            if PackTrialLaunch.current == .blocked {
+                Text("请先通过试用启动器打开 Pack。").padding(24)
+            } else {
+                OfficialFreefallView()
+            }
+        }.defaultSize(width: 575, height: 460)
         Window("桌面操作预览", id: "pack-offline-desktop-preview") {
             if PackTrialLaunch.current == .blocked {
                 Text("请先通过试用启动器打开 Pack。").padding(24)

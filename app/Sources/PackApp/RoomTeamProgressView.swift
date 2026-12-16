@@ -34,13 +34,13 @@ struct RoomTeamProgress: Decodable, Equatable {
             default: break
             }
             if reviewTotal > 0 && reviewReady < reviewTotal {
-                return "等待独立复核材料 · \(reviewReady)/\(reviewTotal) 已冻结"
+                return "等待另设复核所需材料 · \(reviewReady)/\(reviewTotal) 已冻结"
             }
             if child == .waiting && handoffAwaiting { return "等待领取接力；子群尚未回传" }
             if child == .waiting { return "等待子群回传" }
             if handoffAwaiting { return "等待已指派成员领取接力" }
             if status == "blocked" { return "已阻塞，需检查原任务" }
-            if reviewTotal > 0 { return status == "open" ? "复核材料已冻结，待独立成员领取" : "独立复核尚未交付" }
+            if reviewTotal > 0 { return status == "open" ? "复核材料已冻结，待另设复核成员领取" : "另设复核尚未交付" }
             return status == "open" ? "等待执行" : "尚未交付"
         }
 
@@ -91,14 +91,17 @@ struct RoomTeamProgress: Decodable, Equatable {
         let waiting = work.filter { $0.progress.status == "review" }.count
         var lines = ["分工 \(work.count) 项 · \(accepted) 项已验收 · \(waiting) 项已交稿，待验收"]
         for row in batch {
-            let label = row.progress.reviewTotal > 0 ? "独立复核" : "分工"
+            let label = row.progress.reviewTotal > 0 ? "另设复核" : "分工"
             let status = row.progress.status == "done" ? "Hub 标记已验收" : row.progress.stage
             lines.append("\(label) #\(row.taskID)：\(status)\n\(row.progress.dispatchNote)")
         }
         if let reviewer, reviewer.progress.reviewReady == reviewer.progress.reviewTotal {
             lines.append("复核材料是当时冻结的版本，后续改稿不能视为已复核。")
         } else if reviewer == nil {
-            lines.append("本批未设独立复核。")
+            lines.append("本批未另设复核。")
+        }
+        if reviewer != nil {
+            lines.append("这里只显示 Hub 记录的分工。是否为不同真实人员、账号或模型，以及旧任务的实际独立性，均未核实。")
         }
         return lines.joined(separator: "\n\n")
     }

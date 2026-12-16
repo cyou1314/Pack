@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -581,6 +582,214 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         XCTAssertEqual(cloud.allocations, 1)
         XCTAssertEqual(cloud.creates, 4)
         print("PASS approved media byte fence: wrong client/account/epoch/workspace and changed stage block before upload")
+    }
+
+    private static let restartEnv = "PACK_TEST_INTERRUPTED_MEDIA_STAGE"
+    private static let destination = UUID(uuidString: "F4C3A998-DC06-4CEE-98A3-EBD9EF49504B")!
+
+    private struct StageFixtureEvidence: Codable {
+        let oldStage: String
+        let asset: String
+        let digest: String
+        let cloud: [String: String]
+    }
+
+    private func digests(in folder: URL) throws -> [String: String] {
+        let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        return try Dictionary(uniqueKeysWithValues: files.map {
+            ($0.lastPathComponent, SHA256.hash(data: try Data(contentsOf: $0))
+                .map { String(format: "%02x", $0) }.joined())
+        })
+    }
+
+    private func createInterruptedStage(_ root: URL) async throws {
+        let fm = FileManager.default
+        let input = try directory(root, "input")
+        let a = try directory(root, "source-trial")
+        let b = try directory(root, "destination-trial")
+        let agents = try directory(b, "Agents")
+        let scratch = agents.appendingPathComponent("LargeMediaBackup", isDirectory: true)
+        let sourceMovie = try await WorkspaceMediaMovieFixture.make(in: input)
+        // Use a valid top-level free-space MP4 box so this short decodable
+        // synthetic video spans multiple chunks without GPU/codec variance.
+        let padSize = 2 * WorkspaceLargeMediaArchive.chunkBytes
+        var boxLength = UInt32(padSize + 8).bigEndian
+        var box = withUnsafeBytes(of: &boxLength) { Data($0) }
+        box.append(contentsOf: "free".utf8)
+        box.append(Data(count: padSize))
+        let padded = try FileHandle(forWritingTo: sourceMovie)
+        _ = try padded.seekToEnd()
+        try padded.write(contentsOf: box)
+        try padded.close()
+        let duration = try await WorkspaceMediaMovieFixture.decode(sourceMovie)
+        guard duration > 0 else { throw WorkspaceIssue.invalid }
+        let remote = try DriveFixture(root.appendingPathComponent("fixture-cloud"))
+        let source = WorkspaceMediaBackupController(files: remote.client(), origin: UUID(),
+            root: a.appendingPathComponent("media", isDirectory: true), trial: a)
+        let receiver = WorkspaceMediaBackupController(files: remote.client(), origin: Self.destination,
+                                                        root: scratch, trial: b)
+        let id = try await source.prepare(source.review([sourceMovie]))
+        let item = try await source.resume(id)
+        let before = remote.creates
+        let preview = try await receiver.inspect(item)
+        let complete = try await receiver.recover(preview)
+        let asset = try XCTUnwrap(complete.preview.assets.first)
+        let verified = try XCTUnwrap(complete.stage.file(for: asset))
+        let evidence = StageFixtureEvidence(oldStage: complete.stage.directory.lastPathComponent,
+            asset: verified.lastPathComponent, digest: SHA256.hash(data: try Data(contentsOf: verified))
+                .map { String(format: "%02x", $0) }.joined(),
+            cloud: try digests(in: remote.folder))
+        try JSONEncoder().encode(evidence).write(to: root.appendingPathComponent("evidence"), options: .atomic)
+        let report = WorkspaceMediaStageReview(workspace: Self.destination, trial: b, scratch: scratch)
+        guard report.scan().waiting == 0 else { throw WorkspaceIssue.invalid }
+        _ = try await receiver.recover(preview) { progress in
+            guard progress.checkedBytes > 0, progress.checkedBytes < progress.totalBytes,
+                  remote.creates == before, report.scan().waiting == 0 else {
+                XCTFail("must be own active plaintext stage without a Drive write")
+                return
+            }
+            do {
+                let all = try fm.contentsOfDirectory(atPath: scratch.path)
+                let staged = try XCTUnwrap(all.first { $0.hasPrefix(".pack-media-stage-") && $0 != evidence.oldStage })
+                let partial = scratch.appendingPathComponent(staged, isDirectory: true).appendingPathComponent(evidence.asset)
+                guard try Data(contentsOf: partial).count == progress.checkedBytes
+                else { throw WorkspaceIssue.invalid }
+                // Parent can kill only this subprocess after its checked write.
+                try Data(String(getpid()).utf8).write(to: root.appendingPathComponent("ready-media"), options: .atomic)
+                if Darwin.raise(SIGSTOP) != 0 { XCTFail("failed to stop owned fixture child") }
+            } catch { XCTFail("fixture couldn't prove staged bytes before interruption") }
+        }
+        XCTFail("did not simulate hard interruption")
+    }
+
+    private func auditInterruptedStage(_ root: URL) throws {
+        let fm = FileManager.default
+        let b = root.appendingPathComponent("destination-trial", isDirectory: true)
+        let scratch = b.appendingPathComponent("Agents/LargeMediaBackup", isDirectory: true)
+        let evidence = try JSONDecoder().decode(StageFixtureEvidence.self, from:
+            Data(contentsOf: root.appendingPathComponent("evidence")))
+        let audit = WorkspaceMediaStageReview(workspace: Self.destination, trial: b, scratch: scratch)
+        XCTAssertEqual(audit.scan().waiting, 1)
+        XCTAssertFalse(audit.scan().uncertain)
+        let listed = try fm.contentsOfDirectory(atPath: scratch.path)
+        let ticketName = try XCTUnwrap(listed.first { $0.hasPrefix(".pack-media-inflight-") })
+        let stageName = try XCTUnwrap(listed.first { $0.hasPrefix(".pack-media-stage-") && $0 != evidence.oldStage })
+        let originalTicket = scratch.appendingPathComponent(ticketName)
+        let originalFolder = scratch.appendingPathComponent(stageName, isDirectory: true)
+        let old = scratch.appendingPathComponent(evidence.oldStage).appendingPathComponent(evidence.asset)
+        let partial = originalFolder.appendingPathComponent(evidence.asset)
+        let oldData = try Data(contentsOf: old)
+        let partialData = try Data(contentsOf: partial)
+        let marker = try Data(contentsOf: originalTicket)
+        XCTAssertNil(marker.range(of: Data(root.path.utf8)))
+        XCTAssertGreaterThan(partialData.count, 0)
+        XCTAssertEqual(SHA256.hash(data: oldData).map { String(format: "%02x", $0) }.joined(), evidence.digest)
+
+        let wrongID = WorkspaceMediaStageReview(workspace: UUID(), trial: b, scratch: scratch)
+        XCTAssertEqual(wrongID.scan().waiting, 0)
+        XCTAssertTrue(wrongID.scan().uncertain)
+        let anotherTrial = try directory(root, "another-trial")
+        let transplanted = anotherTrial.appendingPathComponent("media", isDirectory: true)
+        try fm.copyItem(at: scratch, to: transplanted)
+        let foreign = WorkspaceMediaStageReview(workspace: Self.destination, trial: anotherTrial, scratch: transplanted)
+        XCTAssertEqual(foreign.scan().waiting, 0)
+        XCTAssertTrue(foreign.scan().uncertain)
+
+        let held = root.appendingPathComponent("held-fixture-stage", isDirectory: true)
+        try fm.moveItem(at: originalFolder, to: held)
+        try fm.createSymbolicLink(at: originalFolder, withDestinationURL: held)
+        XCTAssertEqual(audit.scan().waiting, 0)
+        XCTAssertTrue(audit.scan().uncertain)
+        try fm.removeItem(at: originalFolder) // only the test's symbolic link
+        try fm.createDirectory(at: originalFolder, withIntermediateDirectories: false,
+                               attributes: [.posixPermissions: 0o700])
+        XCTAssertEqual(audit.scan().waiting, 0)
+        XCTAssertTrue(audit.scan().uncertain)
+        try fm.removeItem(at: originalFolder) // only the test's empty replacement
+        try fm.moveItem(at: held, to: originalFolder)
+        try Data("bad-fixture-receipt".utf8).write(to: originalTicket)
+        XCTAssertEqual(audit.scan().waiting, 0)
+        XCTAssertTrue(audit.scan().uncertain)
+        try marker.write(to: originalTicket)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: originalTicket.path)
+        XCTAssertEqual(audit.scan().waiting, 1)
+        XCTAssertEqual(try Data(contentsOf: old), oldData)
+        XCTAssertEqual(try Data(contentsOf: partial), partialData)
+        XCTAssertEqual(try digests(in: root.appendingPathComponent("fixture-cloud")), evidence.cloud)
+        try Data(String(getpid()).utf8).write(to: root.appendingPathComponent("audited-media"), options: .withoutOverwriting)
+    }
+
+    private func runMediaChild(_ root: URL, id: UUID, seed: Bool) async throws {
+        let runner = try XCTUnwrap(Bundle.main.executableURL)
+        guard runner.lastPathComponent == "xctest" else { throw WorkspaceIssue.invalid }
+        let child = Process()
+        child.executableURL = runner
+        child.arguments = ["-XCTest",
+            "PackCoreTests.WorkspaceMediaBackupControllerTests/testInterruptedMediaRecoveryOwnedStageAfterHardRestart",
+            Bundle(for: WorkspaceMediaBackupControllerTests.self).bundleURL.path]
+        var env = ProcessInfo.processInfo.environment
+        env.removeValue(forKey: "XCTestConfigurationFilePath")
+        env[Self.restartEnv] = id.uuidString
+        env[Self.restartEnv + "_PHASE"] = seed ? "seed" : "audit"
+        child.environment = env
+        let log = root.appendingPathComponent(seed ? "seed.log" : "audit.log")
+        try Data().write(to: log, options: .withoutOverwriting)
+        let output = try FileHandle(forWritingTo: log)
+        defer { try? output.close() }
+        child.standardOutput = output
+        child.standardError = output
+        try child.run()
+        defer {
+            if child.isRunning { _ = Darwin.kill(child.processIdentifier, SIGKILL) }
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(35))
+        let marker = root.appendingPathComponent("ready-media")
+        var killed = false
+        while child.isRunning {
+            if seed, !killed, FileManager.default.fileExists(atPath: marker.path) {
+                guard try String(contentsOf: marker, encoding: .utf8) == String(child.processIdentifier),
+                      child.isRunning, Darwin.kill(child.processIdentifier, SIGKILL) == 0
+                else { throw WorkspaceIssue.invalid }
+                killed = true
+            }
+            if ContinuousClock.now >= deadline { throw WorkspaceIssue.unavailable }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        child.waitUntilExit()
+        let result = seed ? (killed && child.terminationReason == .uncaughtSignal && child.terminationStatus == SIGKILL)
+            : (child.terminationReason == .exit && child.terminationStatus == 0)
+        guard result else {
+            XCTFail("owned media restart fixture failed: \(try String(contentsOf: log, encoding: .utf8).suffix(2400))")
+            throw WorkspaceIssue.invalid
+        }
+        if !seed {
+            XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("audited-media"), encoding: .utf8),
+                           String(child.processIdentifier))
+        }
+    }
+
+    func testInterruptedMediaRecoveryOwnedStageAfterHardRestart() async throws {
+        let temp = FileManager.default.temporaryDirectory
+        let env = ProcessInfo.processInfo.environment
+        if let value = env[Self.restartEnv] {
+            let id = try XCTUnwrap(UUID(uuidString: value))
+            let root = temp.appendingPathComponent("PackInterruptedMedia-" + id.uuidString, isDirectory: true)
+            guard try String(contentsOf: root.appendingPathComponent("nonce"), encoding: .utf8) == value
+            else { throw WorkspaceIssue.invalid }
+            switch env[Self.restartEnv + "_PHASE"] {
+            case "seed": try await createInterruptedStage(root)
+            case "audit": try auditInterruptedStage(root)
+            default: throw WorkspaceIssue.invalid
+            }
+            return
+        }
+        let id = UUID()
+        let root = try directory(temp, "PackInterruptedMedia-" + id.uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data(id.uuidString.utf8).write(to: root.appendingPathComponent("nonce"), options: .withoutOverwriting)
+        try await runMediaChild(root, id: id, seed: true)
+        try await runMediaChild(root, id: id, seed: false)
+        print("PASS media hard restart: owned partial synthetic MP4 reported read-only; verified stage and fixture Drive bytes unchanged; foreign, replaced and damaged evidence refused")
     }
 
     func testPortraitMovieThroughPickerDriveStagingAndExport() async throws {

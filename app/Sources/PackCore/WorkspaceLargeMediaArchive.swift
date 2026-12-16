@@ -109,6 +109,15 @@ package struct WorkspaceLargeMediaArchive {
     package struct Stage {
         package let directory: URL
         package let plan: Plan
+        fileprivate let recoveryTicket: WorkspaceMediaStageReview.Ticket?
+
+        init(directory: URL, plan: Plan, recoveryTicket: WorkspaceMediaStageReview.Ticket? = nil) {
+            self.directory = directory; self.plan = plan; self.recoveryTicket = recoveryTicket
+        }
+
+        package func confirmLocalStage() throws {
+            try recoveryTicket?.retire()
+        }
 
         package func file(for asset: Asset) -> URL? {
             guard plan.assets.contains(asset) else { return nil }
@@ -299,6 +308,7 @@ package struct WorkspaceLargeMediaArchive {
     /// no remote objects or previously staged content are removed.
     package func restore(_ id: UUID, stagingIn root: URL, approvedPlan: Plan? = nil,
                          checkpoint: (any WorkspaceMediaRestoreCheckpoint)? = nil,
+                         localReview: WorkspaceMediaStageReview? = nil,
                          progress: (@MainActor @Sendable (RestoreProgress) -> Void)? = nil) async throws -> Stage {
         guard let plan = try await publishedPlan(id) else { throw Issue.missing }
         // Check the second manifest read before consulting a retry file.
@@ -317,10 +327,13 @@ package struct WorkspaceLargeMediaArchive {
         let folder = root.appendingPathComponent(".pack-media-stage-" + UUID().uuidString, isDirectory: true)
         try fm.createDirectory(at: folder, withIntermediateDirectories: false,
                                attributes: [.posixPermissions: 0o700])
-        let stage = Stage(directory: folder, plan: plan)
         let total = plan.assets.reduce(0) { $0 + $1.length }
         var checked = 0, reused = 0, downloaded = 0
+        var ticket: WorkspaceMediaStageReview.Ticket?
         do {
+            // No plaintext writes before the attempt owns its restart marker.
+            ticket = try localReview?.start(folder)
+            let stage = Stage(directory: folder, plan: plan, recoveryTicket: ticket)
             for asset in plan.assets {
                 guard let file = stage.file(for: asset),
                       fm.createFile(atPath: file.path, contents: nil, attributes: [.posixPermissions: 0o600])
@@ -350,7 +363,10 @@ package struct WorkspaceLargeMediaArchive {
             try Task.checkCancellation()
             return stage
         } catch {
-            try? fm.removeItem(at: folder)
+            do {
+                try fm.removeItem(at: folder)
+                try ticket?.retire()
+            } catch {} // keep uncertain evidence if the original partial stage could not be removed
             throw error
         }
     }

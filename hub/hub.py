@@ -3971,7 +3971,8 @@ def build_server():
                     "child_return_message_id": existing["return_message_id"] if existing else None,
                     "allowed_team": [m["name"] for m in room_team.members(conn, task["room_id"])
                                      if m["id"] != me["id"] and m["kind"] != "external"
-                                     and m["access_mode"] != "readonly" and not room_team.local_api(dict(m))]
+                                     and m["access_mode"] != "readonly" and not room_team.local_api(dict(m))
+                                     and room_team.review_role_compatible(conn, task_id, m["id"])]
                                      if may_create else []}
         finally:
             conn.close()
@@ -4020,6 +4021,8 @@ def build_server():
             plan = room_team.lane_plan(conn, task["room_id"], lanes, child=True)
             if any(m["id"] == me["id"] for m, _, _ in plan):
                 raise ValueError("the coordinator cannot also claim a child work item")
+            for candidate, _, _ in plan:
+                room_team.require_review_role(conn, task_id, candidate["id"])
             if any(_is_executor_pinned(title, brief + "\n" + work) for _, work, _ in plan):
                 raise ValueError("delegated work must use the selected agents' normal route")
             now = _now()
@@ -4921,7 +4924,11 @@ def build_server():
         now = _now()
         with _lock:
             t0 = conn.execute("SELECT room_id,assignee FROM tasks WHERE id=?", (task_id,)).fetchone()
-            if t0 and room_team.local_api(me) and room_team.lane(conn, task_id):
+            scoped_lane = bool(t0 and room_team.lane(conn, task_id))
+            if scoped_lane:
+                conn.execute("BEGIN IMMEDIATE")
+                t0 = conn.execute("SELECT room_id,assignee FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if t0 and room_team.local_api(me) and scoped_lane:
                 if not room_team.ready_api_slot(conn, task_id, me["id"], now):
                     conn.close()
                     raise ValueError("API assignment expired or consumed")
@@ -4959,6 +4966,9 @@ def build_server():
                     if _is_executor_pinned(t0["title"], t0["body"]):
                         conn.close()
                         raise ValueError("forbidden: executor-pinned task")
+            if scoped_lane and not room_team.review_role_compatible(conn, task_id, me["id"]):
+                conn.close()
+                raise ValueError("this task's work and review assignments must remain separate")
             cur = conn.execute(
                 """UPDATE tasks SET status='claimed', assignee=?, claim_token=?,
                    lease_expires=?, attempts=attempts+1, next_claim_at=NULL, sched_at=NULL, updated_at=?
@@ -5591,6 +5601,7 @@ def build_server():
         conn = db()
         try:
             with _lock:
+                conn.execute("BEGIN IMMEDIATE")
                 t = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
                 if not t:
                     raise ValueError(f"no such task: {task_id}")
@@ -5654,6 +5665,8 @@ def build_server():
                     raise ValueError("transfer target cannot be an external member")
                 room_team.require_room(conn, dict(target), t["room_id"])
                 team_lane = room_team.lane(conn, task_id)
+                if team_lane:
+                    room_team.require_review_role(conn, task_id, target["id"])
                 if team_lane and me["role"] != "dispatcher" and target["id"] not in json.loads(team_lane["backup_ids"]):
                     raise ValueError("target is not an authorized standby for this work item")
                 if target["id"] == t["assignee"]:
@@ -5721,6 +5734,7 @@ def build_server():
         conn = db()
         try:
             with _lock:
+                conn.execute("BEGIN IMMEDIATE")
                 t = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
                 if not t:
                     raise ValueError(f"no such task: {task_id}")
@@ -5756,6 +5770,8 @@ def build_server():
                         f"task {task_id} is not assigned to {me['name']}")
                 if x["status"] != "pending":
                     raise ValueError(f"transfer {x['id']} is not pending")
+                if room_team.lane(conn, task_id):
+                    room_team.require_review_role(conn, task_id, me["id"])
                 new_tok = secrets.token_urlsafe(24)
                 cur = conn.execute(
                     "UPDATE tasks SET claim_token=?, lease_expires=?, updated_at=? "

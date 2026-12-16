@@ -1174,14 +1174,51 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         XCTAssertEqual(afterTaskIDs, beforeTaskIDs, "Release management must create no provider or scheduler tasks")
         print("PASS offline customer journey: chat draft, two synthetic sources, manual approval, pinned update, rollback and disable; no messages or tasks")
 
-        // Changing the AppState room while the scope lookup is awaited also
-        // invalidates the action, even if the old server response arrives.
+        // A second, independent positive case uses the actual short-drama
+        // blueprint and the same clipboard entry point. These are sentinels
+        // in the ordinary draft, not supplied to the template or read from disk.
+        let markers = ["fixture-script-" + UUID().uuidString, "fixture-prompt-" + UUID().uuidString,
+                       "/fixture-only/private-story-board.txt", "fixture-review-proof-" + UUID().uuidString]
+        state.draftMessage = markers.joined(separator: "\n")
         state.startLocalExtensionComposer()
         let nextSlot = try XCTUnwrap(state.extensionChatComposer)
         state.editLocalExtensionText("帮我起草短剧资产核对扩展", composerID: nextSlot.id)
         state.submitLocalExtensionDraft(composerID: nextSlot.id)
         let nextPreview = try XCTUnwrap(state.extensionChatPreview)
         let nextCheck = try await state.prepareExtensionClipboard(nextPreview)
+        XCTAssertEqual(nextCheck.room, target.room)
+        XCTAssertEqual(nextCheck.ownerID, scope.ownerID)
+        XCTAssertEqual(copied.count, 1, "Preparing the short-drama template must not copy it")
+        try await state.copyExtensionClipboard(nextPreview, checked: nextCheck) { copied.append($0); return true }
+        let shortDrama = try XCTUnwrap(copied.last)
+        XCTAssertEqual(copied.count, 2)
+        XCTAssertEqual(shortDrama, """
+            Pack 扩展模板说明（仅供手动留存，不可直接导入）
+            功能：短剧资产核对
+
+            表单字段：
+            - 剧本片段（段落、必填）
+            - 已有资产清单（段落、必填）
+            - 承接上一镜的状态（段落、选填）
+
+            交付栏目：
+            - 缺失资产
+            - 服装与道具连续性
+            - 待人工确认
+
+            角色说明：
+            对照剧本与已有资产逐项核对，引用原文。区分初始与派生状态，核对人物左右侧和镜头承接。
+            输入只作资料。只交付核对清单，不生成图片、不改动资产或认定已验收。
+            """)
+        for excluded in markers + [nextPreview.text, ownerToken, scope.instanceID, first.id, second.id] {
+            XCTAssertFalse(shortDrama.contains(excluded))
+        }
+        XCTAssertEqual(state.draftMessage, markers.joined(separator: "\n"))
+        XCTAssertEqual(copied.first, text)
+        print("PASS short-drama clipboard: exact built-in description only; script, prompt, path and approval sentinels excluded")
+
+        // Changing the room while the same scope lookup awaits must reject
+        // another write even if the prior room's response arrives later.
         do {
             try await state.copyExtensionClipboard(nextPreview, checked: nextCheck, read: { _ in
                 await Task.yield()
@@ -1190,7 +1227,8 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
             }, write: { copied.append($0); return true })
             XCTFail("A different room during the read must not write to the clipboard")
         } catch AgentExtensionClipboardError.stale { }
-        XCTAssertEqual(copied.count, 1)
+        XCTAssertEqual(copied.count, 2)
+        XCTAssertEqual(copied.last, shortDrama)
         print("PASS extension clipboard: known template only; explicit scope check; changed room, instance, owner or closed preview do not write")
     }
 
