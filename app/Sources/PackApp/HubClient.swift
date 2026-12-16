@@ -260,7 +260,7 @@ actor HubClient {
         "collaboration_run_cancel", "collaboration_executor_pair", "collaboration_executor_revoke",
         "collaboration_executor_command", "collaboration_run_publish", "collaboration_run_return",
         "collaboration_run_skills", "collaboration_extension_list",
-        "collaboration_extension_set", "collaboration_extension_input", "collaboration_extension_submissions"
+        "collaboration_extension_set_v1", "collaboration_extension_input", "collaboration_extension_submissions"
     ]
 
     func isolatedCollaborationCommand(_ command: AgentSignedExecutorCommand) async throws
@@ -422,7 +422,7 @@ actor HubClient {
               current?.previousReference == expectedPrevious else {
             throw HubError.badResponse("extension release review expired")
         }
-        let result = try await canonicalCallOnce(name: "collaboration_extension_set", args: [
+        let result = try await canonicalCallOnce(name: "collaboration_extension_set_v1", args: [
             "room_id": roomID, "family_id": familyKey, "workflow_ref": reference ?? "", "expected_ref": expected ?? "",
             "expected_previous_ref": expectedPrevious ?? "", "expected_instance_id": reviewScope.instanceID,
             "expected_owner_id": reviewScope.ownerID

@@ -15,7 +15,7 @@ from unittest.mock import patch
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
-from fastmcp import Client
+from fastmcp import Client, FastMCP
 from fastmcp.client.transports import StreamableHttpTransport
 
 import collaboration_task_adapter
@@ -91,8 +91,34 @@ async def verify_scoped_releases(port, token, room_id):
     args = {**legacy, "expected_instance_id": scope["instance_id"], "expected_owner_id": scope["owner_id"],
             "expected_previous_ref": ""}
 
+    # A legacy endpoint might ignore unknown arguments. If the Hub switches
+    # between the successful scope read and the write, never address that tool.
+    write_name = "collaboration_extension_set_v1"
+    old = FastMCP("legacy-extension-fixture")
+    legacy_writes = []
+
+    @old.tool
+    def collaboration_extension_set(room_id: int, family_id: str, workflow_ref: str, expected_ref: str = "") -> dict:
+        legacy_writes.append(workflow_ref)
+        return {"active_ref": workflow_ref}
+
+    async with Client(old) as legacy_client:
+        names = {tool.name for tool in await legacy_client.list_tools()}
+        assert "collaboration_extension_set" in names and write_name not in names
+        try:
+            reply = await legacy_client.call_tool(write_name, args)
+        except Exception:
+            rejected = True
+        else:
+            rejected = getattr(reply, "isError", False)
+        assert rejected and not legacy_writes
+    assert await snapshot() == initial
+    assert "error" in await call(port, token, "collaboration_extension_set", legacy)
+    assert await snapshot() == initial
+    print("PASS extension release: legacy Hub swap cannot reach unscoped setter")
+
     async def change(params):
-        return await call(port, token, "collaboration_extension_set", params)
+        return await call(port, token, write_name, params)
 
     for rejected in [legacy, {**args, "expected_instance_id": uuid.uuid4().hex},
                      {**args, "expected_owner_id": scope["owner_id"] + 1}]:

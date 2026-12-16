@@ -3336,9 +3336,9 @@ def build_server():
                 conn.close()
 
         @mcp.tool
-        def collaboration_extension_set(room_id: int, family_id: str, workflow_ref: str,
-                                        expected_ref: str, expected_previous_ref: str,
-                                        expected_instance_id: str, expected_owner_id: int) -> dict:
+        def collaboration_extension_set_v1(room_id: int, family_id: str, workflow_ref: str,
+                                           expected_ref: str, expected_previous_ref: str,
+                                           expected_instance_id: str, expected_owner_id: int) -> dict:
             """Change a pinned release only for the reviewed identity and exact version pair."""
             if (not re.fullmatch(r"[a-f0-9]{32}", family_id)
                     or (workflow_ref and not _extension_ref(workflow_ref, family_id))
