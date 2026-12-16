@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import PackCore
 
 /// Both full-restore entry points stage the same local handoff. The launcher
 /// still checks the actual database and files, sanitizes imported work and
@@ -100,12 +101,24 @@ struct WorkspacePanel: View {
     @State private var preview: Preview?
     @State private var confirmSave = false
     @State private var confirmRestore = false
+    @State private var stagedMediaReview: WorkspaceMediaStageReview.Report?
 
     private struct Preview {
         let identity: GoogleIdentity
         let file: String
         let contents: Data
         let summary: String
+    }
+
+    private func checkInterruptedMedia() {
+        guard session == PackTrialLaunch.current.session,
+              let workspace = WorkspaceMediaBackupController.trialID(session.id) else {
+            stagedMediaReview = nil
+            return
+        }
+        let scratch = session.workspace.appendingPathComponent("Agents/LargeMediaBackup", isDirectory: true)
+        stagedMediaReview = WorkspaceMediaStageReview(workspace: workspace, trial: session.workspace,
+                                                       scratch: scratch).scan()
     }
 
     private var backups: [PackDrive.File] { account.backups }
@@ -130,6 +143,20 @@ struct WorkspacePanel: View {
                 Text("备份和解密密钥分开保存在同一 Google 账号的 Drive 应用空间。可访问该空间的人能读取内容。请勿在消息、草稿或附件里放密钥。")
                     .font(.caption).foregroundStyle(.secondary)
                 HubPresencePanel(state: state, session: session)
+                Divider()
+                DisclosureGroup("中断的本机素材恢复（只读）") {
+                    if let review = stagedMediaReview {
+                        if review.waiting > 0 {
+                            Text("本机有 \(review.waiting) 次素材暂存待核对。未当作恢复成功，不会自动导出、续传或清理。")
+                        } else if !review.uncertain {
+                            Text("未发现可归属的中断暂存。无本机票据的旧暂存不在检查范围。")
+                        }
+                        if review.uncertain {
+                            Text("有记录无法核对。未读取素材内容，也没有据此确认恢复。")
+                        }
+                    }
+                    Button("重新核对本机暂存") { checkInterruptedMedia() }
+                }.font(.caption)
                 Divider()
                 if let drive = account.drive {
                     WorkspaceHistoryPanel(state: state, session: session, coordinator: account.history,
@@ -176,7 +203,7 @@ struct WorkspacePanel: View {
                 if !notice.isEmpty { Text(notice).font(.callout).textSelection(.enabled) }
             }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
         }
-        .onAppear { showReceipt() }
+        .onAppear { showReceipt(); checkInterruptedMedia() }
         .onChange(of: account.drive?.identity.epoch) { _, _ in
             operation?.cancel()
             preview = nil

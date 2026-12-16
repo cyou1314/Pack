@@ -373,8 +373,9 @@ final class WorkspaceMediaBackupController {
                 checkpoint = nil
             }
             defer { try? retry?.handle.close() }
+            let localReview = WorkspaceMediaStageReview(workspace: origin, trial: trial, scratch: root)
             let stage = try await archive.restore(current.item.archive, stagingIn: root, approvedPlan: current.plan,
-                                                  checkpoint: checkpoint, progress: progress)
+                                                  checkpoint: checkpoint, localReview: localReview, progress: progress)
             do {
                 // A full restore, session change or catalog replacement can
                 // race the final block and sync. No stale stage is delivered.
@@ -383,10 +384,16 @@ final class WorkspaceMediaBackupController {
                 try Task.checkCancellation()
                 try requireReview(current)
                 guard stage.plan == current.plan, current == latest else { throw WorkspaceIssue.invalid }
+                // Bytes alone do not mark this attempt verified; wait through
+                // the last authenticated catalog and identity check first.
+                try stage.confirmLocalStage()
                 retry?.discardIfOwned()
                 return WorkspaceMediaRecoveredCatalog(preview: current, stage: stage)
             } catch {
-                try? FileManager.default.removeItem(at: stage.directory)
+                do {
+                    try FileManager.default.removeItem(at: stage.directory)
+                    try stage.confirmLocalStage()
+                } catch {}
                 throw error
             }
         } catch {
