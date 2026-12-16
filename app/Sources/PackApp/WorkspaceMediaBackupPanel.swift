@@ -40,6 +40,7 @@ struct WorkspaceMediaBackupPanel: View {
                     .font(.caption).foregroundStyle(.secondary)
                 HStack {
                     Button("选择本机图片或视频…") { choose(controller) }
+                        .disabled(task != nil || !pending.allowsNewPlan)
                     Button("查看备份与待续传…") { run(controller) { try await reload($0) } }
                     if task != nil { Button("停止") { task?.cancel() } }
                 }
@@ -53,11 +54,12 @@ struct WorkspaceMediaBackupPanel: View {
                         Text(verbatim: item.url.lastPathComponent + " · " +
                              ByteCountFormatter.string(fromByteCount: Int64(item.length), countStyle: .file))
                     }
-                    Button("核对后备份到此账号…") { approve = true }.disabled(task != nil)
+                    Button("核对后备份到此账号…") { approve = true }
+                        .disabled(task != nil || !pending.allowsNewPlan)
                     Button("清除所选") { choices = [] }.disabled(task != nil)
                 }
-                if pending.limited {
-                    Text("本机待处理列表只显示部分记录。未列出不代表已确认，请保留原件，不要重复上传。")
+                if let warning = pending.warning {
+                    Text(verbatim: warning)
                         .font(.caption).foregroundStyle(.secondary)
                 } else if pending.verificationCount > 0 {
                     Text("有 \(pending.verificationCount) 项备份的提交结果未确认。不要重新选择上传。核对时只读取云端目录和分块，可能下载整份备份。")
@@ -66,7 +68,7 @@ struct WorkspaceMediaBackupPanel: View {
                 ForEach(pending.actions) { action in
                     Button(action.title) {
                         run(controller) { try await finish($0, id: action.id, verifyOnly: action.verifyOnly) }
-                    }.disabled(task != nil)
+                    }.disabled(task != nil || (!action.verifyOnly && !pending.allowsNewPlan))
                 }
                 ForEach(backups) { item in
                     Button("核对已备份文件 " + String(item.archive.uuidString.prefix(8)) + "…") {
@@ -105,7 +107,7 @@ struct WorkspaceMediaBackupPanel: View {
         }
         .confirmationDialog("确认将所选文件备份到 \(drive.identity.email)？", isPresented: $approve) {
             Button("确认备份") {
-                guard let controller, !choices.isEmpty, task == nil else { return }
+                guard let controller, !choices.isEmpty, task == nil, pending.allowsNewPlan else { return }
                 let approved = choices
                 choices = []
                 run(controller) {
@@ -170,6 +172,8 @@ struct WorkspaceMediaBackupPanel: View {
 
     private func choose(_ controller: WorkspaceMediaBackupController) {
         guard task == nil else { return }
+        refreshPending(controller)
+        guard pending.allowsNewPlan else { return }
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.jpeg, .png, .mpeg4Movie]
         panel.canChooseFiles = true
@@ -211,21 +215,20 @@ struct WorkspaceMediaBackupPanel: View {
               let active = PackGoogleAccount.shared.drive, drive.identity.matchesSession(active.identity),
               drive.renewal === active.renewal else { return }
         backups = receipt.visible
-        do { try refreshPending(controller) }
-        catch { pending = .init(actions: []); pendingSample = nil }
+        refreshPending(controller)
         status = "已核对备份内容，当前账号的云端目录可见。"
     }
 
-    private func refreshPending(_ controller: WorkspaceMediaBackupController) throws {
-        pending = try controller.pendingWork()
+    private func refreshPending(_ controller: WorkspaceMediaBackupController) {
+        pending = controller.pendingWork()
         pendingSample = nil
-        if !pending.limited, let destination = WorkspaceMediaBackupController.trialID(session.id) {
+        if pending.allowsNewPlan, let destination = WorkspaceMediaBackupController.trialID(session.id) {
             pendingSample = .init(epoch: drive.identity.epoch, destination: destination, count: pending.resumableCount)
         }
     }
 
     private func reload(_ controller: WorkspaceMediaBackupController) async throws {
-        try refreshPending(controller)
+        refreshPending(controller)
         backups = try await controller.list()
     }
 
@@ -240,8 +243,8 @@ struct WorkspaceMediaBackupPanel: View {
                 guard session == PackTrialLaunch.current.session,
                       let active = PackGoogleAccount.shared.drive, drive.identity.matchesSession(active.identity),
                       drive.renewal === active.renewal else { return }
-                pendingSample = nil
-                pending = (try? controller.pendingWork()) ?? .init(actions: [])
+                refreshPending(controller)
+                guard pending.warning == nil else { status = ""; return }
                 status = pending.verificationCount == 0
                     ? "操作未确认。请核对同一账号和待续传列表，现有文件未被覆盖。"
                     : "操作未确认。待核对的备份请按原编号核对，不要重新上传。"

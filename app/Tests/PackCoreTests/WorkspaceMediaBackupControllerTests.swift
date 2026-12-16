@@ -262,7 +262,7 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         }
         let source = reopen()
         let id = try await source.prepare(source.review([input]))
-        XCTAssertEqual(try source.pendingWork().resumableCount, 1)
+        XCTAssertEqual(source.pendingWork().resumableCount, 1)
         let complete = stash.appendingPathComponent(id.uuidString).appendingPathComponent("completed")
         pager.pages = [try pager.page()] // Direct GET succeeds, but the picker can't find it.
         do {
@@ -280,7 +280,7 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         enum Pause: Equatable { case unavailable, incomplete, offline, cancelled, missingObject }
         func held(_ pages: [Data], only: Bool = false, reason: Pause = .unavailable) async throws {
             let reopened = reopen()
-            let work = try reopened.pendingWork()
+            let work = reopened.pendingWork()
             XCTAssertEqual(work.verificationCount, 1)
             XCTAssertEqual(work.resumableCount, 0)
             let action = try XCTUnwrap(work.actions.first)
@@ -382,10 +382,12 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         let media = trial.appendingPathComponent("media", isDirectory: true)
         for _ in 0..<501 {
             let previous = try directory(media, UUID().uuidString)
-            try Data("confirmed".utf8).write(to: previous.appendingPathComponent("completed"))
+            XCTAssertTrue(FileManager.default.createFile(atPath: previous.appendingPathComponent("completed").path,
+                contents: Data("confirmed".utf8), attributes: [.posixPermissions: 0o600]))
         }
-        let work = try next.pendingWork()
+        let work = next.pendingWork()
         XCTAssertFalse(work.limited)
+        XCTAssertTrue(work.allowsNewPlan)
         XCTAssertEqual(work.resumableCount, 1)
         XCTAssertEqual(work.verificationCount, 1)
         XCTAssertEqual(work.actions.filter(\.verifyOnly).map(\.id), [first])
@@ -398,11 +400,104 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         XCTAssertEqual(cloud.posts, 4)
         XCTAssertEqual(cloud.creates, 3)
         XCTAssertEqual(cloud.allocations, 2)
-        XCTAssertEqual(try next.pendingWork().verificationCount, 1)
+        XCTAssertEqual(next.pendingWork().verificationCount, 1)
         for _ in 0..<501 { _ = try directory(media, UUID().uuidString) }
-        XCTAssertTrue(try next.pendingWork().limited)
+        XCTAssertTrue(next.pendingWork().limited)
+        XCTAssertFalse(next.pendingWork().allowsNewPlan)
+        XCTAssertThrowsError(try next.pendingPlans())
         XCTAssertEqual(cloud.posts, 4)
         print("PASS media mixed pending: 1 uncertain, 1 resumable despite 501 completed; scan cap signaled; stale action did not submit")
+    }
+
+    func testDamagedSubmittedPlanAndUnreadableRootAreNeverAnEmptyInventory() async throws {
+        let fm = FileManager.default
+        let root = try directory(fm.temporaryDirectory, UUID().uuidString)
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let trial = try directory(root, "local")
+        let stash = trial.appendingPathComponent("media", isDirectory: true)
+        let input = root.appendingPathComponent("opaque.mp4")
+        let data = Data(repeating: 17, count: 211)
+        try data.write(to: input)
+        let cloud = try DriveFixture(root.appendingPathComponent("appData"))
+        let space = UUID(), epoch = UUID()
+        func reopen() -> WorkspaceMediaBackupController {
+            WorkspaceMediaBackupController(files: cloud.client(), origin: space, root: stash,
+                trial: trial, epoch: epoch, checkContent: { _, _ in })
+        }
+
+        let fresh = reopen()
+        let selection = try fresh.review([input])
+        XCTAssertTrue(fresh.pendingWork().allowsNewPlan)
+        XCTAssertEqual(try fresh.pendingPlans(), [])
+        XCTAssertFalse(fm.fileExists(atPath: stash.path))
+
+        func assertHeld() async throws {
+            let client = reopen()
+            let work = client.pendingWork()
+            XCTAssertTrue(work.uncertain)
+            XCTAssertFalse(work.allowsNewPlan)
+            XCTAssertTrue(try XCTUnwrap(work.warning).contains("不要重复上传"))
+            XCTAssertThrowsError(try client.pendingPlans(), "unknown cannot become an authoritative zero")
+            let before = (cloud.allocations, cloud.posts, cloud.objectReads)
+            do {
+                _ = try await client.prepare(selection)
+                XCTFail("a stale picker cannot create another plan from unknown inventory")
+            } catch {}
+            XCTAssertEqual(cloud.allocations, before.0)
+            XCTAssertEqual(cloud.posts, before.1)
+            XCTAssertEqual(cloud.objectReads, before.2)
+        }
+
+        // The old fileExists check reported this dangling fixture root as absent.
+        try fm.createSymbolicLink(at: stash, withDestinationURL: root.appendingPathComponent("absent"))
+        try await assertHeld()
+        try fm.moveItem(at: stash, to: root.appendingPathComponent("owned-test-link"))
+        XCTAssertEqual(cloud.allocations, 0)
+
+        let id = try await fresh.prepare(selection)
+        cloud.loseOnCreate = 4
+        do {
+            _ = try await fresh.resumeAndList(id)
+            XCTFail("lost final response must not confirm")
+        } catch DriveFixture.Fault.lostACK {}
+        let folder = stash.appendingPathComponent(id.uuidString, isDirectory: true)
+        let record = folder.appendingPathComponent("pending")
+        let stop = folder.appendingPathComponent("catalog-attempt")
+        let saved = try Data(contentsOf: record)
+        let receipt = try Data(contentsOf: stop)
+        let remote = try digests(in: cloud.folder)
+        let reads = cloud.objectReads
+        func replaceFixture(_ bytes: Data) throws {
+            let handle = try FileHandle(forWritingTo: record)
+            defer { try? handle.close() }
+            try handle.truncate(atOffset: 0)
+            try handle.write(contentsOf: bytes)
+            try handle.synchronize()
+        }
+        let fragment = Data(saved.prefix(12))
+        try replaceFixture(fragment)
+        try await assertHeld()
+        XCTAssertEqual(try Data(contentsOf: record), fragment)
+        XCTAssertEqual(try Data(contentsOf: stop), receipt)
+        XCTAssertEqual(cloud.objectReads, reads)
+        XCTAssertEqual(try digests(in: cloud.folder), remote)
+
+        try replaceFixture(saved) // fixture repair only, never production recovery
+        let repaired = reopen()
+        XCTAssertEqual(repaired.pendingWork().verificationCount, 1)
+        do {
+            _ = try await repaired.prepare(selection)
+            XCTFail("a known uncertain upload cannot be repeated via a new picker plan")
+        } catch WorkspaceIssue.unavailable {}
+        XCTAssertEqual(cloud.allocations, 1)
+        let actual = try await repaired.resumeAndList(id, verifyOnly: true)
+        XCTAssertEqual(actual.item.archive, id)
+        XCTAssertEqual(try repaired.pendingPlans(), [])
+        XCTAssertEqual(cloud.posts, 4)
+        XCTAssertEqual(try Data(contentsOf: input), data)
+        XCTAssertEqual(try Data(contentsOf: stop), receipt)
+        XCTAssertEqual(try digests(in: cloud.folder), remote)
+        print("PASS media unknown inventory: inaccessible root and damaged submitted plan block fresh selection; original receipt preserved, rechecked by GET")
     }
 
     func testTwoWorkspaceSelected65MiBBackupResumeAndVerifiedRecovery() async throws {
@@ -461,7 +556,7 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
             XCTFail("first lost ACK cannot report success")
         } catch DriveFixture.Fault.lostACK {}
         XCTAssertEqual(cloud.creates, 4)
-        XCTAssertEqual(try picker.pendingWork().resumableCount, 1, "a partial chunk upload can still resume")
+        XCTAssertEqual(picker.pendingWork().resumableCount, 1, "a partial chunk upload can still resume")
         XCTAssertTrue(try XCTUnwrap(picker.pendingWork().actions.first).title.hasPrefix("续传已批准备份 "))
         let notPublished = try await picker.list()
         XCTAssertTrue(notPublished.isEmpty)
@@ -482,7 +577,7 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
             XCTFail("lost catalog ACK cannot report confirmation")
         } catch DriveFixture.Fault.lostACK {}
         XCTAssertEqual(cloud.creates, 68)
-        XCTAssertEqual(try source().pendingWork().verificationCount, 1, "a lost root ACK is now a read-only check")
+        XCTAssertEqual(source().pendingWork().verificationCount, 1, "a lost root ACK is now a read-only check")
         let previousPosts = cloud.posts
         let published = try await source().resume(id)
         XCTAssertEqual(cloud.creates, 68)
