@@ -622,7 +622,7 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         try padded.write(contentsOf: box)
         try padded.close()
         let duration = try await WorkspaceMediaMovieFixture.decode(sourceMovie)
-        XCTAssertGreaterThan(duration, 0)
+        guard duration > 0 else { throw WorkspaceIssue.invalid }
         let remote = try DriveFixture(root.appendingPathComponent("fixture-cloud"))
         let source = WorkspaceMediaBackupController(files: remote.client(), origin: UUID(),
             root: a.appendingPathComponent("media", isDirectory: true), trial: a)
@@ -641,7 +641,7 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
             cloud: try digests(in: remote.folder))
         try JSONEncoder().encode(evidence).write(to: root.appendingPathComponent("evidence"), options: .atomic)
         let report = WorkspaceMediaStageReview(workspace: Self.destination, trial: b, scratch: scratch)
-        XCTAssertEqual(report.scan().waiting, 0, "verified old stage is not an interruption")
+        guard report.scan().waiting == 0 else { throw WorkspaceIssue.invalid }
         _ = try await receiver.recover(preview) { progress in
             guard progress.checkedBytes > 0, progress.checkedBytes < progress.totalBytes,
                   remote.creates == before, report.scan().waiting == 0 else {
@@ -652,7 +652,8 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
                 let all = try fm.contentsOfDirectory(atPath: scratch.path)
                 let staged = try XCTUnwrap(all.first { $0.hasPrefix(".pack-media-stage-") && $0 != evidence.oldStage })
                 let partial = scratch.appendingPathComponent(staged, isDirectory: true).appendingPathComponent(evidence.asset)
-                XCTAssertEqual(try Data(contentsOf: partial).count, progress.checkedBytes)
+                guard try Data(contentsOf: partial).count == progress.checkedBytes
+                else { throw WorkspaceIssue.invalid }
                 // Parent can kill only this subprocess after its checked write.
                 try Data(String(getpid()).utf8).write(to: root.appendingPathComponent("ready-media"), options: .atomic)
                 if Darwin.raise(SIGSTOP) != 0 { XCTFail("failed to stop owned fixture child") }
