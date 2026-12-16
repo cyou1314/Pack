@@ -1,0 +1,131 @@
+name: Freefall installer native primitives with an inert synthetic disk (one time)
+on:
+  push:
+    branches: [evidence/freefall-native-primitive-20261216-once]
+permissions: {}
+jobs:
+  synthetic-only:
+    if: github.event.created && github.run_attempt == 1
+    runs-on: macos-15
+    timeout-minutes: 6
+    steps:
+      - name: Mount a locally synthesized image, preserve quarantine, detach, then verify no-replace rename
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$(uname -m)" != arm64 ] || [ "$(sw_vers -productVersion | cut -d. -f1)" -lt 14 ]; then
+            echo "FAIL: unsupported fixture runner architecture or macOS"
+            exit 1
+          fi
+          root="$(mktemp -d "$RUNNER_TEMP/freefall-native-fixture.XXXXXX")"
+          root="$(cd "$root" && pwd -P)"
+          chmod 700 "$root"
+          source="$root/synthetic-source"
+          point="$root/owned-mount"
+          stage="$root/stage"
+          apps="$root/apps"
+          image="$root/synthetic-only.dmg"
+          mkdir -p "$source/Freefall.app/Contents/Resources" "$point" "$stage" "$apps"
+          printf '%s\n' 'inert synthetic text only' > "$source/Freefall.app/Contents/Resources/marker.txt"
+          chmod 644 "$source/Freefall.app/Contents/Resources/marker.txt"
+          /usr/bin/xattr -w com.apple.quarantine '0081;5f000000;PackSyntheticFixture;' "$source/Freefall.app"
+          # Exactly one inert text file. No executables, vendor assets, or network.
+          [ "$(find "$source" -type f | wc -l | tr -d ' ')" = 1 ]
+          [ -z "$(find "$source" -type f -perm -111 -print)" ]
+          mounted_verified=0
+          detach_attempted=0
+          on_exit() {
+            if [ "$mounted_verified" = 1 ] && [ "$detach_attempted" = 0 ]; then
+              if ! /usr/bin/hdiutil detach "$point" >/dev/null 2>&1; then
+                echo "NOTICE: synthetic mount cleanup not confirmed; no retry or recursive deletion"
+              fi
+            fi
+          }
+          trap on_exit EXIT
+          if ! /usr/bin/hdiutil create -size 12m -fs HFS+ -format UDRO -volname PackInertFixture \
+            -srcfolder "$source" "$image" >/dev/null 2>&1; then
+            echo "FAIL: hosted runner did not create the synthetic image"
+            exit 1
+          fi
+          if ! /usr/bin/hdiutil attach -readonly -nobrowse -noautoopen -plist -mountpoint "$point" "$image" >"$root/attach.plist" 2>/dev/null; then
+            echo "FAIL: hosted runner did not mount the synthetic image; no retry"
+            exit 1
+          fi
+          python3 -I - "$root" "$point" <<'PY'
+          import errno, os, plistlib, re, sys
+          from pathlib import Path
+          root, path = (Path(arg) for arg in sys.argv[1:])
+          rows = plistlib.loads((root / "attach.plist").read_bytes())["system-entities"]
+          mounted = [row for row in rows if "mount-point" in row]
+          assert len(mounted) == 1 and mounted[0]["mount-point"] == str(path), "unexpected mount identity"
+          assert re.fullmatch(r"/dev/disk[0-9]{1,5}(s[0-9]{1,5})?", mounted[0]["dev-entry"]), "unexpected device"
+          assert path.stat().st_dev != root.stat().st_dev, "no distinct synthetic filesystem"
+          assert os.statvfs(path).f_flag & getattr(os, "ST_RDONLY", 1), "filesystem is not read-only"
+          try:
+              (path / "write-must-fail.txt").open("xb").close()
+          except OSError as exc:
+              assert exc.errno == errno.EROFS, "refusal was not read-only"
+          else:
+              raise RuntimeError("write to synthetic read-only image unexpectedly succeeded")
+          PY
+          mounted_verified=1
+          echo "PASS: synthetic single owned image mounted read-only; write rejected as EROFS"
+          /usr/bin/ditto --rsrc --extattr --qtn "$point/Freefall.app" "$stage/Freefall.app" >/dev/null 2>&1
+          /usr/bin/xattr -px com.apple.quarantine "$source/Freefall.app" > "$root/expected.qtn"
+          /usr/bin/xattr -px com.apple.quarantine "$point/Freefall.app" > "$root/mounted.qtn"
+          /usr/bin/xattr -px com.apple.quarantine "$stage/Freefall.app" > "$root/staged.qtn"
+          cmp -s "$root/expected.qtn" "$root/mounted.qtn"
+          cmp -s "$root/mounted.qtn" "$root/staged.qtn"
+          cmp -s "$source/Freefall.app/Contents/Resources/marker.txt" "$stage/Freefall.app/Contents/Resources/marker.txt"
+          echo "PASS: only the inert App fixture was copied; synthetic quarantine bytes and text are identical"
+          detach_attempted=1
+          if ! /usr/bin/hdiutil detach "$point" >/dev/null 2>&1; then
+            echo "FAIL: synthetic detach was not confirmed; no retry"
+            exit 1
+          fi
+          mounted_verified=0
+          python3 -I - "$root" "$point" <<'PY'
+          import sys
+          from pathlib import Path
+          root, point = (Path(arg) for arg in sys.argv[1:])
+          assert point.stat().st_dev == root.stat().st_dev
+          assert not (point / "Freefall.app").exists()
+          PY
+          echo "PASS: exact owned mount was detached before the local promotion probe"
+          mkdir "$apps/Freefall.app"
+          printf '%s\n' 'old synthetic data' > "$apps/Freefall.app/prior.txt"
+          export PACK_FIXTURE_STAGE="$stage" PACK_FIXTURE_APPS="$apps"
+          /usr/bin/swift - <<'SWIFT'
+          import Darwin
+          import Foundation
+          let stage = ProcessInfo.processInfo.environment["PACK_FIXTURE_STAGE"]!
+          let apps = ProcessInfo.processInfo.environment["PACK_FIXTURE_APPS"]!
+          let s = Darwin.open(stage, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+          let d = Darwin.open(apps, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+          precondition(s >= 0 && d >= 0)
+          defer { _ = Darwin.close(s); _ = Darwin.close(d) }
+          let name = "Freefall.app"
+          let first = renameatx_np(s, name, d, name, UInt32(RENAME_EXCL))
+          precondition(first == -1 && (errno == EEXIST || errno == ENOTEMPTY))
+          let old = d >= 0 ? openat(d, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1
+          precondition(old >= 0)
+          let preserved = try String(contentsOfFile: apps + "/" + name + "/prior.txt", encoding: .utf8)
+          precondition(preserved == "old synthetic data\n")
+          precondition(unlinkat(old, "prior.txt", 0) == 0)
+          _ = close(old)
+          precondition(unlinkat(d, name, AT_REMOVEDIR) == 0)
+          precondition(renameatx_np(s, name, d, name, UInt32(RENAME_EXCL)) == 0)
+          SWIFT
+          /usr/bin/xattr -px com.apple.quarantine "$apps/Freefall.app" > "$root/promoted.qtn"
+          cmp -s "$root/expected.qtn" "$root/promoted.qtn"
+          echo "PASS: same-volume rename refused overwrite, preserved the old file, then promoted and retained quarantine"
+          marker="$root/.Pack-Freefall-Installer-Stage"
+          mkdir -m 700 "$marker"
+          printf '%s\n' 'simulated unresolved operation' > "$marker/hold.txt"
+          if mkdir -m 700 "$marker" 2>/dev/null; then
+            echo "FAIL: a second invocation acquired an existing synthetic marker"
+            exit 1
+          fi
+          [ "$(cat "$marker/hold.txt")" = "simulated unresolved operation" ]
+          echo "PASS: a competing mkdir did not touch the synthetic unresolved-stage marker"
+          echo "No official DMG, app, clipboards, macOS privacy permissions, network clients, or user devices were used."
