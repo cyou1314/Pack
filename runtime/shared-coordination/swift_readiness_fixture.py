@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+from socketserver import TCPServer
 import ssl
 import sys
 import time
@@ -132,20 +133,39 @@ class ProbeHandler(_Handler):
 class WitnessHub(LoopbackHub):
     attempts = requests = proofs = unexpected = sent = 0
 
+    def server_bind(self):
+        # HTTPServer.server_bind calls getfqdn even for the fixed numeric
+        # loopback host. Fixture readiness must not depend on reverse DNS.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+        if self.server_name != "127.0.0.1":
+            raise RuntimeError("loopback fixture bound to unexpected address")
+
     def get_request(self):
         self.attempts += 1
         return super().get_request()
 
 
-def main(mode):
+def main(mode, directory):
     os.umask(0o077)
+    # Foundation's temporary path may be an alias of /private/var. Use
+    # exactly the private directory allocated by the calling XCTest.
+    work = Path(directory).resolve(strict=True)
+    info = work.stat()
+    if (not work.is_dir() or info.st_uid != os.geteuid() or info.st_mode & 0o077
+            or not work.name.startswith("PackReadiness-")):
+        raise RuntimeError("expected a private XCTest fixture directory")
+    os.chdir(work)
+    print("Readiness fixture: provisioning", file=sys.stderr, flush=True)
     ledger = Path("ledger.db")
     coord = Coordinator.provision(ledger)
     before = ledger.read_bytes()
+    print("Readiness fixture: preparing TLS", file=sys.stderr, flush=True)
     context, root, leaf = tls(mode)
     key = ed25519.Ed25519PrivateKey.generate()
     signer = FixtureReadiness(coord.pin, leaf.hex(), key)
     # No pairing desk. The signer holds only pins and the disposable signing key.
+    print("Readiness fixture: binding loopback", file=sys.stderr, flush=True)
     with WitnessHub(coord, context, readiness=signer) as server:
         server.mode = mode
         server.RequestHandlerClass = ProbeHandler
@@ -153,6 +173,7 @@ def main(mode):
         publish("provision.json", dict(port=server.server_port, ca=b64(root), leaf=b64(leaf),
                                        ledger=b64(bytes.fromhex(coord.pin)),
                                        key=b64(key.public_key().public_bytes_raw())))
+        print("Readiness fixture: provision published", file=sys.stderr, flush=True)
         deadline = time.monotonic() + 35
         while not Path("stop").exists():
             if time.monotonic() > deadline:
@@ -172,4 +193,4 @@ def main(mode):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(sys.argv[1], sys.argv[2])
