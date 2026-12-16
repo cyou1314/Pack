@@ -1,3 +1,4 @@
+import Foundation
 import XCTest
 @testable import PackApp
 
@@ -22,5 +23,33 @@ final class DesktopPreviewDemoTests: XCTestCase {
             XCTAssertEqual(result, .unsupported, text)
             XCTAssertNil(result.highlighted, text)
         }
+    }
+}
+
+final class FreefallFixtureBridgeTests: XCTestCase {
+    func testReceiptDoesNotAcceptExecutedOrOutsideFrameResults() {
+        func body(_ x: Int, _ y: Int, executed: Bool = false, provider: String = "fake:demo") -> Data {
+            Data("""
+            {"mode":"synthetic-read-only","provider":"\(provider)","point":[\(x),\(y)],"executed":\(executed)}
+            """.utf8)
+        }
+        XCTAssertEqual(FreefallFixtureBridge.decode(body(80, 48)), .init(x: 80, y: 48))
+        XCTAssertNil(FreefallFixtureBridge.decode(body(160, 48)))
+        XCTAssertNil(FreefallFixtureBridge.decode(body(80, -1)))
+        XCTAssertNil(FreefallFixtureBridge.decode(body(80, 48, executed: true)))
+        XCTAssertNil(FreefallFixtureBridge.decode(body(80, 48, provider: "real")))
+        XCTAssertNil(FreefallFixtureBridge.decode(Data(repeating: 32, count: 513)))
+    }
+
+    func testSwiftCallsPinnedFreefallWithSyntheticFrame() throws {
+        guard let location = ProcessInfo.processInfo.environment["pythonLocation"] else {
+            throw XCTSkip("Set pythonLocation to a Python 3.12 prefix for the fixture round trip.")
+        }
+        let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let script = app.appendingPathComponent("FreefallFixture/freefall-preview.py")
+        let python = URL(fileURLWithPath: location).appendingPathComponent("bin/python3.12")
+        let point = FreefallFixtureBridge.run(python: python, script: script)
+        XCTAssertEqual(point, .init(x: 80, y: 48))
     }
 }

@@ -1,7 +1,6 @@
 import SwiftUI
 
-/// Synthetic desktop rehearsal. It does not read the screen, launch an
-/// adapter, call a model or produce input. Targets are view IDs, not OS coordinates.
+/// Local instruction routing only. No screen, model service or OS input.
 enum DesktopPreviewDemo {
     enum Target: Equatable {
         case attachment, generate, export
@@ -57,12 +56,16 @@ enum DesktopPreviewDemo {
 struct DesktopPreviewDemoView: View {
     @State private var instruction = ""
     @State private var result: DesktopPreviewDemo.Result?
+    @State private var fixtureReceipt: FreefallFixtureBridge.Point?
+    @State private var requestID = UUID()
+    @State private var pending = false
+    @State private var fixtureUnavailable = false
     private let targets: [DesktopPreviewDemo.Target] = [.attachment, .generate, .export]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("桌面操作预览").font(.title2.bold())
-            Text("离线演练 · 内置模拟窗口 · 不读取屏幕、不下达操作")
+            Text("离线演练 · 仅「预览生成」接入 Freefall · 不读屏、不操作")
                 .foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 10) {
                 Text("素材生成器（模拟）").font(.headline)
@@ -89,12 +92,22 @@ struct DesktopPreviewDemoView: View {
             .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 12))
 
             TextField("例如：看看参考图有没有上传成功", text: $instruction)
-                .onChange(of: instruction) { _, _ in result = nil }
+                .onChange(of: instruction) { _, _ in resetPreview() }
                 .onSubmit { showPreview() }
             HStack {
                 Button("预览") { showPreview() }
                     .disabled(instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                Button("清除") { instruction = ""; result = nil }
+                Button("清除") { instruction = ""; resetPreview() }
+            }
+            if pending { Text("正在核对 Freefall 模拟画面…").foregroundStyle(.secondary) }
+            if fixtureUnavailable {
+                Text("Freefall 离线样例不可用，没有给出位置或执行操作。请从试用包启动器打开 Pack。")
+                    .foregroundStyle(.secondary)
+            }
+            if let point = fixtureReceipt {
+                Text("来源：Freefall 离线样例 · 模拟坐标 (\(point.x), \(point.y))")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("freefallFixtureReceipt")
             }
             if let result {
                 Text(result.reply).fixedSize(horizontal: false, vertical: true)
@@ -103,10 +116,41 @@ struct DesktopPreviewDemoView: View {
         }
         .padding(24)
         .frame(minWidth: 520, minHeight: 335)
-        .onDisappear { instruction = ""; result = nil }
+        .onDisappear { instruction = ""; resetPreview() }
+    }
+
+    private func resetPreview() {
+        requestID = UUID()
+        result = nil
+        fixtureReceipt = nil
+        pending = false
+        fixtureUnavailable = false
     }
 
     private func showPreview() {
-        result = DesktopPreviewDemo.preview(instruction)
+        guard !pending else { return }
+        resetPreview()
+        let selected = DesktopPreviewDemo.preview(instruction)
+        guard selected.highlighted == .generate else {
+            result = selected
+            return
+        }
+        // Only the canonical generate example enters the tested Freefall lane.
+        // The simulated frame's Generate target contains its center (80, 48).
+        let id = requestID
+        pending = true
+        Task { @MainActor in
+            let point = await Task.detached(priority: .userInitiated) {
+                FreefallFixtureBridge.fromTrial()
+            }.value
+            guard id == requestID else { return }
+            pending = false
+            guard let point, (64..<96).contains(point.x), (40..<56).contains(point.y) else {
+                fixtureUnavailable = true
+                return
+            }
+            fixtureReceipt = point
+            result = selected
+        }
     }
 }
