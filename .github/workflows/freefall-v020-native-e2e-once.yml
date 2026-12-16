@@ -1,0 +1,147 @@
+name: Freefall v0.2.0 scoped native install acceptance (one time)
+on:
+  push:
+    branches: [evidence/freefall-v020-native-e2e-execute-20261216-once]
+permissions: {}
+jobs:
+  scoped-acceptance:
+    if: github.event.created && github.run_attempt == 1
+    runs-on: macos-15
+    timeout-minutes: 16
+    steps:
+      - name: Freeze public sources, compile XCTest, enforce sandbox and run exactly once
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$(uname -m)" != arm64 ] || [ "$(sw_vers -productVersion | cut -d. -f1)" -lt 14 ] ||
+             [ ! -x /usr/bin/python3 ] || [ ! -x /usr/bin/sandbox-exec ]; then
+            echo "PROOF-FAIL: Apple ARM64 runner prerequisites not met; no installer requested"
+            exit 1
+          fi
+          root="$(mktemp -d "$RUNNER_TEMP/freefall-e2e.XXXXXX")"
+          root="$(cd "$root" && pwd -P)"
+          chmod 700 "$root"
+          /usr/bin/python3 -I - "$root" <<'PY'
+          import hashlib, http.client, json, os, re, ssl, stat, sys
+          from contextlib import closing
+          from pathlib import Path
+
+          PIN = "247ffc9bcd61483789f28f2de16fdf7fca64792e"
+          SOURCES = {"OfficialFreefallInstallation.swift":[8335,"5d0478e343f206c83a97241423aad7d9d7df70a920007fc1ef9c954cb8547afb","bd932ff2b226ee55d2f5e9c819d000d5d457f8d8"],"OfficialFreefallDeploymentPolicy.swift":[4839,"296743266175533f0ab674fd087b046dfbd9a07deefc6563823a44f0b68e2da2","8ef4e14d0311a29b7c21f502c18ede704ab9c84a"],"OfficialFreefallDeploymentTransaction.swift":[8162,"a8ead73bb285498afdbf6cdfd8fcebe0d3fe4ea24518bb00d1265d695c182498","3f7c4fe3e9ceeeb5ce1a6933096ec4dcecf28f43"],"FreefallNativeBundleAudit.swift":[9382,"f19f0c5154de19d24d29114391a832fd6e9c17f50ac3d783706b7efffc57d036","f904e08b69c7893958f51089be706d639a318c9e"],"FreefallPinnedDownload.swift":[8090,"dec4e18f0fa24c44d7de312f2ac546b44ce84b78e816abd73ac1b26ffd3b52eb","d745b639229c40f365fdb8e627b8f0e465580e92"],"FreefallNativeDeployment.swift":[28792,"93be1abe00bce1f9205e7592f8ad1a8c9aea71b6c8ea4ec7f7fca3f246abdb69","569aaa2dad7e73c1648c0f08eae6e76f3cf61853"],"FreefallDeploymentService.swift":[3172,"0dbd635b7a227fb6b4dc786e13702ddc0c4e24ce27957f31bd3bf999bfa1bffa","6feec0c764b47ec80f2164101348bae58acb7b04"]}
+          PACKAGE = "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(\n    name: \"ScopedFreefallProof\",\n    platforms: [.macOS(.v14)],\n    targets: [.target(name: \"ScopedFreefallProof\"), .testTarget(name: \"ScopedFreefallProofTests\", dependencies: [\"ScopedFreefallProof\"])]\n)\n"
+          APPEND_NATIVE_COMPANION = "\nextension FreefallNativeDeployment {\n    // This companion exists only in the generated isolated XCTest package.\n    // No release source or product target defines this constructor.\n    static func makeOneShotHostedEvidenceDriver(\n        observing: @escaping (FreefallNativeInstallEvent) -> Void\n    ) throws -> FreefallNativeDeployment {\n        let root = URL(fileURLWithPath: __EMBEDDED_FAKE_HOME__, isDirectory: true)\n        let descriptor = Darwin.open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)\n        guard descriptor >= 0 else { throw FreefallDeploymentError.unsafeStage }\n        defer { _ = Darwin.close(descriptor) }\n        var opened = stat()\n        var named = stat()\n        guard !FreefallDeploymentPin.ReleaseGate.isEnabled, FreefallDeploymentPin.ReleaseGate.supportsThisHost,\n              root.path != FileManager.default.homeDirectoryForCurrentUser.path,\n              root.lastPathComponent == \"proof-fake-home\",\n              root.deletingLastPathComponent().lastPathComponent.hasPrefix(\"freefall-e2e-\"),\n              fstat(descriptor, &opened) == 0, lstat(root.path, &named) == 0,\n              opened.st_uid == getuid(), (opened.st_mode & 0o777) == 0o700,\n              FreefallNativeBundleAudit.sameInode(opened, named)\n        else { throw FreefallDeploymentError.unsafeStage }\n        return FreefallNativeDeployment(scope: .init(home: root, inspectStandardInstall: false, report: observing),\n                                        cancelled: { false })\n    }\n}\n"
+          TEST_SOURCE = "import AppKit\nimport Foundation\nimport XCTest\n@testable import ScopedFreefallProof\n\nfinal class OfficialFreefallHostedProofTests: XCTestCase {\n    final class Witness: @unchecked Sendable {\n        private let lock = NSLock()\n        private var values: [FreefallNativeInstallEvent] = []\n        private var launched = false\n\n        func record(_ event: FreefallNativeInstallEvent) {\n            lock.lock()\n            defer { lock.unlock() }\n            values.append(event)\n        }\n\n        func noteLaunch() {\n            lock.lock()\n            defer { lock.unlock() }\n            launched = true\n        }\n\n        var events: [FreefallNativeInstallEvent] {\n            lock.lock()\n            defer { lock.unlock() }\n            return values\n        }\n\n        var sawLaunch: Bool {\n            lock.lock()\n            defer { lock.unlock() }\n            return launched\n        }\n    }\n\n    @MainActor\n    func testOneScopedNativeInstallationEndsReadyForUserFirstOpen() async throws {\n        let fakeHome = URL(fileURLWithPath: __EMBEDDED_FAKE_HOME__, isDirectory: true)\n        let applications = fakeHome.appendingPathComponent(\"Applications\", isDirectory: true)\n        let finalApp = applications.appendingPathComponent(\"Freefall.app\", isDirectory: true)\n        let unresolved = applications.appendingPathComponent(\".Pack-Freefall-Installer-Stage\", isDirectory: true)\n        let witness = Witness()\n        let workspace = NSWorkspace.shared\n        guard !workspace.runningApplications.contains(where: { $0.bundleIdentifier == \"ai.freefall.app\" }) else {\n            print(\"PROOF-FAIL: a prior Freefall instance was observed before the download\")\n            return XCTFail(\"Disjoint scope not established\")\n        }\n        let token = workspace.notificationCenter.addObserver(forName: NSWorkspace.didLaunchApplicationNotification,\n                                                             object: nil, queue: .main) { notification in\n            if let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,\n               app.bundleIdentifier == \"ai.freefall.app\" {\n                witness.noteLaunch()\n            }\n        }\n        defer { workspace.notificationCenter.removeObserver(token) }\n        guard !FileManager.default.fileExists(atPath: applications.path), !FreefallDeploymentPin.ReleaseGate.isEnabled else {\n            print(\"PROOF-FAIL: test scope or production release gate was not closed\")\n            return XCTFail(\"Wrong initial scope\")\n        }\n\n        let pin = FreefallDeploymentPin.auditedRelease\n        let approved = FreefallDeploymentTransaction.ExplicitConfirmation(\n            version: pin.version, destination: FreefallDeploymentPin.destinationLabel, appWillNotOpen: true\n        )\n        let result = await Task.detached(priority: .utility) {\n            do {\n                let driver = try FreefallNativeDeployment.makeOneShotHostedEvidenceDriver(observing: witness.record)\n                try FreefallDeploymentTransaction.run(confirmed: approved, pin: pin, io: driver)\n                guard !driver.cleanupNeedsAttention else { return \"cleanup-not-confirmed\" }\n                return \"ready\"\n            } catch let error as FreefallDeploymentError {\n                switch error {\n                case .badTransport, .oversize, .assetMismatch: return \"download-or-digest\"\n                case .unsafeMount, .cleanupBeforeCommit: return \"mount-or-cleanup\"\n                case .invalidBundle: return \"bundle-or-quarantine\"\n                case .committedButUnverified: return \"postcheck-unconfirmed\"\n                case .unsafeStage, .previousStageNeedsAttention: return \"scope-or-ownership\"\n                default: return \"closed-no-retry\"\n                }\n            } catch { return \"native-system-operation\" }\n        }.value\n        guard result == \"ready\" else {\n            print(\"PROOF-FAIL: native worker stopped in \\(result)\")\n            return XCTFail(\"Native result not ready; no retry\")\n        }\n\n        let sequence = witness.events.map { event in\n            switch event {\n            case .pinnedDownloadBegan: return \"one-download\"\n            case .attachReadOnly: return \"read-only-attach\"\n            case .copyBundleBytes: return \"copy-no-launch\"\n            case .stagedQuarantine: return \"quarantine-observed\"\n            case .detachOwnedVolume: return \"detach-owned\"\n            case .readyForUserFirstOpen: return \"ready-after-cleanup\"\n            }\n        }\n        guard sequence == [\"one-download\", \"read-only-attach\", \"copy-no-launch\", \"quarantine-observed\",\n                           \"detach-owned\", \"ready-after-cleanup\"] else {\n            print(\"PROOF-FAIL: unexpected driver command/event sequence\")\n            return XCTFail(\"Unexpected command sequence\")\n        }\n\n        let staged = try XCTUnwrap(witness.events.compactMap { event -> (Bool, Bool, Data)? in\n            if case .stagedQuarantine(let sourceAbsent, let stageInitiallyAbsent, let bytes) = event {\n                return (sourceAbsent, stageInitiallyAbsent, bytes)\n            }\n            return nil\n        }.first)\n        XCTAssertFalse(staged.2.isEmpty)\n        XCTAssertEqual(try FreefallNativeBundleAudit.quarantineMark(at: finalApp), staged.2)\n        XCTAssertEqual(OfficialFreefallInstallation.inspect(applicationRoots: [applications]), .matchesReviewedMetadata)\n        XCTAssertFalse(FileManager.default.fileExists(atPath: unresolved.path))\n        print(staged.0 && staged.1\n              ? \"PROOF: real native worker added missing quarantine and final bytes retained it\"\n              : \"PROOF: existing or OS-propagated quarantine was present and final bytes retained it\")\n\n        // Second preflight is a refusal only: no second request, attach or copy.\n        let refusal = await Task.detached(priority: .utility) {\n            do {\n                let driver = try FreefallNativeDeployment.makeOneShotHostedEvidenceDriver(observing: witness.record)\n                try driver.checkDestinationIsAbsent()\n                return false\n            } catch FreefallDeploymentError.targetExists { return true }\n            catch { return false }\n        }.value\n        XCTAssertTrue(refusal)\n        XCTAssertEqual(witness.events.count, sequence.count)\n        XCTAssertEqual(try FreefallNativeBundleAudit.quarantineMark(at: finalApp), staged.2)\n        print(\"PROOF: existing target refused without a second download or system tool\")\n\n        try await Task.sleep(nanoseconds: 200_000_000)\n        guard !witness.sawLaunch,\n              !workspace.runningApplications.contains(where: { $0.bundleIdentifier == \"ai.freefall.app\" }),\n              !FreefallDeploymentPin.ReleaseGate.isEnabled else {\n            print(\"PROOF-FAIL: no-launch or disabled production gate assertion failed\")\n            return XCTFail(\"No-launch evidence failed\")\n        }\n        print(\"PROOF: exact native events showed only attach, copy and detach; no Freefall launch observed\")\n        print(\"PROOF: readyForUserFirstOpen inside the hosted fake Home only; production gate stayed closed\")\n    }\n}\n"
+
+          def need(flag):
+              if not flag:
+                  raise ValueError("source or scope mismatch")
+
+          def source_at_release(name, expected):
+              size, sha256, git_blob = expected
+              need(re.fullmatch(r"[A-Za-z0-9]+[.]swift", name) and 0 < size < 65536)
+              path = f"/cyou1314/Pack/{PIN}/app/Sources/PackApp/{name}"
+              connection = http.client.HTTPSConnection("raw.githubusercontent.com", timeout=15,
+                                                        context=ssl.create_default_context())
+              with closing(connection) as conn:
+                  conn.request("GET", path, headers={"Accept-Encoding": "identity",
+                                                     "User-Agent": "Pack-frozen-source-proof/1"})
+                  response = conn.getresponse()
+                  need(response.status == 200 and response.getheader("Content-Encoding", "identity") == "identity")
+                  data = response.read(size + 1)
+              need(len(data) == size and hashlib.sha256(data).hexdigest() == sha256)
+              git = hashlib.sha1(("blob " + str(size)).encode("ascii") + b"\x00" + data).hexdigest()
+              need(git == git_blob)
+              return data
+
+          def policy_path(path):
+              return json.dumps(str(path))
+
+          def data_alias(path):
+              return Path("/System/Volumes/Data" + str(path))
+
+          try:
+              root = Path(sys.argv[1])
+              runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve()
+              runner_home = Path.home().resolve()
+              need(root.is_absolute() and root.resolve() == root and root.parent == runner_temp
+                   and root.name.startswith("freefall-e2e-") and re.fullmatch(r"/[A-Za-z0-9_./-]+", str(root)))
+              need(root.lstat().st_uid == os.getuid() and stat.S_IMODE(root.lstat().st_mode) == 0o700)
+              fake = root / "proof-fake-home"
+              fake.mkdir(mode=0o700)
+              (root / "deny-write-canary").mkdir(mode=0o700)
+              package = root / "code"
+              product = package / "Sources/ScopedFreefallProof"
+              tests = package / "Tests/ScopedFreefallProofTests"
+              product.mkdir(mode=0o700, parents=True)
+              tests.mkdir(mode=0o700, parents=True)
+              for name, expected in SOURCES.items():
+                  raw = source_at_release(name, expected)
+                  destination = product / name
+                  if name == "FreefallNativeDeployment.swift":
+                      tail = APPEND_NATIVE_COMPANION.replace("__EMBEDDED_FAKE_HOME__", json.dumps(str(fake)))
+                      destination.write_bytes(raw + b"\n" + tail.encode())
+                      need(hashlib.sha256(destination.read_bytes()[:len(raw)]).hexdigest() == expected[1])
+                  else:
+                      destination.write_bytes(raw)
+                      need(hashlib.sha256(destination.read_bytes()).hexdigest() == expected[1])
+              (package / "Package.swift").write_text(PACKAGE, encoding="utf-8")
+              (tests / "OfficialFreefallHostedProofTests.swift").write_text(
+                  TEST_SOURCE.replace("__EMBEDDED_FAKE_HOME__", json.dumps(str(fake))), encoding="utf-8"
+              )
+              standard_paths = [Path("/Applications"), runner_home/"Applications", Path("/System/Applications")]
+              cannot_write = standard_paths + [data_alias(p) for p in standard_paths] + [root / "deny-write-canary"]
+              cannot_execute = [fake, data_alias(fake)]
+              profile = ('(version 1)\n(allow default)\n(deny file-write* ' +
+                         " ".join("(subpath " + policy_path(p) + ")" for p in cannot_write) +
+                         ')\n(deny process-exec ' +
+                         " ".join("(subpath " + policy_path(p) + ")" for p in cannot_execute) + ')\n')
+              (root / "profile.sb").write_text(profile, encoding="utf-8")
+          except Exception:
+              print("PROOF-FAIL: frozen public sources or private test scope could not be verified; no installer requested")
+              sys.exit(1)
+          print("PROOF: seven exact frozen production sources verified by byte length, SHA-256 and Git blob; public reads used no token")
+          PY
+          # Prove the profile is actually enforced before any native test can
+          # make its one permitted download. A failed write/exec canary can
+          # affect only a private ephemeral folder and this inert Apple tool.
+          /bin/cp /usr/bin/true "$root/proof-fake-home/inert-exec-canary"
+          /bin/chmod 755 "$root/proof-fake-home/inert-exec-canary"
+          if /usr/bin/sandbox-exec -f "$root/profile.sb" /bin/sh -c 'printf x > "$1/write-canary"' sh "$root/deny-write-canary" >/dev/null 2>&1 ||
+             [ -e "$root/deny-write-canary/write-canary" ]; then
+            echo "PROOF-FAIL: write guard probe not confirmed; no installer requested"
+            exit 1
+          fi
+          set +e
+          /usr/bin/sandbox-exec -f "$root/profile.sb" /bin/sh -c 'exec "$1"' sh "$root/proof-fake-home/inert-exec-canary" >/dev/null 2>&1
+          deny_exit=$?
+          set -e
+          if [ "$deny_exit" != 126 ]; then
+            echo "PROOF-FAIL: no-exec guard probe not confirmed; no installer requested"
+            exit 1
+          fi
+          /bin/rm "$root/proof-fake-home/inert-exec-canary"
+          echo "PROOF: sandbox denial checked by private write and execution canaries before the installer"
+          if ! /usr/bin/xcrun swift build --package-path "$root/code" --build-tests -c release >"$root/build.log" 2>&1; then
+            echo "PROOF-FAIL: isolated XCTest build failed; no installer requested"
+            exit 1
+          fi
+          bin="$(/usr/bin/xcrun swift build --package-path "$root/code" -c release --show-bin-path 2>/dev/null)"
+          case "$bin" in "$root/code/.build/"*) ;; *) echo "PROOF-FAIL: XCTest path outside proof root"; exit 1;; esac
+          set -- "$bin"/*.xctest
+          if [ "$#" != 1 ] || [ ! -d "$1" ]; then
+            echo "PROOF-FAIL: expected exactly one isolated XCTest bundle"
+            exit 1
+          fi
+          set +e
+          /usr/bin/sandbox-exec -f "$root/profile.sb" /usr/bin/xcrun xctest "$1" >"$root/test.log" 2>&1
+          result=$?
+          set -e
+          # No arbitrary diagnostics, local paths, output payloads or native
+          # artifacts leave this temporary VM. Only fixed XCTest markers.
+          /usr/bin/grep -E '^PROOF: (real native worker added missing quarantine and final bytes retained it|existing or OS-propagated quarantine was present and final bytes retained it|existing target refused without a second download or system tool|exact native events showed only attach, copy and detach; no Freefall launch observed)$|^PROOF-FAIL: (a prior Freefall instance was observed before the download|test scope or production release gate was not closed|native worker stopped in (cleanup-not-confirmed|download-or-digest|mount-or-cleanup|bundle-or-quarantine|postcheck-unconfirmed|scope-or-ownership|closed-no-retry|native-system-operation)|unexpected driver command/event sequence|no-launch or disabled production gate assertion failed)$' "$root/test.log" || true
+          if [ "$result" != 0 ] ||
+             ! /usr/bin/grep -Fxq 'PROOF: readyForUserFirstOpen inside the hosted fake Home only; production gate stayed closed' "$root/test.log"; then
+            echo "PROOF-FAIL: authoritative readyForUserFirstOpen did not pass; no retry or production enablement"
+            exit 1
+          fi
+          echo "PROOF: readyForUserFirstOpen inside the hosted fake Home only; production gate stayed closed"
