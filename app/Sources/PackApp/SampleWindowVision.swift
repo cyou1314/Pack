@@ -115,22 +115,32 @@ actor SampleWindowVisionWorker {
                                requestID: request.id, now: ContinuousClock().now)
         else { return nil }
         return autoreleasepool {
-            let recognition = VNRecognizeTextRequest()
-            recognition.recognitionLevel = .accurate
-            recognition.usesLanguageCorrection = false
-            recognition.recognitionLanguages = ["en-US"]
-            recognition.usesCPUOnly = true
-            let handler = VNImageRequestHandler(cgImage: frame.image, options: [:])
-            do { try handler.perform([recognition]) } catch { return nil }
-            guard !Task.isCancelled, permission.canDeliver(at: ContinuousClock().now),
-                  let results = recognition.results else { return nil }
-            let observations = results.compactMap { result -> SampleWindowVision.Observation? in
-                guard let best = result.topCandidates(1).first else { return nil }
-                return .init(text: best.string, confidence: best.confidence, box: result.boundingBox)
-            }
-            guard let highlight = SampleWindowVision.locate(observations, sample: request.sample)
+            guard let observations = OnDeviceLabelScan.read(frame.image, chinese: false),
+                  permission.canDeliver(at: ContinuousClock().now),
+                  let highlight = SampleWindowVision.locate(observations, sample: request.sample)
             else { return nil }
             return .init(permission: permission, highlight: highlight)
+        }
+    }
+}
+
+
+/// No paths, files, logs or provider APIs. Callers discard any text that
+/// isn't the requested exact label. Observations never reach view state.
+enum OnDeviceLabelScan {
+    static func read(_ image: CGImage, chinese: Bool) -> [SampleWindowVision.Observation]? {
+        guard !Task.isCancelled else { return nil }
+        let recognition = VNRecognizeTextRequest()
+        recognition.recognitionLevel = .accurate
+        recognition.usesLanguageCorrection = false
+        recognition.recognitionLanguages = chinese ? ["zh-Hans", "en-US"] : ["en-US"]
+        recognition.usesCPUOnly = true
+        let handler = VNImageRequestHandler(cgImage: image, options: [:])
+        do { try handler.perform([recognition]) } catch { return nil }
+        guard !Task.isCancelled, let results = recognition.results else { return nil }
+        return results.compactMap { result in
+            guard let best = result.topCandidates(1).first else { return nil }
+            return .init(text: best.string, confidence: best.confidence, box: result.boundingBox)
         }
     }
 }
