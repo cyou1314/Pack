@@ -35,7 +35,7 @@ extension SharedHubReadiness {
             let stream: URLSession.AsyncBytes
             let received: URLResponse
             do {
-                (stream, received) = try await session.bytes(for: post)
+                (stream, received) = try await session.bytes(for: post, delegate: peer)
             } catch {
                 #if DEBUG
                 // Diagnostic categories and numbers only. Never log error
@@ -88,8 +88,15 @@ private final class FixturePeer: NSObject, URLSessionTaskDelegate, @unchecked Se
 
     var verified: Data? { lock.withLock { fingerprint } }
 
+    // AsyncBytes installs a task-level delegate. Use the same validator for
+    // that task and the session; neither path can fall back to default trust.
+    func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        urlSession(session, didReceive: challenge, completionHandler: completionHandler)
+    }
+
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
-                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+                    completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
         let space = challenge.protectionSpace
         #if DEBUG
         print("Readiness challenge: first=\(challenge.previousFailureCount == 0) host=\(space.host == "127.0.0.1") port=\(space.port == Int(port)) tls=\(space.authenticationMethod == NSURLAuthenticationMethodServerTrust) trust=\(space.serverTrust != nil)")
