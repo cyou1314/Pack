@@ -1,0 +1,272 @@
+name: Freefall v0.2.0 official release static compatibility (one time)
+on:
+  push:
+    branches: [evidence/freefall-v020-official-static-execute-20261216-once]
+permissions: {}
+jobs:
+  static-only:
+    if: github.event.created && github.run_attempt == 1
+    runs-on: macos-15
+    timeout-minutes: 8
+    steps:
+      - name: Inspect and copy only verified, pinned bytes without starting the app
+        shell: bash
+        run: |
+          python3 -I - <<'PY'
+          import collections, ctypes, errno, hashlib, http.client, os, plistlib, re, ssl
+          import stat, subprocess, sys, tempfile, time, unicodedata
+          from contextlib import closing
+          from pathlib import Path
+          from urllib.parse import urlsplit
+
+          RELEASE = "https://github.com/walidboulanouar/freefall/releases/download/v0.2.0/Freefall-macOS.dmg"
+          SIZE = 151004886
+          HASH = "f0b67141e14a2848ac3d886cc4d5a43937eef42269bdf50be07e1dd6ce6d0eb2"
+          REPO = "1497050842"
+          MAX_EXPANDED = 1073741824
+          MAX_ENTRIES = 60000
+          QTN = b"com.apple.quarantine"
+          CPU_ARM64_EXEC_HEADER = bytes.fromhex("cffaedfe0c000001")
+          OS_ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C", "HOME": "/var/empty"}
+
+          class Fault(Exception):
+              pass
+
+          def check(success, code):
+              if not success:
+                  raise Fault(code)
+
+          def tool(args, timeout):
+              run = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   env=OS_ENV, timeout=timeout, check=False)
+              check(run.returncode == 0 and len(run.stdout) <= 262144, "native-command-result")
+              return run.stdout
+
+          def https(parts):
+              check(parts.scheme == "https" and parts.netloc == parts.hostname and parts.fragment == ""
+                    and parts.hostname in {"github.com", "release-assets.githubusercontent.com"}, "unexpected-authority")
+              conn = http.client.HTTPSConnection(parts.hostname, timeout=30, context=ssl.create_default_context())
+              target = parts.path + ("?" + parts.query if parts.query else "")
+              conn.request("GET", target, headers={"Accept": "application/x-apple-diskimage, application/octet-stream",
+                                                   "Accept-Encoding": "identity", "User-Agent": "Pack-static-proof/1"})
+              return conn
+
+          def download(image):
+              with closing(https(urlsplit(RELEASE))) as conn:
+                  first = conn.getresponse()
+                  locations = [v for k,v in first.getheaders() if k.lower() == "location"]
+                  check(first.status == 302 and len(locations) == 1 and len(locations[0]) <= 8192, "unexpected-origin-response")
+                  cdn = urlsplit(locations[0])
+              check(cdn.netloc == "release-assets.githubusercontent.com" and cdn.query and re.fullmatch(
+                  r"/github-production-release-asset(?:-[0-9a-f]{6})?/" + REPO +
+                  r"/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", cdn.path
+              ), "unexpected-CDN-target")
+              with closing(https(cdn)) as conn:
+                  response = conn.getresponse()
+                  headers = collections.defaultdict(list)
+                  for k,v in response.getheaders():
+                      headers[k.lower()].append(v)
+                  check(response.status == 200 and headers.get("content-length") == [str(SIZE)]
+                        and headers.get("content-encoding", ["identity"]) == ["identity"]
+                        and not headers.get("content-range") and not headers.get("transfer-encoding")
+                        and len(headers.get("content-type", [])) == 1
+                        and headers["content-type"][0].split(";",1)[0].strip().lower() in
+                            {"application/octet-stream", "application/x-apple-diskimage"}, "unexpected-CDN-response")
+                  digest = hashlib.sha256()
+                  count = 0
+                  fd = os.open(image, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                  with os.fdopen(fd, "wb") as file:
+                      deadline = time.monotonic() + 120
+                      while True:
+                          check(time.monotonic() < deadline, "download-time-bound")
+                          chunk = response.read(min(65536, SIZE + 1 - count))
+                          if not chunk:
+                              break
+                          check(count + len(chunk) <= SIZE, "image-over-bound")
+                          file.write(chunk)
+                          digest.update(chunk)
+                          count += len(chunk)
+                      file.flush()
+                      os.fsync(file.fileno())
+              check(count == SIZE and digest.hexdigest() == HASH, "image-pin-mismatch")
+              check(file_fingerprint(image, SIZE) == (SIZE, HASH), "staged-image-mismatch")
+
+          def file_fingerprint(path, limit):
+              fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+              with os.fdopen(fd, "rb") as f:
+                  before = os.fstat(f.fileno())
+                  check(stat.S_ISREG(before.st_mode) and 0 <= before.st_size <= limit, "invalid-file-type-or-size")
+                  digest, n = hashlib.sha256(), 0
+                  while (chunk := f.read(min(65536, limit + 1 - n))):
+                      check(n + len(chunk) <= limit, "file-over-bound")
+                      n += len(chunk)
+                      digest.update(chunk)
+                  after = os.fstat(f.fileno())
+                  check(n == before.st_size == after.st_size and before.st_ctime_ns == after.st_ctime_ns
+                        and before.st_ino == after.st_ino and before.st_dev == after.st_dev, "unstable-static-file")
+              return n, digest.hexdigest()
+
+          libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+          libc.getxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t,
+                                  ctypes.c_uint32, ctypes.c_int]
+          libc.getxattr.restype = ctypes.c_ssize_t
+          def quarantine(path):
+              encoded = os.fsencode(path)
+              size = libc.getxattr(encoded, QTN, None, 0, 0, 1)
+              if size < 0 and ctypes.get_errno() == getattr(errno, "ENOATTR", 93):
+                  return None
+              check(0 < size <= 4096, "bad-quarantine-read")
+              data = ctypes.create_string_buffer(size)
+              check(libc.getxattr(encoded, QTN, data, size, 0, 1) == size, "unstable-quarantine-read")
+              return data.raw
+
+          def safe_text(s):
+              return len(s.encode("utf-8")) < 1024 and all(unicodedata.category(c) != "Cc" for c in s)
+
+          def link_within(key, entries):
+              parts, current, n = collections.deque(key.split("/")), [], 0
+              while parts:
+                  if len(parts) + len(current) >= 256:
+                      return False
+                  part = parts.popleft()
+                  if part == "." or part == "":
+                      continue
+                  if part == "..":
+                      if not current:
+                          return False
+                      current.pop()
+                      continue
+                  item = entries.get("/".join(current + [part]))
+                  if not item:
+                      return False
+                  if item[0] == "link":
+                      n += 1
+                      if n > 24:
+                          return False
+                      parts.extendleft(reversed(item[1].split("/")))
+                  elif item[0] == "file" and parts:
+                      return False
+                  else:
+                      current.append(part)
+              return bool(current)
+
+          def tree(root):
+              root_info = root.lstat()
+              check(stat.S_ISDIR(root_info.st_mode), "app-is-not-a-directory")
+              entries, attrs, total = {}, {"": quarantine(root)}, 0
+              todo = [(root, "", 0)]
+              while todo:
+                  here, prefix, depth = todo.pop()
+                  check(depth < 40, "app-depth-limit")
+                  with os.scandir(here) as children:
+                      for child in children:
+                          item = Path(child.path)
+                          relative = prefix + child.name
+                          check(safe_text(relative) and len(entries) < MAX_ENTRIES and relative not in entries,
+                                "app-entry-limit-or-name")
+                          info = child.stat(follow_symlinks=False)
+                          mode = info.st_mode
+                          check(info.st_dev == root_info.st_dev and not mode & 0o6000, "unsafe-app-mode-or-volume")
+                          if stat.S_ISDIR(mode):
+                              entries[relative] = ("dir",)
+                              todo.append((item, relative + "/", depth + 1))
+                          elif stat.S_ISLNK(mode):
+                              target = os.readlink(item)
+                              check(target and not target.startswith("/") and safe_text(target), "unsafe-app-link")
+                              entries[relative] = ("link", target)
+                          elif stat.S_ISREG(mode):
+                              check(0 <= info.st_size <= MAX_EXPANDED - total, "app-expanded-limit")
+                              size, digest = file_fingerprint(item, info.st_size)
+                              check(size == info.st_size, "unstable-app-file")
+                              total += size
+                              entries[relative] = ("file", size, mode & 0o777, digest)
+                          else:
+                              raise Fault("nonregular-app-entry")
+                          mark = quarantine(item)
+                          if mark is not None:
+                              attrs[relative] = mark
+              check(all(link_within(key, entries) for key,value in entries.items() if value[0] == "link"),
+                    "unsafe-app-link-chain")
+              return entries, attrs, total
+
+          def header(root, entries):
+              for relative in ("Contents/Info.plist", "Contents/MacOS/Freefall", "Contents/_CodeSignature/CodeResources"):
+                  check(entries.get(relative, ("none",))[0] == "file", "missing-required-app-file")
+              path = root / "Contents/Info.plist"
+              with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as f:
+                  b = f.read(65537)
+              check(0 < len(b) <= 65536, "bad-plist-length")
+              info = plistlib.loads(b)
+              check(isinstance(info, dict) and info.get("CFBundleIdentifier") == "ai.freefall.app"
+                    and info.get("CFBundlePackageType") == "APPL" and info.get("CFBundleShortVersionString") == "0.2.0"
+                    and info.get("CFBundleVersion") == "1" and info.get("CFBundleExecutable") == "Freefall",
+                    "unexpected-app-identity")
+              exe = root / "Contents/MacOS/Freefall"
+              with os.fdopen(os.open(exe, os.O_RDONLY | os.O_NOFOLLOW), "rb") as f:
+                  length = f.read(16)
+              check(len(length) == 16 and length[:8] == CPU_ARM64_EXEC_HEADER
+                    and length[12:16] == b"\x02\x00\x00\x00" and bool(exe.lstat().st_mode & 0o111),
+                    "not-a-thin-arm64-executable")
+
+          stage = "host"
+          failure = None
+          owned = None
+          root = None
+          try:
+              check(os.uname().machine == "arm64", "not-arm64-host")
+              root = Path(tempfile.mkdtemp(prefix="pack-freefall-official-static-", dir=os.environ["RUNNER_TEMP"])).resolve()
+              image, point, mock_apps = root/"official-pinned.dmg", root/"mount", root/"MockApplications"
+              for directory in (point, mock_apps):
+                  directory.mkdir(mode=0o700)
+              stage = "download"
+              download(image)
+              print("PASS: exact official DMG length and SHA-256 verified (151004886 bytes)", flush=True)
+              stage = "attach"
+              mount_report = plistlib.loads(tool(["/usr/bin/hdiutil", "attach", "-readonly", "-nobrowse", "-noautoopen",
+                                                  "-plist", "-mountpoint", str(point), str(image)], 60))
+              mounted = [entry for entry in mount_report["system-entities"] if "mount-point" in entry]
+              check(len(mounted) == 1 and mounted[0]["mount-point"] == str(point), "unexpected-private-volume-count")
+              device = mounted[0]["dev-entry"]
+              check(re.fullmatch(r"/dev/disk[0-9]{1,5}(s[0-9]{1,5})?", device)
+                    and point.stat().st_dev != root.stat().st_dev
+                    and os.statvfs(point).f_flag & getattr(os, "ST_RDONLY", 1), "mount-not-verified-read-only")
+              mounted_dev = point.stat().st_dev
+              owned = (point, mounted_dev)
+              print("PASS: one exact isolated read-only volume verified; no auto-open", flush=True)
+              stage = "bundle-audit"
+              check([p.name for p in point.iterdir() if p.name.lower().endswith(".app")] == ["Freefall.app"],
+                    "unexpected-top-level-app-set")
+              source = point / "Freefall.app"
+              before = tree(source)
+              header(source, before[0])
+              print("PASS: fixed plist, thin arm64 Mach-O header, safe internal paths and CodeResources file inspected statically", flush=True)
+              stage = "static-copy"
+              dest = mock_apps/"Freefall.app"
+              check(not os.path.lexists(dest), "copy-target-present")
+              tool(["/usr/bin/ditto", "--rsrc", "--extattr", "--qtn", str(source), str(dest)], 100)
+              after = tree(dest)
+              header(dest, after[0])
+              check(before == after, "copy-byte-mode-quarantine-mismatch")
+              if before[1][""] is None:
+                  print("PASS: app bytes and quarantine state matched; root quarantine was absent at source and copy", flush=True)
+              else:
+                  print("PASS: app bytes and quarantine state matched; original root quarantine bytes preserved", flush=True)
+          except Fault as exc:
+              failure = stage + ":" + str(exc)
+          except Exception:
+              failure = stage + ":operation-not-confirmed"
+          finally:
+              if owned is not None:
+                  point, mounted_dev = owned
+                  try:
+                      check(point.stat().st_dev == mounted_dev, "owned-volume-changed")
+                      tool(["/usr/bin/hdiutil", "detach", str(point)], 30)
+                      check(point.stat().st_dev == root.stat().st_dev and not (point/"Freefall.app").exists(), "detach-not-confirmed")
+                      print("PASS: exact owned volume confirmed detached", flush=True)
+                  except Exception:
+                      failure = (failure + ";" if failure else "") + "detach:unconfirmed-no-retry"
+          if failure:
+              print("FAIL:", failure, flush=True)
+              sys.exit(1)
+          print("PASS: static compatibility only; no bundled binary/script executed, no normal install path or user device used.")
+          PY
