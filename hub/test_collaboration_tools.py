@@ -15,7 +15,7 @@ from unittest.mock import patch
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
-from fastmcp import Client
+from fastmcp import Client, FastMCP
 from fastmcp.client.transports import StreamableHttpTransport
 
 import collaboration_task_adapter
@@ -73,6 +73,76 @@ def start_hub(*, enabled):
 def copy_database(source, target):
     with closing(sqlite3.connect(source)) as src, closing(sqlite3.connect(target)) as dst:
         src.backup(dst)
+
+
+async def verify_scoped_releases(port, token, room_id):
+    listing = {"room_id": room_id, "include_submission_scope": True}
+
+    async def snapshot():
+        return await call(port, token, "collaboration_extension_list", listing)
+
+    initial = await snapshot()
+    assert initial["scoped_release_version"] == 1, initial
+    scope = initial["submission_scope"]
+    family = uuid.uuid4().hex
+    first = f"{family}:1@" + "a" * 40
+    second = f"{family}:2@" + "b" * 40 + "~42"
+    legacy = {"room_id": room_id, "family_id": family, "workflow_ref": first, "expected_ref": ""}
+    args = {**legacy, "expected_instance_id": scope["instance_id"], "expected_owner_id": scope["owner_id"],
+            "expected_previous_ref": ""}
+
+    # A legacy endpoint might ignore unknown arguments. If the Hub switches
+    # between the successful scope read and the write, never address that tool.
+    write_name = "collaboration_extension_set_v1"
+    old = FastMCP("legacy-extension-fixture")
+    legacy_writes = []
+
+    @old.tool
+    def collaboration_extension_set(room_id: int, family_id: str, workflow_ref: str, expected_ref: str = "") -> dict:
+        legacy_writes.append(workflow_ref)
+        return {"active_ref": workflow_ref}
+
+    async with Client(old) as legacy_client:
+        names = {tool.name for tool in await legacy_client.list_tools()}
+        assert "collaboration_extension_set" in names and write_name not in names
+        try:
+            reply = await legacy_client.call_tool(write_name, args)
+        except Exception:
+            rejected = True
+        else:
+            rejected = getattr(reply, "isError", False)
+        assert rejected and not legacy_writes
+    assert await snapshot() == initial
+    assert "error" in await call(port, token, "collaboration_extension_set", legacy)
+    assert await snapshot() == initial
+    print("PASS extension release: legacy Hub swap cannot reach unscoped setter")
+
+    async def change(params):
+        return await call(port, token, write_name, params)
+
+    for rejected in [legacy, {**args, "expected_instance_id": uuid.uuid4().hex},
+                     {**args, "expected_owner_id": scope["owner_id"] + 1}]:
+        assert "error" in await change(rejected)
+        assert await snapshot() == initial
+
+    async def apply(target, active, previous):
+        result = await change({**args, "workflow_ref": target, "expected_ref": active,
+                               "expected_previous_ref": previous})
+        assert result["submission_scope"] == scope and result["family_id"] == family, result
+        assert result["active_ref"] == (target or None), result
+        assert result["previous_ref"] == ((active if target != active else "") or previous or None), result
+
+    await apply(first, "", "")
+    await apply(second, first, "")
+    upgraded = await snapshot()
+    for target in [first, second, ""]:
+        assert "error" in await change({**args, "workflow_ref": target, "expected_ref": second})
+        assert await snapshot() == upgraded
+    await apply(first, second, first)
+    await apply("", first, second)
+    await apply(first, "", first)
+    await apply(first, first, first)
+    print("PASS extension scoped release: owner, instance, stale pair, enable, switch, rollback, disable")
 
 
 def main():
@@ -232,6 +302,7 @@ def main():
             capability = await call(execution_port, owner["token"], "collaboration_executor_status", {})
             assert capability.get("available") is True, capability
             assert capability["owner_id"] == run["owner_id"], capability
+            await verify_scoped_releases(execution_port, owner["token"], lookup["room_id"])
             assert "error" in await call(execution_port, agent["token"], "collaboration_executor_status", {})
             assert "error" in await call(execution_port, dispatcher_token, "collaboration_executor_status", {})
 
