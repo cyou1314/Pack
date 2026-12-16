@@ -8,6 +8,7 @@ import Vision
 enum SampleWindowVision {
     typealias Sample = FreefallFixtureBridge.Sample
     typealias Request = FreefallFixtureBridge.Request
+    typealias Scope = SingleWindowReadScope<Sample>
 
     enum Layout: Sendable {
         case left, right
@@ -36,14 +37,12 @@ enum SampleWindowVision {
     }
 
     struct Reading: Sendable {
-        let request: Request
-        let frameID: UUID
+        let permission: Scope.FramePass
         /// View normalized coordinates, top left. Never display or OS coordinates.
         let highlight: CGRect
 
-        fileprivate init(request: Request, frameID: UUID, highlight: CGRect) {
-            self.request = request
-            self.frameID = frameID
+        fileprivate init(permission: Scope.FramePass, highlight: CGRect) {
+            self.permission = permission
             self.highlight = highlight
         }
     }
@@ -109,8 +108,12 @@ actor SampleWindowVisionWorker {
     static let shared = SampleWindowVisionWorker()
 
     func inspect(_ frame: SampleWindowVision.Frame,
-                 for request: FreefallFixtureBridge.Request) -> SampleWindowVision.Reading? {
-        guard !Task.isCancelled, frame.sample == request.sample else { return nil }
+                 for request: FreefallFixtureBridge.Request,
+                 permission: SampleWindowVision.Scope.FramePass) -> SampleWindowVision.Reading? {
+        guard !Task.isCancelled, frame.sample == request.sample,
+              permission.claim(window: frame.sample, sourceID: frame.id, frameID: frame.id,
+                               requestID: request.id, now: ContinuousClock().now)
+        else { return nil }
         return autoreleasepool {
             let recognition = VNRecognizeTextRequest()
             recognition.recognitionLevel = .accurate
@@ -119,14 +122,15 @@ actor SampleWindowVisionWorker {
             recognition.usesCPUOnly = true
             let handler = VNImageRequestHandler(cgImage: frame.image, options: [:])
             do { try handler.perform([recognition]) } catch { return nil }
-            guard !Task.isCancelled, let results = recognition.results else { return nil }
+            guard !Task.isCancelled, permission.canDeliver(at: ContinuousClock().now),
+                  let results = recognition.results else { return nil }
             let observations = results.compactMap { result -> SampleWindowVision.Observation? in
                 guard let best = result.topCandidates(1).first else { return nil }
                 return .init(text: best.string, confidence: best.confidence, box: result.boundingBox)
             }
             guard let highlight = SampleWindowVision.locate(observations, sample: request.sample)
             else { return nil }
-            return .init(request: request, frameID: frame.id, highlight: highlight)
+            return .init(permission: permission, highlight: highlight)
         }
     }
 }
