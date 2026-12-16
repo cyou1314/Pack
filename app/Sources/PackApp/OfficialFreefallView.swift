@@ -40,6 +40,9 @@ struct OfficialFreefallView: View {
             status = nil
             let found = await Task.detached(priority: .utility) { OfficialFreefallInstallation.detect() }.value
             guard !Task.isCancelled else { return }
+            if deploymentCancellation == nil {
+                deploymentResult = FreefallDeploymentService.afterDetection(previous: deploymentResult)
+            }
             status = found
         }
     }
@@ -51,7 +54,7 @@ struct OfficialFreefallView: View {
         HStack {
             Button("下载安装 Freefall 0.2.0") { startDeployment() }
                 .disabled(!FreefallDeploymentPin.ReleaseGate.isEnabled || !FreefallDeploymentPin.ReleaseGate.supportsThisHost ||
-                          deploymentCancellation != nil || deploymentResult?.blocksRetry == true ||
+                          deploymentCancellation != nil || deploymentResult?.requiresRecheckOrReview == true ||
                           status != .notFoundInStandardFolders)
             if let cancellation = deploymentCancellation {
                 Button("取消") { cancellation.cancel() }
@@ -76,6 +79,10 @@ struct OfficialFreefallView: View {
         case .some(.existingInstall): return "发现已有文件或应用，未覆盖。"
         case .some(.cancelled): return "已取消，未安装。"
         case .some(.notInstalled): return "未能完成核对，没有安装。"
+        case .some(.anotherWindowActive):
+            return "检测时另一个窗口正在处理安装。本窗口不会重复安装，请在它结束后点“重新检测”。"
+        case .some(.previousStageNeedsAttention):
+            return "发现仍在使用或待核对的安装暂存，未接管或删除。请勿重复安装。"
         case .some(.cleanupPending): return "已停止，临时项目清理未确认。请勿重试。"
         case .some(.unableToConfirmInstall): return "已尝试放入应用，最终状态未能核对。请在 Finder 检查，不会自动重试。"
         }
@@ -83,7 +90,7 @@ struct OfficialFreefallView: View {
 
     private func startDeployment() {
         guard FreefallDeploymentPin.ReleaseGate.isEnabled, FreefallDeploymentPin.ReleaseGate.supportsThisHost,
-              deploymentCancellation == nil, deploymentResult?.blocksRetry != true,
+              deploymentCancellation == nil, deploymentResult?.requiresRecheckOrReview != true,
               status == .notFoundInStandardFolders else { return }
         let cancellation = FreefallDeploymentCancellation()
         deploymentCancellation = cancellation
@@ -95,7 +102,7 @@ struct OfficialFreefallView: View {
             guard deploymentCancellation === cancellation else { return }
             deploymentCancellation = nil
             deploymentResult = result
-            checkNumber += 1
+            if result != .anotherWindowActive { checkNumber += 1 }
         }
     }
 

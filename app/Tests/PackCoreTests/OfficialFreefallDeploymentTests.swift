@@ -1,4 +1,5 @@
 import Darwin
+import Dispatch
 import Foundation
 import XCTest
 @testable import PackApp
@@ -272,18 +273,93 @@ final class OfficialFreefallDeploymentTests: XCTestCase {
     }
 
     func testUncertainResultBlocksASecondWindowOrReopenedPaneInTheSameProcess() {
-        for outcome: FreefallDeploymentOutcome in [.cleanupPending, .installedCleanupPending, .unableToConfirmInstall] {
+        for outcome: FreefallDeploymentOutcome in [
+            .cleanupPending, .installedCleanupPending, .unableToConfirmInstall, .previousStageNeedsAttention
+        ] {
             XCTAssertTrue(outcome.blocksRetry)
+            XCTAssertTrue(outcome.requiresRecheckOrReview)
             let lock = FreefallDeploymentInterlock()
-            XCTAssertTrue(lock.tryStart())
-            XCTAssertFalse(lock.tryStart())
-            lock.finish(as: outcome)
-            XCTAssertFalse(lock.tryStart())
+            var starts = 0
+            let first = lock.performIfAvailable {
+                starts += 1
+                let second = lock.performIfAvailable { starts += 1; return .installed }
+                XCTAssertEqual(second, .anotherWindowActive)
+                return outcome
+            }
+            XCTAssertEqual(first, outcome)
+            // A busy pane and a reopened pane both see the actual hold reason.
+            XCTAssertEqual(lock.afterDetection(previous: .anotherWindowActive), outcome)
+            XCTAssertEqual(lock.afterDetection(previous: nil), outcome)
+            XCTAssertEqual(lock.performIfAvailable { starts += 1; return .installed }, outcome)
+            XCTAssertEqual(starts, 1)
         }
-        let ordinaryCancel = FreefallDeploymentInterlock()
-        XCTAssertTrue(ordinaryCancel.tryStart())
-        ordinaryCancel.finish(as: .cancelled)
-        XCTAssertTrue(ordinaryCancel.tryStart())
+    }
+
+    func testBusyIsNotCleanupFailureAndCancelAllowsOnlyANewExplicitAttempt() {
+        let lock = FreefallDeploymentInterlock()
+        var starts = 0
+        XCTAssertNil(lock.afterDetection(previous: nil))
+        let cancelled = lock.performIfAvailable {
+            starts += 1
+            let blocked = lock.performIfAvailable { starts += 1; return .cleanupPending }
+            XCTAssertEqual(blocked, .anotherWindowActive)
+            XCTAssertTrue(blocked.requiresRecheckOrReview)
+            XCTAssertFalse(blocked.blocksRetry)
+            XCTAssertEqual(lock.afterDetection(previous: nil), blocked)
+            XCTAssertEqual(lock.afterDetection(previous: blocked), blocked)
+            return .cancelled
+        }
+        XCTAssertEqual(cancelled, .cancelled)
+        XCTAssertNil(lock.afterDetection(previous: .anotherWindowActive))
+        XCTAssertEqual(lock.afterDetection(previous: cancelled), .cancelled)
+        XCTAssertEqual(starts, 1)
+        XCTAssertEqual(lock.performIfAvailable { starts += 1; return .installed }, .installed)
+        XCTAssertEqual(starts, 2)
+    }
+
+    func testConcurrentBusyWindowsCannotAcquireOrReleaseOwnersClaim() {
+        let lock = FreefallDeploymentInterlock()
+        let observed = WindowObservations()
+        // Hold the first claim until all contenders have returned. No sleeps
+        // or assumptions about thread ordering, and no native installer.
+        let owner = lock.performIfAvailable {
+            DispatchQueue.concurrentPerform(iterations: 64) { _ in
+                let result = lock.performIfAvailable {
+                    observed.recordUnexpectedStart()
+                    return .cancelled
+                }
+                observed.record(result, refresh: lock.afterDetection(previous: result))
+            }
+            return .unableToConfirmInstall
+        }
+        XCTAssertEqual(owner, .unableToConfirmInstall)
+        XCTAssertEqual(observed.snapshot().busy, 64)
+        XCTAssertEqual(observed.snapshot().unexpected, 0)
+        XCTAssertEqual(lock.afterDetection(previous: nil), .unableToConfirmInstall)
+    }
+
+    private final class WindowObservations: @unchecked Sendable {
+        private let mutex = NSLock()
+        private var busy = 0
+        private var unexpected = 0
+
+        func recordUnexpectedStart() {
+            mutex.lock()
+            unexpected += 1
+            mutex.unlock()
+        }
+
+        func record(_ result: FreefallDeploymentOutcome, refresh: FreefallDeploymentOutcome?) {
+            mutex.lock()
+            if result == .anotherWindowActive && refresh == .anotherWindowActive { busy += 1 }
+            mutex.unlock()
+        }
+
+        func snapshot() -> (busy: Int, unexpected: Int) {
+            mutex.lock()
+            defer { mutex.unlock() }
+            return (busy, unexpected)
+        }
     }
 
     func testBundleRelativeLinksRefuseEscapeAbsoluteDanglingAndLoop() {
