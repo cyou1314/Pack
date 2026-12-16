@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 
 import hub
+import room_team
 from test_collaboration_tools import call, start_hub
 
 
@@ -25,6 +26,43 @@ def confirmed(value):
 
 def denied(value):
     assert "error" in value, value
+
+
+def check_frozen_comparison():
+    """A re-submission need not mean the old review covered the current text."""
+    with sqlite3.connect(":memory:") as db:
+        db.row_factory = sqlite3.Row
+        db.execute("CREATE TABLE tasks(id INTEGER,room_id INTEGER,title TEXT,result TEXT)")
+        db.execute("INSERT INTO tasks VALUES(11,23,'复核 A','')")
+        db.commit()
+
+        def compare(original, current, status="review", **overrides):
+            db.execute("UPDATE tasks SET result=?", (current,))
+            snapshot = dict(task_id=11, title="复核 A", excerpt=original[:1000], truncated=len(original) > 1000)
+            snapshot.update(overrides)
+            before = db.total_changes
+            value = room_team._frozen_text_state(db, 23, 11, status, json.dumps(snapshot, ensure_ascii=False))
+            assert before == db.total_changes
+            return value
+
+        assert compare("A", "A") == "same_text"
+        assert compare("", "") == "same_text"
+        assert compare("A", "A", status="open") == "not_delivered"
+        assert compare("A", "A", title="复核 B") == "changed"
+        assert compare("A\0B", "A\0C", status="done") == "changed"
+        assert compare("A", "A", task_id=12) == "unknown"
+        assert compare("A", "A", truncated=True) == "unknown"
+        assert compare("A", "A", truncated=0) == "unknown"
+        for damaged in [None, "not json", "{}", "[" * 2000 + "]" * 2000]:
+            assert room_team._frozen_text_state(db, 23, 11, "review", damaged) == "unknown"
+        prefix = "🎬" * 1000
+        assert compare(prefix, prefix) == "same_text"
+        assert compare(prefix, prefix + "A") == "changed"
+        assert compare(prefix + "A", prefix) == "changed"
+        assert compare(prefix + "A", prefix + "B") == "excerpt_only"
+        assert compare(prefix + "A", "🎥" + prefix) == "changed"
+        assert compare(prefix + "A", prefix + "A") == "excerpt_only"
+    print("PASS frozen review: exact text, changed title or result, UTF-8 truncation, invalid snapshots, no writes")
 
 
 async def check_attachment_lifecycle(send):
@@ -444,6 +482,7 @@ async def scenario(port, dispatcher):
 
 
 if __name__ == "__main__":
+    check_frozen_comparison()
     with tempfile.TemporaryDirectory(prefix="pack-room-teams-") as base:
         hub.BASE = base
         hub.DB_PATH = os.path.join(base, "pack.db")
