@@ -469,6 +469,14 @@ def release_ready_reviews(conn, source_task_id, now):
                      (now, reviewer["id"]))
 
 
+def child_result_pending(conn, task_id):
+    """The same write transaction must guard the parent completion."""
+    return conn.execute(
+        "SELECT 1 FROM room_teams WHERE parent_task_id=? AND return_message_id IS NULL",
+        (task_id,),
+    ).fetchone() is not None
+
+
 def return_child(conn, room_id, now):
     link = conn.execute("SELECT * FROM room_teams WHERE room_id=?", (room_id,)).fetchone()
     if not link or not link["parent_task_id"] or link["return_message_id"]:

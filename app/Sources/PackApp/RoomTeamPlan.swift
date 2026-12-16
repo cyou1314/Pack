@@ -9,7 +9,7 @@ struct RoomTeamPlan {
 
     init?(goal: String, memberCount: Int) {
         let query = goal.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty, goal.utf8.count <= 12_000, memberCount >= 2 else { return nil }
+        guard !query.isEmpty, goal.utf8.count <= 6_000, !goal.utf8.contains(0), memberCount >= 2 else { return nil }
         self.goal = goal
 
         // Every worker receives the existing shared brief unchanged. Generate
@@ -96,5 +96,35 @@ struct RoomTeamPlan {
             suggestions.append(Suggestion(name: member.name, used: used))
         }
         return suggestions.sorted { $0.used == $1.used ? $0.name < $1.name : $0.used < $1.used }
+    }
+}
+
+// Shared by the real room editor and the loopback rehearsal. It contains
+// only the explicit selection; the caller still owns all paid authority.
+struct RoomTeamDispatch {
+    let roomID: Int
+    let title: String
+    let brief: String
+    let work: [PackRoomWorkItem]
+    let reviewer: PackRoomWorkItem?
+    let delegate: Bool
+    let operation: UUID
+
+    var arguments: [String: Any] {
+        var value: [String: Any] = [
+            "room_id": roomID, "title": title, "brief": brief, "lanes": work.map(\.arguments),
+            "delegate": delegate, "operation_id": operation.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        ]
+        if let reviewer { value["reviewer"] = reviewer.arguments }
+        return value
+    }
+
+    func taskIDs(_ response: [String: Any]) throws -> [Int] {
+        guard intVal(response["room_id"]) == roomID,
+              let ids = response["task_ids"] as? [Int], ids.count == work.count + (reviewer == nil ? 0 : 1),
+              ids.allSatisfy({ $0 > 0 }), Set(ids).count == ids.count else {
+            throw HubError.badResponse("Team operation receipt could not be verified")
+        }
+        return ids
     }
 }
