@@ -261,7 +261,7 @@ struct TrialTeamAudit: Codable, Equatable {
         for i in changes {
             let left = a.indices.contains(i) ? "「\(a[i])」" : "（缺行）"
             let right = b.indices.contains(i) ? "「\(b[i])」" : "（缺行）"
-            result.append("第 \(i + 1) 行\n原文 \(left)\n待核 \(right)")
+            result.append("第 \(i + 1) 行\n原文\(left)\n待核\(right)")
         }
         return result.joined(separator: "\n\n")
     }
