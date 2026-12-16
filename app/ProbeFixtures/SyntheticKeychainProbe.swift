@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import LocalAuthentication
 import Security
@@ -6,6 +7,7 @@ import Security
 /// to one random synthetic probe. Nothing ever reads or changes an account,
 /// workspace preference, legacy keychain item or stored login credential.
 enum PackKeychainProbe {
+    static let trialBundleID = "com.cyou.pack.trial"
     static let argument = "--pack-trial-keychain-probe"
     private static let scope = "com.cyou.pack.trial.ci-only-keychain-probe.v1."
 
@@ -49,7 +51,7 @@ enum PackKeychainProbe {
               environment["GITHUB_ACTIONS"] == "true",
               environment["RUNNER_ENVIRONMENT"] == "github-hosted",
               environment["RUNNER_OS"] == "macOS",
-              bundleID == PackTrialLaunch.bundleID,
+              bundleID == trialBundleID,
               let revision, revision.utf8.count == 40,
               revision.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
               let step = Step(rawValue: arguments[1]), let item = Item(arguments[2]) else { return nil }
@@ -123,5 +125,88 @@ enum PackKeychainProbe {
         case errSecDuplicateItem: return .occupied
         default: return .unexpected
         }
+    }
+}
+
+
+/// Compiled as a one-use diagnostic executable by the hosted test. This
+/// file is not in the Package.swift application target or in the trial ZIP.
+@main
+enum SyntheticProbeMain {
+    static func main() {
+        let arguments = Array(CommandLine.arguments.dropFirst())
+        if arguments == ["--synthetic-probe-self-test"] {
+            Self.checkScope()
+            print("PACK_SYNTHETIC_KEYCHAIN_SELFTEST=VERIFIED")
+            return
+        }
+        let result = PackKeychainProbe.runIfRequested(arguments: arguments,
+                                                       environment: ProcessInfo.processInfo.environment)
+        Darwin.exit(result ?? 64)
+    }
+
+    private static func checkScope() {
+        let nonce = "00112233-4455-4677-8899-aabbccddeeff"
+        let other = "33221100-5544-4766-a998-bbcceeddff01"
+        let ci = ["PACK_SYNTHETIC_KEYCHAIN_CI": "1", "GITHUB_ACTIONS": "true",
+                  "RUNNER_ENVIRONMENT": "github-hosted", "RUNNER_OS": "macOS"]
+        let bundleID = PackKeychainProbe.trialBundleID
+        let revision = String(repeating: "a", count: 40)
+        let steps = [PackKeychainProbe.argument, "create", nonce]
+        precondition(PackKeychainProbe.invocation(arguments: steps, environment: ci,
+                                                  bundleID: bundleID, revision: revision) != nil)
+        precondition(PackKeychainProbe.invocation(arguments: steps, environment: [:],
+                                                  bundleID: bundleID, revision: revision) == nil)
+        precondition(PackKeychainProbe.invocation(arguments: steps, environment: ci,
+                                                  bundleID: "com.cyou.pack", revision: revision) == nil)
+        precondition(PackKeychainProbe.invocation(arguments: steps + ["--pack-trial-workspace", "/ignore"],
+                                                  environment: ci, bundleID: bundleID, revision: revision) == nil)
+        guard let item = PackKeychainProbe.Item(nonce), let distinct = PackKeychainProbe.Item(other) else {
+            preconditionFailure("invalid synthetic fixture")
+        }
+        let service = kSecAttrService as String
+        let account = kSecAttrAccount as String
+        precondition((item.selector[service] as? String)?.hasSuffix(nonce) == true)
+        precondition((item.selector[service] as? String) != (distinct.selector[service] as? String))
+        precondition((item.selector[account] as? String) != (distinct.selector[account] as? String))
+        precondition(item.selector[kSecAttrSynchronizable as String] as? Bool == false)
+        precondition(item.selector[kSecUseDataProtectionKeychain as String] as? Bool == true)
+        precondition((item.selector[kSecUseAuthenticationContext as String] as? LAContext)?.interactionNotAllowed == true)
+
+        var value: Data?
+        var locked = false
+        var deletions = 0
+        var addStatus = errSecMissingEntitlement
+        let io = PackKeychainProbe.IO(add: { attributes in
+            precondition((attributes[kSecAttrAccessible as String] as? String)
+                         == kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String)
+            if addStatus == errSecSuccess { value = attributes[kSecValueData as String] as? Data }
+            return addStatus
+        }, read: { _ in
+            if locked { return (errSecInteractionNotAllowed, nil) }
+            if let value { return (errSecSuccess, value) }
+            return (errSecItemNotFound, nil)
+        }, remove: { attributes in
+            precondition((attributes[service] as? String) == (item.selector[service] as? String))
+            precondition((attributes[account] as? String) == (item.selector[account] as? String))
+            value = nil
+            deletions += 1
+            return errSecSuccess
+        })
+        precondition(PackKeychainProbe.execute(.create, item: item, io: io) == .missingEntitlement)
+        addStatus = errSecSuccess
+        precondition(PackKeychainProbe.execute(.create, item: item, io: io) == .created)
+        let original = value
+        locked = true
+        precondition(PackKeychainProbe.execute(.remove, item: item, io: io) == .interactionBlocked)
+        locked = false
+        value = Data("wrong synthetic witness".utf8)
+        precondition(PackKeychainProbe.execute(.remove, item: item, io: io) == .mismatch)
+        precondition(deletions == 0)
+        value = original
+        precondition(PackKeychainProbe.execute(.check, item: item, io: io) == .verified)
+        precondition(PackKeychainProbe.execute(.remove, item: item, io: io) == .removed)
+        precondition(PackKeychainProbe.execute(.check, item: item, io: io) == .absent)
+        precondition(deletions == 1)
     }
 }

@@ -424,8 +424,8 @@ def main():
         if probe["hosted"]():
             stage_app = root / "synthetic-keychain-probe"
             stage_app.mkdir(mode=0o700)
-            # No trial workspace/Hub/profile exists yet. The candidate's
-            # checked bundle will exit before the SwiftUI normal entry point.
+            # No trial workspace/Hub/profile exists. The diagnostic compiles
+            # a temporary analogue; it never executes the delivered bundle.
             probe["run_synthetic_probe"](launcher["unpack_verified"](kit, stage_app))
         work = root / "trial workspace"
         log = root / "trial.log"
