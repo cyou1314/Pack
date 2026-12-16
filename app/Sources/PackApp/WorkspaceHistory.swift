@@ -5,6 +5,7 @@ import Foundation
 /// is append-only. A Drive listing is not a lock: simultaneous writers become siblings.
 protocol HistoryTransport {
     var historySubject: String { get }
+    var historyClientID: String? { get }
     func versions(in namespace: String) async throws -> [PackDrive.File]
     func readHistory(_ id: String, limit: Int) async throws -> Data
     func appendHistory(name: String, tags: [String: String], bytes: Data, in namespace: String) async throws -> String
@@ -12,6 +13,7 @@ protocol HistoryTransport {
 
 extension PackDrive: HistoryTransport {
     var historySubject: String { identity.subject }
+    var historyClientID: String? { identity.clientID }
 
     func versions(in namespace: String) async throws -> [File] {
         try await list(namespace: namespace)
@@ -29,6 +31,8 @@ extension PackDrive: HistoryTransport {
 }
 
 extension HistoryTransport {
+    var historyClientID: String? { nil }
+
     func createHistory() async throws -> PackDrive.File {
         let id = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
         let name = "journal-" + id
@@ -209,6 +213,15 @@ struct HistoryGraph {
             && prior.physical.allSatisfy { physical[$0.key] == $0.value }
     }
 
+    func catalogDigests(using key: SymmetricKey) -> Set<Data> {
+        Set(physical.map { file, row in
+            // Length framing binds the exact physical file, logical ID and
+            // parent set without storing any of these identifiers on disk.
+            let bytes = WorkspaceHistoryCatalogPin.frame([file, row.logicalID] + row.parents)
+            return Data(HMAC<SHA256>.authenticationCode(for: bytes, using: key))
+        })
+    }
+
     func containsRecord(_ version: HistoryVersion) -> Bool {
         physical[version.file.id] == Physical(logicalID: version.id, parents: version.parents)
     }
@@ -255,9 +268,13 @@ struct WorkspaceHistory {
         space = root.id
         let scope = "pack-history-v2|\(drive.historySubject)|\(root.id)|\(root.name)"
         domain = scope
-        key = HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: secret),
-                                    salt: Data(scope.utf8), info: Data("pack-history".utf8), outputByteCount: 32)
+        key = Self.journalKey(secret, domain: scope)
         namespace = "pack-versions-" + Self.hexDigest(Data(root.id.utf8))
+    }
+
+    private static func journalKey(_ secret: Data, domain: String) -> SymmetricKey {
+        HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: secret),
+                              salt: Data(domain.utf8), info: Data("pack-history".utf8), outputByteCount: 32)
     }
 
     static func hexDigest(_ data: Data) -> String {
@@ -304,6 +321,38 @@ struct WorkspaceHistory {
             return HistoryVersion(id: file.name, parents: parents, file: file)
         }
         return try HistoryGraph(entries)
+    }
+
+    /// Only metadata reads and, after explicit review, a local hashed receipt.
+    /// The live identity gate is called again after the last suspension.
+    @MainActor
+    func auditCatalog(in session: PackTrialLaunch.Session, recording reviewed: HistoryGraph? = nil,
+                      validate: @MainActor () throws -> Void) async throws
+        -> (graph: HistoryGraph, observation: WorkspaceHistoryCatalogPin.Comparison) {
+        try validate()
+        guard let clientID = drive.historyClientID else { throw HistoryCatalogPinIssue.unavailable }
+        let listed = try await list()
+        try validate()
+        // A still-open window can hold yesterday's key. Confirm the same
+        // original root again under the active session before reading or
+        // remembering its local receipt. Never try an alternate key or root.
+        let currentSecret = try await drive.readHistory(space, limit: 32)
+        try Task.checkCancellation()
+        try validate()
+        let challenge = Data("pack-local-catalog-live-root-v1".utf8)
+        guard currentSecret.count == 32,
+              HMAC<SHA256>.isValidAuthenticationCode(
+                Data(HMAC<SHA256>.authenticationCode(for: challenge,
+                    using: Self.journalKey(currentSecret, domain: domain))),
+                authenticating: challenge, using: key)
+        else { throw HistoryCatalogPinIssue.damaged }
+        if let reviewed, !listed.preservesCatalog(reviewed) || !reviewed.preservesCatalog(listed) {
+            throw HistoryIssue.changed
+        }
+        let pin = try WorkspaceHistoryCatalogPin(session: session, originalRoot: space,
+            subject: drive.historySubject, client: clientID, journalKey: key)
+        let result = try pin.compare(listed, recordVisible: reviewed != nil)
+        return (listed, result)
     }
 
     func manifest(_ version: HistoryVersion) async throws -> Manifest {

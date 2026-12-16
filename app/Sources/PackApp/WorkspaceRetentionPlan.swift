@@ -58,7 +58,7 @@ struct WorkspaceRetentionPlan {
         case .stale: return "保留预览 · 版本信息不一致，请刷新后核对"
         case .needsCheck: return "保留预览 · 目录待核对，暂不估算"
         case .cached:
-            return "保留预览 · 全部 \(versions) 个版本 · 目录记录 \(records)/\(HistoryGraph.writeLimit)"
+            return "保留预览 · 上次目录可见 \(versions) 个版本 · 目录记录 \(records)/\(HistoryGraph.writeLimit)"
         }
     }
 
@@ -73,7 +73,7 @@ struct WorkspaceRetentionPlan {
         var lines = ["仅按上次读取的列表估算，云端可能已变化。", preserved]
         if possibleUnconfirmedWrites { lines.append(uncertainty) }
         if branches > 1 { lines.append("\(branches) 个分支都保留，不会自动选取最新一版。") }
-        if ancestors > 0 { lines.append("全部版本中有 \(ancestors) 个旧版本仍被后续版本引用。") }
+        if ancestors > 0 { lines.append("上次可见目录中有 \(ancestors) 个旧版本仍被后续版本引用。") }
         if repeatedRecords > 0 { lines.append("另有 \(repeatedRecords) 条重复记录，也计入写入上限。") }
         if reviewing { lines.append("正在核对的版本和本机基线不会被清理。") }
         if slots == 0 {
@@ -94,8 +94,9 @@ struct WorkspaceRetentionStatus: View {
 
     var body: some View {
         let plan = WorkspaceRetentionPlan(graph: graph, cursor: coordinator.cursor,
-                                          review: coordinator.review, busy: coordinator.busy,
-                                          needsCheck: coordinator.requiresCheck,
+                                          review: coordinator.review,
+                                          busy: coordinator.busy || coordinator.auditingCatalog,
+                                          needsCheck: coordinator.requiresCheck || coordinator.catalogAuditHasUncertainty,
                                           possibleUnconfirmedWrites: coordinator.possibleUnconfirmedWrites)
         DisclosureGroup {
             VStack(alignment: .leading, spacing: 4) {
