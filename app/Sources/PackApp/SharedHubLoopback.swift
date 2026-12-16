@@ -32,7 +32,20 @@ extension SharedHubReadiness {
             post.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
             post.httpBody = try JSONEncoder().encode(["nonce": request.nonce])
             try Task.checkCancellation()
-            let (stream, received) = try await session.bytes(for: post)
+            let stream: URLSession.AsyncBytes
+            let received: URLResponse
+            do {
+                (stream, received) = try await session.bytes(for: post)
+            } catch {
+                #if DEBUG
+                // Diagnostic categories and numbers only. Never log error
+                // descriptions, requests, hosts, certificate or key material.
+                let problem = error as NSError
+                let underlying = problem.userInfo[NSUnderlyingErrorKey] as? NSError
+                print("Readiness transport: url=\(problem.domain == NSURLErrorDomain) code=\(problem.code) underlying=\(underlying?.code ?? 0) verified=\(peer.verified != nil)")
+                #endif
+                throw error
+            }
             guard let fingerprint = peer.verified,
                   let reply = received as? HTTPURLResponse, reply.url == request.url,
                   reply.statusCode == 200, reply.mimeType == "application/json",
@@ -78,18 +91,43 @@ private final class FixturePeer: NSObject, URLSessionTaskDelegate, @unchecked Se
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
         let space = challenge.protectionSpace
+        #if DEBUG
+        print("Readiness challenge: first=\(challenge.previousFailureCount == 0) host=\(space.host == "127.0.0.1") port=\(space.port == Int(port)) tls=\(space.authenticationMethod == NSURLAuthenticationMethodServerTrust) trust=\(space.serverTrust != nil)")
+        #endif
+        func accepts(_ code: OSStatus, _ step: String) -> Bool {
+            #if DEBUG
+            if code != errSecSuccess { print("Readiness trust: \(step) status=\(code)") }
+            #endif
+            return code == errSecSuccess
+        }
         guard challenge.previousFailureCount == 0, space.host == "127.0.0.1", space.port == Int(port),
               space.authenticationMethod == NSURLAuthenticationMethodServerTrust,
               let trust = space.serverTrust, let anchor = SecCertificateCreateWithData(nil, root as CFData),
-              SecTrustSetNetworkFetchAllowed(trust, false) == errSecSuccess,
-              SecTrustSetPolicies(trust, SecPolicyCreateSSL(true, "127.0.0.1" as CFString)) == errSecSuccess,
-              SecTrustSetAnchorCertificates(trust, [anchor] as CFArray) == errSecSuccess,
-              SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess,
-              SecTrustEvaluateWithError(trust, nil),
-              let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate], chain.count == 2,
-              SecCertificateCopyData(chain[1]) as Data == root
+              accepts(SecTrustSetNetworkFetchAllowed(trust, false), "offline"),
+              accepts(SecTrustSetPolicies(trust, SecPolicyCreateSSL(true, "127.0.0.1" as CFString)), "policy"),
+              accepts(SecTrustSetAnchorCertificates(trust, [anchor] as CFArray), "anchor"),
+              accepts(SecTrustSetAnchorCertificatesOnly(trust, true), "exclusive")
         else { completionHandler(.cancelAuthenticationChallenge, nil); return }
+        var failure: CFError?
+        guard SecTrustEvaluateWithError(trust, &failure) else {
+            #if DEBUG
+            print("Readiness trust: evaluate status=\(failure.map { CFErrorGetCode($0) } ?? 0)")
+            #endif
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+        let certificates = SecTrustCopyCertificateChain(trust) as? [SecCertificate]
+        guard let chain = certificates, chain.count == 2, SecCertificateCopyData(chain[1]) as Data == root else {
+            #if DEBUG
+            print("Readiness trust: unexpected chain count=\(certificates?.count ?? 0)")
+            #endif
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
         let actual = Data(SHA256.hash(data: SecCertificateCopyData(chain[0]) as Data))
+        #if DEBUG
+        print("Readiness trust: chain accepted, pin=\(actual == pin)")
+        #endif
         guard actual == pin else { completionHandler(.cancelAuthenticationChallenge, nil); return }
         lock.withLock { fingerprint = actual }
         completionHandler(.useCredential, URLCredential(trust: trust))

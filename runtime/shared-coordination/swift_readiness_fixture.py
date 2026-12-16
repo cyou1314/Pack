@@ -143,7 +143,13 @@ class WitnessHub(LoopbackHub):
 
     def get_request(self):
         self.attempts += 1
-        return super().get_request()
+        try:
+            result = super().get_request()
+        except OSError as error:
+            print("Readiness fixture: handshake rejected", error.errno, file=sys.stderr, flush=True)
+            raise
+        print("Readiness fixture: handshake complete", file=sys.stderr, flush=True)
+        return result
 
 
 def main(mode, directory):
