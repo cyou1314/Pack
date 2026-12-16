@@ -205,6 +205,12 @@ final class AgentLongTaskQueueTests: XCTestCase {
             let profiles = await registry.list()
             XCTAssertEqual(profiles.count, 1)
             profile = try XCTUnwrap(profiles.first)
+            let onDisk = try AgentLongTaskStore(root: directory).load()
+            XCTAssertEqual(onDisk.count, 1)
+            let imported = try XCTUnwrap(onDisk.values.first)
+            XCTAssertEqual(imported.requiresDispatchAuthority, true)
+            XCTAssertEqual(imported.state, .paused)
+            XCTAssertNil(imported.retry)
             // A deliberately usable, matching local fixture credential
             // cannot give this backup copy authority.
             try await vault.insert("synthetic-destination-local-key", for: profile)
@@ -233,7 +239,9 @@ final class AgentLongTaskQueueTests: XCTestCase {
             await queue.waitForWorker()
         }
         let delivery = try await queue.delivery(jobID)
-        XCTAssertEqual(delivery.snapshot.phase, source ? .needsReview : .paused)
+        // Import initializes paused; local startup projects the existing
+        // unknown journal event into needsReview, not dispatch permission.
+        XCTAssertEqual(delivery.snapshot.phase, .needsReview)
         XCTAssertEqual(delivery.snapshot.restoredReadOnly, !source)
         XCTAssertEqual(delivery.items.map(\.evidence), source ? [.saved, .uncertain, .notSent] :
                                                               [.saved, .uncertain, .unverified])
