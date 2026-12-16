@@ -54,18 +54,71 @@ struct RoomTeamProgress: Decodable, Equatable {
         }
     }
 
+    struct BatchRow: Decodable, Equatable, Identifiable {
+        let taskID: Int
+        let progress: Observation
+        var id: Int { taskID }
+        enum CodingKeys: String, CodingKey {
+            case taskID = "task_id", progress
+        }
+    }
+
+    struct BatchScope: Decodable, Equatable {
+        let hubID: String
+        let actorID: Int
+        let roomID: Int
+        let operationID: String
+
+        enum CodingKeys: String, CodingKey {
+            case hubID = "hub_id", actorID = "actor_id", roomID = "room_id", operationID = "operation_id"
+        }
+    }
+
     let version: Int
     let roomID: Int
     let taskID: Int
     let progress: Observation?
+    let batch: [BatchRow]?
+    let batchScope: BatchScope?
 
-    enum CodingKeys: String, CodingKey {
-        case version, progress
-        case roomID = "room_id", taskID = "task_id"
+    /// Copyable metadata only. Never interpret an AI result as a command,
+    /// reconstruct a missing receipt, or report a prior review as new approval.
+    var deliveryText: String? {
+        guard let batch, !batch.isEmpty else { return nil }
+        let work = batch.filter { $0.progress.reviewTotal == 0 }
+        let reviewer = batch.first { $0.progress.reviewTotal > 0 }
+        let accepted = work.filter { $0.progress.status == "done" }.count
+        let waiting = work.filter { $0.progress.status == "review" }.count
+        var lines = ["分工 \(work.count) 项 · \(accepted) 项已验收 · \(waiting) 项已交稿，待验收"]
+        for row in batch {
+            let label = row.progress.reviewTotal > 0 ? "独立复核" : "分工"
+            let status = row.progress.status == "done" ? "Hub 标记已验收" : row.progress.stage
+            lines.append("\(label) #\(row.taskID)：\(status)\n\(row.progress.dispatchNote)")
+        }
+        if let reviewer, reviewer.progress.reviewReady == reviewer.progress.reviewTotal {
+            lines.append("复核材料是当时冻结的版本，后续改稿不能视为已复核。")
+        } else if reviewer == nil {
+            lines.append("本批未设独立复核。")
+        }
+        return lines.joined(separator: "\n\n")
     }
 
-    static func read(_ client: HubClient, room: Int, task: Int) async throws -> Self {
-        let data = try await client.roomWorkerCall("room_team_progress", ["room_id": room, "task_id": task])
+    enum CodingKeys: String, CodingKey {
+        case version, progress, batch
+        case roomID = "room_id", taskID = "task_id", batchScope = "batch_scope"
+    }
+
+    static func read(_ client: HubClient, room: Int, task: Int, proof: RoomTeamBatchProof? = nil) async throws -> Self {
+        var arguments: [String: Any] = ["room_id": room, "task_id": task]
+        if let proof {
+            guard proof.valid, proof.scope.roomID == room, proof.taskIDs.contains(task) else {
+                throw HubError.badResponse("invalid originating dispatch")
+            }
+            arguments["expected_hub_id"] = proof.scope.hubID
+            arguments["expected_actor_id"] = proof.scope.actorID
+            arguments["expected_operation_id"] = proof.operationKey
+        }
+        let data = try await client.roomWorkerCall("room_team_progress", arguments)
         let decoder = JSONDecoder()
         // Nested fields are machine identifiers, not localized user text.
         let payload = try JSONSerialization.data(withJSONObject: data)
@@ -74,12 +127,30 @@ struct RoomTeamProgress: Decodable, Equatable {
               data.keys.contains("progress") else {
             throw HubError.badResponse("invalid team progress receipt")
         }
+        func valid(_ p: Observation) -> Bool {
+            p.reviewTotal >= 0 && p.reviewTotal <= 5 && (0...p.reviewTotal).contains(p.reviewReady)
+                && (p.checkpointRevision.map({ $0 > 0 }) ?? true)
+        }
         if let p = value.progress {
-            guard p.reviewTotal >= 0, p.reviewTotal <= 5, (0...p.reviewTotal).contains(p.reviewReady),
-                  p.checkpointRevision.map({ $0 > 0 }) ?? true,
-                  !p.handoffAwaiting || p.assignee?.isEmpty == false else {
+            guard valid(p), !p.handoffAwaiting || p.assignee?.isEmpty == false else {
                 throw HubError.badResponse("invalid team progress fields")
             }
+        }
+        guard (value.batch != nil) == (proof != nil), (value.batchScope != nil) == (proof != nil) else {
+            throw HubError.badResponse("unverified team batch")
+        }
+        if let batch = value.batch, let scope = value.batchScope, let proof {
+            guard scope.hubID == proof.scope.hubID, scope.actorID == proof.scope.actorID,
+                  scope.roomID == room, scope.operationID == proof.operationKey,
+                  batch.map(\.taskID) == proof.taskIDs else { throw HubError.badResponse("team batch scope changed") }
+            let ids = batch.map(\.taskID)
+            let reviewers = batch.filter { $0.progress.reviewTotal > 0 }
+            guard value.progress != nil, (1...6).contains(ids.count), ids.contains(task),
+                  ids.allSatisfy({ $0 > 0 }), ids.count == Set(ids).count,
+                  batch.allSatisfy({ $0.progress.assignee == nil && valid($0.progress) }),
+                  reviewers.count <= 1,
+                  reviewers.first.map({ $0.taskID == ids.last && $0.progress.reviewTotal == ids.count - 1 }) ?? true
+            else { throw HubError.badResponse("invalid team delivery") }
         }
         return value
     }
@@ -118,6 +189,13 @@ struct RoomTeamProgressCard: View {
                             if let revision = p.checkpointRevision { Text("已保存检查点 · 第 \(revision) 版") }
                             if p.child == .returned { Text("子群已回传") }
                             Text(p.dispatchNote).foregroundStyle(.secondary)
+                            if let report = receipt.deliveryText {
+                                DisclosureGroup("本批交付单") {
+                                    Text(verbatim: report)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .textSelection(.enabled)
+                                }
+                            }
                         } else {
                             Text("普通任务，没有群内分工记录。").foregroundStyle(.secondary)
                         }
@@ -134,8 +212,7 @@ struct RoomTeamProgressCard: View {
                 result = nil
                 guard let requested = scope else { return }
                 do {
-                    let client = try state.collaborationClient(for: requested.target)
-                    let response = try await RoomTeamProgress.read(client, room: requested.target.roomID, task: requested.taskID)
+                    let response = try await state.readScopedRoomTeamProgress(target: requested.target, taskID: requested.taskID)
                     guard !Task.isCancelled, scope == requested else { return }
                     result = (requested, response)
                 } catch {

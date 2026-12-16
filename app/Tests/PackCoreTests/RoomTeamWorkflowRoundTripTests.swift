@@ -167,13 +167,28 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         try await rejected("room owner or dispatcher") {
             try await outsider.roomWorkerCall("room_team_launch", args)
         }
-        let launched = try await owner.call(name: "room_team_launch", args: args)
+        let localDir = root.appendingPathComponent("Trial", isDirectory: true)
+        try FileManager.default.createDirectory(at: localDir, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        let localSession = PackTrialLaunch.Session(workspace: localDir, id: "test-only-room-team")
+        let local = RoomTeamDispatchRecovery(session: localSession)
+        let launchHold = try await local.reserve(client: owner, roomID: roomID, operationID: dispatch.operation) { true }
+        let launchMarker = try local.markAttempt(launchHold)
+        let launched = try await RoomTeamDispatchRecovery.dispatch(client: owner, pending: launchMarker, arguments: args)
         let ids = try dispatch.taskIDs(launched)
-        let unclaimed = try await RoomTeamProgress.read(owner, room: roomID, task: ids[0])
+        let unproven = try await RoomTeamProgress.read(owner, room: roomID, task: ids[0])
+        XCTAssertNil(unproven.deliveryText, "No local proof means one-task view, not undelivered")
+        try local.finish(launchMarker, taskIDs: ids)
+        let batchProof = try XCTUnwrap(local.proof(roomID: roomID, taskID: ids[0]))
+        XCTAssertEqual(batchProof.taskIDs, ids)
+        let unclaimed = try await RoomTeamProgress.read(owner, room: roomID, task: ids[0], proof: batchProof)
         XCTAssertEqual(unclaimed.progress?.dispatch, .notClaimed)
         XCTAssertEqual(unclaimed.progress?.assignee, "script")
+        XCTAssertEqual(unclaimed.batch?.map(\.taskID), ids, "Original launch membership and order")
+        XCTAssertTrue(unclaimed.deliveryText?.contains("分工 3 项 · 0 项已验收 · 0 项已交稿") == true)
+        XCTAssertTrue(unclaimed.deliveryText?.contains("独立复核 #\(ids[3])：等待独立复核材料") == true)
         XCTAssertNil(unclaimed.progress?.checkpointRevision)
-        let unopened = try await RoomTeamProgress.read(owner, room: roomID, task: ids[3])
+        let unopened = try await RoomTeamProgress.read(owner, room: roomID, task: ids[3], proof: batchProof)
         XCTAssertEqual(unopened.progress?.reviewTotal, 3)
         XCTAssertEqual(unopened.progress?.reviewReady, 0)
         try await rejected("room owner or dispatcher") {
@@ -208,15 +223,25 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         let repeated = try await script.roomWorkerCall("task_team_checkpoint", save)
         XCTAssertEqual(saved["revision"] as? Int, 1)
         XCTAssertEqual(repeated["revision"] as? Int, 1)
-        let pendingProgress = try await RoomTeamProgress.read(owner, room: roomID, task: scriptID)
+        let pendingProgress = try await RoomTeamProgress.read(owner, room: roomID, task: scriptID, proof: batchProof)
         XCTAssertEqual(pendingProgress.progress?.dispatch, .uncertain)
         XCTAssertEqual(pendingProgress.progress?.checkpointRevision, 1)
         XCTAssertTrue(pendingProgress.progress?.dispatchNote.contains("不要重新派发") == true)
-        let progressPayload = try await owner.roomWorkerCall("room_team_progress", ["room_id": roomID, "task_id": scriptID])
+        let progressPayload = try await owner.roomWorkerCall("room_team_progress", ["room_id": roomID, "task_id": scriptID,
+            "expected_hub_id": batchProof.scope.hubID, "expected_actor_id": batchProof.scope.actorID,
+            "expected_operation_id": batchProof.operationKey])
         let visible = try XCTUnwrap(progressPayload["progress"] as? [String: Any])
         XCTAssertEqual(Set(visible.keys), ["status", "assignee", "handoff_awaiting", "checkpoint_revision",
                                          "dispatch", "review_total", "review_ready", "child"])
         XCTAssertFalse(visible.values.contains { ($0 as? String)?.contains(text) == true })
+        let batchRows = try XCTUnwrap(progressPayload["batch"] as? [[String: Any]])
+        XCTAssertEqual(batchRows.compactMap { $0["task_id"] as? Int }, ids)
+        for row in batchRows {
+            XCTAssertEqual(Set(row.keys), ["task_id", "progress"])
+            let state = try XCTUnwrap(row["progress"] as? [String: Any])
+            XCTAssertEqual(Set(state.keys), Set(visible.keys).subtracting(["assignee"]))
+        }
+        XCTAssertTrue(pendingProgress.deliveryText?.contains("不要重新派发") == true)
         var stale = save
         stale["body"] = "不得覆盖已经确认的检查点"
         try await rejected("revision changed") { try await script.roomWorkerCall("task_team_checkpoint", stale) }
@@ -228,7 +253,7 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         let childReceipt = try await script.roomWorkerCall("task_team_child_create", childArgs)
         let childRoomID = try XCTUnwrap(childReceipt["room_id"] as? Int)
         let childTaskID = try XCTUnwrap((childReceipt["task_ids"] as? [Int])?.first)
-        let awaitingChild = try await RoomTeamProgress.read(owner, room: roomID, task: scriptID)
+        let awaitingChild = try await RoomTeamProgress.read(owner, room: roomID, task: scriptID, proof: batchProof)
         XCTAssertEqual(awaitingChild.progress?.child, .waiting)
         try await rejected("not in the selected room") {
             try await owner.roomWorkerCall("room_team_progress", ["room_id": childRoomID, "task_id": scriptID])
@@ -247,7 +272,7 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
             let worker = try client(name)
             let token = try await claim(worker, id)
             _ = try await worker.roomWorkerCall("run_start", ["task_id": id, "claim_token": token])
-            let observed = try await RoomTeamProgress.read(owner, room: roomID, task: id)
+            let observed = try await RoomTeamProgress.read(owner, room: roomID, task: id, proof: batchProof)
             XCTAssertEqual(observed.progress?.dispatch, .executionRecorded)
             XCTAssertTrue(observed.progress?.dispatchNote.contains("不要重新派发") == true)
             _ = try await complete(worker, id, token, name + " v1 evidence")
@@ -272,18 +297,15 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         let blocked = try await script.roomWorkerCall("task_block", ["task_id": scriptID, "claim_token": lease,
             "reason": "fake quota", "fail_class": "quota", "verified_not_sent": true])
         XCTAssertEqual(blocked["relayed_to"] as? String, "standby")
-        let handoff = try await RoomTeamProgress.read(owner, room: roomID, task: scriptID)
+        let handoff = try await RoomTeamProgress.read(owner, room: roomID, task: scriptID, proof: batchProof)
         XCTAssertEqual(handoff.progress?.handoffAwaiting, true)
         XCTAssertEqual(handoff.progress?.stage, "等待领取接力；子群尚未回传")
         XCTAssertEqual(handoff.progress?.assignee, "standby")
         XCTAssertEqual(handoff.progress?.dispatch, .uncertain)
+        XCTAssertEqual(handoff.batch?.map { $0.progress.dispatch }, [.uncertain, .resultRecorded, .resultRecorded, .uncertain])
+        XCTAssertTrue(handoff.deliveryText?.contains("分工 #\(scriptID)：等待领取接力；子群尚未回传") == true)
         // Model a lost launch receipt using the same reservation helper and
         // pinned request form as AppState. No result from this send clears it.
-        let localDir = root.appendingPathComponent("Trial", isDirectory: true)
-        try FileManager.default.createDirectory(at: localDir, withIntermediateDirectories: false,
-                                                attributes: [.posixPermissions: 0o700])
-        let localSession = PackTrialLaunch.Session(workspace: localDir, id: "test-only-room-team")
-        let local = RoomTeamDispatchRecovery(session: localSession)
         let lost = RoomTeamDispatch(roomID: roomID, title: "Lost-receipt fixture", brief: "Local fixture only",
             work: [.init(member: "script", work: "Use only the fixture data")], reviewer: nil,
             delegate: false, operation: UUID())
@@ -333,9 +355,10 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         let onlyOriginal = recoveredRows.filter { ($0["title"] as? String)?.hasPrefix("Lost-receipt fixture") == true }
         XCTAssertEqual(onlyOriginal.compactMap { $0["id"] as? Int }, originalReceipt.taskIDs)
         XCTAssertEqual(try relaunchedLocal.pending(), attempted, "Lookup is not permission to unlock")
-        try relaunchedLocal.clear(attempted) // Represents explicit acknowledgment of verified receipt.
+        try relaunchedLocal.finish(attempted, taskIDs: originalReceipt.taskIDs) // Verified acknowledgment.
         XCTAssertNil(try relaunchedLocal.pending())
-        let reopened = try await RoomTeamProgress.read(currentOwner, room: roomID, task: scriptID)
+        XCTAssertEqual(try relaunchedLocal.proof(roomID: roomID, taskID: ids[0]), batchProof)
+        let reopened = try await RoomTeamProgress.read(currentOwner, room: roomID, task: scriptID, proof: batchProof)
         XCTAssertEqual(reopened, handoff)
         let accepted = try await replacement.roomWorkerCall("task_accept_transfer", ["task_id": scriptID])
         let resumedToken = try XCTUnwrap(accepted["claim_token"] as? String)
@@ -362,7 +385,7 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         let messages = try XCTUnwrap(reports["messages"] as? [[String: Any]])
         let returns = messages.filter { ($0["body"] as? String)?.contains("Child evidence") == true }
         XCTAssertEqual(returns.compactMap { $0["id"] as? Int }, [returnID])
-        let returned = try await RoomTeamProgress.read(currentOwner, room: roomID, task: scriptID)
+        let returned = try await RoomTeamProgress.read(currentOwner, room: roomID, task: scriptID, proof: batchProof)
         XCTAssertEqual(returned.progress?.child, .returned)
         XCTAssertEqual(returned.progress?.handoffAwaiting, false)
 
@@ -375,7 +398,7 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         XCTAssertEqual(inputs.compactMap { $0["task_id"] as? Int }, Array(ids.prefix(3)))
         let expectedExcerpts = [finalEvidence, "continuity v1 evidence", "format v1 evidence"]
         XCTAssertEqual(inputs.compactMap { $0["excerpt"] as? String }, expectedExcerpts)
-        let frozen = try await RoomTeamProgress.read(currentOwner, room: roomID, task: reviewID)
+        let frozen = try await RoomTeamProgress.read(currentOwner, room: roomID, task: reviewID, proof: batchProof)
         XCTAssertEqual(frozen.progress?.reviewReady, 3)
         XCTAssertEqual(frozen.progress?.reviewTotal, 3)
 
@@ -396,9 +419,13 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         }
         let confirmed = try await newDispatcher.roomWorkerCall("task_review", ["task_id": reviewID, "approve": true])
         XCTAssertEqual(confirmed["status"] as? String, "done")
-        let delivered = try await RoomTeamProgress.read(currentOwner, room: roomID, task: reviewID)
+        let delivered = try await RoomTeamProgress.read(currentOwner, room: roomID, task: reviewID, proof: batchProof)
         XCTAssertEqual(delivered.progress?.dispatch, .resultRecorded)
         XCTAssertEqual(delivered.progress?.stage, "已验收")
+        XCTAssertEqual(delivered.batch?.map(\.taskID), ids, "A different launch must not contaminate this delivery")
+        XCTAssertTrue(delivered.deliveryText?.contains("独立复核 #\(reviewID)：Hub 标记已验收") == true)
+        XCTAssertTrue(delivered.deliveryText?.contains("分工 3 项 · 0 项已验收 · 3 项已交稿，待验收") == true)
+        XCTAssertTrue(delivered.deliveryText?.contains("后续改稿不能视为已复核") == true)
         let beforePossible = try await relaunchedLocal.reserve(client: currentOwner, roomID: roomID, operationID: UUID()) { true }
         let unresolved = try relaunchedLocal.markAttempt(beforePossible)
         let absent = try await RoomTeamDispatchRecovery.lookup(client: currentOwner, roomID: roomID,
@@ -449,6 +476,19 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         }
         let emptyBoard = try await otherOwner.roomWorkerCall("task_list", ["room": roomName])
         XCTAssertEqual((emptyBoard["tasks"] as? [[String: Any]])?.count, 0)
+        let replacementPlan = RoomTeamDispatch(roomID: roomID, title: "Different batch, reused numbers",
+            brief: "Only fixture text", work: [.init(member: "script", work: "Fixture")], reviewer: nil,
+            delegate: false, operation: UUID())
+        let replacementReceipt = try await otherOwner.roomWorkerCall("room_team_launch", replacementPlan.arguments)
+        let reusedTaskID = try XCTUnwrap(replacementPlan.taskIDs(replacementReceipt).first)
+        XCTAssertEqual(reusedTaskID, ids[0])
+        let newUnproven = try await RoomTeamProgress.read(otherOwner, room: roomID, task: reusedTaskID)
+        XCTAssertNil(newUnproven.deliveryText)
+        XCTAssertNotNil(newUnproven.progress, "Ordinary single-task status is still available")
+        try await rejected("dispatch context changed") {
+            _ = try await RoomTeamProgress.read(otherOwner, room: roomID, task: reusedTaskID, proof: batchProof)
+            return [:]
+        }
         XCTAssertEqual(try relaunchedLocal.pending(), unresolved)
 
         // An old writer must not be selected even when it would accept the
@@ -472,12 +512,32 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
             try await RoomTeamDispatchRecovery.dispatch(client: oldClient, pending: swapTicket, arguments: legacyPlan.arguments)
         }
         let oldBoard = try await oldClient.roomWorkerCall("task_list", ["room": roomName])
-        XCTAssertEqual((oldBoard["tasks"] as? [[String: Any]])?.count, 0, "No fallback to legacy writer")
+        XCTAssertEqual((oldBoard["tasks"] as? [[String: Any]])?.compactMap { $0["id"] as? Int }, [reusedTaskID], "No fallback to legacy writer")
         XCTAssertEqual(try compatibility.pending(), swapTicket)
         let oldToolStillExists = try await oldClient.roomWorkerCall("room_team_launch", legacyPlan.arguments)
         XCTAssertEqual(try legacyPlan.taskIDs(oldToolStillExists).count, 1)
         print("PASS legacy floor: v1 absent never falls back to existing legacy write tool")
         print("PASS unresolved team launch: prepared cancel, offline no retry, archived receipt, same-URL replacement denied; zero provider calls")
+        print("PASS room-team delivery: original batch only, metadata redaction, held task status, independent review separate from work acceptance; replacement with reused task IDs rejected")
         print("PASS room-team progress: safe same-room metadata and revoked credentials; wait for child, handoff, and independent review; zero provider calls")
     }
+
+    func testVerifiedBatchNotesRotateWithoutInventingDelivery() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = RoomTeamDispatchRecovery(session: .init(workspace: root, id: "note-fixture"))
+        for taskID in 1...65 {
+            let initial = RoomTeamPendingDispatch(version: 1, operationID: UUID(),
+                scope: .init(hubID: String(repeating: "a", count: 32), actorID: 1, roomID: 2), stage: .prepared)
+            try store.hold(initial)
+            try store.finish(store.markAttempt(initial), taskIDs: [taskID])
+        }
+        XCTAssertNil(try store.proof(roomID: 2, taskID: 1), "Expired local proof, not proof of no delivery")
+        XCTAssertEqual(try store.proof(roomID: 2, taskID: 2)?.taskIDs, [2])
+        XCTAssertEqual(try store.proof(roomID: 2, taskID: 65)?.taskIDs, [65])
+        XCTAssertNil(try store.proof(roomID: 3, taskID: 65))
+    }
+
 }

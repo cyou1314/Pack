@@ -3762,7 +3762,8 @@ def build_server():
             conn.close()
 
     @mcp.tool
-    def room_team_progress(room_id: int, task_id: int) -> dict:
+    def room_team_progress(room_id: int, task_id: int, expected_hub_id: str = "",
+                           expected_actor_id: int = 0, expected_operation_id: str = "") -> dict:
         """Bounded read-only team progress for the owner in the selected live room."""
         me = authenticate()
         require(me)
@@ -3781,7 +3782,19 @@ def build_server():
                 raise ValueError("forbidden: active room owner or dispatcher required")
             room_team.require_room(conn, dict(owner), room_id)
             room_team.active(conn, room_id)
-            return room_team.progress(conn, room_id, task_id, _now())
+            now = _now()
+            receipt = room_team.progress(conn, room_id, task_id, now)
+            if expected_hub_id or expected_actor_id or expected_operation_id:
+                if (not expected_operation_id or not re.fullmatch(r"[0-9a-f]{32}", expected_hub_id)
+                        or type(expected_actor_id) is not int or expected_actor_id <= 0):
+                    raise ValueError("original dispatch identity required for batch delivery")
+                original = room_team.dispatch_status(conn, me, room_id, expected_operation_id,
+                                                     expected_hub_id, expected_actor_id)
+                if original["observed"] != "recorded" or receipt["progress"] is None:
+                    raise ValueError("original batch receipt not available")
+                receipt["batch"] = room_team.batch_progress(conn, room_id, task_id, now, original["task_ids"])
+                receipt["batch_scope"] = {k: original[k] for k in ("actor_id", "hub_id", "room_id", "operation_id")}
+            return receipt
         finally:
             conn.close()
 

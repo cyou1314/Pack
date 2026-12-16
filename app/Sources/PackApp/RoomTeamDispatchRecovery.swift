@@ -43,11 +43,30 @@ struct RoomTeamPendingDispatch: Codable, Equatable {
     }
 }
 
+/// Local proof of an already confirmed original batch, never permission to
+/// dispatch again. No replies, credentials, operator names or prompts.
+struct RoomTeamBatchProof: Codable, Equatable {
+    let operationID: UUID
+    let scope: RoomTeamPendingDispatch.Scope
+    let taskIDs: [Int]
+
+    var operationKey: String {
+        operationID.uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+    }
+
+    var valid: Bool {
+        scope.valid && (1...6).contains(taskIDs.count)
+            && taskIDs.allSatisfy { $0 > 0 } && taskIDs.count == Set(taskIDs).count
+    }
+}
+
 struct RoomTeamDispatchRecovery {
     enum Problem: Error { case unavailable, stale, unresolved }
 
     let session: PackTrialLaunch.Session
     private let file = ".room-team-pending-v1"
+    private let proofFile = ".room-team-batch-proofs-v1"
+    private static let maxProofs = 64
     private var folder: URL { session.workspace.appendingPathComponent("Agents", isDirectory: true) }
 
     private func privateDirectory(_ url: URL) throws {
@@ -79,8 +98,8 @@ struct RoomTeamDispatchRecovery {
         return try action(fd)
     }
 
-    private func read(_ dir: Int32) throws -> RoomTeamPendingDispatch? {
-        let fd = openat(dir, file, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+    private func bytes(_ dir: Int32, name: String, limit: Int) throws -> Data? {
+        let fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else {
             if errno == ENOENT { return nil }
             throw Problem.unavailable
@@ -90,13 +109,25 @@ struct RoomTeamDispatchRecovery {
         var attrs = stat()
         guard fstat(fd, &attrs) == 0, attrs.st_uid == geteuid(), attrs.st_nlink == 1,
               attrs.st_mode & 0o170000 == 0o100000, attrs.st_mode & 0o077 == 0,
-              (1...1024).contains(attrs.st_size),
-              let bytes = try handle.read(upToCount: 1025), bytes.count == attrs.st_size else {
+              attrs.st_size > 0, attrs.st_size <= limit,
+              let bytes = try handle.read(upToCount: limit + 1), bytes.count == attrs.st_size else {
             throw Problem.unavailable
         }
-        let pending = try JSONDecoder().decode(RoomTeamPendingDispatch.self, from: bytes)
+        return bytes
+    }
+
+    private func read(_ dir: Int32) throws -> RoomTeamPendingDispatch? {
+        guard let data = try bytes(dir, name: file, limit: 1024) else { return nil }
+        let pending = try JSONDecoder().decode(RoomTeamPendingDispatch.self, from: data)
         guard pending.valid else { throw Problem.unavailable }
         return pending
+    }
+
+    private func readProofs(_ dir: Int32) throws -> [RoomTeamBatchProof] {
+        guard let data = try bytes(dir, name: proofFile, limit: 32_768) else { return [] }
+        let proofs = try JSONDecoder().decode([RoomTeamBatchProof].self, from: data)
+        guard proofs.count <= Self.maxProofs, proofs.allSatisfy(\.valid) else { throw Problem.unavailable }
+        return proofs
     }
 
     func pending() throws -> RoomTeamPendingDispatch? {
@@ -108,7 +139,10 @@ struct RoomTeamDispatchRecovery {
 
     private func write(_ pending: RoomTeamPendingDispatch, dir: Int32) throws {
         guard pending.valid else { throw Problem.unavailable }
-        let bytes = try JSONEncoder().encode(pending)
+        try overwrite(JSONEncoder().encode(pending), dir: dir, name: file)
+    }
+
+    private func overwrite(_ bytes: Data, dir: Int32, name: String) throws {
         let scratch = ".room-team-hold-" + UUID().uuidString
         let fd = openat(dir, scratch, O_WRONLY | O_EXCL | O_CREAT | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
         guard fd >= 0 else { throw Problem.unavailable }
@@ -117,7 +151,7 @@ struct RoomTeamDispatchRecovery {
         try handle.write(contentsOf: bytes)
         try handle.synchronize()
         try handle.close()
-        guard renameat(dir, scratch, dir, file) == 0, fsync(dir) == 0 else { throw Problem.unavailable }
+        guard renameat(dir, scratch, dir, name) == 0, fsync(dir) == 0 else { throw Problem.unavailable }
     }
 
     func hold(_ pending: RoomTeamPendingDispatch) throws {
@@ -153,6 +187,36 @@ struct RoomTeamDispatchRecovery {
     func clear(_ expected: RoomTeamPendingDispatch) throws {
         try locked(create: false) { dir in
             guard try read(dir) == expected else { throw Problem.stale }
+            guard unlinkat(dir, file, 0) == 0, fsync(dir) == 0 else { throw Problem.unavailable }
+        }
+    }
+
+    func proof(roomID: Int, taskID: Int) throws -> RoomTeamBatchProof? {
+        try privateDirectory(session.workspace)
+        var attrs = stat()
+        if lstat(folder.path, &attrs) != 0 && errno == ENOENT { return nil }
+        return try locked(create: false) { dir in
+            let matches = try readProofs(dir).filter { $0.scope.roomID == roomID && $0.taskIDs.contains(taskID) }
+            return matches.count == 1 ? matches[0] : nil
+        }
+    }
+
+    /// The caller has verified a positive, scope-pinned Hub receipt. Publish
+    /// its note before removing the stop marker, under the same local lock.
+    func finish(_ expected: RoomTeamPendingDispatch, taskIDs: [Int]) throws {
+        guard expected.stage == .possiblySent else { throw Problem.stale }
+        let proof = RoomTeamBatchProof(operationID: expected.operationID, scope: expected.scope, taskIDs: taskIDs)
+        guard proof.valid else { throw Problem.unavailable }
+        try locked(create: false) { dir in
+            guard try read(dir) == expected else { throw Problem.stale }
+            var known = try readProofs(dir)
+            let matches = known.filter { $0.scope == proof.scope && $0.operationID == proof.operationID }
+            guard matches.isEmpty || matches == [proof] else { throw Problem.stale }
+            if matches.isEmpty {
+                known.append(proof)
+                let data = try JSONEncoder().encode(Array(known.suffix(Self.maxProofs)))
+                try overwrite(data, dir: dir, name: proofFile)
+            }
             guard unlinkat(dir, file, 0) == 0, fsync(dir) == 0 else { throw Problem.unavailable }
         }
     }

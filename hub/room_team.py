@@ -565,6 +565,35 @@ def progress(conn, room_id, task_id, now):
     return output
 
 
+def batch_progress(conn, room_id, task_id, now, ids):
+    """Report an already verified originating receipt in this read snapshot."""
+    if (not isinstance(ids, list) or not 1 <= len(ids) <= MAX_LANES
+            or any(type(i) is not int or i <= 0 for i in ids)
+            or len(set(ids)) != len(ids) or task_id not in ids):
+        raise ValueError("invalid room team delivery")
+    output = []
+    for other_id in ids:
+        info = progress(conn, room_id, other_id, now)["progress"]
+        if info is None:
+            raise ValueError("delivery includes an unmanaged task")
+        # Do not return any result, checkpoint text, routing notes or member
+        # identities in the batch. The per-task card retains its normal view.
+        state = dict(info)
+        del state["assignee"]
+        output.append({"task_id": other_id, "progress": state})
+    reviewers = [r for r in output if r["progress"]["review_total"]]
+    if (len(reviewers) > 1 or (reviewers and
+            (reviewers[0]["task_id"] != ids[-1] or reviewers[0]["progress"]["review_total"] != len(ids) - 1))):
+        raise ValueError("unverified room team review linkage")
+    if reviewers:
+        actual = {row["source_task_id"] for row in conn.execute("""
+            SELECT source_task_id FROM room_team_review_inputs WHERE reviewer_task_id=?
+        """, (reviewers[0]["task_id"],))}
+        if actual != set(ids[:-1]):
+            raise ValueError("unverified room team review linkage")
+    return output
+
+
 def child_result_pending(conn, task_id):
     """The same write transaction must guard the parent completion."""
     return conn.execute(
