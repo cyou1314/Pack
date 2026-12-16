@@ -1,7 +1,7 @@
 name: Owned inert native execution canary only
 on:
   push:
-    branches: [evidence/pack-owned-exec-canary-execute-20261216-once]
+    branches: [evidence/pack-owned-exec-canary-20261217-confirm-once]
 permissions: {}
 jobs:
   no-exec-proof:
