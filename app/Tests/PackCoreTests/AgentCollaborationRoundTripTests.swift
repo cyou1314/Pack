@@ -661,6 +661,38 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         } catch is HubError { }
     }
 
+    func testExtensionPublicationReceiptRequiresExactScopeVersionAndOperation() throws {
+        let client = HubClient(cfg: .init(hubUrl: "http://127.0.0.1:8794/mcp", token: "fixture", ownerToken: nil))
+        let scope = AgentExtensionSubmissionScope(instanceID: String(repeating: "a", count: 32),
+                                                  ownerID: 7, roomID: 11)
+        let reference = String(repeating: "b", count: 32) + ":1@" + String(repeating: "c", count: 40)
+        let operation = String(repeating: "d", count: 32)
+        let raw: [String: Any] = ["instance_id": scope.instanceID, "owner_id": scope.ownerID, "room_id": scope.roomID]
+        let receipt: [String: Any] = ["room_id": scope.roomID, "submission_scope": raw, "workflow_ref": reference,
+                                      "operation_id": operation, "message_id": 99]
+        XCTAssertEqual(try client.confirmedExtensionInputID(receipt, scope: scope, reference: reference,
+                                                            operationID: operation), 99)
+        for field in ["submission_scope", "workflow_ref", "operation_id", "message_id", "room_id"] {
+            var missing = receipt
+            missing.removeValue(forKey: field)
+            XCTAssertThrowsError(try client.confirmedExtensionInputID(missing, scope: scope, reference: reference,
+                                                                       operationID: operation))
+        }
+        for (field, value) in [("room_id", 12), ("owner_id", 8), ("instance_id", String(repeating: "f", count: 32))]
+            as [(String, Any)] {
+            var changed = receipt
+            var wrong = raw
+            wrong[field] = value
+            changed["submission_scope"] = wrong
+            XCTAssertThrowsError(try client.confirmedExtensionInputID(changed, scope: scope, reference: reference,
+                                                                       operationID: operation))
+        }
+        XCTAssertThrowsError(try client.confirmedExtensionInputID(receipt, scope: scope, reference: "wrong",
+                                                                   operationID: operation))
+        XCTAssertThrowsError(try client.confirmedExtensionInputID(receipt, scope: scope, reference: reference,
+                                                                   operationID: "wrong"))
+    }
+
     private func reviewedRelease(scope: AgentExtensionSubmissionScope, current: AgentRoomExtension?,
                                  version: AgentWorkflowVersion?, restoring: Bool = false) throws -> AgentExtensionReleaseTicket {
         let family = try XCTUnwrap(version?.template.familyKey ?? current?.familyKey)
@@ -686,7 +718,8 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let (initial, submissionScope) = try await owner.scopedRoomExtensions(roomID: roomID, requireReleaseChecks: true)
         XCTAssertTrue(initial.isEmpty)
         do {
-            _ = try await owner.postExtensionInput(roomID: roomID, reference: first.id, operationID: UUID(), body: body)
+            _ = try await owner.postExtensionInput(roomID: roomID, reference: first.id, operationID: UUID(),
+                                                    body: body, scope: submissionScope)
             XCTFail("A saved extension must be enabled before a user can launch it")
         } catch is HubError { }
 
@@ -715,7 +748,8 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         XCTAssertEqual(source, replayed)
         do {
             _ = try await owner.postExtensionInput(roomID: roomID, reference: first.id,
-                                                   operationID: operation, body: body + " changed")
+                                                   operationID: operation, body: body + " changed",
+                                                   scope: submissionScope)
             XCTFail("A repeated form submission must match the original body")
         } catch is HubError { }
 
@@ -789,7 +823,7 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
 
         let waitingInput = try original.extensionSource(values: [fields[0].id: "Paused before reservation"])
         let waitingID = try await owner.postExtensionInput(roomID: roomID, reference: first.id,
-                                                           operationID: UUID(), body: waitingInput)
+                                                           operationID: UUID(), body: waitingInput, scope: submissionScope)
         var revision = AgentExtensionDraft(from: original)
         revision.inputFields[2].defaultValue = "English"
         revision.outputSections[1].title = "Sources"
@@ -833,7 +867,7 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let newInput = try second.template.extensionSource(values: [fields[0].id: "EXTENSION_MALFORMED_FIXTURE"])
         XCTAssertTrue(newInput.contains("【输出语言】\nEnglish"))
         let newSource = try await owner.postExtensionInput(roomID: roomID, reference: second.id,
-                                                           operationID: UUID(), body: newInput)
+                                                           operationID: UUID(), body: newInput, scope: submissionScope)
         let newPlan = try await owner.reserveCollaboration(room: "pack-main", sourceMessageID: newSource,
             mode: "focus", leader: "fixture-agent", workers: [], reviewer: "", maxCalls: 1, workflowRef: second.id)
         let requests = try workflowRequests(second.template, plan: newPlan, inputs: ["answer": newInput])
@@ -871,7 +905,7 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let restoredInput = try restoredTemplate.template.extensionSource(values: [fields[0].id: "Rollback fixture"])
         XCTAssertTrue(restoredInput.contains("【输出语言】\n中文"))
         _ = try await owner.postExtensionInput(roomID: roomID, reference: restoredTemplate.id,
-                                               operationID: UUID(), body: restoredInput)
+                                               operationID: UUID(), body: restoredInput, scope: submissionScope)
     }
 
     private func verifyGitHubReviewFlow(owner: HubClient, pair: @escaping AgentCollaborationWorkspace.Pair,
@@ -911,7 +945,7 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let body = try pinned.template.extensionSource(values: values, preparation: prepared)
         let beforeApproval = await provider.calls
         let source = try await owner.postExtensionInput(roomID: roomID, reference: pinned.id,
-                                                        operationID: UUID(), body: body)
+                                                        operationID: UUID(), body: body, scope: scope)
         let original = try await owner.readExtensionSubmission(roomID: roomID, messageID: source, reference: pinned.id)
         XCTAssertEqual(original, body)
         let plan = try await owner.reserveCollaboration(room: "pack-main", sourceMessageID: source,

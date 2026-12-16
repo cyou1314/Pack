@@ -260,7 +260,7 @@ actor HubClient {
         "collaboration_run_cancel", "collaboration_executor_pair", "collaboration_executor_revoke",
         "collaboration_executor_command", "collaboration_run_publish", "collaboration_run_return",
         "collaboration_run_skills", "collaboration_extension_list",
-        "collaboration_extension_set_v1", "collaboration_extension_input", "collaboration_extension_submissions"
+        "collaboration_extension_set_v1", "collaboration_extension_input_v1", "collaboration_extension_submissions"
     ]
 
     func isolatedCollaborationCommand(_ command: AgentSignedExecutorCommand) async throws
@@ -335,7 +335,7 @@ actor HubClient {
         return (list.extensions, scope)
     }
 
-    private func extensionSubmissionScope(_ result: [String: Any], roomID: Int) throws -> AgentExtensionSubmissionScope {
+    private nonisolated func extensionSubmissionScope(_ result: [String: Any], roomID: Int) throws -> AgentExtensionSubmissionScope {
         guard optIntVal(result["room_id"]) == roomID,
               let raw = result["submission_scope"] as? [String: Any],
               let instanceID = raw["instance_id"] as? String,
@@ -443,22 +443,38 @@ actor HubClient {
     }
 
     func postExtensionInput(roomID: Int, reference: String, operationID: UUID, body: String,
-                            scope: AgentExtensionSubmissionScope? = nil) async throws -> Int {
+                            scope: AgentExtensionSubmissionScope) async throws -> Int {
+        guard scope.isValid, scope.roomID == roomID else {
+            throw HubError.badResponse("invalid extension submission target")
+        }
+        try Task.checkCancellation()
+        let isolated = HubClient(cfg: cfg, canonicalCollaboration: true)
+        // Check capability without form bytes, then use that same MCP session.
+        // The separate write endpoint does not fall back if the Hub is replaced.
+        let probe = try await isolated.callOnce(name: "collaboration_extension_list",
+                                               args: ["room_id": roomID, "include_submission_scope": true])
+        guard optIntVal(probe["scoped_submission_version"]) == 1,
+              try extensionSubmissionScope(probe, roomID: roomID) == scope else {
+            throw HubError.badResponse("Hub changed or does not support scoped extension inputs")
+        }
         let id = operationID.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        var args: [String: Any] = ["room_id": roomID, "workflow_ref": reference, "operation_id": id, "body": body]
-        if let scope {
-            guard scope.isValid, scope.roomID == roomID else {
-                throw HubError.badResponse("invalid extension submission target")
-            }
-            args["expected_instance_id"] = scope.instanceID
-            args["expected_owner_id"] = scope.ownerID
+        try Task.checkCancellation()
+        let result = try await isolated.callOnce(name: "collaboration_extension_input_v1", args: [
+            "room_id": roomID, "workflow_ref": reference, "operation_id": id, "body": body,
+            "expected_instance_id": scope.instanceID, "expected_owner_id": scope.ownerID
+        ])
+        try Task.checkCancellation()
+        return try confirmedExtensionInputID(result, scope: scope, reference: reference, operationID: id)
+    }
+
+    nonisolated func confirmedExtensionInputID(_ result: [String: Any], scope: AgentExtensionSubmissionScope,
+                                   reference: String, operationID: String) throws -> Int {
+        guard try extensionSubmissionScope(result, roomID: scope.roomID) == scope,
+              result["workflow_ref"] as? String == reference, result["operation_id"] as? String == operationID,
+              let id = optIntVal(result["message_id"]), id > 0 else {
+            throw HubError.badResponse("extension input receipt differs; reconcile before retry")
         }
-        let result = try await canonicalCallOnce(name: "collaboration_extension_input", args: args)
-        guard optIntVal(result["room_id"]) == roomID, result["workflow_ref"] as? String == reference,
-              let messageID = optIntVal(result["message_id"]), messageID > 0 else {
-            throw HubError.badResponse("extension input receipt differs")
-        }
-        return messageID
+        return id
     }
 
     func readCollaborationSkills(_ preview: AgentCollaborationPreview) async throws -> AgentCollaborationSkills {

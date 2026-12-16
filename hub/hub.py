@@ -3272,6 +3272,7 @@ def build_server():
                 if include_submission_scope:
                     result["submission_scope"] = _extension_submission_scope(conn, me, room_id)
                     result["scoped_release_version"] = 1
+                    result["scoped_submission_version"] = 1
                 return result
             finally:
                 conn.close()
@@ -3382,9 +3383,9 @@ def build_server():
                 conn.close()
 
         @mcp.tool
-        def collaboration_extension_input(room_id: int, workflow_ref: str, operation_id: str, body: str,
-                                          expected_instance_id: str = "", expected_owner_id: int = 0) -> dict:
-            """Post a confirmed form input once as the owner, without running the Provider."""
+        def collaboration_extension_input_v1(room_id: int, workflow_ref: str, operation_id: str, body: str,
+                                             expected_instance_id: str, expected_owner_id: int) -> dict:
+            """Post a confirmed owner-scoped form once, without running the Provider."""
             family_id = workflow_ref.split(":", 1)[0]
             if (not _extension_ref(workflow_ref, family_id)
                     or not re.fullmatch(r"[a-f0-9]{32}", operation_id) or not body.strip()
@@ -3397,10 +3398,9 @@ def build_server():
             try:
                 with write_transaction(conn):
                     _extension_room(conn, me, room_id)
-                    if expected_instance_id or expected_owner_id:
-                        scope = _extension_submission_scope(conn, me, room_id)
-                        if scope["instance_id"] != expected_instance_id or scope["owner_id"] != expected_owner_id:
-                            raise ValueError("extension submission scope changed")
+                    scope = _extension_submission_scope(conn, me, room_id)
+                    if scope["instance_id"] != expected_instance_id or scope["owner_id"] != expected_owner_id:
+                        raise ValueError("extension submission scope changed")
                     prior = conn.execute(
                         "SELECT owner_id,workflow_ref,message_id,body_sha256 FROM collaboration_extension_inputs "
                         "WHERE room_id=? AND operation_id=?", (room_id, operation_id),
@@ -3428,7 +3428,8 @@ def build_server():
                         )
                         audit(conn, me["name"], "collaboration_extension_input",
                               f"room_id={room_id} message_id={mid} family_id={family_id}")
-                return {"room_id": room_id, "workflow_ref": workflow_ref, "message_id": mid}
+                return {"room_id": room_id, "workflow_ref": workflow_ref, "message_id": mid,
+                        "operation_id": operation_id, "submission_scope": scope}
             finally:
                 conn.close()
 
