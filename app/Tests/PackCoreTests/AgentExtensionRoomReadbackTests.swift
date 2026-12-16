@@ -19,6 +19,10 @@ final class AgentExtensionRoomReadbackTests: XCTestCase {
         XCTAssertTrue(readback.summary(current: scope, family: stale.familyKey).canManage)
         XCTAssertEqual(readback.summary(current: scope, family: stale.familyKey).label, "房间状态：已核对，使用 v1")
         XCTAssertFalse(readback.summary(current: nil, family: stale.familyKey).canManage)
+        readback.forgetObservation()  // The connection was interrupted.
+        XCTAssertFalse(readback.summary(current: scope, family: stale.familyKey).canManage,
+                       "Reconnecting to the same identity is not an extension readback")
+        XCTAssertTrue(readback.records(current: scope).isEmpty)
     }
 
     func testLostReceiptAndFailedRefreshRequireMatchingReadbackBeforeControlsReappear() {

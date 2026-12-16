@@ -100,6 +100,11 @@ struct AgentExtensionCenterView: View {
         }
         .padding(16)
         .task { await refresh() }
+        .onChange(of: state.agentReplyTarget()) { _, newTarget in
+            // A reconnect may come back with the same generation; an
+            // observation from before the interruption still needs refresh.
+            if newTarget != target { releaseReadback.forgetObservation() }
+        }
         .sheet(isPresented: $showPrivateRepository, onDismiss: { Task { await refresh() } }) {
             AgentPrivateExtensionRepositoryView(state: state)
         }
@@ -554,8 +559,9 @@ private struct AgentExtensionReleaseSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var checked: Set<Int> = []
     @State private var expired = false
+    @State private var targetWasLost = false
 
-    private var targetChanged: Bool { state.agentReplyTarget() != target }
+    private var targetChanged: Bool { targetWasLost || state.agentReplyTarget() != target }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -606,6 +612,9 @@ private struct AgentExtensionReleaseSheet: View {
                     .buttonStyle(.borderedProminent)
             }
         }.padding(18).frame(width: 600, height: 550)
+            .onChange(of: state.agentReplyTarget()) { _, latest in
+                if latest != target { targetWasLost = true }
+            }
             .task {
                 do {
                     try await ContinuousClock().sleep(until: deadline)
