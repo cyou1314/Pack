@@ -340,12 +340,21 @@ package struct AgentRoomExtension: Decodable, Equatable, Identifiable, Sendable 
     package let familyKey: String
     package let activeReference: String?
     package let previousReference: String?
+    package let releaseRevision: Int?
 
     package var id: String { familyKey }
+
+    package init(familyKey: String, activeReference: String?, previousReference: String?, releaseRevision: Int? = nil) {
+        self.familyKey = familyKey
+        self.activeReference = activeReference
+        self.previousReference = previousReference
+        self.releaseRevision = releaseRevision
+    }
 
     enum CodingKeys: String, CodingKey {
         case familyKey = "family_id"
         case activeReference = "active_ref"
         case previousReference = "previous_ref"
+        case releaseRevision = "release_revision"
     }
 }

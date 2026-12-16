@@ -108,13 +108,18 @@ final class AgentExtensionReleaseReviewTests: XCTestCase {
         let family = original.template.familyKey
         let newer = try pin(.init(from: original.template), "c")
         let next = try pin(.init(from: newer.template), "d")
-        let pair = AgentRoomExtension(familyKey: family, activeReference: newer.id, previousReference: original.id)
-        let stale = AgentRoomExtension(familyKey: family, activeReference: newer.id, previousReference: next.id)
+        let pair = AgentRoomExtension(familyKey: family, activeReference: newer.id,
+                                      previousReference: original.id, releaseRevision: 3)
+        let stale = AgentRoomExtension(familyKey: family, activeReference: newer.id,
+                                       previousReference: next.id, releaseRevision: 4)
+        let aba = AgentRoomExtension(familyKey: family, activeReference: newer.id,
+                                     previousReference: original.id, releaseRevision: 5)
         let rollback = try AgentExtensionReleaseReview(scope: scope, family: family, current: pair,
                                                         version: original, restoring: true)
         let all = Set(rollback.acknowledgements.indices)
         XCTAssertTrue(rollback.canApply(checked: all, scope: scope, current: pair, version: original))
         XCTAssertThrowsError(try rollback.approve(checked: all, scope: scope, current: stale, version: original))
+        XCTAssertThrowsError(try rollback.approve(checked: all, scope: scope, current: aba, version: original))
         XCTAssertThrowsError(try AgentExtensionReleaseReview(scope: scope, family: family,
                                                             current: pair, version: next, restoring: true))
         let stop = try AgentExtensionReleaseReview(scope: scope, family: family, current: pair, version: nil)
