@@ -1071,6 +1071,41 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         XCTAssertTrue(preview.rehearsal.disclosures.contains { $0.contains("另行确认模型与费用") })
         XCTAssertEqual(state.workspaceHeader("offline-customer").drafts, [target.room: ordinary])
 
+        // Clipboard is explicitly requested twice (prepare, then copy).
+        // Exercise the actual local Hub opening check, never NSPasteboard.
+        var copied: [String] = []
+        let copyCheck = try await state.prepareExtensionClipboard(preview)
+        XCTAssertTrue(copied.isEmpty)
+        XCTAssertEqual(copyCheck.room, target.room)
+        XCTAssertEqual(copyCheck.ownerID, scope.ownerID)
+        for changed in [
+            AgentExtensionSubmissionScope(instanceID: scope.instanceID, ownerID: scope.ownerID + 1, roomID: scope.roomID),
+            AgentExtensionSubmissionScope(instanceID: String(repeating: "f", count: 32),
+                                          ownerID: scope.ownerID, roomID: scope.roomID),
+            AgentExtensionSubmissionScope(instanceID: scope.instanceID, ownerID: scope.ownerID, roomID: scope.roomID + 1)
+        ] {
+            do {
+                try await state.copyExtensionClipboard(preview, checked: copyCheck, read: { _ in
+                    await Task.yield()
+                    return changed
+                }, write: { copied.append($0); return true })
+                XCTFail("A changed owner, Hub instance or room must not reach the clipboard")
+            } catch AgentExtensionClipboardError.stale { }
+        }
+        XCTAssertTrue(copied.isEmpty)
+        try await state.copyExtensionClipboard(preview, checked: copyCheck) { copied.append($0); return true }
+        let text = try XCTUnwrap(copied.first)
+        XCTAssertEqual(copied.count, 1)
+        XCTAssertTrue(text.contains("客户进度日报"))
+        XCTAssertTrue(text.contains("Notion 摘录（手填）"))
+        XCTAssertTrue(text.contains("群提醒草稿"))
+        for excluded in [preview.text, scope.instanceID, ownerToken, dispatcherToken, PrivateExtensionGitHubFixture.token,
+                         "合成 Notion 页面", "demo-notion-status", "12 月 18 日", "12 月 19 日",
+                         "review_proof", "operation_id", "https://", "Bearer"] {
+            XCTAssertFalse(text.contains(excluded))
+        }
+        XCTAssertNil(AgentExtensionChatIntent.clipboardDescription(for: preview.text + "：带真实客户资料"))
+
         // The catalog's injected in-memory transport replaces all GitHub
         // I/O. No connector credentials, provider or reminder are configured.
         let fixtureCatalog = PrivateExtensionGitHubFixture()
@@ -1086,6 +1121,11 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         state.closeLocalExtensionPreview(preview, clearText: true)
         state.stopLocalExtensionComposer()
         XCTAssertEqual(state.draftMessage, ordinary)
+        do {
+            try await state.copyExtensionClipboard(preview, checked: copyCheck) { copied.append($0); return true }
+            XCTFail("Closing the preview invalidates the copy confirmation")
+        } catch AgentExtensionClipboardError.stale { }
+        XCTAssertEqual(copied.count, 1)
 
         let permission = try AgentExtensionReleaseReview(scope: scope, family: first.template.familyKey,
                                                          current: nil, version: first)
@@ -1133,6 +1173,25 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let afterTaskIDs = try XCTUnwrap(afterTasks["tasks"] as? [[String: Any]]).compactMap { $0["id"] as? Int }
         XCTAssertEqual(afterTaskIDs, beforeTaskIDs, "Release management must create no provider or scheduler tasks")
         print("PASS offline customer journey: chat draft, two synthetic sources, manual approval, pinned update, rollback and disable; no messages or tasks")
+
+        // Changing the AppState room while the scope lookup is awaited also
+        // invalidates the action, even if the old server response arrives.
+        state.startLocalExtensionComposer()
+        let nextSlot = try XCTUnwrap(state.extensionChatComposer)
+        state.editLocalExtensionText("帮我起草短剧资产核对扩展", composerID: nextSlot.id)
+        state.submitLocalExtensionDraft(composerID: nextSlot.id)
+        let nextPreview = try XCTUnwrap(state.extensionChatPreview)
+        let nextCheck = try await state.prepareExtensionClipboard(nextPreview)
+        do {
+            try await state.copyExtensionClipboard(nextPreview, checked: nextCheck, read: { _ in
+                await Task.yield()
+                state.currentRoom = "fixture-other-room"
+                return scope
+            }, write: { copied.append($0); return true })
+            XCTFail("A different room during the read must not write to the clipboard")
+        } catch AgentExtensionClipboardError.stale { }
+        XCTAssertEqual(copied.count, 1)
+        print("PASS extension clipboard: known template only; explicit scope check; changed room, instance, owner or closed preview do not write")
     }
 
     private func fixtureEndpoint(_ directory: URL, process: Process) async throws -> String {
