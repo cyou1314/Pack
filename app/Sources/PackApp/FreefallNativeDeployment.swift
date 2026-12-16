@@ -1,6 +1,35 @@
 import Darwin
 import Foundation
 
+/// Native operations are capability-scoped. Only this file can mint a scope.
+/// Pack's only caller constructs it behind the production gate. The frozen
+/// installer proof compiles a separate XCTest with an appended, test-only
+/// file companion; that companion is never included in Pack.app.
+struct FreefallNativeInstallScope {
+    fileprivate let home: URL
+    fileprivate let inspectStandardInstall: Bool
+    fileprivate let report: (FreefallNativeInstallEvent) -> Void
+
+    fileprivate init(home: URL, inspectStandardInstall: Bool, report: @escaping (FreefallNativeInstallEvent) -> Void) {
+        self.home = home
+        self.inspectStandardInstall = inspectStandardInstall
+        self.report = report
+    }
+
+    func allowsPinnedHTTPS(_ requested: FreefallDeploymentPin) -> Bool {
+        requested == .auditedRelease && FreefallDeploymentPin.ReleaseGate.supportsThisHost
+    }
+}
+
+enum FreefallNativeInstallEvent {
+    case pinnedDownloadBegan
+    case attachReadOnly
+    case copyBundleBytes
+    case detachOwnedVolume
+    case stagedQuarantine(sourceAbsent: Bool, stageInitiallyAbsent: Bool, bytes: Data)
+    case readyForUserFirstOpen
+}
+
 /// Native driver under review, never constructed from a test or from the
 /// current disabled UI. The local-app footprint is only
 /// this owner's Applications folder; no global install, helper, or account.
@@ -8,7 +37,8 @@ final class FreefallNativeDeployment: FreefallDeploymentIO {
     private static let stagingLeaf = ".Pack-Freefall-Installer-Stage"
     private let pin = FreefallDeploymentPin.auditedRelease
     private let isCancelled: () -> Bool
-    private let home = FileManager.default.homeDirectoryForCurrentUser
+    private let scope: FreefallNativeInstallScope
+    private var home: URL { scope.home }
     private var homeFD: Int32 = -1
     private var appsFD: Int32 = -1
     private var stageFD: Int32 = -1
@@ -25,9 +55,15 @@ final class FreefallNativeDeployment: FreefallDeploymentIO {
     private var copiedSnapshot: FreefallNativeBundleAudit.Snapshot?
     private(set) var cleanupNeedsAttention = false
 
-    init(cancelled: @escaping () -> Bool) throws {
+    convenience init(cancelled: @escaping () -> Bool) throws {
         guard FreefallDeploymentPin.ReleaseGate.isEnabled, FreefallDeploymentPin.ReleaseGate.supportsThisHost
         else { throw FreefallDeploymentError.invalidConsent }
+        self.init(scope: .init(home: FileManager.default.homeDirectoryForCurrentUser,
+                               inspectStandardInstall: true, report: { _ in }), cancelled: cancelled)
+    }
+
+    fileprivate init(scope: FreefallNativeInstallScope, cancelled: @escaping () -> Bool) {
+        self.scope = scope
         isCancelled = cancelled
     }
 
@@ -39,9 +75,11 @@ final class FreefallNativeDeployment: FreefallDeploymentIO {
     private var applications: URL { home.appendingPathComponent("Applications", isDirectory: true) }
 
     func checkDestinationIsAbsent() throws {
-        var system = stat()
-        if lstat("/Applications/Freefall.app", &system) == 0 { throw FreefallDeploymentError.targetExists }
-        guard errno == ENOENT else { throw FreefallDeploymentError.unsafeStage }
+        if scope.inspectStandardInstall {
+            var system = stat()
+            if lstat("/Applications/Freefall.app", &system) == 0 { throw FreefallDeploymentError.targetExists }
+            guard errno == ENOENT else { throw FreefallDeploymentError.unsafeStage }
+        }
         if homeFD < 0 { homeFD = Darwin.open(home.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC) }
         try requireOwnedDirectory(homeFD, at: home)
         appsFD = openat(homeFD, "Applications", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
@@ -109,8 +147,9 @@ final class FreefallNativeDeployment: FreefallDeploymentIO {
             throw FreefallDeploymentError.unsafeStage
         }
         archiveIdentity = identity
-        let download = FreefallPinnedDownload(pin: pin, cancelled: isCancelled)
+        let download = FreefallPinnedDownload(pin: pin, scope: scope, cancelled: isCancelled)
         downloader = download
+        scope.report(.pinnedDownloadBegan)
         return try download.start()
     }
 
@@ -187,15 +226,18 @@ final class FreefallNativeDeployment: FreefallDeploymentIO {
         _ = try runTool("/usr/bin/ditto", ["--rsrc", "--extattr", "--qtn", source.path, destination.path],
                         timeout: 75, checkCancellation: true)
         try verifyMetadata(root: root, app: destination)
+        let previouslyUnmarked = try FreefallNativeBundleAudit.quarantineMark(at: destination) == nil
         try FreefallNativeBundleAudit.ensureQuarantineIfAbsent(at: destination, source: pin.url)
         let staged = try FreefallNativeBundleAudit.snapshot(at: destination, cancelled: isCancelled)
-        guard staged.entries == original.entries, staged.quarantine[""] != nil,
+        guard staged.entries == original.entries, let quarantineBytes = staged.quarantine[""],
               original.quarantine.allSatisfy({ staged.quarantine[$0.key] == $0.value }),
               let stillMounted = diskMountedExactly(at: mountpoint), stillMounted.device == attached,
               stillMounted.flags & UInt32(MNT_RDONLY) != 0
         else { throw FreefallDeploymentError.invalidBundle }
         copiedSnapshot = staged
         try operationState.resolveAfterPositiveEvidence(.copy)
+        scope.report(.stagedQuarantine(sourceAbsent: original.quarantine[""] == nil,
+                                       stageInitiallyAbsent: previouslyUnmarked, bytes: quarantineBytes))
         return evidence()
     }
 
@@ -285,6 +327,7 @@ final class FreefallNativeDeployment: FreefallDeploymentIO {
             stageFolder = nil
             if stageFD >= 0 { _ = Darwin.close(stageFD); stageFD = -1 }
             try removeNewEmptyApplicationsIfSafe()
+            if promoted { scope.report(.readyForUserFirstOpen) }
         } catch {
             cleanupNeedsAttention = true
         }
@@ -407,6 +450,33 @@ final class FreefallNativeDeployment: FreefallDeploymentIO {
 
     private func runTool(_ executable: String, _ args: [String], timeout: Double, checkCancellation: Bool) throws -> Data {
         guard !checkCancellation || !isCancelled() else { throw FreefallDeploymentError.cancelled }
+        guard let stage, checkCancellation || operationState.pending == .detach else { throw FreefallDeploymentError.unsafeStage }
+        let root = try stageURL(stage)
+        let point = root.appendingPathComponent("mounted", isDirectory: true)
+        let image = root.appendingPathComponent("release.dmg")
+        let source = point.appendingPathComponent(FreefallDeploymentPin.bundleName, isDirectory: true)
+        let target = root.appendingPathComponent(FreefallDeploymentPin.bundleName, isDirectory: true)
+        let event: FreefallNativeInstallEvent
+        switch operationState.pending {
+        case .attach:
+            guard executable == FreefallDeploymentMacPrimitives.hdiutil,
+                  args == FreefallDeploymentMacPrimitives.readOnlyAttachArguments(archive: image, mountpoint: point)
+            else { throw FreefallDeploymentError.unsafeMount }
+            event = .attachReadOnly
+        case .copy:
+            guard executable == "/usr/bin/ditto", args == ["--rsrc", "--extattr", "--qtn", source.path, target.path] else {
+                throw FreefallDeploymentError.unsafeMount
+            }
+            event = .copyBundleBytes
+        case .detach:
+            guard executable == FreefallDeploymentMacPrimitives.hdiutil, args == ["detach", point.path], attached != nil else {
+                throw FreefallDeploymentError.unsafeMount
+            }
+            event = .detachOwnedVolume
+        case .none, .postCommitVerification:
+            throw FreefallDeploymentError.unsafeMount
+        }
+        scope.report(event)
         let process = Process()
         let output = Pipe()
         process.executableURL = URL(fileURLWithPath: executable)
