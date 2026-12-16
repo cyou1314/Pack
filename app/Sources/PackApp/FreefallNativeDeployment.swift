@@ -1,0 +1,390 @@
+import Darwin
+import Foundation
+
+/// Native driver under review, never constructed from a test or from the
+/// current disabled UI. The local-app footprint is only
+/// this owner's Applications folder; no global install, helper, or account.
+final class FreefallNativeDeployment: FreefallDeploymentIO {
+    private let pin = FreefallDeploymentPin.auditedRelease
+    private let isCancelled: () -> Bool
+    private let home = FileManager.default.homeDirectoryForCurrentUser
+    private var homeFD: Int32 = -1
+    private var appsFD: Int32 = -1
+    private var stageFD: Int32 = -1
+    private var stage: FreefallDeploymentTransaction.Stage?
+    private var stageFolder: URL?
+    private var createdApplications = false
+    private var promoted = false
+    private var downloader: FreefallPinnedDownload?
+    private var archive: FileHandle?
+    private var attached: String?
+    private var copiedSnapshot: FreefallNativeBundleAudit.Snapshot?
+    private(set) var cleanupNeedsAttention = false
+
+    init(cancelled: @escaping () -> Bool) { isCancelled = cancelled }
+
+    deinit {
+        downloader?.close()
+        for fd in [stageFD, appsFD, homeFD] where fd >= 0 { _ = Darwin.close(fd) }
+    }
+
+    private var applications: URL { home.appendingPathComponent("Applications", isDirectory: true) }
+
+    func checkDestinationIsAbsent() throws {
+        var system = stat()
+        if lstat("/Applications/Freefall.app", &system) == 0 { throw FreefallDeploymentError.targetExists }
+        guard errno == ENOENT else { throw FreefallDeploymentError.unsafeStage }
+        if homeFD < 0 { homeFD = Darwin.open(home.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC) }
+        try requireOwnedDirectory(homeFD, at: home)
+        appsFD = openat(homeFD, "Applications", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if appsFD < 0 {
+            guard errno == ENOENT else { throw FreefallDeploymentError.unsafeStage }
+        } else {
+            try requireOwnedDirectory(appsFD, at: applications)
+            try requireEmptyDestination()
+        }
+    }
+
+    func makePrivateSameVolumeStage() throws -> FreefallDeploymentTransaction.Stage {
+        try requireOwnedDirectory(homeFD, at: home)
+        if appsFD < 0 {
+            guard mkdirat(homeFD, "Applications", 0o700) == 0 else { throw FreefallDeploymentError.unsafeStage }
+            createdApplications = true
+            appsFD = openat(homeFD, "Applications", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        }
+        try requireOwnedDirectory(appsFD, at: applications)
+        try requireEmptyDestination()
+        let key = UUID()
+        let name = ".Pack-Freefall-" + key.uuidString
+        let url = applications.appendingPathComponent(name, isDirectory: true)
+        guard mkdirat(appsFD, name, 0o700) == 0 else { throw FreefallDeploymentError.unsafeStage }
+        let descriptor = openat(appsFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else {
+            cleanupNeedsAttention = true
+            throw FreefallDeploymentError.unsafeStage
+        }
+        stageFD = descriptor
+        stageFolder = url
+        let value = FreefallDeploymentTransaction.Stage(
+            id: key, privateAndOwned: true, sameVolumeAsUserApplications: true, hasNoLinkedComponents: true
+        )
+        stage = value
+        do {
+            _ = try stageURL(value)
+            var folder = stat()
+            var apps = stat()
+            guard fstat(stageFD, &folder) == 0, fstat(appsFD, &apps) == 0,
+                  folder.st_dev == apps.st_dev, folder.st_mode & 0o077 == 0
+            else { throw FreefallDeploymentError.unsafeStage }
+        } catch {
+            cleanupOnlyOwnedStage(value)
+            throw error
+        }
+        return value
+    }
+
+    func readDownloadHeaders(for requestedPin: FreefallDeploymentPin, in value: FreefallDeploymentTransaction.Stage)
+        throws -> FreefallDeploymentHTTPHead {
+        _ = try stageURL(value)
+        guard requestedPin == pin, downloader == nil, archive == nil else { throw FreefallDeploymentError.badTransport }
+        let file = openat(stageFD, "release.dmg", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard file >= 0 else { throw FreefallDeploymentError.unsafeStage }
+        archive = FileHandle(fileDescriptor: file, closeOnDealloc: true)
+        let download = FreefallPinnedDownload(pin: pin, cancelled: isCancelled)
+        downloader = download
+        return try download.start()
+    }
+
+    func nextDownloadBytes(atMost limit: Int, in value: FreefallDeploymentTransaction.Stage) throws -> Data? {
+        guard value.id == stage?.id, let downloader else { throw FreefallDeploymentError.badTransport }
+        return try downloader.take(atMost: limit)
+    }
+
+    func appendToStageArchive(_ data: Data, in value: FreefallDeploymentTransaction.Stage) throws {
+        guard value.id == stage?.id, let archive else { throw FreefallDeploymentError.unsafeStage }
+        try archive.write(contentsOf: data)
+    }
+
+    func closeAndRehashStageArchive(in value: FreefallDeploymentTransaction.Stage) throws -> FreefallDeploymentDigest {
+        guard let archive else { throw FreefallDeploymentError.unsafeStage }
+        try archive.synchronize()
+        try archive.close()
+        self.archive = nil
+        downloader?.close()
+        downloader = nil
+        let url = try stageURL(value).appendingPathComponent("release.dmg")
+        try FreefallNativeBundleAudit.ensureQuarantineIfAbsent(at: url, source: pin.url)
+        return try FreefallNativeBundleAudit.hash(from: url, limit: pin.byteCount, cancelled: isCancelled)
+    }
+
+    func attachVerifiedArchiveReadOnly(in value: FreefallDeploymentTransaction.Stage) throws -> FreefallDeploymentTransaction.Mount {
+        let root = try stageURL(value)
+        guard attached == nil, mkdirat(stageFD, "mounted", 0o700) == 0 else { throw FreefallDeploymentError.unsafeMount }
+        let image = root.appendingPathComponent("release.dmg")
+        let mountpoint = root.appendingPathComponent("mounted", isDirectory: true)
+        // Reopen/rehash the exact staged file once more immediately before the
+        // native handoff. Never mount a temp URL supplied by the downloader.
+        guard try FreefallNativeBundleAudit.hash(from: image, limit: pin.byteCount, cancelled: isCancelled)
+            == FreefallDeploymentDigest(bytes: pin.byteCount, hex: pin.sha256) else { throw FreefallDeploymentError.assetMismatch }
+        let bytes = try runTool(FreefallDeploymentMacPrimitives.hdiutil,
+                                FreefallDeploymentMacPrimitives.readOnlyAttachArguments(archive: image, mountpoint: mountpoint),
+                                timeout: 60, checkCancellation: true)
+        guard let plist = try PropertyListSerialization.propertyList(from: bytes, options: [], format: nil) as? [String: Any],
+              let entities = plist["system-entities"] as? [[String: Any]] else { throw FreefallDeploymentError.unsafeMount }
+        let mounted = entities.filter { $0["mount-point"] != nil }
+        guard mounted.count == 1, mounted[0]["mount-point"] as? String == mountpoint.path,
+              let device = mounted[0]["dev-entry"] as? String, Self.isDiskDevice(device),
+              let activeDisk = diskMountedExactly(at: mountpoint), activeDisk.device == device,
+              activeDisk.flags & UInt32(MNT_RDONLY) != 0, activeDisk.flags & UInt32(MNT_LOCAL) != 0
+        else { throw FreefallDeploymentError.unsafeMount }
+        attached = device
+        return .init(stageID: value.id, readOnly: true, isolatedMountpoint: true, ownedVolumeCount: 1)
+    }
+
+    func copyOnlyFreefallBundle(from mount: FreefallDeploymentTransaction.Mount,
+                                to value: FreefallDeploymentTransaction.Stage) throws -> FreefallDeploymentTransaction.Bundle {
+        let root = try stageURL(value)
+        let mountpoint = root.appendingPathComponent("mounted", isDirectory: true)
+        guard mount.stageID == value.id, let attached,
+              let active = diskMountedExactly(at: mountpoint), active.device == attached,
+              active.flags & UInt32(MNT_RDONLY) != 0 else { throw FreefallDeploymentError.unsafeMount }
+        let source = mountpoint.appendingPathComponent(FreefallDeploymentPin.bundleName, isDirectory: true)
+        let destination = root.appendingPathComponent(FreefallDeploymentPin.bundleName, isDirectory: true)
+        try verifyMetadata(root: mountpoint, app: source)
+        let original = try FreefallNativeBundleAudit.snapshot(at: source, cancelled: isCancelled)
+        try ensureSignatureFiles(in: original)
+        var occupied = stat()
+        guard lstat(destination.path, &occupied) != 0, errno == ENOENT,
+              diskMountedExactly(at: mountpoint)?.device == attached else { throw FreefallDeploymentError.unsafeStage }
+        _ = try runTool("/usr/bin/ditto", ["--rsrc", "--extattr", "--qtn", source.path, destination.path],
+                        timeout: 75, checkCancellation: true)
+        try verifyMetadata(root: root, app: destination)
+        try FreefallNativeBundleAudit.ensureQuarantineIfAbsent(at: destination, source: pin.url)
+        let staged = try FreefallNativeBundleAudit.snapshot(at: destination, cancelled: isCancelled)
+        guard staged.entries == original.entries, staged.quarantine[""] != nil,
+              original.quarantine.allSatisfy({ staged.quarantine[$0.key] == $0.value })
+        else { throw FreefallDeploymentError.invalidBundle }
+        copiedSnapshot = staged
+        return evidence()
+    }
+
+    func detachOnlyOwnedVolume(_ mount: FreefallDeploymentTransaction.Mount) throws {
+        guard let stage, mount.stageID == stage.id, let device = attached else {
+            throw FreefallDeploymentError.unsafeMount
+        }
+        let point = try stageURL(stage).appendingPathComponent("mounted", isDirectory: true)
+        try detach(device, at: point)
+    }
+
+    func commitOnlyIfAbsent(in value: FreefallDeploymentTransaction.Stage) throws {
+        let root = try stageURL(value)
+        guard attached == nil, let copiedSnapshot,
+              try FreefallNativeBundleAudit.snapshot(
+                at: root.appendingPathComponent(FreefallDeploymentPin.bundleName, isDirectory: true),
+                cancelled: isCancelled
+              ) == copiedSnapshot else { throw FreefallDeploymentError.unsafeStage }
+        if isCancelled() { throw FreefallDeploymentError.cancelled }
+        try requireEmptyDestination()
+        // Matching file descriptors exclude directory/symlink replacement
+        // and the kernel rename will not replace a concurrent final entry.
+        try FreefallDeploymentMacPrimitives.promoteFreefallBundleExclusively(stageFD: stageFD, applicationsFD: appsFD)
+        promoted = true
+    }
+
+    func verifyCommittedBundle() throws -> FreefallDeploymentTransaction.Bundle {
+        try requireOwnedDirectory(appsFD, at: applications)
+        let app = applications.appendingPathComponent(FreefallDeploymentPin.bundleName, isDirectory: true)
+        try verifyMetadata(root: applications, app: app)
+        guard let copiedSnapshot,
+              try FreefallNativeBundleAudit.snapshot(at: app, cancelled: { false }) == copiedSnapshot
+        else { throw FreefallDeploymentError.invalidBundle }
+        return evidence()
+    }
+
+    func cleanupOnlyOwnedStage(_ value: FreefallDeploymentTransaction.Stage) {
+        downloader?.close()
+        downloader = nil
+        try? archive?.close()
+        archive = nil
+        do {
+            let root = try stageURL(value)
+            let point = root.appendingPathComponent("mounted", isDirectory: true)
+            if let device = attached {
+                try detach(device, at: point)
+            }
+            // A partial attach without verified provenance, a foreign volume
+            // or any unexpected nested mount means keep the private stage
+            // intact. Never detach an inferred disk, or recurse through one.
+            guard !hasMount(atOrBelow: root) else { throw FreefallDeploymentError.unsafeMount }
+            // The stage alone is removed; never touch anything at the final
+            // app URL. Removal occurs only after successful detach.
+            try FileManager.default.removeItem(at: root)
+            self.stage = nil
+            stageFolder = nil
+            if stageFD >= 0 { _ = Darwin.close(stageFD); stageFD = -1 }
+            try removeNewEmptyApplicationsIfSafe()
+        } catch {
+            cleanupNeedsAttention = true
+        }
+    }
+
+    func tidyAfterEarlyFailure() {
+        guard stage == nil else { return }
+        do { try removeNewEmptyApplicationsIfSafe() }
+        catch { cleanupNeedsAttention = true }
+    }
+
+    private func removeNewEmptyApplicationsIfSafe() throws {
+        guard createdApplications, !promoted else { return }
+        try requireOwnedDirectory(appsFD, at: applications)
+        // Rmdir semantics preserve a folder containing anyone else's
+        // now-added file instead of recursively deleting it.
+        if unlinkat(homeFD, "Applications", AT_REMOVEDIR) != 0, errno != ENOTEMPTY {
+            throw FreefallDeploymentError.unsafeStage
+        }
+        createdApplications = false
+    }
+
+    private func evidence() -> FreefallDeploymentTransaction.Bundle {
+        .init(relativeName: FreefallDeploymentPin.bundleName, identifier: "ai.freefall.app",
+              version: pin.version, build: "1", executableName: "Freefall", architectures: ["arm64"],
+              containedPathsOnly: true, quarantinePreservedOrStrengthened: true, pristineSignatureFiles: true)
+    }
+
+    private func verifyMetadata(root: URL, app: URL) throws {
+        guard OfficialFreefallInstallation.inspect(applicationRoots: [root]) == .matchesReviewedMetadata,
+              FreefallNativeBundleAudit.isThinARM64Executable(at: app.appendingPathComponent("Contents/MacOS/Freefall"))
+        else { throw FreefallDeploymentError.invalidBundle }
+    }
+
+    private func ensureSignatureFiles(in snapshot: FreefallNativeBundleAudit.Snapshot) throws {
+        guard let entry = snapshot.entries["Contents/_CodeSignature/CodeResources"], case .regular = entry
+        else { throw FreefallDeploymentError.invalidBundle }
+    }
+
+    private func requireEmptyDestination() throws {
+        var info = stat()
+        if fstatat(appsFD, FreefallDeploymentPin.bundleName, &info, AT_SYMLINK_NOFOLLOW) == 0 {
+            throw FreefallDeploymentError.targetExists
+        }
+        guard errno == ENOENT else { throw FreefallDeploymentError.unsafeStage }
+    }
+
+    private func stageURL(_ expected: FreefallDeploymentTransaction.Stage) throws -> URL {
+        guard expected.id == stage?.id, let stageFolder else { throw FreefallDeploymentError.unsafeStage }
+        try requireOwnedDirectory(appsFD, at: applications)
+        try requireOwnedDirectory(stageFD, at: stageFolder)
+        return stageFolder
+    }
+
+    private func requireOwnedDirectory(_ descriptor: Int32, at path: URL) throws {
+        var openInfo = stat(), pathInfo = stat(), volume = statfs()
+        guard descriptor >= 0, fstat(descriptor, &openInfo) == 0, lstat(path.path, &pathInfo) == 0,
+              FreefallNativeBundleAudit.kind(openInfo) == mode_t(S_IFDIR),
+              FreefallNativeBundleAudit.kind(pathInfo) == mode_t(S_IFDIR),
+              FreefallNativeBundleAudit.sameInode(openInfo, pathInfo), openInfo.st_uid == getuid(),
+              openInfo.st_mode & 0o022 == 0, openInfo.st_flags & UInt32(SF_DATALESS) == 0,
+              fstatfs(descriptor, &volume) == 0, volume.f_flags & UInt32(MNT_LOCAL) != 0
+        else { throw FreefallDeploymentError.unsafeStage }
+    }
+
+    private static func isDiskDevice(_ value: String) -> Bool {
+        value.range(of: #"^/dev/disk[0-9]{1,5}(s[0-9]{1,5})?$"#, options: .regularExpression) != nil
+    }
+
+    private func diskMountedExactly(at point: URL) -> (device: String, flags: UInt32)? {
+        var info = statfs()
+        guard statfs(point.path, &info) == 0 else { return nil }
+        let mountPath = withUnsafeBytes(of: info.f_mntonname) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        let device = withUnsafeBytes(of: info.f_mntfromname) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        guard mountPath == point.path, Self.isDiskDevice(device) else { return nil }
+        return (device, info.f_flags)
+    }
+
+    private func hasMount(atOrBelow root: URL) -> Bool {
+        var entries: UnsafeMutablePointer<statfs>?
+        let count = getmntinfo(&entries, Int32(MNT_NOWAIT))
+        guard count > 0, let entries else { return true }
+        let rootPath = root.path
+        for i in 0..<Int(count) {
+            let name = withUnsafeBytes(of: entries[i].f_mntonname) {
+                String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
+            }
+            if name == rootPath || name.hasPrefix(rootPath + "/") { return true }
+        }
+        return false
+    }
+
+    private func detach(_ device: String, at point: URL) throws {
+        guard Self.isDiskDevice(device), diskMountedExactly(at: point)?.device == device else {
+            throw FreefallDeploymentError.unsafeMount
+        }
+        // No force flag. A busy volume is reported, not forcibly detached.
+        _ = try runTool(FreefallDeploymentMacPrimitives.hdiutil, ["detach", point.path],
+                        timeout: 25, checkCancellation: false)
+        guard diskMountedExactly(at: point) == nil else { throw FreefallDeploymentError.unsafeMount }
+        attached = nil
+    }
+
+    private func runTool(_ executable: String, _ args: [String], timeout: Double, checkCancellation: Bool) throws -> Data {
+        guard !checkCancellation || !isCancelled() else { throw FreefallDeploymentError.cancelled }
+        let process = Process()
+        let output = Pipe()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = args
+        process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C", "HOME": "/var/empty"]
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        try process.run()
+        try? output.fileHandleForWriting.close()
+        func stopOwnedSubprocess() {
+            guard process.isRunning else { return }
+            process.terminate()
+            Thread.sleep(forTimeInterval: 0.15)
+            if process.isRunning { _ = Darwin.kill(process.processIdentifier, SIGKILL) }
+        }
+        let fd = output.fileHandleForReading.fileDescriptor
+        let flags = fcntl(fd, F_GETFL)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            stopOwnedSubprocess()
+            throw FreefallDeploymentError.unsafeMount
+        }
+        let deadline = DispatchTime.now() + timeout
+        let maximum = 256 * 1024
+        var bytes = Data()
+        var buffer = [UInt8](repeating: 0, count: 16_384)
+        var eof = false
+        while !eof || process.isRunning {
+            if checkCancellation && isCancelled() {
+                stopOwnedSubprocess()
+                throw FreefallDeploymentError.cancelled
+            }
+            if DispatchTime.now() >= deadline {
+                stopOwnedSubprocess()
+                throw FreefallDeploymentError.unsafeMount
+            }
+            if !eof {
+                let limit = min(16_384, maximum + 1 - bytes.count)
+                let n = buffer.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, limit) }
+                if n > 0 {
+                    guard n <= maximum - bytes.count else {
+                        stopOwnedSubprocess()
+                        throw FreefallDeploymentError.unsafeMount
+                    }
+                    bytes.append(contentsOf: buffer.prefix(n))
+                    continue
+                }
+                if n == 0 { eof = true }
+                if n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR {
+                    stopOwnedSubprocess()
+                    throw FreefallDeploymentError.unsafeMount
+                }
+            }
+            Thread.sleep(forTimeInterval: 0.025)
+        }
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { throw FreefallDeploymentError.unsafeMount }
+        return bytes
+    }
+}
