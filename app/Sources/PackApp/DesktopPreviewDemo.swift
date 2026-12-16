@@ -77,31 +77,56 @@ struct FreefallAdviceSession {
     typealias Request = FreefallFixtureBridge.Request
     typealias Point = FreefallFixtureBridge.Point
 
+    enum Source: Hashable { case freefall, vision }
+
+    private(set) var source: Source = .freefall
+    private(set) var frame: SampleWindowVision.Frame?
+    private(set) var highlight: CGRect?
     private(set) var selection: Sample?
     private(set) var text = ""
     private(set) var pending: Request?
     private(set) var point: Point?
     private(set) var note: String?
     var canSubmit: Bool {
-        selection != nil && pending == nil && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        selection != nil && pending == nil && text.utf8.count <= 192
+            && (source == .freefall || frame != nil)
+            && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     mutating func select(_ sample: Sample?) {
         edit("")
         selection = sample
+        frame = nil
+        if source == .vision, let sample {
+            frame = SampleWindowVision.Frame(sample: sample, layout: sample == .compose ? .left : .right)
+        }
+    }
+
+    mutating func choose(_ next: Source) {
+        guard source != next else { return }
+        source = next
+        select(selection)
+    }
+
+    mutating func flipLayout() {
+        guard source == .vision, let current = frame else { return }
+        edit(text)
+        frame = SampleWindowVision.Frame(sample: current.sample, layout: current.layout.flipped)
     }
 
     mutating func edit(_ next: String) {
         text = next
         pending = nil
         point = nil
-        note = nil
+        highlight = nil
+        note = next.utf8.count > 192 ? "问题太长，请用一句简短的话，例如「下一步看哪里？」。" : nil
     }
 
     mutating func begin() {
         guard canSubmit, let sample = selection else { return }
         note = nil
         point = nil
+        highlight = nil
         let phrase = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let planned = DesktopPreviewDemo.preview(phrase)
         if phrase == "下一步" || phrase == "下一步看哪里" || phrase == "下一步看哪里？"
@@ -117,7 +142,7 @@ struct FreefallAdviceSession {
     }
 
     mutating func complete(_ request: Request, point received: Point?) {
-        guard request == pending, request.sample == selection else { return }
+        guard source == .freefall, request == pending, request.sample == selection else { return }
         pending = nil
         guard let received, received == request.sample.expected else {
             note = "没有拿到当前窗口的有效建议。请从试用启动器打开 Pack，再重试。没有执行任何操作。"
@@ -126,6 +151,19 @@ struct FreefallAdviceSession {
         point = received
         note = request.sample.advice
     }
+
+    mutating func completeVision(_ request: Request, reading: SampleWindowVision.Reading?) {
+        guard source == .vision, request == pending, request.sample == selection else { return }
+        pending = nil
+        guard let reading, reading.request == request, reading.frameID == frame?.id else {
+            note = "没能可靠地识别出唯一标签。请交换布局或重试，不会改用预设位置。"
+            return
+        }
+        highlight = reading.highlight
+        let side = reading.highlight.midX < 0.5 ? "左下" : "右下"
+        let label = SampleWindowVision.label(request.sample)
+        note = "本机识字：在\(side)方找到 \(label)（\(request.sample.target.label)）。只标出文字，没有执行操作。"
+    }
 }
 
 struct DesktopPreviewDemoView: View {
@@ -133,7 +171,19 @@ struct DesktopPreviewDemoView: View {
     @State private var session = FreefallAdviceSession()
 
     var body: some View {
+        if PackTrialLaunch.current.session == nil {
+            Text("离线演练仅在试用包提供。请从试用启动器打开 Pack，普通版本未启用此功能。")
+                .padding(24)
+        } else {
+            rehearsal
+        }
+    }
+
+    @ViewBuilder
+    private var rehearsal: some View {
         let request = session.pending
+        let source = session.source
+        let frame = session.frame
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 Text("桌面操作预览").font(.title2.bold())
@@ -156,7 +206,21 @@ struct DesktopPreviewDemoView: View {
                         Spacer()
                         Text(sample.summary).font(.caption).foregroundStyle(.secondary)
                     }
-                    diagram(sample)
+                    Picker("建议来源", selection: Binding(
+                        get: { session.source }, set: { session.choose($0) }
+                    )) {
+                        Text("Freefall · 预设位置").tag(FreefallAdviceSession.Source.freefall)
+                        Text("Pack · 本机识字").tag(FreefallAdviceSession.Source.vision)
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityIdentifier("sampleAdviceSource")
+                    if source == .freefall {
+                        diagram(sample)
+                    } else if let frame {
+                        visionPanel(frame)
+                    } else {
+                        Text("无法绘制样例。请重新选择窗口，没有读取任何屏幕。")
+                    }
                     TextField("问：下一步看哪里？", text: Binding(
                         get: { session.text }, set: { session.edit($0) }
                     ))
@@ -184,7 +248,9 @@ struct DesktopPreviewDemoView: View {
                             .font(.caption).foregroundStyle(.secondary)
                             .accessibilityIdentifier("freefallFixtureReceipt")
                     }
-                    Text("Freefall 的演示脚本按画幅返回位置，Pack 给出预设建议。这不是模型识屏。")
+                    Text(source == .freefall
+                        ? "Freefall 的演示脚本按画幅返回位置，Pack 给出预设建议。这不是模型识屏。"
+                        : "Pack 使用 Apple Vision 读取合成图上的英文标签。不会调用 Freefall 脚本、上传图片或读取屏幕。")
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
@@ -196,14 +262,50 @@ struct DesktopPreviewDemoView: View {
             .padding(22)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(minWidth: 520, minHeight: 400)
+        .frame(minWidth: 520, minHeight: 560)
         .task(id: request?.id) {
-            guard let request else { return }
-            let point = await FreefallSampleWorker.shared.advise(request)
-            guard !Task.isCancelled else { return }
-            session.complete(request, point: point)
+            guard let request, session.pending == request, !Task.isCancelled else { return }
+            switch source {
+            case .freefall:
+                let point = await FreefallSampleWorker.shared.advise(request)
+                guard !Task.isCancelled else { return }
+                session.complete(request, point: point)
+            case .vision:
+                guard let frame else { return }
+                let reading = await SampleWindowVisionWorker.shared.inspect(frame, for: request)
+                guard !Task.isCancelled else { return }
+                session.completeVision(request, reading: reading)
+            }
         }
         .onDisappear { session.select(nil) }
+    }
+
+    private func visionPanel(_ frame: SampleWindowVision.Frame) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Image(frame.image, scale: 1, orientation: .up, label: Text("合成预览图，仅用于本机文字识别"))
+                .resizable()
+                .aspectRatio(3, contentMode: .fit)
+                .overlay {
+                    if let box = session.highlight {
+                        GeometryReader { proxy in
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(Color.blue, lineWidth: 2.5)
+                                .frame(width: proxy.size.width * box.width + 14,
+                                       height: proxy.size.height * box.height + 10)
+                                .position(x: proxy.size.width * box.midX, y: proxy.size.height * box.midY)
+                        }
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .allowsHitTesting(false)
+            HStack {
+                Text("交换后再问，看看标记能否跟着文字移动。")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("交换左右布局") { session.flipLayout() }
+                    .accessibilityIdentifier("sampleSwapLayout")
+            }
+        }
     }
 
     /// Schematic, not an OS screenshot. The badge uses fixture-space fractions;
