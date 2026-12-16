@@ -3,6 +3,7 @@ import SwiftUI
 struct OfficialFreefallView: View {
     @State private var status: OfficialFreefallInstallation.Status?
     @State private var checkNumber = 0
+    @State private var showsManualHandoff = false
 
     var body: some View {
         ScrollView {
@@ -14,6 +15,10 @@ struct OfficialFreefallView: View {
                 Button("重新检测") { checkNumber += 1 }
                     .disabled(status == nil)
                 Divider()
+                Button("准备手动交接…") { showsManualHandoff = true }
+                Text("只复制你在交接面板亲手输入的短指令，由你在官方应用里粘贴。")
+                    .foregroundStyle(.secondary)
+                Divider()
                 Text("安装与权限").font(.headline)
                 Text("请从官方发布页自行下载，并按官方说明核对安装包。当前核对的 v0.2.0 未使用 Apple Developer ID 签名或公证；匹配版本号不能证明发布者身份。")
                 Text("Freefall 独立管理屏幕录制、麦克风和辅助功能权限。先看它会向所选模型服务发送什么，再决定是否打开或授权。Pack 不会替你申请。")
@@ -22,6 +27,9 @@ struct OfficialFreefallView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(24)
+        }
+        .sheet(isPresented: $showsManualHandoff) {
+            FreefallManualHandoffView()
         }
         .task(id: checkNumber) {
             status = nil
