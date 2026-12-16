@@ -18,6 +18,7 @@ struct AgentExtensionChatPreview: Identifiable {
     let draft: AgentExtensionDraft
     let template: AgentWorkflowTemplate
     let rehearsal: AgentExtensionRehearsal
+    let planDemo: AgentExtensionDemoPlan?
 }
 
 enum AgentExtensionChatIntent {
@@ -105,7 +106,7 @@ extension AppState {
         slot.note = ""
         extensionChatComposer = slot
         extensionChatPreview = AgentExtensionChatPreview(composerID: slot.id, text: slot.text,
-            draft: draft, template: template, rehearsal: rehearsal)
+            draft: draft, template: template, rehearsal: rehearsal, planDemo: try? .init(template: template))
     }
 
     func isCurrentExtensionChatPreview(_ preview: AgentExtensionChatPreview) -> Bool {
@@ -176,6 +177,10 @@ struct AgentExtensionChatReviewView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
                         AgentExtensionRehearsalView(template: preview.template, rehearsal: preview.rehearsal)
+                        if let plan = preview.planDemo {
+                            Divider()
+                            AgentExtensionDemoPlanView(plan: plan)
+                        }
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
                 HStack {
@@ -185,7 +190,7 @@ struct AgentExtensionChatReviewView: View {
                     Spacer()
                     Button("在编辑器继续…") { editing = true }.buttonStyle(.borderedProminent)
                 }
-            }.padding(18).frame(width: 570, height: 360)
+            }.padding(18).frame(width: 570, height: preview.planDemo == nil ? 360 : 530)
         }
     }
 }
