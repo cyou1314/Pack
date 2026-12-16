@@ -63,11 +63,23 @@ struct RoomTeamProgress: Decodable, Equatable {
         }
     }
 
+    struct BatchScope: Decodable, Equatable {
+        let hubID: String
+        let actorID: Int
+        let roomID: Int
+        let operationID: String
+
+        enum CodingKeys: String, CodingKey {
+            case hubID = "hub_id", actorID = "actor_id", roomID = "room_id", operationID = "operation_id"
+        }
+    }
+
     let version: Int
     let roomID: Int
     let taskID: Int
     let progress: Observation?
     let batch: [BatchRow]?
+    let batchScope: BatchScope?
 
     /// Copyable metadata only. Never interpret an AI result as a command,
     /// reconstruct a missing receipt, or report a prior review as new approval.
@@ -80,7 +92,8 @@ struct RoomTeamProgress: Decodable, Equatable {
         var lines = ["分工 \(work.count) 项 · \(accepted) 项已验收 · \(waiting) 项已交稿，待验收"]
         for row in batch {
             let label = row.progress.reviewTotal > 0 ? "独立复核" : "分工"
-            lines.append("\(label) #\(row.taskID)：\(row.progress.stage)\n\(row.progress.dispatchNote)")
+            let status = row.progress.status == "done" ? "Hub 标记已验收" : row.progress.stage
+            lines.append("\(label) #\(row.taskID)：\(status)\n\(row.progress.dispatchNote)")
         }
         if let reviewer, reviewer.progress.reviewReady == reviewer.progress.reviewTotal {
             lines.append("复核材料是当时冻结的版本，后续改稿不能视为已复核。")
@@ -92,11 +105,20 @@ struct RoomTeamProgress: Decodable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case version, progress, batch
-        case roomID = "room_id", taskID = "task_id"
+        case roomID = "room_id", taskID = "task_id", batchScope = "batch_scope"
     }
 
-    static func read(_ client: HubClient, room: Int, task: Int) async throws -> Self {
-        let data = try await client.roomWorkerCall("room_team_progress", ["room_id": room, "task_id": task])
+    static func read(_ client: HubClient, room: Int, task: Int, proof: RoomTeamBatchProof? = nil) async throws -> Self {
+        var arguments: [String: Any] = ["room_id": room, "task_id": task]
+        if let proof {
+            guard proof.valid, proof.scope.roomID == room, proof.taskIDs.contains(task) else {
+                throw HubError.badResponse("invalid originating dispatch")
+            }
+            arguments["expected_hub_id"] = proof.scope.hubID
+            arguments["expected_actor_id"] = proof.scope.actorID
+            arguments["expected_operation_id"] = proof.operationKey
+        }
+        let data = try await client.roomWorkerCall("room_team_progress", arguments)
         let decoder = JSONDecoder()
         // Nested fields are machine identifiers, not localized user text.
         let payload = try JSONSerialization.data(withJSONObject: data)
@@ -114,7 +136,13 @@ struct RoomTeamProgress: Decodable, Equatable {
                 throw HubError.badResponse("invalid team progress fields")
             }
         }
-        if let batch = value.batch {
+        guard (value.batch != nil) == (proof != nil), (value.batchScope != nil) == (proof != nil) else {
+            throw HubError.badResponse("unverified team batch")
+        }
+        if let batch = value.batch, let scope = value.batchScope, let proof {
+            guard scope.hubID == proof.scope.hubID, scope.actorID == proof.scope.actorID,
+                  scope.roomID == room, scope.operationID == proof.operationKey,
+                  batch.map(\.taskID) == proof.taskIDs else { throw HubError.badResponse("team batch scope changed") }
             let ids = batch.map(\.taskID)
             let reviewers = batch.filter { $0.progress.reviewTotal > 0 }
             guard value.progress != nil, (1...6).contains(ids.count), ids.contains(task),
@@ -184,8 +212,7 @@ struct RoomTeamProgressCard: View {
                 result = nil
                 guard let requested = scope else { return }
                 do {
-                    let client = try state.collaborationClient(for: requested.target)
-                    let response = try await RoomTeamProgress.read(client, room: requested.target.roomID, task: requested.taskID)
+                    let response = try await state.readScopedRoomTeamProgress(target: requested.target, taskID: requested.taskID)
                     guard !Task.isCancelled, scope == requested else { return }
                     result = (requested, response)
                 } catch {

@@ -77,9 +77,11 @@ async def main():
     entry = next((tool for tool in entries if tool.name == "room_team_progress"), None)
     schema = entry.inputSchema if entry else {}
     fields = schema.get("properties", {})
-    check("只读协作进度接口仅接受 room_id 与 task_id",
-          set(fields) == set(schema.get("required", [])) == {"room_id", "task_id"}
-          and all(field.get("type") == "integer" for field in fields.values()))
+    check("只读进度必填房间和任务号，选填原批次身份而非正文",
+          set(schema.get("required", [])) == {"room_id", "task_id"}
+          and set(fields) == {"room_id", "task_id", "expected_actor_id", "expected_hub_id", "expected_operation_id"}
+          and all(fields[k].get("type") == "integer" for k in ("room_id", "task_id", "expected_actor_id"))
+          and all(fields[k].get("type") == "string" for k in ("expected_hub_id", "expected_operation_id")))
     check("原有八个房间分工工具保留", all(name in tools for name in (
         "room_team_create", "room_team_get", "room_team_launch", "room_team_move",
         "task_team_api_poll", "task_team_context", "task_team_checkpoint", "task_team_child_create",

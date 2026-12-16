@@ -1232,7 +1232,7 @@ final class AppState: ObservableObject {
             throw HubError.badResponse("Team operation receipt could not be verified")
         }
         let taskIDs = try dispatch.taskIDs(response)
-        if let pending, let recovery { try recovery.clear(pending) }
+        if let pending, let recovery { try recovery.finish(pending, taskIDs: taskIDs) }
         let batch = RoomAPIBatch(operation: operation, roomID: roomID, title: title, brief: brief,
                                  budget: budget, deadline: Date().addingTimeInterval(7200))
         let items = work + (reviewer.map { [$0] } ?? [])
@@ -1289,7 +1289,21 @@ final class AppState: ObservableObject {
         guard observedIDs == verified, mediaTrialSession == session, connected, collaborationScope == context else {
             throw RoomTeamDispatchRecovery.Problem.stale
         }
-        try RoomTeamDispatchRecovery(session: session).clear(pending)
+        try RoomTeamDispatchRecovery(session: session).finish(pending, taskIDs: verified)
+    }
+
+    func readScopedRoomTeamProgress(target: AgentRoomReplyTarget, taskID: Int) async throws -> RoomTeamProgress {
+        guard let session = mediaTrialSession, agentReplyTarget() == target, let client else {
+            throw RoomTeamDispatchRecovery.Problem.stale
+        }
+        // Use the same authenticated lane as launch, not a different owner
+        // credential with a coincidentally valid room/task number.
+        let proof = try? RoomTeamDispatchRecovery(session: session).proof(roomID: target.roomID, taskID: taskID)
+        let progress = try await RoomTeamProgress.read(client, room: target.roomID, task: taskID, proof: proof)
+        guard agentReplyTarget() == target, mediaTrialSession == session else {
+            throw RoomTeamDispatchRecovery.Problem.stale
+        }
+        return progress
     }
 
     private func canArchive(_ name: String) -> Bool {

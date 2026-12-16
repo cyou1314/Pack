@@ -43,7 +43,6 @@ CREATE TABLE IF NOT EXISTS room_team_moves (
     digest TEXT NOT NULL,
     snapshot TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_room_team_operations_room ON room_team_operations(room_id);
 CREATE TABLE IF NOT EXISTS room_team_lanes (
     task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
     primary_id INTEGER NOT NULL REFERENCES members(id),
@@ -566,20 +565,8 @@ def progress(conn, room_id, task_id, now):
     return output
 
 
-def batch_progress(conn, room_id, task_id, now):
-    """The original operation's bounded exact membership, not a search by title."""
-    rows = conn.execute("""
-        SELECT o.task_ids
-        FROM room_team_operations o
-        JOIN json_each(CASE WHEN json_valid(o.task_ids) THEN o.task_ids ELSE '[]' END) j
-        WHERE o.room_id=? AND j.type='integer' AND j.value=?
-        LIMIT 2
-    """, (room_id, task_id)).fetchall()
-    if not rows:
-        return None
-    if len(rows) != 1:
-        raise ValueError("ambiguous room team delivery")
-    ids = json.loads(rows[0]["task_ids"])
+def batch_progress(conn, room_id, task_id, now, ids):
+    """Report an already verified originating receipt in this read snapshot."""
     if (not isinstance(ids, list) or not 1 <= len(ids) <= MAX_LANES
             or any(type(i) is not int or i <= 0 for i in ids)
             or len(set(ids)) != len(ids) or task_id not in ids):
