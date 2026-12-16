@@ -10,6 +10,7 @@ assign 不存在的成员与 skill 被拒 / unassign 后读不到、再指派恢
 import asyncio
 import json
 import sqlite3
+import room_team
 
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
@@ -67,6 +68,33 @@ def sql(q, args=()):
     return rows
 
 
+def check_review_links_fail_closed():
+    # A separate in-memory corruption fixture: the number of frozen inputs
+    # is right, but one belongs to a different task in the same room.
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    try:
+        db.executescript("""
+            CREATE TABLE tasks(id INTEGER PRIMARY KEY, room_id INTEGER, status TEXT, attempts INTEGER, assignee INTEGER);
+            CREATE TABLE members(id INTEGER PRIMARY KEY, name TEXT, removed_at REAL);
+            CREATE TABLE rooms(id INTEGER PRIMARY KEY);
+            CREATE TABLE runs(task_id INTEGER);
+            CREATE TABLE task_transfers(task_id INTEGER, to_member TEXT, status TEXT, expires_at REAL);
+        """)
+        room_team.initialize(db)
+        db.executemany("INSERT INTO tasks VALUES(?, 1, 'review', 1, NULL)", [(101,), (102,), (103,), (109,)])
+        db.executemany("INSERT INTO room_team_lanes VALUES(?, 1, '[]', 0)", [(101,), (102,), (103,), (109,)])
+        db.executemany("INSERT INTO room_team_review_inputs VALUES(103, ?, '{}')", [(101,), (109,)])
+        try:
+            room_team.batch_progress(db, 1, 103, 1, [101, 102, 103])
+        except ValueError as error:
+            check("同数量但证据并非本批工作时拒绝", "unverified room team review linkage" in str(error))
+        else:
+            check("同数量但证据并非本批工作时拒绝", False)
+    finally:
+        db.close()
+
+
 async def main():
     disp = open(f"{BASE}/.dispatcher_token").read().strip()
 
@@ -94,6 +122,7 @@ async def main():
         "skill_assign", "skill_unassign", "skill_rollback")))
 
     # ---------- 成员 ----------
+    check_review_links_fail_closed()
     absent = (await call(disp, "member_register", name="absent"))["token"]
     bert = (await call(disp, "member_register", name="bert"))["token"]
 

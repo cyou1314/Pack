@@ -585,6 +585,12 @@ def batch_progress(conn, room_id, task_id, now, ids):
     if (len(reviewers) > 1 or (reviewers and
             (reviewers[0]["task_id"] != ids[-1] or reviewers[0]["progress"]["review_total"] != len(ids) - 1))):
         raise ValueError("unverified room team review linkage")
+    if reviewers:
+        actual = {row["source_task_id"] for row in conn.execute("""
+            SELECT source_task_id FROM room_team_review_inputs WHERE reviewer_task_id=?
+        """, (reviewers[0]["task_id"],))}
+        if actual != set(ids[:-1]):
+            raise ValueError("unverified room team review linkage")
     return output
 
 
