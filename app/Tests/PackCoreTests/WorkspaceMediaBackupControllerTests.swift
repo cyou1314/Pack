@@ -583,6 +583,49 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         print("PASS approved media byte fence: wrong client/account/epoch/workspace and changed stage block before upload")
     }
 
+    func testPortraitMovieThroughPickerDriveStagingAndExport() async throws {
+        let fm = FileManager.default
+        let root = try directory(fm.temporaryDirectory, UUID().uuidString)
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let a = try directory(root, "source-trial")
+        let b = try directory(root, "destination-trial")
+        let input = try directory(root, "selected")
+        let output = try directory(root, "copies")
+        let original = try await WorkspaceMediaMovieFixture.make(in: input)
+        let bytes = try Data(contentsOf: original)
+        let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        let remote = try DriveFixture(root.appendingPathComponent("appData"))
+        let source = WorkspaceMediaBackupController(files: remote.client(), origin: UUID(),
+            root: a.appendingPathComponent("media", isDirectory: true), trial: a)
+        let destination = WorkspaceMediaBackupController(files: remote.client(), origin: UUID(),
+            root: b.appendingPathComponent("media", isDirectory: true), trial: b)
+
+        // No checkContent override: production AVFoundation validation is required.
+        let approved = try source.review([original])
+        let plan = try await source.prepare(approved)
+        let published = try await source.resume(plan)
+        let writes = remote.creates
+        let listed = try await destination.list()
+        XCTAssertEqual(listed, [published])
+        let preview = try await destination.inspect(published)
+        let asset = try XCTUnwrap(preview.assets.first)
+        XCTAssertEqual(asset.kind, .mp4)
+        XCTAssertEqual(asset.sha256, digest)
+        XCTAssertEqual(asset.length, bytes.count)
+        let recovered = try await destination.recover(preview, resumable: true)
+        let staged = try XCTUnwrap(recovered.stage.file(for: asset))
+        let copy = try await destination.saveCopy(asset, from: recovered, in: output)
+        for file in [original, staged, copy] {
+            let value = try Data(contentsOf: file)
+            XCTAssertTrue(value == bytes)
+            XCTAssertEqual(SHA256.hash(data: value).map { String(format: "%02x", $0) }.joined(), digest)
+        }
+        let duration = try await WorkspaceMediaMovieFixture.decode(copy)
+        XCTAssertEqual(remote.creates, writes, "recovery must remain read-only in Drive")
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: output.path), [copy.lastPathComponent])
+        print("PASS synthetic MP4: 360x640 silent, decoded frames 0s + 4s, duration=\(duration)s, source=stage=copy bytes=\(bytes.count) SHA256=\(digest)")
+    }
+
     func testVerifiedPNGPickerAndCorruptRecoveredCopyRefusal() async throws {
         let fm = FileManager.default
         let root = try directory(fm.temporaryDirectory, UUID().uuidString)
