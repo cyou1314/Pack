@@ -146,6 +146,8 @@ jobs:
           printf '\n\n' >> "$KIT/ACCEPTANCE.md"
           cat docs/FREEFALL-SAMPLE-WINDOWS.md >> "$KIT/ACCEPTANCE.md"
           printf '\n\n' >> "$KIT/ACCEPTANCE.md"
+          cat docs/FREEFALL-SINGLE-WINDOW-READ-BOUNDARY.md >> "$KIT/ACCEPTANCE.md"
+          printf '\n\n' >> "$KIT/ACCEPTANCE.md"
           cat docs/PACK-COMBINED-ACCEPTANCE.md >> "$KIT/ACCEPTANCE.md"
           install -m 755 app/Start-Pack-Trial.command "$KIT/Start-Pack-Trial.command"
           cp app/{trial-launch.py,trial-upgrade.py} "$KIT/"
