@@ -148,6 +148,12 @@ struct HistoryVersion: Identifiable {
 struct HistoryGraph {
     static let writeLimit = 5000
     static let readLimit = 10000
+    private struct Physical: Equatable {
+        let logicalID: String
+        let parents: [String]
+    }
+
+    private let physical: [String: Physical]
     let recordCount: Int
     let versions: [HistoryVersion]
     let byID: [String: HistoryVersion]
@@ -156,9 +162,13 @@ struct HistoryGraph {
     init(_ versions: [HistoryVersion]) throws {
         guard versions.count <= Self.readLimit else { throw HistoryIssue.limit }
         recordCount = versions.count
+        var records = [String: Physical]()
         var index = [String: HistoryVersion]()
         var links = Set<String>()
         for item in versions {
+            let row = Physical(logicalID: item.id, parents: item.parents)
+            if let existing = records[item.file.id], existing != row { throw HistoryIssue.invalid }
+            records[item.file.id] = row
             // A lost HTTP response can produce an identical immutable publication.
             if let existing = index[item.id] {
                 guard existing.parents == item.parents else { throw HistoryIssue.invalid }
@@ -183,11 +193,24 @@ struct HistoryGraph {
             }
         }
         guard visited == index.count else { throw HistoryIssue.invalid }
+        physical = records
         byID = index
         self.versions = index.values.sorted {
             ($0.file.createdTime ?? "", $0.id) > ($1.file.createdTime ?? "", $1.id)
         }
         tips = Set(index.keys).subtracting(links)
+    }
+
+    /// An append-only observation must keep every previously seen remote
+    /// file bound to the same logical revision and parent set. Reordering
+    /// rows, newer timestamps and additional immutable copies are harmless.
+    func preservesCatalog(_ prior: Self) -> Bool {
+        recordCount >= prior.recordCount
+            && prior.physical.allSatisfy { physical[$0.key] == $0.value }
+    }
+
+    func containsRecord(_ version: HistoryVersion) -> Bool {
+        physical[version.file.id] == Physical(logicalID: version.id, parents: version.parents)
     }
 
     func includes(_ earlier: String, in later: String) -> Bool {
@@ -266,6 +289,9 @@ struct WorkspaceHistory {
 
     func list() async throws -> HistoryGraph {
         let files = try await drive.versions(in: namespace)
+        // The same Drive ID repeated within this read is not a second copy.
+        // A duplicated page can hide a missing record. Reject the listing.
+        guard Set(files.map(\.id)).count == files.count else { throw HistoryIssue.invalid }
         let entries = try files.map { file -> HistoryVersion in
             guard let tags = file.appProperties, tags["kind"] == "revision-v2",
                   PackDrive.validDriveID(file.id), Self.hex(file.name),
@@ -366,7 +392,7 @@ struct WorkspaceHistory {
         // overwritten. A write observed during verification invalidates review.
         if let expectedTips {
             let fresh = try await list()
-            guard fresh.tips == expectedTips else { throw HistoryIssue.changed }
+            guard fresh.tips == expectedTips, fresh.preservesCatalog(graph) else { throw HistoryIssue.changed }
         }
         try Task.checkCancellation()
         let file = try await drive.appendHistory(name: id, tags: tags, bytes: bytes, in: namespace)
@@ -416,7 +442,7 @@ struct HistoryReview {
     var protected: Bool { safetyVerified && cursor?.baseline == local }
 
     func validate(graph: HistoryGraph, current: HistoryContent, cursor: HistoryCursor?) throws {
-        guard self.cursor == cursor, tips == graph.tips, graph.byID[version.id] != nil,
+        guard self.cursor == cursor, tips == graph.tips, graph.containsRecord(version),
               try current.baseline() == local else { throw HistoryIssue.changed }
     }
 }
