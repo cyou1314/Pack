@@ -117,7 +117,12 @@ jobs:
           NATIVE = r'''
           #define _DARWIN_C_SOURCE 1
           #include <fcntl.h>
+          #include <inttypes.h>
+          #include <stdbool.h>
           #include <stdio.h>
+          #include <IOKit/IOBSD.h>
+          #include <IOKit/IOKitLib.h>
+          #include <IOKit/storage/IOMedia.h>
           #include <string.h>
           #include <sys/mount.h>
           #include <sys/stat.h>
@@ -128,25 +133,52 @@ jobs:
               return strncmp(value, root, n) == 0 && (value[n] == '\0' || value[n] == '/');
           }
           
-          static int inspect(const char *operation, const char *point, const char *device) {
+          static int belongs_to_whole(const char *value, const char *whole) {
+              const size_t n = strlen(whole);
+              if (strncmp(value, whole, n) != 0) return 0;
+              return value[n] == '\0' || (value[n] == 's' && value[n + 1] >= '0' && value[n + 1] <= '9');
+          }
+          
+          static bool registry_id(const char *path, uint64_t *id) {
+              if (strncmp(path, "/dev/", 5) != 0) return false;
+              CFMutableDictionaryRef match = IOBSDNameMatching(kIOMainPortDefault, 0, path + 5);
+              if (!match) return false;
+              io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, match);
+              if (service == IO_OBJECT_NULL) return false;
+              const bool ok = IOObjectConformsTo(service, kIOMediaClass) &&
+                  IORegistryEntryGetRegistryEntryID(service, id) == KERN_SUCCESS && *id != 0;
+              (void)IOObjectRelease(service);
+              return ok;
+          }
+          
+          static int inspect(const char *operation, const char *point, const char *whole) {
               struct statfs sample, *entries = NULL;
               const int count = getmntinfo(&entries, MNT_NOWAIT);
               unsigned int exact = 0, related = 0;
+              fsid_t observed = {0};
+              uint64_t whole_id = 0;
               if (count <= 0 || !entries) return 20;
               for (int i = 0; i < count; ++i) {
                   const struct statfs *e = &entries[i];
-                  if (at_or_below(e->f_mntonname, point) || strcmp(e->f_mntfromname, device) == 0)
+                  if (at_or_below(e->f_mntonname, point) || belongs_to_whole(e->f_mntfromname, whole))
                       ++related;
-                  if (strcmp(e->f_mntonname, point) == 0 && strcmp(e->f_mntfromname, device) == 0 &&
-                      (e->f_flags & (MNT_RDONLY | MNT_LOCAL)) == (MNT_RDONLY | MNT_LOCAL))
+                  if (strcmp(e->f_mntonname, point) == 0 && strcmp(e->f_mntfromname, whole) == 0 &&
+                      (e->f_flags & (MNT_RDONLY | MNT_LOCAL)) == (MNT_RDONLY | MNT_LOCAL)) {
                       ++exact;
+                      observed = e->f_fsid;
+                  }
               }
               if (strcmp(operation, "absent") == 0)
                   return related == 0 ? 0 : 21;
               if (related != 1 || exact != 1 || statfs(point, &sample) != 0 ||
-                  strcmp(sample.f_mntonname, point) != 0 || strcmp(sample.f_mntfromname, device) != 0 ||
-                  (sample.f_flags & (MNT_RDONLY | MNT_LOCAL)) != (MNT_RDONLY | MNT_LOCAL))
+                  strcmp(sample.f_mntonname, point) != 0 || strcmp(sample.f_mntfromname, whole) != 0 ||
+                  (sample.f_flags & (MNT_RDONLY | MNT_LOCAL)) != (MNT_RDONLY | MNT_LOCAL) ||
+                  observed.val[0] != sample.f_fsid.val[0] || observed.val[1] != sample.f_fsid.val[1])
                   return 22;
+              if (!registry_id(whole, &whole_id))
+                  return 23;
+              if (printf("%d:%d:%" PRIu64 "\n", sample.f_fsid.val[0], sample.f_fsid.val[1], whole_id) <= 0)
+                  return 24;
               return 0;
           }
           
@@ -166,9 +198,8 @@ jobs:
           }
           
           int main(int argc, char **argv) {
-              if (argc != 4) return 11;
-              if (strcmp(argv[1], "promote") == 0) return promote(argv[2], argv[3]);
-              if (strcmp(argv[1], "mounted") != 0 && strcmp(argv[1], "absent") != 0) return 12;
+              if (argc == 4 && strcmp(argv[1], "promote") == 0) return promote(argv[2], argv[3]);
+              if (argc != 4 || (strcmp(argv[1], "mounted") != 0 && strcmp(argv[1], "absent") != 0)) return 11;
               return inspect(argv[1], argv[2], argv[3]);
           }
           '''
@@ -289,6 +320,73 @@ jobs:
               return expected
           
           
+          
+          def pinned_image(fd, path):
+              meta = os.fstat(fd)
+              before = path.lstat()
+              need(node_id(meta) == node_id(before) and path.resolve(strict=True) == path and
+                   stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid() and meta.st_nlink == 1 and
+                   stat.S_IMODE(meta.st_mode) == 0o400 and 0 < meta.st_size <= 16 * 1024 * 1024,
+                   "synthetic-dmg-not-the-owned-readonly-file")
+              count, digest = 0, hashlib.sha256()
+              while count < meta.st_size:
+                  chunk = os.pread(fd, min(meta.st_size - count, 1024 * 1024), count)
+                  need(bool(chunk), "synthetic-dmg-read-unconfirmed")
+                  digest.update(chunk)
+                  count += len(chunk)
+              after = os.fstat(fd)
+              unchanged = path.lstat()
+              seal = (node_id(meta), meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns)
+              need(node_id(after) == node_id(unchanged) == seal[0] and
+                   (after.st_size, after.st_mtime_ns, after.st_ctime_ns) == seal[1:]
+                   and os.pread(fd, 1, count) == b"", "synthetic-dmg-object-changed")
+              return (seal, digest.hexdigest())
+          
+          
+          def plist_document(data):
+              need(0 < len(data) <= 512 * 1024, "unexpected-diskimages-plist-size")
+              value = plistlib.loads(data)
+              need(isinstance(value, dict), "unrecognized-diskimages-plist")
+              return value
+          
+          
+          def entity_records(record):
+              entries = record.get("system-entities")
+              need(isinstance(entries, list) and 0 < len(entries) <= 32, "unrecognized-device-entities")
+              out = []
+              seen = set()
+              for e in entries:
+                  need(isinstance(e, dict), "unrecognized-device-entity")
+                  dev = e.get("dev-entry")
+                  point = e.get("mount-point")
+                  need(isinstance(dev, str) and re.fullmatch(r"/dev/disk[0-9]+(?:s[0-9]+)*", dev) and
+                       dev not in seen and ("mount-point" not in e or isinstance(point, str) and point.startswith("/")),
+                       "invalid-or-repeated-device-entity")
+                  seen.add(dev)
+                  out.append((dev, point or ""))
+              return tuple(sorted(out))
+          
+          
+          def whole_unit(dev):
+              match = re.fullmatch(r"(/dev/disk[0-9]+)(?:s[0-9]+)*", dev)
+              need(bool(match), "non-native-dev")
+              return match.group(1)
+          
+          
+          def single_whole_volume(entities, mount):
+              # The test image uses -layout NONE; even an unmounted extra entity fails closed.
+              need(len(entities) == 1, "synthetic-image-must-report-one-entity")
+              dev, point = entities[0]
+              need(point == str(mount) and re.fullmatch(r"/dev/disk[0-9]+", dev), "not-the-expected-whole-mounted-disk")
+              return dev
+          
+          
+          def device_fingerprint(device):
+              meta = Path(device).lstat()
+              need(stat.S_ISBLK(meta.st_mode), "matched-device-not-block-special")
+              return (node_id(meta), meta.st_rdev, meta.st_ctime_ns)
+          
+          
           def execute():
               need(os.uname().machine == "arm64" and all(
                   os.access(x, os.X_OK) for x in (PYTHON, SANDBOX, HDIUTIL, DITTO, CLANG)
@@ -333,13 +431,14 @@ jobs:
               own = source / PAYLOAD
               own.parent.mkdir(mode=0o700, parents=True)
               # Only the public, locally constructed marker has executable content in the image.
-              for input_, executable in ((src, own), (witness_src, helper)):
-                  checked([CLANG, "-arch", "arm64", "-Wall", "-Wextra", "-Werror", "-o", str(executable), str(input_)],
-                          "owned-marker-or-witness-build-refused", 25)
+              compiler = [CLANG, "-arch", "arm64", "-Wall", "-Wextra", "-Werror", "-o"]
+              checked([*compiler, str(own), str(src)], "owned-marker-build-refused", 25)
+              checked([*compiler, str(helper), str(witness_src), "-framework", "IOKit", "-framework", "CoreFoundation"],
+                      "native-volume-witness-build-refused", 25)
               frozen = read_marker(own)
               checked([str(helper), "absent", str(mount), "not-a-device"], "mountpoint-is-not-blank")
               image = stage / "synthetic-only.dmg"
-              checked([HDIUTIL, "create", "-size", "12m", "-fs", "HFS+", "-format", "UDRO",
+              checked([HDIUTIL, "create", "-size", "12m", "-fs", "HFS+", "-layout", "NONE", "-format", "UDRO",
                        "-volname", "PackOwnedInertExecCanary", "-srcfolder", str(source), str(image)],
                       "self-created-dmg-not-confirmed", 45)
               disk = image.lstat()
@@ -347,63 +446,81 @@ jobs:
                    0 < disk.st_size <= 16 * 1024 * 1024 and image.resolve(strict=True) == image,
                    "synthetic-dmg-not-a-private-bounded-file")
           
-              device = None
-              detach_started = False
-              detached = False
+              def matching_registry_rows(expected_unit=None):
+                  registry = plist_document(inside([HDIUTIL, "info", "-plist"], "diskimages-registry-unconfirmed", 12))
+                  rows = registry.get("images")
+                  need(isinstance(rows, list) and len(rows) <= 64, "unrecognized-diskimages-registry")
+                  matches = []
+                  for row in rows:
+                      need(isinstance(row, dict) and isinstance(row.get("image-path"), str),
+                           "unrecognized-diskimages-image")
+                      entities = entity_records(row)
+                      same_path = row["image-path"] in (str(image), str(data_alias(image)))
+                      same_unit = expected_unit is not None and any(whole_unit(dev) == expected_unit for dev, _ in entities)
+                      touches_private_mount = any(point == str(mount) or point.startswith(str(mount) + "/") for _, point in entities)
+                      if same_path or same_unit or touches_private_mount:
+                          matches.append((row, entities))
+                  return matches
           
-              def assert_owned_volume():
-                  inside([str(helper), "mounted", str(mount), device], "exact-owned-readonly-volume-not-confirmed")
+              # Keeping the original inode open also rules out its numerical reuse during this run.
+              with os.fdopen(os.open(image, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW), "rb") as held:
+                  fd = held.fileno()
+                  need(node_id(os.fstat(fd)) == node_id(disk), "backing-dmg-changed-before-seal")
+                  os.fchmod(fd, 0o400)
+                  original = pinned_image(fd, image)
+                  need(not matching_registry_rows(), "synthetic-image-or-mount-already-registered")
+                  need(pinned_image(fd, image) == original, "image-changed-before-attach")
+                  raw_attach = inside([HDIUTIL, "attach", "-readonly", "-nobrowse", "-noautoopen", "-plist",
+                                       "-mountpoint", str(mount), str(image)], "attach-effect-uncertain", 50)
+                  entities = entity_records(plist_document(raw_attach))
+                  whole = single_whole_volume(entities, mount)
+                  detach_started = False
           
-              def detach_only_owned_volume():
-                  nonlocal detach_started, detached
-                  assert_owned_volume()
-                  detach_started = True
-                  inside([HDIUTIL, "detach", str(mount)], "owned-detach-not-confirmed", 35)
-                  inside([str(helper), "absent", str(mount), device], "known-device-or-mount-still-visible")
-                  need(directory_id(mount) == original_mount, "bare-mountpoint-identity-not-restored")
-                  detached = True
+                  def volume_identity():
+                      need(pinned_image(fd, image) == original, "backing-image-no-longer-pinned")
+                      rows = matching_registry_rows(whole)
+                      need(len(rows) == 1, "registry-does-not-uniquely-bind-image-and-whole-disk")
+                      row, actual = rows[0]
+                      need(row["image-path"] == str(image) and not row.get("shadow-path") and actual == entities and
+                           single_whole_volume(actual, mount) == whole, "registry-mapping-differs-from-attach")
+                      witness = inside([str(helper), "mounted", str(mount), whole],
+                                       "only-owned-readonly-volume-not-confirmed")
+                      need(re.fullmatch(rb"-?[0-9]+:-?[0-9]+:[1-9][0-9]*\n", witness), "missing-kernel-mount-id")
+                      return (witness, device_fingerprint(whole))
           
-              try:
-                  proof = inside([HDIUTIL, "attach", "-readonly", "-nobrowse", "-noautoopen", "-plist",
-                                  "-mountpoint", str(mount), str(image)], "attach-effect-uncertain", 50)
-                  need(0 < len(proof) <= 256 * 1024, "unexpected-attach-plist-size")
-                  results = plistlib.loads(proof)
-                  entries = results["system-entities"]
-                  need(isinstance(entries, list) and all(isinstance(x, dict) for x in entries),
-                       "unrecognized-attach-plist")
-                  mounted = [e for e in entries if "mount-point" in e]
-                  need(len(mounted) == 1 and mounted[0]["mount-point"] == str(mount),
-                       "non-unique-or-unexpected-mounted-point")
-                  value = mounted[0].get("dev-entry")
-                  need(isinstance(value, str) and bool(re.fullmatch(r"/dev/disk[0-9]+(?:s[0-9]+)*", value)),
-                       "native-device-not-recognized")
-                  # Take ownership only after a second, independent mount-table check.
-                  inside([str(helper), "mounted", str(mount), value], "native-mount-table-did-not-match")
-                  device = value
-                  print("MOUNT-CANARY: exact-owned-local-readonly-volume", flush=True)
+                  first = volume_identity()
+                  print("MOUNT-CANARY: exact backing image, whole disk and sole read-only local mount bound", flush=True)
                   confirm_write_denied(mount / ".pack-inert-ro-probe", [errno.EROFS], "mount-not-proven-readonly")
                   prove_location(mount / PAYLOAD, frozen, profile, harness, "mounted")
                   need(entry_or_absent(stage / LEAF) is None, "staged-destination-not-absent")
-                  assert_owned_volume()
+                  need(volume_identity() == first, "owned-source-changed-before-copy")
                   inside([DITTO, "--rsrc", "--extattr", "--qtn", str(mount / LEAF), str(stage / LEAF)],
                          "staged-copy-not-confirmed", 35)
                   staged = prove_location(stage / PAYLOAD, frozen, profile, harness, "staged")
-                  detach_only_owned_volume()
-                  print("MOUNT-CANARY: exact-owned-volume-detached", flush=True)
+          
+                  def detach_once():
+                      nonlocal detach_started
+                      need(not detach_started, "detach-already-attempted")
+                      # Lock out a second attempt BEFORE ownership verification; failure is terminal.
+                      detach_started = True
+                      need(volume_identity() == first, "owned-disk-no-longer-proven-before-detach")
+                      need(device_fingerprint(whole) == first[1], "whole-device-node-changed-before-detach")
+                      # Exact whole-device argument, never the potentially rebound mountpoint.
+                      # This is a disposable single-worker harness, not atomic detach under hostile concurrency.
+                      inside([HDIUTIL, "detach", whole], "owned-detach-not-confirmed", 35)
+                      inside([str(helper), "absent", str(mount), whole], "related-device-or-mount-still-visible")
+                      need(not matching_registry_rows(whole) and directory_id(mount) == original_mount,
+                           "diskimages-registration-or-mountpoint-not-cleared")
+          
+                  # All ambiguity is terminal. No fallback, no retry, no finally detach/rm
+                  # (the ephemeral runner itself will dispose of its volume and scratch files).
+                  detach_once()
+                  print("MOUNT-CANARY: exact owned whole disk and its one mount detached", flush=True)
                   need(entry_or_absent(apps / LEAF) is None, "final-destination-not-absent")
                   inside([str(helper), "promote", str(stage), str(apps)], "same-volume-no-replace-not-confirmed")
                   need(entry_or_absent(stage / LEAF) is None, "stage-not-removed-after-rename")
                   prove_location(apps / PAYLOAD, frozen, profile, harness, "final", expected_id=staged[0])
                   print("MOUNT-CANARY: PASS all three canonical locations; see DATA alias coverage above", flush=True)
-              finally:
-                  # On failed attach/unknown ownership do not detach any guessed device.
-                  # On ambiguous detach never repeat. Leave files to the disposable runner.
-                  if device is not None and not detach_started and not detached:
-                      try:
-                          detach_only_owned_volume()
-                          print("MOUNT-CANARY: owned volume detached during bounded failure cleanup", flush=True)
-                      except (Inconclusive, OSError):
-                          print("MOUNT-CANARY: bounded failure cleanup unconfirmed; stop, no forced detach", flush=True)
           
           
           try:
