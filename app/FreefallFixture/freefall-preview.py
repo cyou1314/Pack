@@ -49,22 +49,68 @@ def verified_slice(root: Path):
             sys.path.remove(temp)
 
 
+# Two finite, application-owned canvases. They are not desktop coordinates.
+WINDOWS = {
+    "compose": ((160, 96), (80, 48)),
+    "delivery": ((704, 416), (640, 360)),
+}
+
+
 def fixture_jpeg(width: int, height: int) -> bytes:
-    """A solid gray synthetic baseline-JPEG. No files, window or device are read."""
+    """A synthetic gray window with a titlebar, preview area and one bright button.
+
+    Encode constant 8x8 blocks with baseline JPEG DC differences and EOBs.
+    No file, renderer, external codec or desktop capture backend participates.
+    The upstream demo uses dimensions alone, not visual recognition.
+    """
     def segment(marker: int, data: bytes) -> bytes:
         return bytes((255, marker)) + pack(">H", 2 + len(data)) + data
 
-    blocks = ((width + 7) // 8) * ((height + 7) // 8)
-    whole, partial = divmod(blocks * 2, 8)
-    payload = bytes(whole) + (bytes(((1 << (8 - partial)) - 1,)) if partial else b"")
-    huff = b"\x01" + bytes(16)
+    def shade(x, y):
+        if (width, height) == (160, 96):
+            if y < 16:
+                return 52
+            if 64 <= x < 96 and 40 <= y < 56:
+                return 248
+            if 8 <= x < 40 and 24 <= y < 80:
+                return 145
+            return 84
+        if y < 40:
+            return 184
+        if 592 <= x < 688 and 336 <= y < 384:
+            return 248
+        if 32 <= x < 496 and 64 <= y < 384:
+            return 124 if (x // 64 + y // 64) % 2 else 148
+        return 48
+
+    # Q(0,0) = 8 so an 8x8 block's quantized DC is simply gray minus 128.
+    if (width, height) not in (item[0] for item in WINDOWS.values()):
+        raise ValueError("unknown fixture dimensions")
+    bits = []
+    previous = 0
+    for y in range(0, height, 8):
+        for x in range(0, width, 8):
+            level = shade(x, y) - 128
+            delta = level - previous
+            previous = level
+            size = abs(delta).bit_length()
+            bits.append(f"{size:04b}")
+            if size:
+                amplitude = delta if delta > 0 else delta + (1 << size) - 1
+                bits.append(f"{amplitude:0{size}b}")
+            bits.append("0")  # end of block; no AC coefficients
+    raw = "".join(bits)
+    raw += "1" * (-len(raw) % 8)
+    payload = bytes(int(raw[i:i + 8], 2) for i in range(0, len(raw), 8))
+    dc = bytes((0, 0, 0, 9)) + bytes(12) + bytes(range(9))
+    ac = b"\x01" + bytes(16)
     return (
         b"\xff\xd8"
-        + segment(219, b"\x00" + bytes([1] * 64))
+        + segment(219, b"\x00" + bytes([8] * 64))
         + segment(192, pack(">BHHBBBB", 8, height, width, 1, 1, 17, 0))
-        + segment(196, b"\x00" + huff + b"\x10" + huff)
+        + segment(196, b"\x00" + dc + b"\x10" + ac)
         + segment(218, bytes((1, 1, 0, 0, 63, 0)))
-        + payload + b"\xff\xd9"
+        + payload.replace(b"\xff", b"\xff\x00") + b"\xff\xd9"
     )
 
 
@@ -138,9 +184,20 @@ FIXTURE_SOURCES = {
 }
 
 
-def trial_receipt() -> None:
-    if len(sys.argv) != 1 or not sys.flags.isolated or not sys.flags.no_site:
+def request_arguments(argv: list[str]) -> tuple[str, str] | None:
+    if not argv:
+        # Preserve the no-argument packaging smoke path from #146.
+        return None
+    if not (len(argv) == 4 and argv[0] == "--window" and argv[1] in WINDOWS
+            and argv[2] == "--request" and re.fullmatch("[0-9a-f]{32}", argv[3], re.ASCII)):
         raise SystemExit(2)
+    return argv[1], argv[3]
+
+
+def trial_receipt() -> None:
+    if not sys.flags.isolated or not sys.flags.no_site:
+        raise SystemExit(2)
+    request = request_arguments(sys.argv[1:])
 
     def deny_external(event, args):
         if event in {"socket.connect", "socket.bind", "socket.getaddrinfo",
@@ -156,7 +213,14 @@ def trial_receipt() -> None:
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(source.encode("utf-8"))
         with verified_slice(root):
-            print(json.dumps(asyncio.run(from_freefall(160, 96)), separators=(",", ":")))
+            window = request[0] if request else "compose"
+            size, expected = WINDOWS[window]
+            result = asyncio.run(from_freefall(*size))
+            if result["point"] != list(expected):
+                raise ValueError("unexpected demo position")
+            if request:
+                result = {"version": 1, "window": window, "request": request[1], "frame": list(size), **result}
+            print(json.dumps(result, separators=(",", ":")))
 
 
 if __name__ == "__main__":
