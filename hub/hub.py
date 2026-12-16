@@ -3271,6 +3271,7 @@ def build_server():
                 result = {"room_id": room_id, "extensions": [dict(row) for row in rows]}
                 if include_submission_scope:
                     result["submission_scope"] = _extension_submission_scope(conn, me, room_id)
+                    result["scoped_release_version"] = 1
                 return result
             finally:
                 conn.close()
@@ -3335,12 +3336,14 @@ def build_server():
                 conn.close()
 
         @mcp.tool
-        def collaboration_extension_set(room_id: int, family_id: str, workflow_ref: str,
-                                        expected_ref: str = "") -> dict:
-            """Owner activates a Git-pinned release, with a conditional update."""
+        def collaboration_extension_set_v1(room_id: int, family_id: str, workflow_ref: str,
+                                           expected_ref: str, expected_previous_ref: str,
+                                           expected_instance_id: str, expected_owner_id: int) -> dict:
+            """Change a pinned release only for the reviewed identity and exact version pair."""
             if (not re.fullmatch(r"[a-f0-9]{32}", family_id)
                     or (workflow_ref and not _extension_ref(workflow_ref, family_id))
-                    or (expected_ref and not _extension_ref(expected_ref, family_id))):
+                    or (expected_ref and not _extension_ref(expected_ref, family_id))
+                    or (expected_previous_ref and not _extension_ref(expected_previous_ref, family_id))):
                 raise ValueError("invalid extension reference")
             me = authenticate()
             from collaboration_store import write_transaction
@@ -3348,6 +3351,9 @@ def build_server():
             try:
                 with write_transaction(conn):
                     _extension_room(conn, me, room_id)
+                    scope = _extension_submission_scope(conn, me, room_id)
+                    if expected_instance_id != scope["instance_id"] or expected_owner_id != scope["owner_id"]:
+                        raise ValueError("extension release scope changed")
                     item = conn.execute(
                         "SELECT active_ref,previous_ref FROM collaboration_room_extensions "
                         "WHERE room_id=? AND family_id=?", (room_id, family_id),
@@ -3355,9 +3361,9 @@ def build_server():
                     active = item["active_ref"] if item else None
                     previous = item["previous_ref"] if item else None
                     next_ref = workflow_ref or None
+                    if (active or "") != expected_ref or (previous or "") != expected_previous_ref:
+                        raise ValueError("extension release changed")
                     if next_ref != active:
-                        if (active or "") != expected_ref:
-                            raise ValueError("active extension version changed")
                         if item is None and conn.execute(
                             "SELECT COUNT(*) FROM collaboration_room_extensions WHERE room_id=?", (room_id,),
                         ).fetchone()[0] >= 256:
@@ -3370,7 +3376,8 @@ def build_server():
                             (room_id, family_id, next_ref, previous),
                         )
                         audit(conn, me["name"], "collaboration_extension_set", f"room_id={room_id} family_id={family_id}")
-                return {"room_id": room_id, "family_id": family_id, "active_ref": next_ref, "previous_ref": previous}
+                return {"room_id": room_id, "family_id": family_id, "active_ref": next_ref,
+                        "previous_ref": previous, "submission_scope": scope}
             finally:
                 conn.close()
 

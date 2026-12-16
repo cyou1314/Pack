@@ -36,10 +36,23 @@ struct AgentExtensionAuthoringView: View {
             Text("用对话起草扩展").font(.headline)
             TextField("你想让 Pack 做什么？", text: $brief, axis: .vertical).lineLimit(4...9)
                 .disabled(busy)
+            HStack {
+                Text("本机样例").foregroundStyle(.secondary)
+                Button("客户进度日报") { brief = "客户进度日报" }
+                Button("短剧资产核对") { brief = "短剧资产核对" }
+                Spacer()
+                if let local = AgentExtensionAuthoring.localDraft(brief: brief) {
+                    Button("本机起草「\(local.name)」") { onUse(local) }.buttonStyle(.borderedProminent)
+                }
+            }.disabled(busy)
+            Text("本机仅支持这两类固定模板，不调用模型。使用手填资料，不连接 Notion 或 Google Drive，不定时群发。")
+                .font(.caption).foregroundStyle(.secondary)
+            Divider()
+            Text("其他需求可选择调用模型起草（可能收费）").font(.subheadline)
             ExtensionModelPicker(title: "起草 Agent", profiles: agents.extensionLabProfiles, selection: $profileID)
                 .disabled(busy)
             if agents.extensionLabProfiles.isEmpty {
-                Text("在 Agent 设置中准备已配置凭证和计价的 OpenAI 或 Gemini API Agent。")
+                Text("如需模型起草，请在 Agent 设置中配置 OpenAI 或 Gemini API 凭证和计价。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if let selected, let pricing = agents.modelPrice(for: selected) {

@@ -260,7 +260,7 @@ actor HubClient {
         "collaboration_run_cancel", "collaboration_executor_pair", "collaboration_executor_revoke",
         "collaboration_executor_command", "collaboration_run_publish", "collaboration_run_return",
         "collaboration_run_skills", "collaboration_extension_list",
-        "collaboration_extension_set", "collaboration_extension_input", "collaboration_extension_submissions"
+        "collaboration_extension_set_v1", "collaboration_extension_input", "collaboration_extension_submissions"
     ]
 
     func isolatedCollaborationCommand(_ command: AgentSignedExecutorCommand) async throws
@@ -322,11 +322,15 @@ actor HubClient {
         return try JSONDecoder().decode(List.self, from: JSONSerialization.data(withJSONObject: result)).extensions
     }
 
-    func scopedRoomExtensions(roomID: Int) async throws -> ([AgentRoomExtension], AgentExtensionSubmissionScope) {
+    func scopedRoomExtensions(roomID: Int, requireReleaseChecks: Bool = false)
+        async throws -> ([AgentRoomExtension], AgentExtensionSubmissionScope) {
         struct List: Decodable { let extensions: [AgentRoomExtension] }
         let result = try await canonicalCallOnce(name: "collaboration_extension_list",
                                                  args: ["room_id": roomID, "include_submission_scope": true])
         let scope = try extensionSubmissionScope(result, roomID: roomID)
+        if requireReleaseChecks && optIntVal(result["scoped_release_version"]) != 1 {
+            throw HubError.badResponse("Hub does not support scoped extension releases")
+        }
         let list = try JSONDecoder().decode(List.self, from: JSONSerialization.data(withJSONObject: result))
         return (list.extensions, scope)
     }
@@ -408,13 +412,31 @@ actor HubClient {
         return id
     }
 
-    func setRoomExtension(roomID: Int, familyKey: String, reference: String?, expected: String?)
-        async throws -> AgentRoomExtension {
-        let result = try await canonicalCallOnce(name: "collaboration_extension_set", args: [
-            "room_id": roomID, "family_id": familyKey, "workflow_ref": reference ?? "", "expected_ref": expected ?? ""
+    func setRoomExtension(_ ticket: AgentExtensionReleaseTicket) async throws -> AgentRoomExtension {
+        let reviewScope = ticket.scope
+        let roomID = reviewScope.roomID
+        let familyKey = ticket.family
+        let reference = ticket.reference
+        let expected = ticket.current?.activeReference
+        let expectedPrevious = ticket.current?.previousReference
+        // Use a distinct tool name as well: a legacy Hub could replace the
+        // preflighted endpoint and silently ignore additional arguments.
+        let (entries, scope) = try await scopedRoomExtensions(roomID: roomID, requireReleaseChecks: true)
+        let current = entries.first { $0.familyKey == familyKey }
+        guard scope == reviewScope, current?.activeReference == expected,
+              current?.previousReference == expectedPrevious else {
+            throw HubError.badResponse("extension release review expired")
+        }
+        let result = try await canonicalCallOnce(name: "collaboration_extension_set_v1", args: [
+            "room_id": roomID, "family_id": familyKey, "workflow_ref": reference ?? "", "expected_ref": expected ?? "",
+            "expected_previous_ref": expectedPrevious ?? "", "expected_instance_id": reviewScope.instanceID,
+            "expected_owner_id": reviewScope.ownerID
         ])
         let entry = try JSONDecoder().decode(AgentRoomExtension.self, from: JSONSerialization.data(withJSONObject: result))
-        guard optIntVal(result["room_id"]) == roomID, entry.familyKey == familyKey, entry.activeReference == reference else {
+        let returned = try extensionSubmissionScope(result, roomID: roomID)
+        let previous = reference == expected ? expectedPrevious : (expected ?? expectedPrevious)
+        guard returned == reviewScope, entry.familyKey == familyKey, entry.activeReference == reference,
+              entry.previousReference == previous else {
             throw HubError.badResponse("extension activation receipt differs")
         }
         return entry
