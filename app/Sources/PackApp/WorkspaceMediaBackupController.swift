@@ -343,6 +343,8 @@ final class WorkspaceMediaBackupController {
     }
 
     private func requireReview(_ previous: WorkspaceMediaRecoveryPreview) throws {
+        try Task.checkCancellation()
+        try (files as? WorkspaceMediaDriveFiles)?.requireCurrentSession()
         try Self.requireNoRestoreRequest(in: trial)
         guard previous.sessionEpoch == epoch, previous.destinationWorkspace == origin
         else { throw WorkspaceIssue.unavailable }
@@ -632,11 +634,12 @@ private struct MediaRetryFile: Sendable {
         url = root.appendingPathComponent(".pack-media-retry-" + name)
         headerSize = UInt64(header.count)
         let flags = O_RDWR | O_NOFOLLOW | O_EXLOCK | O_NONBLOCK | O_CLOEXEC
-        var fd = open(url.path, flags | O_CREAT | O_EXCL, 0o600)
-        let created = fd >= 0
-        if !created && errno == EEXIST {
-            fd = open(url.path, flags)
-        }
+        // A killed header write must never poison the stable retry name.
+        // Publish a complete header without replacing a concurrent writer.
+        var fd = open(url.path, flags)
+        let created = fd < 0 && errno == ENOENT
+        let scratch = root.appendingPathComponent(".pack-media-header-" + UUID().uuidString)
+        if created { fd = open(scratch.path, flags | O_CREAT | O_EXCL, 0o600) }
         guard fd >= 0 else { throw WorkspaceIssue.occupied }
         let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         do {
@@ -651,11 +654,14 @@ private struct MediaRetryFile: Sendable {
             if created {
                 try file.write(contentsOf: header)
                 try file.synchronize()
+                guard renamex_np(scratch.path, url.path, UInt32(RENAME_EXCL)) == 0
+                else { throw WorkspaceIssue.occupied }
             } else {
                 guard try file.read(upToCount: header.count) == header else { throw WorkspaceIssue.invalid }
             }
             handle = file
         } catch {
+            if created { _ = unlink(scratch.path) }
             try? file.close()
             throw error
         }

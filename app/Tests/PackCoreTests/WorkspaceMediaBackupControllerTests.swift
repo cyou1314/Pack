@@ -325,6 +325,18 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: retry), sealed)
         XCTAssertEqual(try Data(contentsOf: existing), Data("independent workspace".utf8))
         let previousBlocks = cloud.fullBlocks
+        let originalObject = try Data(contentsOf: firstObject)
+        var modified = originalObject
+        modified[0] ^= 0x08
+        try modified.write(to: firstObject)
+        do {
+            _ = try await receiver.recover(preview, resumable: true)
+            XCTFail("changed remote ciphertext cannot be hidden behind a valid partial cache")
+        } catch WorkspaceLargeMediaArchive.Issue.invalid {}
+        XCTAssertEqual(cloud.fullBlocks, previousBlocks + [firstID], "digest mismatch must fetch and authenticate")
+        XCTAssertEqual(try Data(contentsOf: retry), sealed)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: backupB.path), [retry.lastPathComponent])
+        try originalObject.write(to: firstObject)
         cloud.checks = []
         cloud.fullBlocks = []
         let recovered = try await receiver.recover(preview, resumable: true)
@@ -387,6 +399,107 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         print("PASS recovered media catalog: reviewed 65 MiB file, current epoch and read authorization, non-overwriting explicit copy")
         print("PASS media backup scope: blank listing leaves no files, full restore and different desktop client block writes")
         print("PASS selected 65 MiB Drive fixture: two workspaces, preallocation, lost ACK resume, authenticated staged restore")
+    }
+
+    func testReopenedGrantRotatesDuringApprovedRetryWithoutChangingTheTrial() async throws {
+        let fm = FileManager.default
+        let root = try directory(fm.temporaryDirectory, UUID().uuidString)
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let first = try directory(root, "source")
+        let second = try directory(root, "destination")
+        let output = try directory(root, "copies")
+        let cloud = try DriveFixture(root.appendingPathComponent("appData"))
+        let actual = root.appendingPathComponent("fixture.mp4")
+        let data = Data(repeating: 13, count: WorkspaceLargeMediaArchive.chunkBytes * 2)
+        try data.write(to: actual)
+        let producer = WorkspaceMediaBackupController(files: cloud.client(), origin: UUID(),
+            root: first.appendingPathComponent("media", isDirectory: true), trial: first,
+            checkContent: { _, _ in }) // opaque fixture; no video decoding claim
+        let id = try await producer.prepare(producer.review([actual]))
+        let item = try await producer.resume(id)
+        let creates = cloud.creates
+        cloud.fullBlocks = []
+
+        // Memory-only credential slot, independently reconstructed preferences,
+        // actual broker and media adapter. No real Google account or Keychain.
+        let suite = "pack-media-login-" + UUID().uuidString
+        let session = PackTrialLaunch.Session(workspace: second, id: suite)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var slot: Data?
+        func vault() -> GoogleLoginVault {
+            GoogleLoginVault(preferences: PackPreferences(launch: .trial(session), store: defaults),
+                read: { slot }, put: { slot = $0 }, erase: { slot = nil })
+        }
+        let subject = "fixture-account", client = "fixture-desktop-client"
+        let epoch = UUID()
+        try vault().remember(GoogleRememberedGrant(clientID: client, subject: subject, token: "fixture-initial"))
+        let reopened = vault()
+        let grant = try XCTUnwrap(try reopened.restore(clientID: client))
+        var renewals = 0
+        let broker = GoogleLoginRenewal(clientID: client, subject: subject, epoch: epoch,
+            remembered: grant, exchange: { incoming in
+                renewals += 1
+                guard incoming == "fixture-initial", renewals <= 2 else { throw GoogleConnectionError.revoked }
+                let access = GoogleIdentity(subject: subject, email: "fixture@example.test",
+                    token: "fixture-\(renewals)", expires: Date().addingTimeInterval(300),
+                    clientID: client, epoch: UUID())
+                return GoogleGrant(identity: access, refreshToken: renewals == 2 ? "fixture-rotated" : nil)
+            }, save: { try reopened.remember($0) }, invalidated: { _, _ in XCTFail("unexpected invalidation") })
+        let original = try await broker.access()
+        let drive = PackDrive(identity: original, cipher: GoogleRoomCipher(subject: subject, secret: .init()),
+                              renewal: broker) { _, _ in throw WorkspaceIssue.invalid }
+        var active: PackDrive? = drive
+        var sameTrial = true
+        var challenges = 0
+        let adapter = WorkspaceMediaDriveFiles(drive: drive, currentTrial: { sameTrial },
+            currentDrive: { active }, transport: { request, limit in
+                guard request.httpMethod == "GET" else { throw WorkspaceIssue.invalid }
+                if request.url?.query?.contains("sha256Checksum") == true && challenges == 0 {
+                    challenges += 1
+                    throw GoogleConnectionError.expired
+                }
+                guard request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture-\(renewals)"
+                else { throw WorkspaceIssue.unavailable }
+                return try cloud.exchange(request, limit: limit)
+            })
+        let receiver = WorkspaceMediaBackupController(files: adapter, origin: UUID(),
+            root: second.appendingPathComponent("media", isDirectory: true), trial: second, epoch: epoch)
+        let preview = try await receiver.inspect(item)
+        cloud.disconnectAt = 2
+        do {
+            _ = try await receiver.recover(preview, resumable: true)
+            XCTFail("network loss must not publish a stage")
+        } catch let error as URLError { XCTAssertEqual(error.code, .networkConnectionLost) }
+        XCTAssertEqual(cloud.fullBlocks.count, 1)
+        let staged = try await receiver.recover(preview, resumable: true)
+        XCTAssertEqual(renewals, 2, "one login restore and one 401 renewal")
+        XCTAssertEqual(challenges, 1)
+        XCTAssertEqual(cloud.fullBlocks.count, 2)
+        XCTAssertEqual(cloud.checks, Array(cloud.fullBlocks.prefix(1)))
+        XCTAssertEqual(try reopened.restore(clientID: client)?.token, "fixture-rotated")
+        let current = try await broker.access()
+        XCTAssertTrue(current.matchesSession(original))
+        XCTAssertEqual(staged.preview, preview)
+        let asset = try XCTUnwrap(staged.preview.assets.first)
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(staged.stage.file(for: asset))), data)
+        let before = cloud.objectReads
+        sameTrial = false
+        do {
+            _ = try await receiver.saveCopy(asset, from: staged, in: output)
+            XCTFail("a switched trial cannot reuse an earlier approval")
+        } catch WorkspaceIssue.unavailable {}
+        sameTrial = true
+        active = nil
+        do {
+            _ = try await receiver.saveCopy(asset, from: staged, in: output)
+            XCTFail("a disconnected drive cannot deliver a local copy")
+        } catch WorkspaceIssue.unavailable {}
+        XCTAssertEqual(cloud.objectReads, before)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: output.path), [])
+        XCTAssertEqual(cloud.creates, creates)
+        XCTAssertFalse(defaults.dictionaryRepresentation().description.contains("fixture-rotated"))
+        print("PASS media session bridge: restored grant, single 401 rotation on resume, approval retained; trial switch and logout block delivery")
     }
 
     func testApprovalScopeAndStagedBytesStayPinnedBeforeAnyUpload() async throws {

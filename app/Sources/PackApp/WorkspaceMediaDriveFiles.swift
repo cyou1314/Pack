@@ -25,16 +25,21 @@ final class WorkspaceMediaDriveFiles: WorkspaceMediaCloudFiles {
     private let exchange: Exchange
     private let listFiles: @MainActor () async throws -> [PackDrive.File]
 
-    convenience init(drive: PackDrive) {
-        let subject = drive.identity.subject
-        self.init(subject: subject, clientID: drive.identity.clientID, authorize: {
-            guard let active = PackGoogleAccount.shared.drive,
+    convenience init(drive: PackDrive, currentTrial: @escaping @MainActor () -> Bool = { true }) {
+        self.init(drive: drive, currentTrial: currentTrial, currentDrive: { PackGoogleAccount.shared.drive },
+                  transport: { request, limit in try await Self.http(request, limit: limit) })
+    }
+
+    /// The production and fixture paths share broker, epoch and active trial
+    /// checks. Only the session source and final HTTP exchange are injectable.
+    convenience init(drive: PackDrive, currentTrial: @escaping @MainActor () -> Bool,
+                     currentDrive: @escaping @MainActor () -> PackDrive?, transport: @escaping Exchange) {
+        self.init(subject: drive.identity.subject, clientID: drive.identity.clientID, authorize: {
+            guard currentTrial(), let active = currentDrive(), drive.renewal.active,
                   drive.identity.matchesSession(active.identity),
                   active.renewal === drive.renewal else { throw WorkspaceIssue.unavailable }
         }, exchange: { request, limit in
-            try await drive.renewal.send(request, limit: limit) { request, limit in
-                try await Self.http(request, limit: limit)
-            }
+            try await drive.renewal.send(request, limit: limit, transport: transport)
         }, list: { try await drive.list(namespace: Self.catalog) })
     }
 
@@ -48,6 +53,10 @@ final class WorkspaceMediaDriveFiles: WorkspaceMediaCloudFiles {
         self.exchange = exchange
         self.listFiles = list
     }
+
+    /// Controller calls this synchronously at the final handoff too, not
+    /// only from inside the last network request.
+    func requireCurrentSession() throws { try check() }
 
     private func check() throws {
         try Task.checkCancellation()

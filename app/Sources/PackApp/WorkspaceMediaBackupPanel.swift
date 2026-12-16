@@ -24,7 +24,10 @@ struct WorkspaceMediaBackupPanel: View {
     private var controller: WorkspaceMediaBackupController? {
         guard session == PackTrialLaunch.current.session,
               let origin = WorkspaceMediaBackupController.trialID(session.id) else { return nil }
-        return WorkspaceMediaBackupController(files: WorkspaceMediaDriveFiles(drive: drive), origin: origin,
+        let files = WorkspaceMediaDriveFiles(drive: drive, currentTrial: { [session] in
+            session == PackTrialLaunch.current.session
+        })
+        return WorkspaceMediaBackupController(files: files, origin: origin,
             root: session.workspace.appendingPathComponent("Agents/LargeMediaBackup", isDirectory: true),
             trial: session.workspace, epoch: drive.identity.epoch)
     }
@@ -118,7 +121,7 @@ struct WorkspaceMediaBackupPanel: View {
             Button("下载或断点续传并校验") { download(selection, resumable: true) }
             Button("从头下载，不新建续传缓存") { download(selection, resumable: false) }
         } message: { selection in
-            Text("仅暂存清单中的 \(selection.assets.count) 个文件，不覆盖工作区。断点续传会额外保留一份加密分块，成功后清理。中断后请用同一账号重新核对该版本，联网校验后继续。")
+            Text("仅暂存清单中的 \(selection.assets.count) 个文件，不覆盖工作区。断点续传会额外保留一份加密分块，成功后清理。中断后请用同一账号重新核对该版本，联网校验后继续。从头下载不清除旧缓存。")
         }
         .onChange(of: drive.identity.epoch) { _, _ in clear() }
         .onDisappear { clear() }
@@ -129,7 +132,7 @@ struct WorkspaceMediaBackupPanel: View {
         run(controller) { client in
             do {
                 let result = try await client.recover(selection, resumable: resumable)
-                guard !Task.isCancelled, preview == selection else { return }
+                guard !Task.isCancelled, session == PackTrialLaunch.current.session, preview == selection else { return }
                 recovered = result
                 status = "文件已验证并暂存。可单独保存每个副本，工作区未被覆盖。"
             } catch {
