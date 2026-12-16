@@ -16,6 +16,7 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         let folder: URL
         var reserved = Set<String>()
         var creates = 0
+        var posts = 0
         var allocations = 0
         var authorizeReads = true
         var objectReads = 0
@@ -66,6 +67,7 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
                 for id in ids { XCTAssertTrue(reserved.insert(id).inserted) }
                 return try JSONSerialization.data(withJSONObject: ["space": "appDataFolder", "kind": "drive#generatedIds", "ids": ids])
             case "/upload/drive/v3/files":
+                posts += 1
                 XCTAssertEqual(request.httpMethod, "POST")
                 XCTAssertEqual(query["uploadType"], "multipart")
                 let raw = try XCTUnwrap(request.httpBody)
@@ -162,6 +164,172 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         XCTAssertEqual(cloud.creates, 1)
     }
 
+    /// Real PackDrive pagination and renewal, in-memory pages. A new list
+    /// must start with a fresh token/ID set, even in the same login.
+    @MainActor
+    private final class Listing {
+        var pages: [Data] = []
+        var cursors: [String] = []
+        var afterPage: ((Int) throws -> Void)?
+
+        func page(_ rows: [PackDrive.File] = [], next: String? = nil, incomplete: Bool? = nil) throws -> Data {
+            struct Page: Encodable {
+                let files: [PackDrive.File]
+                let nextPageToken: String?
+                let incompleteSearch: Bool?
+            }
+            return try JSONEncoder().encode(Page(files: rows, nextPageToken: next, incompleteSearch: incomplete))
+        }
+
+        func drive() -> PackDrive {
+            let owner = GoogleIdentity(subject: "fixture-account", email: "unused@example.test",
+                token: "fixture", expires: Date().addingTimeInterval(300), clientID: "fixture-desktop-client")
+            let broker = GoogleLoginRenewal(clientID: owner.clientID, subject: owner.subject, epoch: owner.epoch,
+                identity: owner, exchange: { _ in throw GoogleConnectionError.expired },
+                save: { _ in XCTFail("no account storage") }, invalidated: { _, _ in XCTFail("no renewal") })
+            return PackDrive(identity: owner, cipher: GoogleRoomCipher(subject: owner.subject, secret: .init()),
+                             renewal: broker) { request, _ in
+                let url = try XCTUnwrap(request.url)
+                XCTAssertEqual(request.httpMethod, "GET")
+                XCTAssertEqual(url.host, "www.googleapis.com")
+                XCTAssertEqual(url.path, "/drive/v3/files")
+                let params = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
+                let fields = try XCTUnwrap(params.first { $0.name == "fields" }?.value)
+                XCTAssertTrue(fields.contains("incompleteSearch"))
+                self.cursors.append(params.first { $0.name == "pageToken" }?.value ?? "-")
+                guard !self.pages.isEmpty else { throw URLError(.badServerResponse) }
+                let data = self.pages.removeFirst()
+                try self.afterPage?(self.cursors.count)
+                return data
+            }
+        }
+    }
+
+    func testDriveTraversalRejectsPartialListsButKeepsPhysicalCopies() async throws {
+        let pager = Listing()
+        let drive = pager.drive()
+        let a = PackDrive.File(id: "first", name: "shared", appProperties: nil, createdTime: nil)
+        let b = PackDrive.File(id: "second", name: a.name, appProperties: nil, createdTime: nil)
+        func refuse(_ pages: [Data]) async throws {
+            pager.pages = pages
+            pager.cursors = []
+            do {
+                _ = try await drive.list()
+                XCTFail("a partial listing must not escape")
+            } catch GoogleConnectionError.drive {}
+            XCTAssertEqual(pager.cursors.count, pages.count, "stop without requesting a further page")
+        }
+        try await refuse([pager.page([a], next: "A"), pager.page(next: "B"), pager.page(next: "A")])
+        try await refuse([pager.page(next: "A"), pager.page(next: "A")])
+        try await refuse([pager.page([a], next: "A"), pager.page([a])])
+        try await refuse([pager.page([a], next: "A"), pager.page([b], incomplete: true)])
+        try await refuse([pager.page([a], next: "")])
+        try await refuse((0..<200).map { try pager.page(next: "empty-\($0)") })
+
+        for namespace in ["pack-room-v1", "pack-versions-space", "pack-media-v3"] {
+            pager.cursors = []
+            pager.pages = try [pager.page([a], next: "+/="), pager.page(next: "B"),
+                               pager.page([b], incomplete: false)]
+            let rows = try await drive.list(namespace: namespace)
+            XCTAssertEqual(rows.map(\.id), [a.id, b.id])
+            XCTAssertEqual(pager.cursors, ["-", "+/=", "B"])
+        }
+        print("PASS Drive pagination: incomplete search, duplicate ID, cursor cycles and empty-page budget held; separate physical records retained")
+    }
+
+    func testMediaCommitWaitsForVisibleCatalogAndRechecksWithoutPosting() async throws {
+        let fm = FileManager.default
+        let root = try directory(fm.temporaryDirectory, UUID().uuidString)
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let trial = try directory(root, "source")
+        let stash = trial.appendingPathComponent("media", isDirectory: true)
+        let input = root.appendingPathComponent("opaque.mp4")
+        let original = Data(repeating: 7, count: 180)
+        try original.write(to: input)
+        let cloud = try DriveFixture(root.appendingPathComponent("appData"))
+        let space = UUID()
+        let pager = Listing()
+        var sameTrial = true
+        func reopen() -> WorkspaceMediaBackupController {
+            let drive = pager.drive()
+            let files = WorkspaceMediaDriveFiles(drive: drive, currentTrial: { sameTrial },
+                currentDrive: { drive }, transport: { try cloud.exchange($0, limit: $1) })
+            // This fixture exercises publication, not media format decoding.
+            return WorkspaceMediaBackupController(files: files, origin: space, root: stash,
+                trial: trial, epoch: drive.identity.epoch, checkContent: { _, _ in })
+        }
+        let source = reopen()
+        let id = try await source.prepare(source.review([input]))
+        XCTAssertFalse(source.requiresVerification(id))
+        let complete = stash.appendingPathComponent(id.uuidString).appendingPathComponent("completed")
+        pager.pages = [try pager.page()] // Direct GET succeeds, but the picker can't find it.
+        do {
+            _ = try await source.resumeAndList(id)
+            XCTFail("the final POST and a direct GET are not a discovery receipt")
+        } catch WorkspaceIssue.unavailable {}
+        XCTAssertEqual(cloud.posts, 4)
+        XCTAssertEqual(cloud.allocations, 1)
+        let real = try XCTUnwrap(cloud.properties.first { $0.value["kind"] == "media-root-v3" })
+        let row = PackDrive.File(id: real.key, name: "pack-media-" + real.key,
+                                  appProperties: real.value, createdTime: nil)
+        let visible = try pager.page([row])
+        let other = PackDrive.File(id: UUID().uuidString, name: row.name,
+                                   appProperties: real.value, createdTime: nil)
+        func held(_ pages: [Data], only: Bool = false) async throws {
+            let reopened = reopen()
+            XCTAssertTrue(reopened.requiresVerification(id))
+            pager.cursors = []
+            pager.pages = pages
+            do {
+                _ = try await reopened.resumeAndList(id, verifyOnly: only)
+                XCTFail("unknown publication must stay pending")
+            } catch {}
+            XCTAssertFalse(fm.fileExists(atPath: complete.path))
+            XCTAssertEqual(try reopened.pendingPlans(), [id])
+            XCTAssertEqual(cloud.posts, 4, "not even a rejected POST is permitted")
+            XCTAssertEqual(cloud.allocations, 1)
+            XCTAssertTrue(pager.pages.isEmpty)
+            XCTAssertEqual(pager.cursors.count, pages.count, "no hidden retry after list failure")
+        }
+        try await held([pager.page([other])])
+        try await held([pager.page([row, other])])
+        try await held([pager.page([row], incomplete: true)])
+        try await held([visible, pager.page()]) // vanished during byte verification
+        pager.afterPage = { if $0 == 2 { sameTrial = false } }
+        try await held([visible, visible], only: true)
+        sameTrial = true
+        pager.afterPage = { if $0 == 2 { throw URLError(.networkConnectionLost) } }
+        try await held([visible, visible])
+        pager.afterPage = { if $0 == 2 { throw CancellationError() } }
+        try await held([visible, visible])
+        pager.afterPage = nil
+
+        // A stale directory result can't authorize recreating any lost
+        // object: chunk, manifest, key or final catalog.
+        for object in cloud.reserved {
+            let url = cloud.folder.appendingPathComponent(object)
+            let heldBack = root.appendingPathComponent("temporarily-absent")
+            try fm.moveItem(at: url, to: heldBack)
+            try await held([visible])
+            try fm.moveItem(at: heldBack, to: url)
+        }
+
+        let reopened = reopen()
+        pager.cursors = []
+        pager.pages = try [pager.page(next: "again"), visible, pager.page(next: "again"), visible]
+        let receipt = try await reopened.resumeAndList(id, verifyOnly: true)
+        XCTAssertEqual(receipt.visible, [receipt.item])
+        XCTAssertEqual(receipt.item.id, row.id)
+        XCTAssertEqual(pager.cursors, ["-", "again", "-", "again"])
+        XCTAssertEqual(try reopened.pendingPlans(), [])
+        XCTAssertTrue(fm.fileExists(atPath: complete.path))
+        XCTAssertEqual(cloud.posts, 4)
+        XCTAssertEqual(cloud.creates, 4)
+        XCTAssertEqual(cloud.allocations, 1)
+        XCTAssertEqual(try Data(contentsOf: input), original)
+        print("PASS media discovery: hidden, partial, switched trial and missing objects held; exact list recovered after reopen; repeat POSTs 0")
+    }
+
     func testTwoWorkspaceSelected65MiBBackupResumeAndVerifiedRecovery() async throws {
         let fm = FileManager.default
         let root = try directory(fm.temporaryDirectory, UUID().uuidString)
@@ -218,6 +386,7 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
             XCTFail("first lost ACK cannot report success")
         } catch DriveFixture.Fault.lostACK {}
         XCTAssertEqual(cloud.creates, 4)
+        XCTAssertFalse(picker.requiresVerification(id), "a partial chunk upload can still resume")
         let notPublished = try await picker.list()
         XCTAssertTrue(notPublished.isEmpty)
 
@@ -237,8 +406,11 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
             XCTFail("lost catalog ACK cannot report confirmation")
         } catch DriveFixture.Fault.lostACK {}
         XCTAssertEqual(cloud.creates, 68)
+        XCTAssertTrue(source().requiresVerification(id), "a lost root ACK is now a read-only check")
+        let previousPosts = cloud.posts
         let published = try await source().resume(id)
         XCTAssertEqual(cloud.creates, 68)
+        XCTAssertEqual(cloud.posts, previousPosts)
         XCTAssertEqual(cloud.allocations, 1)
         XCTAssertEqual(try reopened.pendingPlans(), [])
         XCTAssertNotEqual(a, b)

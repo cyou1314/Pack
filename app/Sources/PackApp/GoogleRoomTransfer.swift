@@ -166,22 +166,37 @@ struct PackDrive {
     func list(namespace: String = "pack-room-v1") async throws -> [File] {
         guard Self.validDriveID(namespace) else { throw WorkspaceIssue.invalid }
         // Keep read-only headroom for concurrently appended journal entries.
-        let pageLimit = namespace.hasPrefix("pack-versions-") ? HistoryGraph.readLimit : 5000
-        struct Page: Decodable { let files: [File]; let nextPageToken: String? }
+        let fileLimit = namespace.hasPrefix("pack-versions-") ? HistoryGraph.readLimit : 5000
+        struct Page: Decodable {
+            let files: [File]
+            let nextPageToken: String?
+            let incompleteSearch: Bool?
+        }
+        // Cursors and physical IDs are scoped to this traversal. A logical
+        // version can legitimately have several different Drive records.
+        var seenTokens = Set<String>(), seenIDs = Set<String>()
         var files = [File]()
         var token: String?
+        // Empty/short pages are legal. Bound progress independently of file
+        // count even when every page returns a different continuation token.
+        let maxPages = 4 * ((fileLimit + 99) / 100)
         repeat {
+            try Task.checkCancellation()
+            guard seenTokens.count < maxPages else { throw GoogleConnectionError.drive }
             var query = ["spaces": "appDataFolder", "pageSize": "100", "orderBy": "createdTime desc",
-                         "fields": "nextPageToken,files(id,name,appProperties,createdTime)",
+                         "fields": "nextPageToken,incompleteSearch,files(id,name,appProperties,createdTime)",
                          "q": "appProperties has { key='app' and value='\(namespace)' } and trashed=false"]
             query["pageToken"] = token
             let data = try await call("https://www.googleapis.com/drive/v3/files?" + GoogleHTTP.form(query))
             let page = try JSONDecoder().decode(Page.self, from: data)
+            guard page.incompleteSearch != true, page.files.count <= fileLimit - files.count,
+                  page.files.allSatisfy({ !$0.id.isEmpty && seenIDs.insert($0.id).inserted })
+            else { throw GoogleConnectionError.drive }
+            if let next = page.nextPageToken {
+                guard !next.isEmpty, seenTokens.insert(next).inserted else { throw GoogleConnectionError.drive }
+            }
             files.append(contentsOf: page.files)
             token = page.nextPageToken
-            guard files.count <= pageLimit, token == nil || token != query["pageToken"] else {
-                throw GoogleConnectionError.drive
-            }
         } while token != nil
         return files
     }

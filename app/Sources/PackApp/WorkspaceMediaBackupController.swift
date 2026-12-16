@@ -242,10 +242,44 @@ final class WorkspaceMediaBackupController {
         return pending
     }
 
+    // A local stop sign, never evidence of a successful write. Absence of
+    // remote objects after this point cannot authorize another submission.
+    private nonisolated static func possiblySubmitted(_ folder: URL) -> Bool {
+        for name in ["catalog-attempt", "completed"] {
+            var info = stat()
+            if lstat(folder.appendingPathComponent(name).path, &info) == 0 || errno != ENOENT { return true }
+        }
+        return false
+    }
+
+    func requiresVerification(_ id: UUID) -> Bool {
+        Self.possiblySubmitted(root.appendingPathComponent(id.uuidString, isDirectory: true))
+    }
+
+    private nonisolated static func requireWritable(_ folder: URL, trial: URL, verifyOnly: Bool) throws {
+        try Task.checkCancellation()
+        try requireNoRestoreRequest(in: trial)
+        guard !verifyOnly, !possiblySubmitted(folder) else { throw WorkspaceIssue.unavailable }
+    }
+
+    private func visibleCatalog(_ item: Item) async throws -> [Item] {
+        let current = try await list()
+        guard current.filter({ $0.archive == item.archive && $0.workspace == item.workspace }) == [item]
+        else { throw WorkspaceIssue.unavailable }
+        return current
+    }
+
     func resume(_ id: UUID) async throws -> Item {
+        let receipt = try await resumeAndList(id)
+        return receipt.item
+    }
+
+    func resumeAndList(_ id: UUID, verifyOnly: Bool = false) async throws -> (item: Item, visible: [Item]) {
+        try Task.checkCancellation()
         try Self.requireNoRestoreRequest(in: trial)
         let folder = root.appendingPathComponent(id.uuidString, isDirectory: true)
         let pending = try readPending(id)
+        let readOnly = verifyOnly || Self.possiblySubmitted(folder)
         let secret = try Self.readLocal(folder.appendingPathComponent("key"), limit: 32)
         guard secret.count == 32 else { throw WorkspaceIssue.invalid }
         let key = SymmetricKey(data: secret)
@@ -254,7 +288,9 @@ final class WorkspaceMediaBackupController {
         let scope = try MediaArchive.Scope(accountSubject: files.subject, workspace: origin)
         let archive = try MediaArchive(scope: scope, key: key,
             transport: WorkspaceMediaMappedTransport(mapping: pending.catalog.mapping, files: files,
-                beforeCreate: { [trial] in try Self.requireNoRestoreRequest(in: trial) }))
+                beforeCreate: { [trial] in
+                    try Self.requireWritable(folder, trial: trial, verifyOnly: readOnly)
+                }))
         let addresses = try archive.logicalObjectIDs(pending.plan)
         guard Set(addresses) == Set(pending.catalog.mapping.keys) else { throw WorkspaceIssue.invalid }
         let plan = pending.plan
@@ -267,9 +303,12 @@ final class WorkspaceMediaBackupController {
         // A whole-file hash at the end of the V3 publisher is too late to
         // prevent off-device staging of a changed local source.
         try Self.requireNoRestoreRequest(in: trial)
+        // If still unlisted, avoid fetching up to 512 MiB to discover
+        // that fact. A listed result still has to prove its bytes and key.
+        if readOnly { _ = try await visibleCatalog(item) }
         try await archive.publish(plan, source: source)
         if try await files.read(id: item.keyID, limit: 32) == nil {
-            try Self.requireNoRestoreRequest(in: trial)
+            try Self.requireWritable(folder, trial: trial, verifyOnly: readOnly)
             try await files.create(id: item.keyID, data: secret, properties: [:])
         }
         guard try await files.read(id: item.keyID, limit: 32) == secret else { throw WorkspaceIssue.invalid }
@@ -277,21 +316,39 @@ final class WorkspaceMediaBackupController {
         let catalogBytes = try JSONEncoder().encode(pending.catalog)
         let catalogKey = catalogEncryptionKey(key, item: item)
         if try await files.read(id: item.id, limit: Self.recordMax) == nil {
-            try Self.requireNoRestoreRequest(in: trial)
+            try Self.requireWritable(folder, trial: trial, verifyOnly: readOnly)
             guard let sealed = try AES.GCM.seal(catalogBytes, using: catalogKey, authenticating: aad(item)).combined,
                   sealed.count <= Self.recordMax else { throw WorkspaceIssue.size }
+            try (files as? WorkspaceMediaDriveFiles)?.requireCurrentSession()
+            // Exclusive + durable before the last POST. Even a crash between
+            // this fence and handing the request to Drive leaves a read-only
+            // reconciliation, not a second submission or a success claim.
+            try Self.writePrivate(Data("v1".utf8), at: folder.appendingPathComponent("catalog-attempt"))
+            try Self.syncDirectory(folder)
+            try Self.requireNoRestoreRequest(in: trial)
             try await files.create(id: item.id, data: sealed, properties: [
                 "app": WorkspaceMediaDriveFiles.catalog, "kind": "media-root-v3",
                 "archive": item.archive.uuidString, "workspace": item.workspace.uuidString, "mediaKey": item.keyID
             ])
         }
         guard try await readCatalog(item, key: key) == pending.catalog else { throw WorkspaceIssue.invalid }
+        // Older pending plans can already have a readable catalog without
+        // a local stop sign. Preserve that evidence across this next await.
+        if !Self.possiblySubmitted(folder) {
+            try Self.writePrivate(Data("v1".utf8), at: folder.appendingPathComponent("catalog-attempt"))
+            try Self.syncDirectory(folder)
+        }
+        // A direct read by preallocated ID alone cannot establish that the
+        // recovery picker can find this publication. Require its exact row.
+        let visible = try await visibleCatalog(item)
+        try Task.checkCancellation()
+        try (files as? WorkspaceMediaDriveFiles)?.requireCurrentSession()
         try Self.requireNoRestoreRequest(in: trial)
         let complete = folder.appendingPathComponent("completed")
         if !FileManager.default.fileExists(atPath: complete.path) {
             try Self.writePrivate(Data("confirmed".utf8), at: complete)
         }
-        return item
+        return (item, visible)
     }
 
     func list() async throws -> [Item] {
