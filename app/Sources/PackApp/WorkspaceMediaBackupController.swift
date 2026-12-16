@@ -314,11 +314,12 @@ final class WorkspaceMediaBackupController {
     }
 
     func inspect(_ item: Item) async throws -> WorkspaceMediaRecoveryPreview {
-        let (_, preview) = try await authenticatedArchive(item)
+        let (_, preview, _) = try await authenticatedArchive(item)
         return preview
     }
 
-    private func authenticatedArchive(_ item: Item) async throws -> (MediaArchive, WorkspaceMediaRecoveryPreview) {
+    private func authenticatedArchive(_ item: Item) async throws
+        -> (MediaArchive, WorkspaceMediaRecoveryPreview, [String: String]) {
         guard PackDrive.validDriveID(item.id), PackDrive.validDriveID(item.keyID), item.id != item.keyID,
               let bytes = try await files.read(id: item.keyID, limit: 32), bytes.count == 32
         else { throw WorkspaceIssue.invalid }
@@ -337,29 +338,57 @@ final class WorkspaceMediaBackupController {
         let bytesToSeal = aad(item) + (try encoder.encode(Revision(catalog: catalog, plan: plan)))
         let revision = SHA256.hash(data: bytesToSeal).map { String(format: "%02x", $0) }.joined()
         return (archive, WorkspaceMediaRecoveryPreview(item: item, revision: revision,
-                                                       sessionEpoch: epoch, destinationWorkspace: origin, plan: plan))
+                                                       sessionEpoch: epoch, destinationWorkspace: origin, plan: plan),
+                catalog.mapping)
     }
 
     private func requireReview(_ previous: WorkspaceMediaRecoveryPreview) throws {
+        try Task.checkCancellation()
+        try (files as? WorkspaceMediaDriveFiles)?.requireCurrentSession()
         try Self.requireNoRestoreRequest(in: trial)
         guard previous.sessionEpoch == epoch, previous.destinationWorkspace == origin
         else { throw WorkspaceIssue.unavailable }
     }
 
-    func recover(_ previous: WorkspaceMediaRecoveryPreview) async throws -> WorkspaceMediaRecoveredCatalog {
+    func recover(_ previous: WorkspaceMediaRecoveryPreview,
+                 resumable: Bool = false,
+                 progress: (@MainActor @Sendable (WorkspaceLargeMediaArchive.RestoreProgress) -> Void)? = nil)
+        async throws -> WorkspaceMediaRecoveredCatalog {
+        try Task.checkCancellation()
         try requireReview(previous)
-        let (archive, current) = try await authenticatedArchive(previous.item)
+        let (archive, current, mapping) = try await authenticatedArchive(previous.item)
         guard current == previous else { throw WorkspaceIssue.invalid }
         try requireReview(current)
         let createdRoot = !FileManager.default.fileExists(atPath: root.path)
         try ensureRoot()
         do {
-            let stage = try await archive.restore(current.item.archive, stagingIn: root)
-            guard stage.plan == current.plan else {
-                try? FileManager.default.removeItem(at: stage.directory)
-                throw WorkspaceIssue.invalid
+            let retry: MediaRetryFile?
+            let checkpoint: MediaDownloadCheckpoint?
+            if resumable, let drive = files as? WorkspaceMediaDriveFiles {
+                let file = try MediaRetryFile(root: root, preview: current)
+                retry = file
+                checkpoint = MediaDownloadCheckpoint(file: file, drive: drive, mapping: mapping, trial: trial)
+            } else {
+                retry = nil
+                checkpoint = nil
             }
-            return WorkspaceMediaRecoveredCatalog(preview: current, stage: stage)
+            defer { try? retry?.handle.close() }
+            let stage = try await archive.restore(current.item.archive, stagingIn: root, approvedPlan: current.plan,
+                                                  checkpoint: checkpoint, progress: progress)
+            do {
+                // A full restore, session change or catalog replacement can
+                // race the final block and sync. No stale stage is delivered.
+                try requireReview(current)
+                let latest = try await inspect(current.item)
+                try Task.checkCancellation()
+                try requireReview(current)
+                guard stage.plan == current.plan, current == latest else { throw WorkspaceIssue.invalid }
+                retry?.discardIfOwned()
+                return WorkspaceMediaRecoveredCatalog(preview: current, stage: stage)
+            } catch {
+                try? FileManager.default.removeItem(at: stage.directory)
+                throw error
+            }
         } catch {
             if createdRoot { _ = rmdir(root.path) } // removes only our empty parent
             throw error
@@ -471,7 +500,7 @@ final class WorkspaceMediaBackupController {
         }
     }
 
-    private nonisolated static func requireNoRestoreRequest(in trial: URL) throws {
+    fileprivate nonisolated static func requireNoRestoreRequest(in trial: URL) throws {
         var info = stat()
         let path = trial.appendingPathComponent(".pack-restore-request").path
         guard lstat(path, &info) != 0 else { throw WorkspaceIssue.occupied }
@@ -588,5 +617,100 @@ final class WorkspaceMediaBackupController {
                   type == (kind == .jpeg ? UTType.jpeg.identifier : UTType.png.identifier)
             else { throw WorkspaceIssue.invalid }
         }
+    }
+}
+
+/// Only encrypted chunks, in the deterministic order of the authenticated plan.
+/// A new login can resume after a fresh review; the previous approval itself
+/// never crosses login epochs. One nonblocking writer per destination/revision.
+private struct MediaRetryFile: Sendable {
+    let url: URL
+    let handle: FileHandle
+    let headerSize: UInt64
+
+    init(root: URL, preview: WorkspaceMediaRecoveryPreview) throws {
+        let binding = Data(("pack-media-retry-v1|" + preview.revision + "|"
+            + preview.destinationWorkspace.uuidString).utf8)
+        let name = SHA256.hash(data: binding).map { String(format: "%02x", $0) }.joined()
+        let header = Data(("pack-media-retry-v1|" + name + "\n").utf8)
+        url = root.appendingPathComponent(".pack-media-retry-" + name)
+        headerSize = UInt64(header.count)
+        let flags = O_RDWR | O_NOFOLLOW | O_EXLOCK | O_NONBLOCK | O_CLOEXEC
+        // A killed header write must never poison the stable retry name.
+        // Publish a complete header without replacing a concurrent writer.
+        var fd = open(url.path, flags)
+        let created = fd < 0 && errno == ENOENT
+        let scratch = root.appendingPathComponent(".pack-media-header-" + UUID().uuidString)
+        if created { fd = open(scratch.path, flags | O_CREAT | O_EXCL, 0o600) }
+        guard fd >= 0 else { throw WorkspaceIssue.occupied }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        do {
+            var info = stat()
+            let chunk = MediaArchive.chunkBytes
+            let maximum = preview.assets.reduce(header.count) { total, asset in
+                total + asset.length + 28 * ((asset.length + chunk - 1) / chunk)
+            }
+            guard fstat(fd, &info) == 0, info.st_uid == geteuid(), info.st_nlink == 1,
+                  info.st_mode & 0o170000 == 0o100000, info.st_mode & 0o077 == 0,
+                  info.st_size <= Int64(maximum) else { throw WorkspaceIssue.invalid }
+            if created {
+                try file.write(contentsOf: header)
+                try file.synchronize()
+                guard renamex_np(scratch.path, url.path, UInt32(RENAME_EXCL)) == 0
+                else { throw WorkspaceIssue.occupied }
+            } else {
+                guard try file.read(upToCount: header.count) == header else { throw WorkspaceIssue.invalid }
+            }
+            handle = file
+        } catch {
+            if created { _ = unlink(scratch.path) }
+            try? file.close()
+            throw error
+        }
+    }
+
+    func discardIfOwned() {
+        var opened = stat(), path = stat()
+        guard fstat(handle.fileDescriptor, &opened) == 0, lstat(url.path, &path) == 0,
+              opened.st_dev == path.st_dev, opened.st_ino == path.st_ino, opened.st_nlink == 1 else { return }
+        _ = unlink(url.path)
+    }
+}
+
+private actor MediaDownloadCheckpoint: WorkspaceMediaRestoreCheckpoint {
+    private let file: MediaRetryFile
+    private let drive: WorkspaceMediaDriveFiles
+    private let mapping: [String: String]
+    private let trial: URL
+    private var offset: UInt64
+
+    init(file: MediaRetryFile, drive: WorkspaceMediaDriveFiles, mapping: [String: String], trial: URL) {
+        self.file = file
+        self.drive = drive
+        self.mapping = mapping
+        self.trial = trial
+        self.offset = file.headerSize
+    }
+
+    func candidate(_ id: String, count: Int) async throws -> Data? {
+        try Task.checkCancellation()
+        try WorkspaceMediaBackupController.requireNoRestoreRequest(in: trial)
+        guard let remote = mapping[id] else { throw WorkspaceIssue.invalid }
+        try file.handle.seek(toOffset: offset)
+        guard let sealed = try file.handle.read(upToCount: count), sealed.count == count else { return nil }
+        let digest = SHA256.hash(data: sealed).map { String(format: "%02x", $0) }.joined()
+        guard try await drive.confirmsChunk(id: remote, size: count, sha256: digest) else { return nil }
+        try WorkspaceMediaBackupController.requireNoRestoreRequest(in: trial)
+        offset += UInt64(count)
+        return sealed
+    }
+
+    func appendAuthenticated(_ sealed: Data) async throws {
+        try Task.checkCancellation()
+        try WorkspaceMediaBackupController.requireNoRestoreRequest(in: trial)
+        try file.handle.seek(toOffset: offset)
+        try file.handle.write(contentsOf: sealed)
+        try file.handle.synchronize()
+        offset += UInt64(sealed.count)
     }
 }
