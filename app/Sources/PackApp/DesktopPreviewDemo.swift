@@ -219,13 +219,27 @@ struct FreefallAdviceSession {
 struct DesktopPreviewDemoView: View {
     typealias Sample = FreefallFixtureBridge.Sample
     @State private var session = FreefallAdviceSession()
+    @State private var entry: Entry = .samples
+    private enum Entry: Hashable { case samples, localFile }
 
     var body: some View {
         if PackTrialLaunch.current.session == nil {
             Text("离线演练仅在试用包提供。请从试用启动器打开 Pack，普通版本未启用此功能。")
                 .padding(24)
         } else {
-            rehearsal
+            VStack(spacing: 0) {
+                Picker("画面来源", selection: $entry) {
+                    Text("离线样例").tag(Entry.samples)
+                    Text("本机截图文件").tag(Entry.localFile)
+                }
+                .pickerStyle(.segmented)
+                .padding([.horizontal, .top], 22)
+                if entry == .samples {
+                    rehearsal
+                } else {
+                    ScreenshotAdviceView()
+                }
+            }
         }
     }
 
