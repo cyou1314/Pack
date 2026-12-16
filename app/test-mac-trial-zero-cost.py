@@ -106,6 +106,47 @@ async def verify_selected_room(workspace, team=None):
         assert [row["status"] for row in rows["tasks"]] == ["open", "blocked"]
 
 
+async def verify_handoff_adapter(work, team, earlier=None):
+    """Exercise the bundled source transaction only. No Drive or model I/O."""
+    config = settings(work)
+    params = {"room_id": team["room_id"], "task_id": team["task_ids"][0], "recipient": "a"*64}
+
+    async def reject(dispatcher, args, *, tool="room_team_move_v1"):
+        denied = await dispatcher.call_tool(tool, args, raise_on_error=False)
+        assert denied.is_error
+
+    async with client(config["token"]) as dispatcher:
+        seen = await call(dispatcher, "room_team_move", params)
+        proof = seen["handoff"]
+        assert proof["room"] == params["room_id"] and proof["task"] == params["task_id"]
+        assert proof["recipient"] == params["recipient"] and proof["actor"] > 0
+        assert not proof["fresh_stop"]
+        if earlier is not None:
+            assert seen["moved"] and seen["digest"] == earlier["digest"]
+            assert proof["instance"] != earlier["handoff"]["instance"]
+            await reject(dispatcher, dict(params, confirm=seen["digest"],
+                                          expected_instance=earlier["handoff"]["instance"],
+                                          expected_actor=proof["actor"]))
+            return seen
+        assert not seen["moved"]
+        approved = dict(params, confirm=seen["digest"], expected_instance=proof["instance"],
+                        expected_actor=proof["actor"])
+        await reject(dispatcher, dict(params, confirm=seen["digest"]), tool="room_team_move")
+        await reject(dispatcher, dict(params, confirm=seen["digest"]))  # v1 requires both independent pins
+        await reject(dispatcher, dict(approved, expected_actor=proof["actor"] + 1))
+        await reject(dispatcher, dict(approved, expected_instance="0"*32))
+        async with client(config["ownerToken"]) as owner:
+            rows = await call(owner, "task_list", {"room": "trial-team"})
+            assert [row["status"] for row in rows["tasks"]] == ["open", "blocked"]
+        committed = await call(dispatcher, "room_team_move_v1", approved)
+        assert committed["moved"] and committed["handoff"]["fresh_stop"]
+        assert committed["digest"] == seen["digest"]
+        replay = await call(dispatcher, "room_team_move_v1", approved)
+        assert replay["moved"] and not replay["handoff"]["fresh_stop"]
+        await reject(dispatcher, dict(approved, recipient="b"*64))
+        return committed
+
+
 async def export(work):
     config = settings(work)
     ticket = uuid.uuid4().hex
@@ -204,6 +245,48 @@ def swift_fixture(root, phase):
         raise RuntimeError("packaged Swift journal phase was not executed")
     witness.unlink()
     print("PASS journal phase:", phase, flush=True)
+
+
+def uncertain_dispatch_copy(root, hub, log, run_hub):
+    """Connect a real A queue's unknown receipt to a separately restored B."""
+    source = root / "uncertain-source"
+    destination = root / "uncertain-destination"
+    for workspace in (source, destination):
+        with run_hub(sys.executable, hub, workspace, log):
+            pass
+    identities = [settings(workspace) for workspace in (source, destination)]
+    assert all(identities[0][key] != identities[1][key] for key in ("token", "ownerToken"))
+
+    def queue(phase):
+        env = dict(os.environ, PACK_TEST_JOURNAL_ROOT=str(root), PACK_TEST_UNCERTAIN_PHASE=phase)
+        subprocess.run(["swift", "test", "--package-path", str(Path(__file__).resolve().parent),
+                        "--skip-build", "--filter",
+                        "AgentLongTaskQueueTests.testPackagedUncertainDispatchCopy"],
+                       env=env, check=True, timeout=120)
+        return json.loads((root / ("uncertain-" + phase + ".json")).read_bytes())
+
+    a = queue("source")
+    assert a["ordinals"] == [1, 2] and a["heldMicros"] > 0
+    with run_hub(sys.executable, hub, source, log):
+        raw = asyncio.run(export(source))
+    emitted = json.loads(raw)["agents"]
+    assert {"agent-execution-journal.json", "agent-cost-ledger.json"} <= set(emitted)
+    swift_fixture(root, "uncertain-publish")
+    swift_fixture(root, "uncertain-stage")
+    with run_hub(sys.executable, hub, destination, log):
+        receipt = json.loads((destination / ".pack-restore-receipt").read_bytes())
+        assert receipt["room"] == "pack-main" and "journalBody" in receipt
+        assert settings(destination) == identities[1]
+    with run_hub(sys.executable, hub, destination, log):
+        assert json.loads((destination / ".pack-restore-receipt").read_bytes()) == receipt
+        assert settings(destination) == identities[1]
+    b = queue("destination")
+    assert a["workspace"] != b["workspace"] and a["job"] == b["job"] and a["steps"] == b["steps"]
+    assert b["ordinals"] == [] and b["keyReads"] == 0
+    assert b["heldMicros"] == a["heldMicros"]
+    assert settings(source) == identities[0]
+    print("PASS restored uncertain dispatch: source calls [1,2], distinct restored workspace same origin/steps; "
+          "destination calls [], credential reads 0, unknown reservation preserved; no provider calls", flush=True)
 
 
 async def change_local_name(work):
@@ -424,6 +507,14 @@ def main():
         log = root / "trial.log"
         # The CI invokes us using its isolated, same-version Hub Python. We
         # exercise the packaged Hub, not a historical regression fixture.
+        handoff = root / "handoff-origin"
+        with run_hub(sys.executable, hub, handoff, log):
+            asyncio.run(reserve(handoff))
+            handoff_team = asyncio.run(verify_selected_room(handoff))
+            stopped = asyncio.run(verify_handoff_adapter(handoff, handoff_team))
+        with run_hub(sys.executable, hub, handoff, log):
+            asyncio.run(verify_handoff_adapter(handoff, handoff_team, earlier=stopped))
+        print("PASS packaged handoff source: legacy read only, versioned actor/Hub hold, one new stop, no replay or restart grant")
         routing = root / "chat-destination"
         with run_hub(sys.executable, hub, root / "other-presence-owner", log):
             pass
@@ -440,6 +531,7 @@ def main():
         with run_hub(sys.executable, hub, work, log):
             raw = asyncio.run(export(work))
         journal_round_trip(root, hub, log, run_hub, work, raw, digest)
+        uncertain_dispatch_copy(root, hub, log, run_hub)
         target = root / "clean"
         with run_hub(sys.executable, hub, target, log):
             own = settings(target)

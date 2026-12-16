@@ -50,10 +50,19 @@ async def verify_same_work(trial, workspace, original, message_id):
             "room_id": original["room_id"], "lookup_operation_id": OPERATION,
         })
         assert receipt["submission"] == {"message_id": message_id, "workflow_ref": VERSION, "operation_id": OPERATION}
-        repeated = await trial["call"](owner, "collaboration_extension_input", {
+        scope = receipt["submission_scope"]
+        releases = await trial["call"](owner, "collaboration_extension_list", {
+            "room_id": original["room_id"], "include_submission_scope": True,
+        })
+        active = next(x for x in releases["extensions"] if x["family_id"] == FAMILY)
+        assert releases["scoped_release_version"] == 2 and active["active_ref"] == VERSION
+        assert active["release_revision"] == 1  # Backfilled once from the legacy package.
+        repeated = await trial["call"](owner, "collaboration_extension_input_v1", {
             "room_id": original["room_id"], "workflow_ref": VERSION, "operation_id": OPERATION, "body": FORM,
+            "expected_instance_id": scope["instance_id"], "expected_owner_id": scope["owner_id"],
         })
         assert repeated["message_id"] == message_id
+        assert repeated["operation_id"] == OPERATION and repeated["submission_scope"] == scope
         assert original["calls_used"] == 0
 
 

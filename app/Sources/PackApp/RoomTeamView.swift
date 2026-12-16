@@ -64,6 +64,8 @@ struct RoomTeamButton: View {
     @State private var selected: PackRoomTeam?
 
     var body: some View {
+        TrialTeamAuditLauncher(state: state)
+        TrialRoomTeamRecoveryButton(state: state)
         Group {
             if let roster, roster.scoped, !roster.archived {
                 Button("群内分工…") { selected = roster }
@@ -93,6 +95,8 @@ private struct RoomTeamComposer: View {
     @State private var subject = ""
     @State private var title = ""
     @State private var brief = ""
+    @State private var draftPlan: RoomTeamPlan?
+    @State private var draftTarget: AgentRoomReplyTarget?
     @State private var lanes = [PackRoomWorkItem()]
     @State private var delegate = false
     @State private var reviewer = ""
@@ -100,6 +104,9 @@ private struct RoomTeamComposer: View {
     @State private var uncertain = false
     @State private var operation = UUID()
     @State private var error = ""
+    @State private var recoveryReady = false
+    @State private var recoveryUnavailable = false
+    @State private var pendingDispatch: RoomTeamPendingDispatch?
 
     private func target(_ member: PackRoomTeam.Member) -> RoomAPITarget? {
         guard transfer == nil, member.localAPI, member.accessMode != "readonly", !agents.pricingStorageUnavailable,
@@ -139,8 +146,18 @@ private struct RoomTeamComposer: View {
         return eligible.contains { $0.name != selected.name && $0.kind != "external" && !$0.localAPI }
     }
 
+    private var planReady: Bool {
+        guard let draftPlan else { return true }
+        return draftTarget != nil && draftTarget == state.agentReplyTarget() && !state.characterModeActive
+            && draftPlan.reviewChosen(brief: brief, lanes: lanes, reviewer: reviewer)
+    }
+
+    private var trialRecoveryBlocked: Bool {
+        state.mediaTrialSession != nil && (!recoveryReady || recoveryUnavailable || pendingDispatch != nil || uncertain)
+    }
+
     private var ready: Bool {
-        !busy && (transfer == nil || (google.drive?.identity.subject == subject
+        !busy && !trialRecoveryBlocked && planReady && (transfer == nil || (google.drive?.identity.subject == subject
             && (transfer?.items.last?.review != true || !reviewer.isEmpty))) && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !brief.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && (selectedAPIs.isEmpty || approved)
@@ -162,12 +179,13 @@ private struct RoomTeamComposer: View {
             HStack {
                 Text("群内分工").font(.headline)
                 Button("跨 Mac 交接…") { showTransfer = true }
-                    .disabled(busy || uncertain || transfer != nil || !title.isEmpty || !brief.isEmpty
+                    .disabled(busy || uncertain || trialRecoveryBlocked || transfer != nil || !title.isEmpty || !brief.isEmpty
                               || !names.isEmpty || lanes.contains { !$0.work.isEmpty })
                 Spacer()
                 Button("关闭") { dismiss() }.disabled(busy)
             }
             if !error.isEmpty { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+            if state.mediaTrialSession != nil && trialRecoveryBlocked { recoveryPanel }
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     if let transfer {
@@ -200,7 +218,7 @@ private struct RoomTeamComposer: View {
                     }
                 }
             }
-            if !eligible.isEmpty {
+            if !eligible.isEmpty && !trialRecoveryBlocked {
                 HStack {
                     Spacer()
                     Button(uncertain ? "核对并重试同一次派发" : "派发给所选 AI") { submit() }
@@ -226,6 +244,7 @@ private struct RoomTeamComposer: View {
             }
         }
         .task { if team.members.contains(where: \.localAPI) { await agents.refresh() } }
+        .task(id: state.collaborationScope) { loadRecovery() }
         .onChange(of: selectedAPIs) { _, _ in approved = false }
         .onChange(of: budget) { _, _ in approved = false }
     }
@@ -246,11 +265,128 @@ private struct RoomTeamComposer: View {
         .disabled(busy || uncertain)
     }
 
+    /// No prior assignments or approvals can be overwritten by a draft.
+    /// In particular, transfers and ambiguous dispatches are never replanned.
+    private var suggestedPlan: RoomTeamPlan? {
+        guard !busy, !uncertain, transfer == nil, draftPlan == nil,
+              !approved, !delegate, reviewer.isEmpty, lanes.count == 1,
+              let lane = lanes.first, lane.member.isEmpty, lane.work.isEmpty, lane.backups.isEmpty,
+              team.scoped, !team.archived, state.agentReplyTarget()?.roomID == team.id,
+              state.mediaTrialSession != nil, !state.characterModeActive else { return nil }
+        return RoomTeamPlan(goal: brief, memberCount: eligible.count)
+    }
+
+    private func queueAdvice() -> RoomTeamPlan.QueueAdvice {
+        let snapshots = state.members.map { member in
+            let idle = member.role == "member" && member.kind != "external"
+                && member.accessMode != "readonly" && state.loginStatus(member.loginState) == nil
+                && member.isOnline && !member.quotaIsStale && !member.quotaExhausted
+                && !state.tasks.contains { $0.assignee == member.name && ["claimed", "working"].contains($0.status) }
+            return RoomTeamPlan.Status(name: member.name, provider: member.provider,
+                idle: idle, heartbeat: member.lastHeartbeat, used: member.quotaWeekUsedPct,
+                updated: member.quotaUpdatedAt, reset: member.quotaWeekResetAt)
+        }
+        return RoomTeamPlan.queueAdvice(roster: team.members, statuses: snapshots,
+                                        now: Date().timeIntervalSince1970)
+    }
+
+    private func suggestedMembers(_ choices: [RoomTeamPlan.Suggestion]) -> String {
+        guard !choices.isEmpty else { return "未找到空闲且近期有额度记录的队列成员，请手动核实。" }
+        let labels = choices.prefix(6).map { "\($0.name)（周已用 \(Int($0.used.rounded()))%）" }
+        return "队列参考顺序：" + labels.joined(separator: "、") + "。仅按最近可见周用量排序，不代表报价或实时可用。"
+    }
+
+    private func observedTime(_ seconds: Double?) -> String {
+        guard let seconds else { return "未知" }
+        return Date(timeIntervalSince1970: seconds).formatted()
+    }
+
+    private func queueEvidence(_ advice: RoomTeamPlan.QueueAdvice) -> some View {
+        DisclosureGroup("队列建议依据") {
+            Text("来源：当前 Hub 的成员上报、心跳和本房间任务记录。不代表全局空闲、实际余额、任务质量或实时价格。")
+                .foregroundStyle(.secondary)
+            if advice.evidence.isEmpty {
+                Text("当前没有可用于队列比较的成员记录。")
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(Array(advice.evidence.enumerated()), id: \.offset) { _, item in
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: item.name).fontWeight(.medium)
+                    Text(item.exclusion == nil ? "可参考：\(item.reason)" : "未纳入：\(item.reason)")
+                    if let used = item.used {
+                        Text("上报周用量：\(used.formatted(.number.precision(.fractionLength(0...2))))%")
+                    } else {
+                        Text("上报周用量：未知")
+                    }
+                    Text("周用量更新：\(observedTime(item.quotaUpdated)) · 心跳：\(observedTime(item.heartbeat))")
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 2)
+            }
+        }
+        .font(.caption)
+    }
+
+    private var comparison: [String] {
+        var examples: [(name: String, cost: Int64)] = []
+        for member in eligible where member.localAPI {
+            guard let rate = target(member)?.pricing,
+                  let cost = RoomTeamPlan.samplePrice(rate) else { continue }
+            examples.append((label(member), cost))
+        }
+        return examples.sorted {
+            $0.cost == $1.cost ? $0.name < $1.name : $0.cost < $1.cost
+        }.map { item in
+            let value = String(format: "$%.6f", Double(item.cost) / 1_000_000)
+            return "\(item.name) · \(value)"
+        }
+    }
+
+    @ViewBuilder private var planning: some View {
+        if let draftPlan {
+            if draftTarget != state.agentReplyTarget() || state.characterModeActive {
+                Text("连接或房间已变化，请关闭后在原群重新拟定。").foregroundStyle(.orange)
+            } else if !draftPlan.goal.utf8.elementsEqual(brief.utf8) {
+                Text("目标已改变。请恢复原目标，或转回手动分工并检查各项内容。").foregroundStyle(.orange)
+            }
+            Text("草稿已填入。请核对每项内容，选择执行成员和另一位复核成员。草稿不会自动选账号、建子群或派发。")
+                .font(.callout)
+            if draftTarget == state.agentReplyTarget(), !state.characterModeActive {
+                let advice = queueAdvice()
+                Text(verbatim: suggestedMembers(advice.suggestions)).font(.caption).foregroundStyle(.secondary)
+                queueEvidence(advice)
+                let examples = comparison
+                if !examples.isEmpty {
+                    DisclosureGroup("对比 API 单价示例（非本批预算）") {
+                        Text("按本机配置费率，每个模型均以输入、输出各 1,000 Token 比较。不是实时报价、余额或本次费用。")
+                        Text(verbatim: examples.joined(separator: "\n")).monospacedDigit()
+                    }.font(.caption)
+                }
+            }
+            Button("转回手动分工，保留草稿") {
+                self.draftPlan = nil
+                draftTarget = nil
+            }.disabled(draftTarget != state.agentReplyTarget() || state.characterModeActive)
+        } else if let plan = suggestedPlan {
+            HStack {
+                Button("按目标拟分工") {
+                    guard let fresh = suggestedPlan else { return }
+                    lanes = fresh.tasks.map { PackRoomWorkItem(work: $0) }
+                    self.draftPlan = fresh
+                    draftTarget = state.agentReplyTarget()
+                }
+                Text("本机规则 · \(plan.tasks.count) 项分工，另留 1 个复核位置 · 仅填草稿，不选账号")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
     private var editor: some View {
         VStack(alignment: .leading, spacing: 12) {
             TextField("任务标题", text: $title).disabled(transfer != nil)
             Text("共同目标").font(.caption)
             TextEditor(text: $brief).frame(height: 70).border(.quaternary).accessibilityLabel("共同目标").disabled(transfer != nil)
+            planning
             ForEach($lanes) { $lane in
                 GroupBox {
                     VStack(alignment: .leading, spacing: 8) {
@@ -297,21 +433,21 @@ private struct RoomTeamComposer: View {
                 .onChange(of: lane.member) { _, _ in lane.backups = [] }
             }
             Button("添加并行分工") { lanes.append(.init()) }
-                    .disabled(transfer != nil || lanes.count + (reviewer.isEmpty ? 0 : 1) >= min(eligible.count, 6))
+                    .disabled(transfer != nil || lanes.count + (reviewer.isEmpty && draftPlan == nil ? 0 : 1) >= min(eligible.count, 6))
             if lanes.count < 6 && (transfer == nil || transfer?.items.last?.review == true) {
                 Picker("完成后汇总复核", selection: $reviewer) {
-                    Text(transfer == nil ? "不另设复核" : "请选择复核成员").tag("")
+                    Text(transfer == nil && draftPlan == nil ? "不另设复核" : "请选择复核成员").tag("")
                     ForEach(eligible) { Text(label($0)).tag($0.name) }
                 }
                 if !reviewer.isEmpty {
-                    Text("收齐本批成果后，将结果摘录交给该 AI 复核。").font(.caption)
+                    Text("收齐本批成果后，将结果摘录交给另一个 Hub 成员复核。成员不同不等于模型、账号或人员已独立核实。").font(.caption)
                 }
             }
             if delegationAvailable && transfer == nil {
                 Toggle("允许第一位执行成员从本群名单建立一个任务子群", isOn: $delegate)
             }
         }
-        .disabled(busy || uncertain)
+        .disabled(busy || uncertain || trialRecoveryBlocked)
     }
 
     private func backupChoices(for lane: PackRoomWorkItem,
@@ -329,6 +465,29 @@ private struct RoomTeamComposer: View {
             candidate.name != primary.name && candidate.kind != "external"
                 && candidate.provider?.isEmpty == false && !reserved.contains(candidate.name)
         }
+    }
+
+    private var recoveryPanel: some View {
+        RoomTeamRecoveryPanel(state: state, pending: pendingDispatch, unavailable: recoveryUnavailable,
+                              loading: !recoveryReady, reload: loadRecovery) {
+            // Do not make the already-confirmed old selection accidentally
+            // dispatchable under a new identifier.
+            title = ""; brief = ""; reviewer = ""; lanes = [.init()]
+            approved = false; delegate = false; transfer = nil; subject = ""
+            draftPlan = nil; draftTarget = nil; operation = UUID(); uncertain = false
+            loadRecovery()
+        }
+    }
+
+    private func loadRecovery() {
+        do {
+            pendingDispatch = try state.localRoomTeamPendingDispatch()
+            recoveryUnavailable = false
+        } catch {
+            pendingDispatch = nil
+            recoveryUnavailable = true
+        }
+        recoveryReady = true
     }
 
     private func submit() {
@@ -363,7 +522,10 @@ private struct RoomTeamComposer: View {
                 uncertain = false
                 dismiss()
             } catch HubError.toolError(let detail) {
-                if uncertain {
+                if state.mediaTrialSession != nil {
+                    error = "操作未确认。请核对原房间任务；不会重新派发。"
+                    loadRecovery()
+                } else if uncertain {
                     error = "上一次派发仍待核对。请返回原连接后用这个提交编号重试。"
                 } else {
                     error = detail
@@ -371,7 +533,11 @@ private struct RoomTeamComposer: View {
                 }
             } catch {
                 uncertain = true
-                self.error = "派发回执暂未确认。可使用同一提交编号重试。"
+                if state.mediaTrialSession != nil {
+                    loadRecovery()
+                    if pendingDispatch == nil && !recoveryUnavailable { uncertain = false }
+                    self.error = "派发未确认。请核对原任务；不会自动重新派发。"
+                } else { self.error = "派发回执暂未确认。可使用同一提交编号重试。" }
             }
         }
     }

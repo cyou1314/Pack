@@ -5,6 +5,7 @@ import Foundation
 /// is append-only. A Drive listing is not a lock: simultaneous writers become siblings.
 protocol HistoryTransport {
     var historySubject: String { get }
+    var historyClientID: String? { get }
     func versions(in namespace: String) async throws -> [PackDrive.File]
     func readHistory(_ id: String, limit: Int) async throws -> Data
     func appendHistory(name: String, tags: [String: String], bytes: Data, in namespace: String) async throws -> String
@@ -12,6 +13,7 @@ protocol HistoryTransport {
 
 extension PackDrive: HistoryTransport {
     var historySubject: String { identity.subject }
+    var historyClientID: String? { identity.clientID }
 
     func versions(in namespace: String) async throws -> [File] {
         try await list(namespace: namespace)
@@ -29,6 +31,8 @@ extension PackDrive: HistoryTransport {
 }
 
 extension HistoryTransport {
+    var historyClientID: String? { nil }
+
     func createHistory() async throws -> PackDrive.File {
         let id = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
         let name = "journal-" + id
@@ -148,6 +152,12 @@ struct HistoryVersion: Identifiable {
 struct HistoryGraph {
     static let writeLimit = 5000
     static let readLimit = 10000
+    private struct Physical: Equatable {
+        let logicalID: String
+        let parents: [String]
+    }
+
+    private let physical: [String: Physical]
     let recordCount: Int
     let versions: [HistoryVersion]
     let byID: [String: HistoryVersion]
@@ -156,9 +166,13 @@ struct HistoryGraph {
     init(_ versions: [HistoryVersion]) throws {
         guard versions.count <= Self.readLimit else { throw HistoryIssue.limit }
         recordCount = versions.count
+        var records = [String: Physical]()
         var index = [String: HistoryVersion]()
         var links = Set<String>()
         for item in versions {
+            let row = Physical(logicalID: item.id, parents: item.parents)
+            if let existing = records[item.file.id], existing != row { throw HistoryIssue.invalid }
+            records[item.file.id] = row
             // A lost HTTP response can produce an identical immutable publication.
             if let existing = index[item.id] {
                 guard existing.parents == item.parents else { throw HistoryIssue.invalid }
@@ -183,11 +197,33 @@ struct HistoryGraph {
             }
         }
         guard visited == index.count else { throw HistoryIssue.invalid }
+        physical = records
         byID = index
         self.versions = index.values.sorted {
             ($0.file.createdTime ?? "", $0.id) > ($1.file.createdTime ?? "", $1.id)
         }
         tips = Set(index.keys).subtracting(links)
+    }
+
+    /// An append-only observation must keep every previously seen remote
+    /// file bound to the same logical revision and parent set. Reordering
+    /// rows, newer timestamps and additional immutable copies are harmless.
+    func preservesCatalog(_ prior: Self) -> Bool {
+        recordCount >= prior.recordCount
+            && prior.physical.allSatisfy { physical[$0.key] == $0.value }
+    }
+
+    func catalogDigests(using key: SymmetricKey) -> Set<Data> {
+        Set(physical.map { file, row in
+            // Length framing binds the exact physical file, logical ID and
+            // parent set without storing any of these identifiers on disk.
+            let bytes = WorkspaceHistoryCatalogPin.frame([file, row.logicalID] + row.parents)
+            return Data(HMAC<SHA256>.authenticationCode(for: bytes, using: key))
+        })
+    }
+
+    func containsRecord(_ version: HistoryVersion) -> Bool {
+        physical[version.file.id] == Physical(logicalID: version.id, parents: version.parents)
     }
 
     func includes(_ earlier: String, in later: String) -> Bool {
@@ -232,9 +268,13 @@ struct WorkspaceHistory {
         space = root.id
         let scope = "pack-history-v2|\(drive.historySubject)|\(root.id)|\(root.name)"
         domain = scope
-        key = HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: secret),
-                                    salt: Data(scope.utf8), info: Data("pack-history".utf8), outputByteCount: 32)
+        key = Self.journalKey(secret, domain: scope)
         namespace = "pack-versions-" + Self.hexDigest(Data(root.id.utf8))
+    }
+
+    private static func journalKey(_ secret: Data, domain: String) -> SymmetricKey {
+        HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: secret),
+                              salt: Data(domain.utf8), info: Data("pack-history".utf8), outputByteCount: 32)
     }
 
     static func hexDigest(_ data: Data) -> String {
@@ -266,6 +306,9 @@ struct WorkspaceHistory {
 
     func list() async throws -> HistoryGraph {
         let files = try await drive.versions(in: namespace)
+        // The same Drive ID repeated within this read is not a second copy.
+        // A duplicated page can hide a missing record. Reject the listing.
+        guard Set(files.map(\.id)).count == files.count else { throw HistoryIssue.invalid }
         let entries = try files.map { file -> HistoryVersion in
             guard let tags = file.appProperties, tags["kind"] == "revision-v2",
                   PackDrive.validDriveID(file.id), Self.hex(file.name),
@@ -278,6 +321,38 @@ struct WorkspaceHistory {
             return HistoryVersion(id: file.name, parents: parents, file: file)
         }
         return try HistoryGraph(entries)
+    }
+
+    /// Only metadata reads and, after explicit review, a local hashed receipt.
+    /// The live identity gate is called again after the last suspension.
+    @MainActor
+    func auditCatalog(in session: PackTrialLaunch.Session, recording reviewed: HistoryGraph? = nil,
+                      validate: @MainActor () throws -> Void) async throws
+        -> (graph: HistoryGraph, observation: WorkspaceHistoryCatalogPin.Comparison) {
+        try validate()
+        guard let clientID = drive.historyClientID else { throw HistoryCatalogPinIssue.unavailable }
+        let listed = try await list()
+        try validate()
+        // A still-open window can hold yesterday's key. Confirm the same
+        // original root again under the active session before reading or
+        // remembering its local receipt. Never try an alternate key or root.
+        let currentSecret = try await drive.readHistory(space, limit: 32)
+        try Task.checkCancellation()
+        try validate()
+        let challenge = Data("pack-local-catalog-live-root-v1".utf8)
+        guard currentSecret.count == 32,
+              HMAC<SHA256>.isValidAuthenticationCode(
+                Data(HMAC<SHA256>.authenticationCode(for: challenge,
+                    using: Self.journalKey(currentSecret, domain: domain))),
+                authenticating: challenge, using: key)
+        else { throw HistoryCatalogPinIssue.damaged }
+        if let reviewed, !listed.preservesCatalog(reviewed) || !reviewed.preservesCatalog(listed) {
+            throw HistoryIssue.changed
+        }
+        let pin = try WorkspaceHistoryCatalogPin(session: session, originalRoot: space,
+            subject: drive.historySubject, client: clientID, journalKey: key)
+        let result = try pin.compare(listed, recordVisible: reviewed != nil)
+        return (listed, result)
     }
 
     func manifest(_ version: HistoryVersion) async throws -> Manifest {
@@ -366,7 +441,7 @@ struct WorkspaceHistory {
         // overwritten. A write observed during verification invalidates review.
         if let expectedTips {
             let fresh = try await list()
-            guard fresh.tips == expectedTips else { throw HistoryIssue.changed }
+            guard fresh.tips == expectedTips, fresh.preservesCatalog(graph) else { throw HistoryIssue.changed }
         }
         try Task.checkCancellation()
         let file = try await drive.appendHistory(name: id, tags: tags, bytes: bytes, in: namespace)
@@ -416,7 +491,7 @@ struct HistoryReview {
     var protected: Bool { safetyVerified && cursor?.baseline == local }
 
     func validate(graph: HistoryGraph, current: HistoryContent, cursor: HistoryCursor?) throws {
-        guard self.cursor == cursor, tips == graph.tips, graph.byID[version.id] != nil,
+        guard self.cursor == cursor, tips == graph.tips, graph.containsRecord(version),
               try current.baseline() == local else { throw HistoryIssue.changed }
     }
 }

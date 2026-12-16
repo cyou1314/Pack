@@ -10,6 +10,7 @@ assign 不存在的成员与 skill 被拒 / unassign 后读不到、再指派恢
 import asyncio
 import json
 import sqlite3
+import room_team
 
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
@@ -56,7 +57,7 @@ async def call_err(token, tool, **kw):
 
 async def tools_of(token):
     async with client(token) as c:
-        return [t.name for t in await c.list_tools()]
+        return await c.list_tools()
 
 
 def sql(q, args=()):
@@ -67,13 +68,54 @@ def sql(q, args=()):
     return rows
 
 
+def check_review_links_fail_closed():
+    # A separate in-memory corruption fixture: the number of frozen inputs
+    # is right, but one belongs to a different task in the same room.
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    try:
+        db.executescript("""
+            CREATE TABLE tasks(id INTEGER PRIMARY KEY, room_id INTEGER, status TEXT, attempts INTEGER, assignee INTEGER);
+            CREATE TABLE members(id INTEGER PRIMARY KEY, name TEXT, removed_at REAL);
+            CREATE TABLE rooms(id INTEGER PRIMARY KEY);
+            CREATE TABLE runs(task_id INTEGER);
+            CREATE TABLE task_transfers(task_id INTEGER, to_member TEXT, status TEXT, expires_at REAL);
+        """)
+        room_team.initialize(db)
+        db.executemany("INSERT INTO tasks VALUES(?, 1, 'review', 1, NULL)", [(101,), (102,), (103,), (109,)])
+        db.executemany("INSERT INTO room_team_lanes VALUES(?, 1, '[]', 0)", [(101,), (102,), (103,), (109,)])
+        db.executemany("INSERT INTO room_team_review_inputs VALUES(103, ?, '{}')", [(101,), (109,)])
+        try:
+            room_team.batch_progress(db, 1, 103, 1, [101, 102, 103])
+        except ValueError as error:
+            check("同数量但证据并非本批工作时拒绝", "unverified room team review linkage" in str(error))
+        else:
+            check("同数量但证据并非本批工作时拒绝", False)
+    finally:
+        db.close()
+
+
 async def main():
     disp = open(f"{BASE}/.dispatcher_token").read().strip()
 
     # ---------- 工具面 ----------
-    tools = await tools_of(disp)
-    check("工具数 87", len(tools) == 87, f"got {len(tools)}")
-    check("含八个房间分工工具", all(name in tools for name in (
+    entries = await tools_of(disp)
+    tools = [tool.name for tool in entries]
+    check("工具数 91", len(tools) == 91 and len(set(tools)) == 91, f"got {len(tools)}")
+    move = next((tool for tool in entries if tool.name == "room_team_move_v1"), None)
+    move_schema = move.inputSchema if move else {}
+    check("新版停源需要全部原范围字段",
+          set(move_schema.get("properties", {})) == set(move_schema.get("required", []))
+          == {"room_id", "task_id", "recipient", "confirm", "expected_instance", "expected_actor"})
+    entry = next((tool for tool in entries if tool.name == "room_team_progress"), None)
+    schema = entry.inputSchema if entry else {}
+    fields = schema.get("properties", {})
+    check("只读进度必填房间和任务号，选填原批次身份而非正文",
+          set(schema.get("required", [])) == {"room_id", "task_id"}
+          and set(fields) == {"room_id", "task_id", "expected_actor_id", "expected_hub_id", "expected_operation_id"}
+          and all(fields[k].get("type") == "integer" for k in ("room_id", "task_id", "expected_actor_id"))
+          and all(fields[k].get("type") == "string" for k in ("expected_hub_id", "expected_operation_id")))
+    check("原有八个房间分工工具保留", all(name in tools for name in (
         "room_team_create", "room_team_get", "room_team_launch", "room_team_move",
         "task_team_api_poll", "task_team_context", "task_team_checkpoint", "task_team_child_create",
     )))
@@ -85,8 +127,43 @@ async def main():
         "skill_assign", "skill_unassign", "skill_rollback")))
 
     # ---------- 成员 ----------
+    check_review_links_fail_closed()
     absent = (await call(disp, "member_register", name="absent"))["token"]
     bert = (await call(disp, "member_register", name="bert"))["token"]
+
+    # ---------- scoped recovery read, without a runner or credentials ----------
+    progress_room = await call(disp, "room_team_create", name="metadata-contract",
+                               member_names=["absent", "bert"], operation_id="aa"*16)
+    progress_id = progress_room["room_id"]
+    batch = await call(disp, "room_team_launch", room_id=progress_id, title="metadata",
+                       brief="bounded QA", lanes=[{"member": "absent", "work": "check"}],
+                       operation_id="ab"*16)
+    progress_task = batch["task_ids"][0]
+    observed = await call(disp, "room_team_progress", room_id=progress_id, task_id=progress_task)
+    check("调度员只读本房未认领状态",
+          observed.get("room_id") == progress_id and observed.get("task_id") == progress_task
+          and observed.get("progress", {}).get("dispatch") == "not_claimed")
+    denied = await call_err(absent, "room_team_progress", room_id=progress_id, task_id=progress_task)
+    check("同房执行者不能读取群主协作恢复视图", "room owner or dispatcher" in denied)
+    status_entry = next((tool for tool in entries if tool.name == "room_team_launch_status"), None)
+    status_schema = status_entry.inputSchema if status_entry else {}
+    check("原派发核对无正文或付费参数",
+          set(status_schema.get("required", [])) == {"room_id", "operation_id"}
+          and set(status_schema.get("properties", {})) == {
+              "room_id", "operation_id", "expected_hub_id", "expected_actor_id"})
+    legacy_write = next((tool for tool in entries if tool.name == "room_team_launch"), None)
+    pinned_write = next((tool for tool in entries if tool.name == "room_team_launch_v1"), None)
+    scoped = {"expected_hub_id", "expected_actor_id"}
+    check("新旧写入工具独立，v1 作用域必填",
+          legacy_write is not None and pinned_write is not None
+          and not (scoped & set(legacy_write.inputSchema.get("properties", {})))
+          and scoped <= set(pinned_write.inputSchema.get("required", [])))
+    original = await call(disp, "room_team_launch_status", room_id=progress_id, operation_id="ab"*16)
+    check("原编号只读返回已记录工作项",
+          original.get("observed") == "recorded" and original.get("task_ids") == [progress_task])
+    foreign = await call_err(disp, "room_team_launch_status", room_id=progress_id, operation_id="ab"*16,
+                             expected_hub_id="0"*32, expected_actor_id=original["actor_id"])
+    check("换了同地址 Hub 时拒绝查原编号", "dispatch context changed" in foreign)
 
     # ---------- publish 与版本 ----------
     r = await call(disp, "skill_publish", name="web-research",

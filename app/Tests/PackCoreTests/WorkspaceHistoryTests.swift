@@ -145,9 +145,16 @@ final class WorkspaceHistoryTests: XCTestCase {
         let count = drive.catalog.count
         let retry = try await stream.backup(sample("work"), cursor: nil, graph: stream.list())
         XCTAssertEqual(drive.catalog.count, count)
-        drive.catalog.append(try XCTUnwrap(drive.catalog.last))
+        let same = try XCTUnwrap(drive.catalog.last)
+        let duplicate = PackDrive.File(id: "duplicate-manifest", name: same.name,
+                                       appProperties: same.appProperties, createdTime: same.createdTime)
+        drive.storage[duplicate.id] = drive.storage[same.id]
+        drive.catalog.append(duplicate)
         let dedup = try await stream.list()
+        XCTAssertEqual(dedup.recordCount, 2)
         XCTAssertEqual(dedup.versions.count, 1)
+        drive.catalog.append(same)
+        await fails { try await stream.list() }
         XCTAssertEqual(dedup.tips, [retry.id])
     }
 

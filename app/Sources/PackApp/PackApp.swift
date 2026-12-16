@@ -81,7 +81,11 @@ final class AppState: ObservableObject {
     @Published var showAddMenu = false
     @Published var showSearch = false
     @Published var notificationStatus = "正在检查系统通知状态"
-    @Published var selection: String? = "room"
+    @Published var selection: String? = "room" {
+        didSet { if oldValue != selection && selection != "room" { stopLocalExtensionComposer() } }
+    }
+    @Published var extensionChatComposer: AgentExtensionChatComposer?
+    @Published var extensionChatPreview: AgentExtensionChatPreview?
     @Published var selectedTaskId: Int?
     @Published var boardFilter: String = "全部"
     @Published var highlightedMessageId: Int?
@@ -102,6 +106,7 @@ final class AppState: ObservableObject {
     @Published var currentRoom = "pack-main" {
         didSet {
             if oldValue != currentRoom {
+                stopLocalExtensionComposer()
                 chatMedia?.forgetCharacter()
                 if privateDrafts[oldValue] != nil || privateDrafts[currentRoom] != nil { showCurrentDraft() }
             }
@@ -246,9 +251,9 @@ final class AppState: ObservableObject {
     private var loadingWorkspaceDraft = false
     @Published var draftMessage: String = "" {
         didSet {
-            if !loadingWorkspaceDraft, composerArchiveFenced {
-                // A stale editor, IME completion or quick action cannot
-                // create a private slot or turn its text into a synced draft.
+            if !loadingWorkspaceDraft, composerArchiveFenced || extensionChatComposer != nil {
+                // Late callbacks from the ordinary editor cannot change a
+                // frozen room draft or copy in-memory extension text into it.
                 loadingWorkspaceDraft = true
                 draftMessage = oldValue
                 loadingWorkspaceDraft = false
@@ -355,6 +360,7 @@ final class AppState: ObservableObject {
     /// Displaying a missing draft is not an edit. In particular, do not turn a
     /// synced deletion into an empty string on receipt or the next app launch.
     func loadWorkspaceDrafts(from preferences: PackPreferences = .current) {
+        stopLocalExtensionComposer()
         chatMedia?.forgetCharacter()
         if chatMedia?.store.session != preferences.launch.session { chatMedia = nil }
         if draftPreferences.launch.session != preferences.launch.session { archiving = [:] }
@@ -1151,14 +1157,16 @@ final class AppState: ObservableObject {
         return response
     }
 
-    func moveTeam(room: Int, task: Int, recipient: String, confirm: String = "") async throws -> GoogleRoomReceipt {
+    func moveTeam(room: Int, task: Int, recipient: String, confirm: String = "",
+                  source: GoogleRoomReceipt.HandoffProof? = nil) async throws -> GoogleRoomReceipt {
         guard let client, rooms.contains(where: { $0.id == room && $0.name == currentRoom }) else {
             throw GoogleConnectionError.unavailable
         }
         let scope = collaborationScope
-        let result = try await client.roomWorkerCall("room_team_move", [
-            "room_id": room, "task_id": task, "recipient": recipient, "confirm": confirm
-        ])
+        let result = try await GoogleRoomHandoffRoute.call(room: room, task: task, recipient: recipient,
+                                                          confirm: confirm, source: source) { tool, arguments in
+            try await client.roomWorkerCall(tool, arguments)
+        }
         guard scope == collaborationScope else { throw GoogleConnectionError.unavailable }
         let receipt = try JSONDecoder().decode(GoogleRoomReceipt.self, from: JSONSerialization.data(withJSONObject: result))
         try receipt.snapshot.validate()
@@ -1179,11 +1187,9 @@ final class AppState: ObservableObject {
             throw HubError.badResponse("Room changed")
         }
         let scope = collaborationScope
-        var arguments: [String: Any] = [
-            "room_id": roomID, "title": title, "brief": brief, "lanes": work.map(\.arguments),
-            "delegate": delegate, "operation_id": operation.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        ]
-        if let reviewer { arguments["reviewer"] = reviewer.arguments }
+        let dispatch = RoomTeamDispatch(roomID: roomID, title: title, brief: brief, work: work,
+                                        reviewer: reviewer, delegate: delegate, operation: operation)
+        var arguments = dispatch.arguments
         if let transfer {
             try transfer.validate()
             guard operation == transfer.operation, work.count + (reviewer == nil ? 0 : 1) == transfer.items.count else {
@@ -1191,15 +1197,44 @@ final class AppState: ObservableObject {
             }
             arguments["resume"] = ["memory": transfer.memory, "checkpoints": transfer.items.map(\.checkpoint)] as [String: Any]
         }
+        let recovery = mediaTrialSession.map { RoomTeamDispatchRecovery(session: $0) }
+        if recovery != nil {
+            func valid(_ text: String, max: Int) -> Bool {
+                !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && text.utf8.count <= max && !text.utf8.contains(0)
+            }
+            guard valid(title, max: 180), valid(brief, max: 6000),
+                  work.allSatisfy({ valid($0.work, max: 3000) }),
+                  reviewer.map({ valid($0.work, max: 3000) }) ?? true else {
+                throw HubError.toolError("请将标题、目标或分工缩短后再派发。")
+            }
+        }
         let generation = clientGeneration
         if !workers.isEmpty {
             arguments["api_members"] = workers.map { $0.target.binding.memberName }
         }
-        let response = try await client.call(name: "room_team_launch", args: arguments)
-        guard scope == collaborationScope, intVal(response["room_id"]) == roomID,
-              let taskIDs = response["task_ids"] as? [Int], taskIDs.count == work.count + (reviewer == nil ? 0 : 1) else {
+        var pending: RoomTeamPendingDispatch?
+        if let recovery {
+            pending = try await recovery.reserve(client: client, roomID: roomID, operationID: operation) {
+                self.collaborationScope == scope && self.mediaTrialSession == recovery.session
+            }
+        }
+        let response: [String: Any]
+        if let prepared = pending, let recovery {
+            guard scope == collaborationScope, connected else { throw RoomTeamDispatchRecovery.Problem.stale }
+            let attempted = try recovery.markAttempt(prepared)
+            pending = attempted
+            // No generic transport retry for an ambiguous trial group send.
+            response = try await RoomTeamDispatchRecovery.dispatch(client: client, pending: attempted,
+                                                                   arguments: arguments)
+        } else {
+            response = try await client.call(name: "room_team_launch", args: arguments)
+        }
+        guard scope == collaborationScope else {
             throw HubError.badResponse("Team operation receipt could not be verified")
         }
+        let taskIDs = try dispatch.taskIDs(response)
+        if let pending, let recovery { try recovery.finish(pending, taskIDs: taskIDs) }
         let batch = RoomAPIBatch(operation: operation, roomID: roomID, title: title, brief: brief,
                                  budget: budget, deadline: Date().addingTimeInterval(7200))
         let items = work + (reviewer.map { [$0] } ?? [])
@@ -1219,6 +1254,58 @@ final class AppState: ObservableObject {
             }
         }
         return taskIDs
+    }
+
+    func localRoomTeamPendingDispatch() throws -> RoomTeamPendingDispatch? {
+        guard let session = mediaTrialSession else { return nil }
+        return try RoomTeamDispatchRecovery(session: session).pending()
+    }
+
+    func cancelPreparedRoomTeamDispatch(_ pending: RoomTeamPendingDispatch) throws {
+        guard let session = mediaTrialSession else { throw RoomTeamDispatchRecovery.Problem.stale }
+        try RoomTeamDispatchRecovery(session: session).cancelPrepared(pending)
+    }
+
+    func readRoomTeamPendingDispatch(_ pending: RoomTeamPendingDispatch) async throws -> [Int] {
+        guard pending.stage == .possiblySent, let session = mediaTrialSession, connected, let client,
+              try RoomTeamDispatchRecovery(session: session).pending() == pending else {
+            throw RoomTeamDispatchRecovery.Problem.stale
+        }
+        // Only a saved exact scope may look up an old (possibly archived)
+        // room. Never query an arbitrary other room from this surface.
+        let scope = collaborationScope
+        let observation = try await RoomTeamDispatchRecovery.lookup(client: client, roomID: pending.scope.roomID,
+            operationID: pending.operationID, pin: pending)
+        guard scope == collaborationScope, connected, mediaTrialSession == session else {
+            throw RoomTeamDispatchRecovery.Problem.stale
+        }
+        return observation.taskIDs
+    }
+
+    func acknowledgeRoomTeamPendingDispatch(_ pending: RoomTeamPendingDispatch, observedIDs: [Int]) async throws {
+        guard !observedIDs.isEmpty, let session = mediaTrialSession, connected else {
+            throw RoomTeamDispatchRecovery.Problem.unresolved
+        }
+        let context = collaborationScope
+        let verified = try await readRoomTeamPendingDispatch(pending)
+        guard observedIDs == verified, mediaTrialSession == session, connected, collaborationScope == context else {
+            throw RoomTeamDispatchRecovery.Problem.stale
+        }
+        try RoomTeamDispatchRecovery(session: session).finish(pending, taskIDs: verified)
+    }
+
+    func readScopedRoomTeamProgress(target: AgentRoomReplyTarget, taskID: Int) async throws -> RoomTeamProgress {
+        guard let session = mediaTrialSession, agentReplyTarget() == target, let client else {
+            throw RoomTeamDispatchRecovery.Problem.stale
+        }
+        // Use the same authenticated lane as launch, not a different owner
+        // credential with a coincidentally valid room/task number.
+        let proof = try? RoomTeamDispatchRecovery(session: session).proof(roomID: target.roomID, taskID: taskID)
+        let progress = try await RoomTeamProgress.read(client, room: target.roomID, task: taskID, proof: proof)
+        guard agentReplyTarget() == target, mediaTrialSession == session else {
+            throw RoomTeamDispatchRecovery.Problem.stale
+        }
+        return progress
     }
 
     private func canArchive(_ name: String) -> Bool {
@@ -1417,7 +1504,7 @@ final class AppState: ObservableObject {
 
     func addAttachments(_ urls: [URL]) {
         let room = currentRoom
-        guard !composerArchiveFenced else { return }
+        guard !composerArchiveFenced, extensionChatComposer == nil else { return }
         guard let ownerClient else { attachmentNoticeByRoom[room] = "缺少 owner 凭证，无法上传图片。"; return }
         let available = max(0, AttachmentLimits.maxCount - (attachmentsByRoom[room]?.count ?? 0))
         guard available > 0 else { attachmentNoticeByRoom[room] = "每条消息最多添加 4 张图片。"; return }
@@ -1432,7 +1519,7 @@ final class AppState: ObservableObject {
     /// Use the validated bytes, including on retry. Never follow a file path
     /// that could have changed after the user previewed this result.
     func attachMediaImage(_ card: MediaCard, from conversation: ChatMediaConversation) throws {
-        guard chatMedia === conversation, conversation.authorized(room: card.room),
+        guard extensionChatComposer == nil, chatMedia === conversation, conversation.authorized(room: card.room),
               card.plan.kind == .image, card.status == .completed, let ownerClient,
               let target = agentReplyTarget(), target.roomID == card.room,
               attachments.count < AttachmentLimits.maxCount else { throw ChatMediaError.stale }
@@ -1843,7 +1930,7 @@ final class AppState: ObservableObject {
     }
 
     func sendDraft() {
-        guard !composerArchiveFenced else { return }
+        guard !composerArchiveFenced, extensionChatComposer == nil else { return }
         let room = currentRoom
         let selected = attachmentsByRoom[room] ?? []
         guard sendingMessage == nil, attachmentPostReview == nil else { return }
@@ -2020,7 +2107,7 @@ final class AppState: ObservableObject {
     }
 
     func replyTo(_ message: RoomMessage) {
-        guard !composerArchiveFenced else { return }
+        guard !composerArchiveFenced, extensionChatComposer == nil else { return }
         let visible = message.deleted ? "（已删除）" : ReplyCodec.decode(message.body).body
         let snapshot = String(visible.prefix(DesignTokens.replySnapshotLimit))
         replyByRoom[currentRoom] = ReplySnapshot(author: message.author, text: snapshot)
@@ -2072,7 +2159,9 @@ final class AppState: ObservableObject {
     }
 
     func submitComposer() {
-        guard !composerArchiveFenced else { return }
+        // Ignore callbacks from a replaced ordinary text editor. The local field
+        // has its own handler, bound to one exact composer session.
+        guard !composerArchiveFenced, extensionChatComposer == nil else { return }
         if showInlineTask {
             if characterModeActive || (mediaTrialSession != nil && CharacterChat.claims(draftMessage)) {
                 inlineTaskError = "请关闭派活。角色参考仅在本机对话处理。" + CharacterChat.draftNote
@@ -2261,6 +2350,7 @@ final class AppState: ObservableObject {
 @main
 struct PackApp: App {
     @NSApplicationDelegateAdaptor(AgentLongTaskAppDelegate.self) private var longTaskLifecycle
+    @Environment(\.openWindow) private var openWindow
 
     init() {
         if !PackTrialLaunch.current.isCandidate { MemberHandoff.cleanupStaleTickets() }
@@ -2279,5 +2369,27 @@ struct PackApp: App {
                 ContentView()
             }
         }.defaultSize(width: 1280, height: 820)
+        .commands {
+            CommandGroup(after: .appInfo) {
+                Button("官方 Freefall（本机检测）") { openWindow(id: "pack-official-freefall") }
+                    .disabled(PackTrialLaunch.current == .blocked)
+                Button("桌面操作预览（离线）") { openWindow(id: "pack-offline-desktop-preview") }
+                    .disabled(PackTrialLaunch.current == .blocked)
+            }
+        }
+        Window("官方 Freefall", id: "pack-official-freefall") {
+            if PackTrialLaunch.current == .blocked {
+                Text("请先通过试用启动器打开 Pack。").padding(24)
+            } else {
+                OfficialFreefallView()
+            }
+        }.defaultSize(width: 575, height: 460)
+        Window("桌面操作预览", id: "pack-offline-desktop-preview") {
+            if PackTrialLaunch.current == .blocked {
+                Text("请先通过试用启动器打开 Pack。").padding(24)
+            } else {
+                DesktopPreviewDemoView()
+            }
+        }.defaultSize(width: 570, height: 390)
     }
 }

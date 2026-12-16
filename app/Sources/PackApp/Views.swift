@@ -285,6 +285,9 @@ struct ContentView: View {
         .sheet(item: $collaborationTarget, onDismiss: { Task { await state.refresh() } }) { captured in
             AgentCollaborationSheet(state: state, target: captured.target, entry: captured.entry)
         }
+        .sheet(item: $state.extensionChatPreview) { preview in
+            AgentExtensionChatReviewView(state: state, preview: preview)
+        }
         .sheet(item: $state.attachmentPostReview) { review in
             RoomAttachmentConfirmation(state: state, review: review)
         }
@@ -875,6 +878,8 @@ private struct Composer: View {
                     Button("再次确认归档") { state.archiveRoom(state.currentRoom) }
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
+        } else if let slot = state.extensionChatComposer, slot.room == state.currentRoom {
+            AgentExtensionChatInputView(state: state, slot: slot).id(slot.id)
         } else {
             editableComposer
         }
@@ -946,6 +951,9 @@ private struct Composer: View {
                         menuRow("添加照片…", icon: "photo") { chooseFiles(imagesOnly: true) }
                         menuRow("选择技能", icon: "sparkles", arrow: true) { state.loadCatalog("技能") }
                         menuRow("选择模板", icon: "rectangle.split.2x2", arrow: true) { state.loadCatalog("模板") }
+                        if state.showsLocalExtensionEntry {
+                            menuRow("本机扩展草稿 · 试用", icon: "puzzlepiece.extension") { state.startLocalExtensionComposer() }
+                        }
                         menuRow(state.showInlineTask ? "关闭派活" : "派活给 absent", icon: "at", arrow: true) { state.newAssignee = "absent"; state.showInlineTask.toggle(); state.inlineTaskError = ""; state.composerFocusRequest += 1 }
                     }.padding(DesignTokens.shellGap).frame(width: DesignTokens.composerMenuWidth)
                         .background(DesignTokens.shellSurface, in: RoundedRectangle(cornerRadius: DesignTokens.radiusCard))
@@ -1096,6 +1104,7 @@ private struct ChatTaskDetail: View {
             Divider()
             Text("执行者：\(task.assignee ?? "未指派") · 尝试次数：\(task.attempts)").font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.subText)
             if let lease = task.leaseExpires { Text("租约到期：\(Date(timeIntervalSince1970: lease).formatted())").font(DesignTokens.fontSmall) }
+            RoomTeamProgressCard(state: state, task: task)
             Text("五步时间线").font(DesignTokens.fontTitle)
             ForEach([("创建", "task_create"), ("认领", "task_claim"), ("执行", "run_start"), ("交活", "task_complete"), ("验收", "task_review")], id: \.1) { label, action in
                 let event = state.taskEvents.last { ($0["action"] as? String) == action }

@@ -14,9 +14,20 @@ final class HistoryCoordinator: ObservableObject {
     @Published private(set) var automatic = false
     @Published private(set) var status = ""
     @Published private(set) var health = WorkspaceSyncHealth()
+    @Published private(set) var catalogNeedsCheck = false
+    @Published private(set) var catalogAuditStatus = ""
+    @Published private(set) var canRememberVisibleCatalog = false
+    @Published private(set) var auditingCatalog = false
+    @Published private(set) var catalogAuditHasUncertainty = false
+    // A later list cannot prove an unacknowledged publication or its uploads
+    // never happened. Keep the warning for this opened space.
+    @Published private(set) var possibleUnconfirmedWrites = false
     private let uptime: () -> TimeInterval
     private var history: WorkspaceHistory?
+    private var catalogScope: String?
     private var operation: Task<Void, Never>?
+    private var catalogAudit: Task<Void, Never>?
+    private var catalogReview: HistoryGraph?
     private var timer: Task<Void, Never>?
     private var generation = UUID()
     private var reviewGeneration = UUID()
@@ -28,15 +39,25 @@ final class HistoryCoordinator: ObservableObject {
         reviewGeneration = UUID()
         timer?.cancel()
         operation?.cancel()
+        catalogAudit?.cancel()
+        catalogAudit = nil
+        catalogReview = nil
+        catalogAuditStatus = ""
+        canRememberVisibleCatalog = false
+        auditingCatalog = false
+        catalogAuditHasUncertainty = false
         timer = nil
         operation = nil
         busy = false
         automatic = false
         health.stop()
+        catalogNeedsCheck = false
+        possibleUnconfirmedWrites = false
         graph = nil
         cursor = nil
         root = nil
         history = nil
+        catalogScope = nil
         review = nil
         status = ""
     }
@@ -67,7 +88,10 @@ final class HistoryCoordinator: ObservableObject {
                     automatic = false
                     health.pause()
                 }
-                if let issue = error as? HistoryIssue { status = issue.localizedDescription }
+                if let issue = error as? HistoryIssue {
+                    if issue == .changed || issue == .missing { catalogNeedsCheck = true }
+                    status = issue.localizedDescription
+                }
                 else if let issue = error as? WorkspaceIssue { status = issue.localizedDescription }
                 else if let issue = error as? GoogleConnectionError { status = issue.localizedDescription }
                 else { status = "本次结果未确认。请先刷新核对，不会自动重试。" }
@@ -142,6 +166,7 @@ final class HistoryCoordinator: ObservableObject {
             let saved = try checkpoint(stream, session: session)
             guard saved.map({ listed.byID[$0.id] != nil }) ?? true else { throw HistoryIssue.missing }
             history = stream
+            catalogScope = stream.checkpointKey()
             root = chosen
             cursor = saved
             graph = listed
@@ -158,6 +183,7 @@ final class HistoryCoordinator: ObservableObject {
     }
 
     var requiresCheck: Bool {
+        if catalogNeedsCheck { return true }
         switch health.phase {
         case .waiting, .paused: return true
         default: return false
@@ -191,7 +217,7 @@ final class HistoryCoordinator: ObservableObject {
     }
 
     func sync(_ drive: PackDrive, _ state: AppState, _ session: PackTrialLaunch.Session, scheduled: Bool = false) {
-        guard review == nil, scheduled ? automatic : !requiresCheck else { return }
+        guard review == nil, !catalogNeedsCheck, scheduled ? automatic : !requiresCheck else { return }
         perform { [self] in
             try check(drive, session)
             try await synchronize(drive, state, session, scheduled: scheduled)
@@ -216,6 +242,13 @@ final class HistoryCoordinator: ObservableObject {
         }
     }
 
+    func refresh(_ drive: PackDrive, _ session: PackTrialLaunch.Session) {
+        guard !busy, !automatic, review == nil, let history else { return }
+        perform { [self] in
+            try await refreshListing(history) { try self.check(drive, session) }
+        }
+    }
+
     func recheckListing(_ stream: WorkspaceHistory, validate: @MainActor () throws -> Void) async throws {
         guard requiresCheck else { throw HistoryIssue.changed }
         timer?.cancel()
@@ -223,21 +256,85 @@ final class HistoryCoordinator: ObservableObject {
         automatic = false
         health.pause()
         let epoch = generation
-        status = "正在重新核对云端，不上传…"
+        try await refreshListing(stream, validate: validate)
+        guard epoch == generation else { throw CancellationError() }
+        health.stop()
+        status = possibleUnconfirmedWrites
+            ? "已重新读取云端目录，未上传。仍无法确认上次上传的全部结果。请核对版本；如需继续，请重新开启。"
+            : "已重新读取云端目录，未上传。请核对版本；如需继续备份，请重新开启。"
+    }
+
+    /// Independent from sync/restore. A local receipt cannot clear any other
+    /// safety gate or grant a newly approved backup, import or rollback.
+    func auditVisibleCatalog(_ drive: PackDrive, _ session: PackTrialLaunch.Session, remember: Bool = false) {
+        guard !busy, !automatic, !auditingCatalog, prefs.launch.session == session, let history
+        else { return }
+        let reviewed = remember && canRememberVisibleCatalog ? catalogReview : nil
+        guard !remember || reviewed != nil else { return }
+        let epoch = generation
+        catalogReview = nil
+        canRememberVisibleCatalog = false
+        auditingCatalog = true
+        catalogAuditHasUncertainty = true
+        catalogAuditStatus = "正在只读核对历史目录…"
+        catalogAudit = Task {
+            defer {
+                if generation == epoch { auditingCatalog = false; catalogAudit = nil }
+            }
+            do {
+                let result = try await history.auditCatalog(in: session, recording: reviewed) {
+                    guard generation == epoch, !busy, !automatic, review == nil
+                    else { throw CancellationError() }
+                    try check(drive, session)
+                }
+                guard generation == epoch else { return }
+                switch result.observation {
+                case .noReference:
+                    catalogAuditStatus = "本机没有可核实的旧对照。只能看到当前 \(result.graph.recordCount) 条记录，历史完整性未知。"
+                    catalogReview = result.graph
+                    canRememberVisibleCatalog = true
+                case .preserved(let prior, let added):
+                    catalogAuditHasUncertainty = false
+                    catalogAuditStatus = "仍可看到本机曾记住的 \(prior) 条记录，另见 \(added) 条。没有覆盖对照，也没有检查版本内容。"
+                case .remembered(let count):
+                    catalogAuditStatus = "已记住本次可见的 \(count) 条记录，仅作以后本机对照。不能证明过去记录完整或内容可恢复。"
+                }
+            } catch {
+                guard generation == epoch else { return }
+                if let failure = error as? HistoryCatalogPinIssue {
+                    catalogAuditStatus = failure.localizedDescription
+                } else if let failure = error as? HistoryIssue, failure == .changed {
+                    catalogAuditStatus = "可见目录已变化。未更新本机对照，请重新核对。"
+                } else {
+                    catalogAuditStatus = "未能核对。请检查原账号和连接；历史完整性未知。"
+                }
+            }
+        }
+    }
+
+    /// The production refresh button and the safety recheck use the same
+    /// read-only path. Refreshing an open space does not discard earlier pins.
+    func refreshListing(_ stream: WorkspaceHistory, validate: @MainActor () throws -> Void) async throws {
+        let scope = stream.checkpointKey()
+        guard catalogScope == nil || catalogScope == scope else { throw HistoryIssue.changed }
+        let epoch = generation
+        status = "正在核对云端目录，不上传…"
+        catalogNeedsCheck = true
         try validate()
         let listed = try await stream.list()
         try validate()
         guard epoch == generation else { throw CancellationError() }
         try validateListing(listed)
+        catalogScope = scope
         graph = listed
-        health.stop()
-        status = "已重新读取云端目录，未上传。请核对版本；如需继续备份，请重新开启。"
+        catalogNeedsCheck = false
+        status = "已刷新云端目录，未上传。"
     }
 
     // An incomplete listing must not be used to decide that an upload was lost.
-    private func validateListing(_ listed: HistoryGraph) throws {
+    private func validateListing(_ listed: HistoryGraph, retaining prior: HistoryGraph? = nil) throws {
         if let cursor, listed.byID[cursor.id] == nil { throw HistoryIssue.missing }
-        if let graph, !Set(graph.byID.keys).isSubset(of: Set(listed.byID.keys)) { throw HistoryIssue.changed }
+        if let observed = prior ?? graph, !listed.preservesCatalog(observed) { throw HistoryIssue.changed }
     }
 
     /// The production path and deterministic transport test share all phases.
@@ -246,7 +343,8 @@ final class HistoryCoordinator: ObservableObject {
     func runBackup(_ stream: WorkspaceHistory, scheduled: Bool,
                    validate: @MainActor () throws -> Void,
                    snapshot: @MainActor () async throws -> HistoryContent) async {
-        guard review == nil else { return }
+        let scope = stream.checkpointKey()
+        guard review == nil, !catalogNeedsCheck, catalogScope == nil || catalogScope == scope else { return }
         if !automatic {
             guard !scheduled, health.phase == .disabled else { return }
             health.start()
@@ -266,6 +364,8 @@ final class HistoryCoordinator: ObservableObject {
             let before = try await stream.list()
             try checkSession()
             try validateListing(before)
+            catalogScope = scope
+            graph = before
             stage = .exporting
             status = "正在读取本机快照…"
             let current = try await snapshot()
@@ -277,8 +377,8 @@ final class HistoryCoordinator: ObservableObject {
             try checkSession()
             let after = try await stream.list()
             try checkSession()
-            guard after.byID[saved.id] != nil, Set(before.byID.keys).isSubset(of: Set(after.byID.keys))
-            else { throw HistoryIssue.changed }
+            try validateListing(after, retaining: before)
+            guard after.byID[saved.id] != nil else { throw HistoryIssue.changed }
             save(saved, stream)
             graph = after
             health.finish(ticket, at: uptime())
@@ -294,6 +394,9 @@ final class HistoryCoordinator: ObservableObject {
         } catch {
             guard epoch == generation else { return }
             health.finish(ticket, failure: WorkspaceSyncStatus.failure(error, stage: stage), at: uptime())
+            if stage == .publishing { possibleUnconfirmedWrites = true }
+            // A normal bounded retry is still allowed after a failed read.
+            // The status model blocks estimates while waiting or paused.
             status = WorkspaceSyncStatus.detail(error, stage: stage)
         }
         if case .paused = health.phase {
@@ -304,12 +407,16 @@ final class HistoryCoordinator: ObservableObject {
     }
 
     func inspect(_ id: String, drive: PackDrive, state: AppState, session: PackTrialLaunch.Session) {
+        guard !requiresCheck else { return }
         let request = inspectionTicket()
         perform { [self] in
             guard let history else { throw HistoryIssue.missing }
             try check(drive, session)
             status = "正在下载并核对…"
             let latest = try await history.list()
+            try check(drive, session)
+            try validateListing(latest)
+            graph = latest
             let current = try await HistoryContent(export: state.exportWorkspace(session))
             let result = try await history.review(id, graph: latest, local: current, cursor: cursor)
             try check(drive, session)
@@ -334,7 +441,7 @@ final class HistoryCoordinator: ObservableObject {
     }
 
     func apply(_ confirmation: Confirmation, drive: PackDrive, state: AppState, session: PackTrialLaunch.Session) {
-        guard let preview = review, preview.operation == confirmation.operation else { return }
+        guard !requiresCheck, let preview = review, preview.operation == confirmation.operation else { return }
         let action = confirmation.action
         perform { [self] in
             guard let history else { throw HistoryIssue.missing }
@@ -349,6 +456,8 @@ final class HistoryCoordinator: ObservableObject {
             // Re-snapshot after the network read. No suspension from the last
             // composer/state check to the actual local write.
             let latest = try await history.list()
+            try check(drive, session)
+            try validateListing(latest)
             let authorization: WorkspaceRecovery.Authorization?
             if action == .resolve {
                 authorization = nil
@@ -369,11 +478,23 @@ final class HistoryCoordinator: ObservableObject {
                   state.lastSeenByRoom == current.header.seen else { throw HistoryIssue.changed }
             switch action {
             case .resolve:
-                let id = try await history.resolve(preview, graph: latest, current: current, cursor: cursor)
-                let after = try await history.list()
-                try check(drive, session)
-                guard after.byID[id] != nil, Set(latest.byID.keys).isSubset(of: Set(after.byID.keys))
-                else { throw HistoryIssue.changed }
+                let id: String
+                let after: HistoryGraph
+                let epoch = generation
+                do {
+                    graph = latest
+                    id = try await history.resolve(preview, graph: latest, current: current, cursor: cursor)
+                    after = try await history.list()
+                    try check(drive, session)
+                    try validateListing(after, retaining: latest)
+                    guard after.byID[id] != nil else { throw HistoryIssue.changed }
+                } catch {
+                    if generation == epoch {
+                        possibleUnconfirmedWrites = true
+                        catalogNeedsCheck = true
+                    }
+                    throw error
+                }
                 graph = after
                 if try preview.content.baseline() == preview.local {
                     save(HistoryCursor(id: id, baseline: preview.local), history)
@@ -451,11 +572,23 @@ struct WorkspaceHistoryPanel: View {
                             Button("立即增量备份并刷新") { coordinator.sync(drive, state, session) }
                         } else {
                             Button("开启本次会话增量备份…") { newSpace = false; authorize = true }
-                            Button("刷新版本") { coordinator.open(root, drive: drive, state: state, session: session) }
+                            Button("刷新版本（不上传）") { coordinator.refresh(drive, session) }
                         }
                     }.disabled(coordinator.busy)
                 }
                 WorkspaceRetentionStatus(coordinator: coordinator, graph: graph)
+                HStack {
+                    Button("核对曾见目录（不上传）") { coordinator.auditVisibleCatalog(drive, session) }
+                    if coordinator.canRememberVisibleCatalog {
+                        Button("记住本次可见清单（仅本机）") {
+                            coordinator.auditVisibleCatalog(drive, session, remember: true)
+                        }
+                    }
+                }.disabled(coordinator.busy || coordinator.automatic || coordinator.auditingCatalog
+                           || coordinator.review != nil)
+                if !coordinator.catalogAuditStatus.isEmpty {
+                    Text(coordinator.catalogAuditStatus).font(.caption).textSelection(.enabled)
+                }
                 versions(graph).disabled(coordinator.busy || coordinator.requiresCheck)
             } else {
                 HStack {

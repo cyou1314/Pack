@@ -6,11 +6,13 @@ import XCTest
 private actor LongTaskSecrets: AgentSecretBackend {
     private var entries: [String: Data] = [:]
     private var lockedOnce = false
+    private(set) var readCount = 0
 
     func lockNextRead() { lockedOnce = true }
 
     func insert(account: String, secret: Data) { entries[account] = secret }
     func read(account: String) throws -> Data {
+        readCount += 1
         if lockedOnce {
             lockedOnce = false
             throw AgentVaultError.keychainFailure(errSecInteractionNotAllowed)
@@ -162,6 +164,123 @@ final class AgentLongTaskQueueTests: XCTestCase {
             try JSONEncoder().encode(saved).write(to: destination.appendingPathComponent("queued.json"),
                                                   options: .withoutOverwriting)
         }
+    }
+
+    /// Real queue/journal/ledger on two packaged trial workspaces. The only
+    /// transport and credentials supplied here are in-memory fixtures. Python
+    /// runs each phase in a fresh process and checks the isolated witnesses.
+    func testPackagedUncertainDispatchCopy() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let folder = env["PACK_TEST_JOURNAL_ROOT"], let phase = env["PACK_TEST_UNCERTAIN_PHASE"] else {
+            throw XCTSkip("requires two temporary packaged workspaces")
+        }
+        let root = URL(fileURLWithPath: folder, isDirectory: true)
+        guard root.lastPathComponent.hasPrefix("pack-trial-zero-cost-"),
+              phase == "source" || phase == "destination" else { throw AgentLongTaskError.storage }
+        let source = phase == "source"
+        let workspace = root.appendingPathComponent(source ? "uncertain-source" : "uncertain-destination",
+                                                    isDirectory: true)
+        let instance = try String(contentsOf: workspace.appendingPathComponent(".pack-trial-id"), encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard instance.utf8.count == 32 else { throw AgentLongTaskError.storage }
+        let directory = workspace.appendingPathComponent("Agents", isDirectory: true)
+        if source {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+        }
+
+        let registry = try AgentRegistryStore(directory: directory)
+        let secrets = LongTaskSecrets()
+        let vault = AgentCredentialVault(backend: secrets)
+        let clock = LongTaskClock()
+        let provider = LongTaskProvider(clock: clock, uncertainCall: source ? 2 : nil)
+        let profile: AgentProfile
+        if source {
+            let id = UUID()
+            profile = AgentProfile(id: id, providerID: "openai", displayName: "Synthetic restored read-only",
+                mode: .officialAPI, modelID: "gpt-6.2-sol", credentialReference: .forProfile(id: id, mode: .officialAPI),
+                contextBoundary: .packWorkspace, memoryBoundary: .packManaged)
+            try await registry.provisionAPIProfile(profile, apiKey: "synthetic-long-task-key", vault: vault)
+        } else {
+            let profiles = await registry.list()
+            XCTAssertEqual(profiles.count, 1)
+            profile = try XCTUnwrap(profiles.first)
+            let onDisk = try AgentLongTaskStore(root: directory).load()
+            XCTAssertEqual(onDisk.count, 1)
+            let imported = try XCTUnwrap(onDisk.values.first)
+            XCTAssertEqual(imported.requiresDispatchAuthority, true)
+            XCTAssertEqual(imported.state, .paused)
+            XCTAssertNil(imported.retry)
+            // A deliberately usable, matching local fixture credential
+            // cannot give this backup copy authority.
+            try await vault.insert("synthetic-destination-local-key", for: profile)
+        }
+        let fixture = Fixture(root: directory, profile: profile, registry: registry,
+                              vault: vault, secrets: secrets, provider: provider, clock: clock)
+        let queue = try fixture.workspace().queue
+        let readsBefore = await secrets.readCount
+        await queue.restore()
+        let jobID: UUID
+        if source {
+            jobID = try await queue.approve(fixture.review(queue))
+            await queue.setOnline(true)
+            await queue.waitForWorker()
+        } else {
+            let restoredSnapshot = try await snapshot(queue)
+            jobID = restoredSnapshot.id
+            await queue.setOnline(true)
+            let attempts: [(Int64?, Bool)] = [(nil, false), (nil, true), (7_000_000, true)]
+            for (budget, renew) in attempts {
+                do {
+                    try await queue.resume(jobID, newBudget: budget, renewDeadline: renew)
+                    XCTFail("Restoring data must not restore dispatch permission")
+                } catch is WorkspaceDispatchEscrow.RestoredTaskBlocked {}
+            }
+            await queue.waitForWorker()
+        }
+        let delivery = try await queue.delivery(jobID)
+        // Import initializes paused; local startup projects the existing
+        // unknown journal event into needsReview, not dispatch permission.
+        XCTAssertEqual(delivery.snapshot.phase, .needsReview)
+        XCTAssertEqual(delivery.snapshot.restoredReadOnly, !source)
+        XCTAssertEqual(delivery.items.map(\.evidence), source ? [.saved, .uncertain, .notSent] :
+                                                              [.saved, .uncertain, .unverified])
+        guard delivery.items.count == 3 else { throw AgentLongTaskError.storage }
+        let reservations = await queue.costs(jobID: jobID)
+        let hold = try XCTUnwrap(reservations.first { $0.executionID == delivery.items[1].id })
+        XCTAssertEqual(hold.state, .unknown)
+        XCTAssertGreaterThan(hold.reservedMicrosUSD, 0)
+        XCTAssertEqual(delivery.items[1].heldMicrosUSD, hold.reservedMicrosUSD)
+        XCTAssertNil(delivery.items[2].heldMicrosUSD)
+        let report = try await queue.report(jobID)
+        XCTAssertTrue(report.contains("Result 1"))
+        XCTAssertTrue(report.contains("可能已提交，费用待核"))
+        if !source {
+            XCTAssertTrue(delivery.next.contains("不能续跑"))
+            XCTAssertFalse(report.contains("尚未发送"))
+        }
+
+        let calls = await provider.calls
+        let ordinals = calls.compactMap { body in
+            (1...3).first { body.contains(String(format: "SYNTHETIC-ITEM-%02d", $0)) }
+        }
+        let readsAfter = await secrets.readCount
+        let reads = readsAfter - readsBefore
+        XCTAssertEqual(ordinals.count, calls.count)
+        XCTAssertEqual(ordinals, source ? [1, 2] : [])
+        if !source { XCTAssertEqual(reads, 0) }
+        struct Witness: Encodable {
+            let workspace: String
+            let job: UUID
+            let steps: [UUID]
+            let ordinals: [Int]
+            let keyReads: Int
+            let heldMicros: Int64
+        }
+        let witness = Witness(workspace: instance, job: jobID, steps: delivery.items.map(\.id),
+                              ordinals: ordinals, keyReads: reads, heldMicros: hold.reservedMicrosUSD)
+        try JSONEncoder().encode(witness).write(to: root.appendingPathComponent("uncertain-" + phase + ".json"),
+                                               options: .withoutOverwriting)
     }
 
     func testImportedPaidQueueCannotResumeEvenWithCredentialsOrAnEmptyCheckpoint() async throws {
@@ -416,6 +535,8 @@ final class AgentLongTaskQueueTests: XCTestCase {
         try await reopened.skipUncertain(id)
         let skipped = try await reopened.report(id)
         XCTAssertTrue(skipped.contains("1. Source-01.md（已跳过） · 发送前已取消"))
+        XCTAssertFalse(skipped.contains("第 1 项已跳过，费用仍待核"))
+        XCTAssertFalse(skipped.contains("可从第 2 项继续"))
         let calls = await fixture.provider.calls
         XCTAssertTrue(calls.isEmpty)
     }
@@ -443,6 +564,19 @@ final class AgentLongTaskQueueTests: XCTestCase {
         XCTAssertEqual(skipped.snapshot.phase, .paused)
         XCTAssertTrue(skipped.next.contains("从第 3 项继续") && skipped.next.contains("可能产生费用"))
         XCTAssertEqual(skipped.items.map(\.evidence), [.saved, .uncertain, .notSent])
+        XCTAssertTrue(skipped.next.contains("第 2 项已跳过，费用仍待核"))
+        XCTAssertTrue(skipped.next.contains("查服务商记录和账单") && skipped.next.contains("不要重发该项"))
+        XCTAssertTrue(skipped.next.contains("从第 3 项继续（尚未发送）"))
+        let afterSkip = try fixture.workspace().queue
+        await afterSkip.restore()
+        let restoredSheet = try await afterSkip.delivery(id)
+        XCTAssertEqual(restoredSheet.next, skipped.next)
+        let exported = try await afterSkip.report(id)
+        XCTAssertTrue(exported.contains(skipped.next))
+        let beforeResumeCalls = await fixture.provider.calls
+        XCTAssertEqual(beforeResumeCalls, prior)
+        let beforeResumeCosts = await afterSkip.costs(jobID: id)
+        XCTAssertEqual(beforeResumeCosts.filter { $0.state == .unknown }.count, 1)
         try await reopened.resume(id)
         await reopened.waitForWorker()
         let final = try await snapshot(reopened)

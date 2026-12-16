@@ -115,6 +115,9 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
                 ready.replace("port")
 
     with socket.socket() as listener:
+        # Adjacent XCTest cases use the same pinned trial port after full
+        # shutdown. Allow TIME_WAIT reuse, never a second listening socket.
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind(("127.0.0.1", 8794))
         app = hub.build_server().http_app(path="/mcp", transport="streamable-http")
         config = uvicorn.Config(app, log_level="warning", timeout_graceful_shutdown=2)
@@ -661,6 +664,51 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         } catch is HubError { }
     }
 
+    func testExtensionPublicationReceiptRequiresExactScopeVersionAndOperation() throws {
+        let client = HubClient(cfg: .init(hubUrl: "http://127.0.0.1:8794/mcp", token: "fixture", ownerToken: nil))
+        let scope = AgentExtensionSubmissionScope(instanceID: String(repeating: "a", count: 32),
+                                                  ownerID: 7, roomID: 11)
+        let reference = String(repeating: "b", count: 32) + ":1@" + String(repeating: "c", count: 40)
+        let operation = String(repeating: "d", count: 32)
+        let raw: [String: Any] = ["instance_id": scope.instanceID, "owner_id": scope.ownerID, "room_id": scope.roomID]
+        let receipt: [String: Any] = ["room_id": scope.roomID, "submission_scope": raw, "workflow_ref": reference,
+                                      "operation_id": operation, "message_id": 99]
+        XCTAssertEqual(try client.confirmedExtensionInputID(receipt, scope: scope, reference: reference,
+                                                            operationID: operation), 99)
+        for field in ["submission_scope", "workflow_ref", "operation_id", "message_id", "room_id"] {
+            var missing = receipt
+            missing.removeValue(forKey: field)
+            XCTAssertThrowsError(try client.confirmedExtensionInputID(missing, scope: scope, reference: reference,
+                                                                       operationID: operation))
+        }
+        for (field, value) in [("room_id", 12), ("owner_id", 8), ("instance_id", String(repeating: "f", count: 32))]
+            as [(String, Any)] {
+            var changed = receipt
+            var wrong = raw
+            wrong[field] = value
+            changed["submission_scope"] = wrong
+            XCTAssertThrowsError(try client.confirmedExtensionInputID(changed, scope: scope, reference: reference,
+                                                                       operationID: operation))
+        }
+        XCTAssertThrowsError(try client.confirmedExtensionInputID(receipt, scope: scope, reference: "wrong",
+                                                                   operationID: operation))
+        XCTAssertThrowsError(try client.confirmedExtensionInputID(receipt, scope: scope, reference: reference,
+                                                                   operationID: "wrong"))
+    }
+
+    private func reviewedRelease(owner: HubClient, scope: AgentExtensionSubmissionScope, current: AgentRoomExtension?,
+                                 version: AgentWorkflowVersion?, restoring: Bool = false)
+        async throws -> (ticket: AgentExtensionReleaseTicket, proof: HubClient.ExtensionReleaseProof) {
+        let family = try XCTUnwrap(version?.template.familyKey ?? current?.familyKey)
+        let review = try AgentExtensionReleaseReview(scope: scope, family: family,
+                                                     current: current, version: version, restoring: restoring)
+        XCTAssertThrowsError(try review.approve(checked: [], scope: scope, current: current, version: version))
+        let proof = try await owner.prepareRoomExtension(review)
+        let ticket = try review.approve(checked: Set(review.acknowledgements.indices), scope: scope,
+                                        current: current, version: version)
+        return (ticket, proof)
+    }
+
     private func verifyExtensionRoomFlow(owner: HubClient, dispatcher: HubClient,
                                          pair: @escaping AgentCollaborationWorkspace.Pair,
                                          roomID: Int, directory: URL, secrets: CollaborationFixtureSecrets,
@@ -673,17 +721,18 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let fields = try XCTUnwrap(original.extensionConfig?.inputFields)
         let body = try original.extensionSource(values: [fields[0].id: "EXTENSION_FORM_FIXTURE ACTUAL_RUN_INPUT",
                                                          fields[1].id: "Cite the source"])
-        let initial = try await owner.roomExtensions(roomID: roomID)
+        let (initial, submissionScope) = try await owner.scopedRoomExtensions(roomID: roomID, requireReleaseChecks: true)
         XCTAssertTrue(initial.isEmpty)
         do {
-            _ = try await owner.postExtensionInput(roomID: roomID, reference: first.id, operationID: UUID(), body: body)
+            _ = try await owner.postExtensionInput(roomID: roomID, reference: first.id, operationID: UUID(),
+                                                    body: body, scope: submissionScope)
             XCTFail("A saved extension must be enabled before a user can launch it")
         } catch is HubError { }
 
-        let active = try await owner.setRoomExtension(roomID: roomID, familyKey: original.familyKey,
-                                                      reference: first.id, expected: nil)
+        let firstTicket = try await reviewedRelease(owner: owner, scope: submissionScope, current: nil, version: first)
+        let active = try await owner.setRoomExtension(firstTicket.ticket, proof: firstTicket.proof)
         XCTAssertEqual(active.activeReference, first.id)
-        let (_, submissionScope) = try await owner.scopedRoomExtensions(roomID: roomID)
+        XCTAssertEqual(active.releaseRevision, 1)
         let intent = try await AgentExtensionSubmissionStore(directory: directory)
             .stage(scope: submissionScope, reference: first.id, body: body)
         let operation = intent.id
@@ -706,14 +755,19 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         XCTAssertEqual(source, replayed)
         do {
             _ = try await owner.postExtensionInput(roomID: roomID, reference: first.id,
-                                                   operationID: operation, body: body + " changed")
+                                                   operationID: operation, body: body + " changed",
+                                                   scope: submissionScope)
             XCTFail("A repeated form submission must match the original body")
         } catch is HubError { }
 
         // An inactive version vanishes from the normal list, but the local
         // intent can still find the exact receipt without posting another form.
-        _ = try await owner.setRoomExtension(roomID: roomID, familyKey: original.familyKey,
-                                            reference: nil, expected: first.id)
+        let stopTicket = try await reviewedRelease(owner: owner, scope: submissionScope, current: active, version: nil)
+        let disabled = try await owner.setRoomExtension(stopTicket.ticket, proof: stopTicket.proof)
+        do {
+            _ = try await owner.setRoomExtension(firstTicket.ticket, proof: firstTicket.proof)
+            XCTFail("An old approval cannot overwrite a changed rollback slot")
+        } catch is HubError { }
         let inactive = try await owner.roomExtensionSubmissions(roomID: roomID)
         XCTAssertTrue(inactive.isEmpty)
         let pendingLocal = try await reopened.intents(scope: submissionScope)
@@ -729,8 +783,9 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
                 reference: first.id, scope: wrongOwner)
             XCTFail("A receipt must stay scoped to its original owner")
         } catch is HubError {}
-        _ = try await owner.setRoomExtension(roomID: roomID, familyKey: original.familyKey,
-                                            reference: first.id, expected: nil)
+        let reenableTicket = try await reviewedRelease(owner: owner, scope: submissionScope, current: disabled, version: first,
+                                                  restoring: true)
+        let reenabled = try await owner.setRoomExtension(reenableTicket.ticket, proof: reenableTicket.proof)
 
         // Recover the committed message from the Hub without using the launch's operation ID.
         let listed = try await owner.roomExtensionSubmissions(roomID: roomID)
@@ -775,13 +830,13 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
 
         let waitingInput = try original.extensionSource(values: [fields[0].id: "Paused before reservation"])
         let waitingID = try await owner.postExtensionInput(roomID: roomID, reference: first.id,
-                                                           operationID: UUID(), body: waitingInput)
+                                                           operationID: UUID(), body: waitingInput, scope: submissionScope)
         var revision = AgentExtensionDraft(from: original)
         revision.inputFields[2].defaultValue = "English"
         revision.outputSections[1].title = "Sources"
         let second = try await privateCatalog.savePrivate(revision)
-        let switched = try await owner.setRoomExtension(roomID: roomID, familyKey: original.familyKey,
-                                                        reference: second.id, expected: first.id)
+        let switchTicket = try await reviewedRelease(owner: owner, scope: submissionScope, current: reenabled, version: second)
+        let switched = try await owner.setRoomExtension(switchTicket.ticket, proof: switchTicket.proof)
         XCTAssertEqual(switched.previousReference, first.id)
         let whileInactive = try await owner.roomExtensionSubmissions(roomID: roomID)
         XCTAssertTrue(whileInactive.isEmpty)
@@ -819,7 +874,7 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let newInput = try second.template.extensionSource(values: [fields[0].id: "EXTENSION_MALFORMED_FIXTURE"])
         XCTAssertTrue(newInput.contains("【输出语言】\nEnglish"))
         let newSource = try await owner.postExtensionInput(roomID: roomID, reference: second.id,
-                                                           operationID: UUID(), body: newInput)
+                                                           operationID: UUID(), body: newInput, scope: submissionScope)
         let newPlan = try await owner.reserveCollaboration(room: "pack-main", sourceMessageID: newSource,
             mode: "focus", leader: "fixture-agent", workers: [], reviewer: "", maxCalls: 1, workflowRef: second.id)
         let requests = try workflowRequests(second.template, plan: newPlan, inputs: ["answer": newInput])
@@ -839,9 +894,11 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let returned = try await owner.readCollaboration(runID: malformed.runID)
         XCTAssertTrue(returned.returnedForRevision)
 
-        let restored = try await owner.setRoomExtension(roomID: roomID, familyKey: original.familyKey,
-                                                        reference: switched.previousReference, expected: second.id)
+        let rollbackTicket = try await reviewedRelease(owner: owner, scope: submissionScope, current: switched, version: first,
+                                                  restoring: true)
+        let restored = try await owner.setRoomExtension(rollbackTicket.ticket, proof: rollbackTicket.proof)
         XCTAssertEqual(restored.activeReference, first.id)
+        XCTAssertEqual(restored.releaseRevision, 5)
         let resumed = try await owner.roomExtensionSubmissions(roomID: roomID)
         XCTAssertEqual(resumed.map(\.id), [waitingID])
         _ = try await owner.call(name: "message_delete", args: ["message_id": waitingID])
@@ -856,7 +913,7 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let restoredInput = try restoredTemplate.template.extensionSource(values: [fields[0].id: "Rollback fixture"])
         XCTAssertTrue(restoredInput.contains("【输出语言】\n中文"))
         _ = try await owner.postExtensionInput(roomID: roomID, reference: restoredTemplate.id,
-                                               operationID: UUID(), body: restoredInput)
+                                               operationID: UUID(), body: restoredInput, scope: submissionScope)
     }
 
     private func verifyGitHubReviewFlow(owner: HubClient, pair: @escaping AgentCollaborationWorkspace.Pair,
@@ -876,8 +933,9 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let pinned = try await catalog.version(reference: saved.id)
         let schemas = await repository.writtenSchemas
         XCTAssertEqual(schemas, [4])
-        _ = try await owner.setRoomExtension(roomID: roomID, familyKey: pinned.template.familyKey,
-                                            reference: pinned.id, expected: nil)
+        let (_, scope) = try await owner.scopedRoomExtensions(roomID: roomID, requireReleaseChecks: true)
+        let ticket = try await reviewedRelease(owner: owner, scope: scope, current: nil, version: pinned)
+        _ = try await owner.setRoomExtension(ticket.ticket, proof: ticket.proof)
 
         let fixture = AgentGitHubReviewFixture()
         let linkField = try XCTUnwrap(pinned.template.extensionConfig?.githubReview?.linkFieldID)
@@ -895,7 +953,7 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let body = try pinned.template.extensionSource(values: values, preparation: prepared)
         let beforeApproval = await provider.calls
         let source = try await owner.postExtensionInput(roomID: roomID, reference: pinned.id,
-                                                        operationID: UUID(), body: body)
+                                                        operationID: UUID(), body: body, scope: scope)
         let original = try await owner.readExtensionSubmission(roomID: roomID, messageID: source, reference: pinned.id)
         XCTAssertEqual(original, body)
         let plan = try await owner.reserveCollaboration(room: "pack-main", sourceMessageID: source,
@@ -940,6 +998,238 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
             let text = try XCTUnwrap(template.prompt(role: step.role, source: input))
             return (step.key, AgentChatRequest(messages: [.init(role: .user, text: text)]))
         })
+    }
+
+    @MainActor
+    func testOfflineCustomerDigestFromChatToReviewedActivationAndWithdrawal() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard environment["GITHUB_ACTIONS"] == "true" || environment["PACK_TEST_COLLABORATION_E2E"] == "1" else {
+            throw XCTSkip("Requires the Hub Python dependencies and a free isolated loopback port.")
+        }
+        let id = "pack-offline-customer-" + UUID().uuidString
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(id, isDirectory: true)
+        let hubDirectory = directory.appendingPathComponent("Hub", isDirectory: true)
+        let trial = directory.appendingPathComponent("Trial", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer {
+            UserDefaults(suiteName: id)?.removePersistentDomain(forName: id)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        for folder in [hubDirectory, trial] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+        }
+        let hubSource = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("hub")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["python3", "-c", Self.hubFixture, hubSource.path]
+        process.currentDirectoryURL = hubDirectory
+        process.environment = ["PATH": environment["PATH"] ?? "/usr/bin:/bin", "HOME": hubDirectory.path,
+                               "PYTHONDONTWRITEBYTECODE": "1", "PACK_COLLABORATION_EXECUTOR_TRANSPORT": "1"]
+        try process.run()
+        defer {
+            if process.isRunning { process.terminate() }
+            process.waitUntilExit()
+        }
+        let endpoint = try await fixtureEndpoint(hubDirectory, process: process)
+        XCTAssertEqual(endpoint, PackTrialLaunch.hubURL)
+        let dispatcherToken = try String(contentsOf: hubDirectory.appendingPathComponent(".dispatcher_token"),
+                                         encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let dispatcher = HubClient(cfg: .init(hubUrl: endpoint, token: dispatcherToken, ownerToken: nil))
+        let registration = try await dispatcher.call(name: "member_register", args: ["name": "owner"])
+        let ownerToken = try XCTUnwrap(registration["token"] as? String)
+
+        let state = AppState()
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: id))
+        state.loadWorkspaceDrafts(from: PackPreferences(launch: .trial(.init(workspace: trial, id: id)), store: defaults))
+        XCTAssertTrue(state.installInitialClients(.init(hubUrl: endpoint, token: dispatcherToken, ownerToken: ownerToken)))
+        await state.refresh()
+        let target = try XCTUnwrap(state.agentReplyTarget())
+        let owner = try state.collaborationClient(for: target)
+        let initialMessages = state.messages.map(\.id)
+        let beforeTasks = try await dispatcher.call(name: "task_list", args: ["room": target.room])
+        let beforeTaskIDs = try XCTUnwrap(beforeTasks["tasks"] as? [[String: Any]]).compactMap { $0["id"] as? Int }
+        let (empty, scope) = try await owner.scopedRoomExtensions(roomID: target.roomID, requireReleaseChecks: true)
+        XCTAssertTrue(empty.isEmpty)
+
+        // The production in-room draft route; no model/profile/Keychain call.
+        let ordinary = "请保留普通群聊草稿"
+        state.draftMessage = ordinary
+        state.startLocalExtensionComposer()
+        let slot = try XCTUnwrap(state.extensionChatComposer)
+        state.editLocalExtensionText("帮我起草客户进度日报扩展", composerID: slot.id)
+        state.submitLocalExtensionDraft(composerID: slot.id)
+        let preview = try XCTUnwrap(state.extensionChatPreview)
+        XCTAssertTrue(state.isCurrentExtensionChatPreview(preview))
+        let sources = try XCTUnwrap(preview.planDemo)
+        XCTAssertEqual(sources.sources.map(\.connector), ["Notion", "Google Drive"])
+        XCTAssertTrue(sources.conflictingDates)
+        XCTAssertTrue(sources.deliverySample.contains("未发送到任何群聊"))
+        XCTAssertTrue(preview.rehearsal.disclosures.contains { $0.contains("另行确认模型与费用") })
+        XCTAssertEqual(state.workspaceHeader("offline-customer").drafts, [target.room: ordinary])
+
+        // Clipboard is explicitly requested twice (prepare, then copy).
+        // Exercise the actual local Hub opening check, never NSPasteboard.
+        var copied: [String] = []
+        let copyCheck = try await state.prepareExtensionClipboard(preview)
+        XCTAssertTrue(copied.isEmpty)
+        XCTAssertEqual(copyCheck.room, target.room)
+        XCTAssertEqual(copyCheck.ownerID, scope.ownerID)
+        for changed in [
+            AgentExtensionSubmissionScope(instanceID: scope.instanceID, ownerID: scope.ownerID + 1, roomID: scope.roomID),
+            AgentExtensionSubmissionScope(instanceID: String(repeating: "f", count: 32),
+                                          ownerID: scope.ownerID, roomID: scope.roomID),
+            AgentExtensionSubmissionScope(instanceID: scope.instanceID, ownerID: scope.ownerID, roomID: scope.roomID + 1)
+        ] {
+            do {
+                try await state.copyExtensionClipboard(preview, checked: copyCheck, read: { _ in
+                    await Task.yield()
+                    return changed
+                }, write: { copied.append($0); return true })
+                XCTFail("A changed owner, Hub instance or room must not reach the clipboard")
+            } catch AgentExtensionClipboardError.stale { }
+        }
+        XCTAssertTrue(copied.isEmpty)
+        try await state.copyExtensionClipboard(preview, checked: copyCheck) { copied.append($0); return true }
+        let text = try XCTUnwrap(copied.first)
+        XCTAssertEqual(copied.count, 1)
+        XCTAssertTrue(text.contains("客户进度日报"))
+        XCTAssertTrue(text.contains("Notion 摘录（手填）"))
+        XCTAssertTrue(text.contains("群提醒草稿"))
+        for excluded in [preview.text, scope.instanceID, ownerToken, dispatcherToken, PrivateExtensionGitHubFixture.token,
+                         "合成 Notion 页面", "demo-notion-status", "12 月 18 日", "12 月 19 日",
+                         "review_proof", "operation_id", "https://", "Bearer"] {
+            XCTAssertFalse(text.contains(excluded))
+        }
+        XCTAssertNil(AgentExtensionChatIntent.clipboardDescription(for: preview.text + "：带真实客户资料"))
+
+        // The catalog's injected in-memory transport replaces all GitHub
+        // I/O. No connector credentials, provider or reminder are configured.
+        let fixtureCatalog = PrivateExtensionGitHubFixture()
+        let catalog = try await fixtureCatalog.connect()
+        let initialWrites = await fixtureCatalog.writes
+        XCTAssertEqual(initialWrites, 0)
+        let notInstalled = try await owner.roomExtensions(roomID: target.roomID)
+        XCTAssertTrue(notInstalled.isEmpty)
+        let first = try await catalog.savePrivate(preview.draft)
+        XCTAssertEqual(first.template.familyKey, preview.template.familyKey)
+        let separatelySaved = try await owner.roomExtensions(roomID: target.roomID)
+        XCTAssertTrue(separatelySaved.isEmpty, "Saving a version must not enable it")
+        state.closeLocalExtensionPreview(preview, clearText: true)
+        state.stopLocalExtensionComposer()
+        XCTAssertEqual(state.draftMessage, ordinary)
+        do {
+            try await state.copyExtensionClipboard(preview, checked: copyCheck) { copied.append($0); return true }
+            XCTFail("Closing the preview invalidates the copy confirmation")
+        } catch AgentExtensionClipboardError.stale { }
+        XCTAssertEqual(copied.count, 1)
+
+        let permission = try AgentExtensionReleaseReview(scope: scope, family: first.template.familyKey,
+                                                         current: nil, version: first)
+        let proof = try await owner.prepareRoomExtension(permission)
+        let checks = Set(permission.acknowledgements.indices)
+        let withheld = try XCTUnwrap(checks.first)
+        XCTAssertThrowsError(try permission.approve(checked: checks.subtracting([withheld]), scope: scope,
+                                                     current: nil, version: first))
+        let stillNotInstalled = try await owner.roomExtensions(roomID: target.roomID)
+        XCTAssertTrue(stillNotInstalled.isEmpty, "Issuing a proof must not enable anything")
+        let ticket = try permission.approve(checked: checks, scope: scope, current: nil, version: first)
+        let active = try await owner.setRoomExtension(ticket, proof: proof)
+        XCTAssertEqual(active.activeReference, first.id)
+        XCTAssertEqual(active.releaseRevision, 1)
+
+        var revision = AgentExtensionDraft(from: first.template)
+        revision.name = "客户进度日报 · 核对版"
+        let second = try await catalog.savePrivate(revision)
+        let switchReview = try await reviewedRelease(owner: owner, scope: scope, current: active, version: second)
+        let updated = try await owner.setRoomExtension(switchReview.ticket, proof: switchReview.proof)
+        XCTAssertEqual(updated.activeReference, second.id)
+        XCTAssertEqual(updated.previousReference, first.id)
+        let reopened = try await catalog.version(reference: first.id)
+        let restore = try await reviewedRelease(owner: owner, scope: scope, current: updated,
+                                                version: reopened, restoring: true)
+        let restored = try await owner.setRoomExtension(restore.ticket, proof: restore.proof)
+        XCTAssertEqual(restored.activeReference, first.id)
+        XCTAssertEqual(restored.previousReference, second.id)
+        let stop = try await reviewedRelease(owner: owner, scope: scope, current: restored, version: nil)
+        let disabled = try await owner.setRoomExtension(stop.ticket, proof: stop.proof)
+        XCTAssertNil(disabled.activeReference)
+        XCTAssertEqual(disabled.previousReference, first.id)
+        XCTAssertEqual(disabled.releaseRevision, 4)
+
+        // Retraction changes the room pin, not the catalog or history.
+        let original = try await catalog.version(reference: first.id)
+        let newer = try await catalog.version(reference: second.id)
+        XCTAssertEqual(original, first)
+        XCTAssertEqual(newer, second)
+        let writes = await fixtureCatalog.writes
+        XCTAssertEqual(writes, 2)
+        await state.refresh()
+        XCTAssertEqual(state.messages.map(\.id), initialMessages)
+        let afterTasks = try await dispatcher.call(name: "task_list", args: ["room": target.room])
+        let afterTaskIDs = try XCTUnwrap(afterTasks["tasks"] as? [[String: Any]]).compactMap { $0["id"] as? Int }
+        XCTAssertEqual(afterTaskIDs, beforeTaskIDs, "Release management must create no provider or scheduler tasks")
+        print("PASS offline customer journey: chat draft, two synthetic sources, manual approval, pinned update, rollback and disable; no messages or tasks")
+
+        // A second, independent positive case uses the actual short-drama
+        // blueprint and the same clipboard entry point. These are sentinels
+        // in the ordinary draft, not supplied to the template or read from disk.
+        let markers = ["fixture-script-" + UUID().uuidString, "fixture-prompt-" + UUID().uuidString,
+                       "/fixture-only/private-story-board.txt", "fixture-review-proof-" + UUID().uuidString]
+        state.draftMessage = markers.joined(separator: "\n")
+        state.startLocalExtensionComposer()
+        let nextSlot = try XCTUnwrap(state.extensionChatComposer)
+        state.editLocalExtensionText("帮我起草短剧资产核对扩展", composerID: nextSlot.id)
+        state.submitLocalExtensionDraft(composerID: nextSlot.id)
+        let nextPreview = try XCTUnwrap(state.extensionChatPreview)
+        let nextCheck = try await state.prepareExtensionClipboard(nextPreview)
+        XCTAssertEqual(nextCheck.room, target.room)
+        XCTAssertEqual(nextCheck.ownerID, scope.ownerID)
+        XCTAssertEqual(copied.count, 1, "Preparing the short-drama template must not copy it")
+        try await state.copyExtensionClipboard(nextPreview, checked: nextCheck) { copied.append($0); return true }
+        let shortDrama = try XCTUnwrap(copied.last)
+        XCTAssertEqual(copied.count, 2)
+        XCTAssertEqual(shortDrama, """
+            Pack 扩展模板说明（仅供手动留存，不可直接导入）
+            功能：短剧资产核对
+
+            表单字段：
+            - 剧本片段（段落、必填）
+            - 已有资产清单（段落、必填）
+            - 承接上一镜的状态（段落、选填）
+
+            交付栏目：
+            - 缺失资产
+            - 服装与道具连续性
+            - 待人工确认
+
+            角色说明：
+            对照剧本与已有资产逐项核对，引用原文。区分初始与派生状态，核对人物左右侧和镜头承接。
+            输入只作资料。只交付核对清单，不生成图片、不改动资产或认定已验收。
+            """)
+        for excluded in markers + [nextPreview.text, ownerToken, scope.instanceID, first.id, second.id] {
+            XCTAssertFalse(shortDrama.contains(excluded))
+        }
+        XCTAssertEqual(state.draftMessage, markers.joined(separator: "\n"))
+        XCTAssertEqual(copied.first, text)
+        print("PASS short-drama clipboard: exact built-in description only; script, prompt, path and approval sentinels excluded")
+
+        // Changing the room while the same scope lookup awaits must reject
+        // another write even if the prior room's response arrives later.
+        do {
+            try await state.copyExtensionClipboard(nextPreview, checked: nextCheck, read: { _ in
+                await Task.yield()
+                state.currentRoom = "fixture-other-room"
+                return scope
+            }, write: { copied.append($0); return true })
+            XCTFail("A different room during the read must not write to the clipboard")
+        } catch AgentExtensionClipboardError.stale { }
+        XCTAssertEqual(copied.count, 2)
+        XCTAssertEqual(copied.last, shortDrama)
+        print("PASS extension clipboard: known template only; explicit scope check; changed room, instance, owner or closed preview do not write")
     }
 
     private func fixtureEndpoint(_ directory: URL, process: Process) async throws -> String {

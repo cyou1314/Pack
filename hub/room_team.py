@@ -13,6 +13,11 @@ MAX_LANES = 6
 MAX_BACKUPS = 3
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS room_team_dispatch_identity (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    instance_id TEXT NOT NULL
+);
+INSERT OR IGNORE INTO room_team_dispatch_identity VALUES(1,lower(hex(randomblob(16))));
 CREATE TABLE IF NOT EXISTS room_teams (
     room_id INTEGER PRIMARY KEY REFERENCES rooms(id),
     parent_task_id INTEGER UNIQUE REFERENCES tasks(id),
@@ -138,6 +143,49 @@ def candidate(conn, name, room_id=None):
     else:
         require_room(conn, member, room_id)
     return member
+
+
+def dispatch_scope(conn, me, room_id, *, allow_archived=False):
+    """Read account, installation and target in the same database snapshot."""
+    actor = conn.execute("""
+        SELECT id,name,role,kind,access_mode FROM members
+        WHERE id=? AND token_hash=? AND removed_at IS NULL
+    """, (me["id"], me["token_hash"])).fetchone()
+    if (not actor or actor["kind"] == "external" or actor["access_mode"] == "readonly"
+            or not administrator(dict(actor))):
+        raise ValueError("forbidden: active room owner or dispatcher required")
+    if not allow_archived:
+        active(conn, room_id)
+    team = conn.execute("SELECT parent_task_id FROM room_teams WHERE room_id=?", (room_id,)).fetchone()
+    if not team or team["parent_task_id"] is not None:
+        raise ValueError("select an active explicitly scoped team room")
+    identity = conn.execute("SELECT instance_id FROM room_team_dispatch_identity WHERE singleton=1").fetchone()
+    if not identity or not re.fullmatch(r"[0-9a-f]{32}", identity["instance_id"]):
+        raise ValueError("room-team installation identity unavailable")
+    return {"hub_id": identity["instance_id"], "actor_id": actor["id"], "room_id": room_id}
+
+
+def guard_dispatch_scope(scope, expected_hub_id, expected_actor_id):
+    if scope["hub_id"] != expected_hub_id or scope["actor_id"] != expected_actor_id:
+        raise ValueError("room-team dispatch context changed")
+
+
+def dispatch_status(conn, me, room_id, operation_id, expected_hub_id="", expected_actor_id=0):
+    if not isinstance(operation_id, str) or not re.fullmatch(r"[0-9a-f]{32}", operation_id):
+        raise ValueError("invalid room operation ID")
+    scope = dispatch_scope(conn, me, room_id,
+                           allow_archived=bool(expected_hub_id and expected_actor_id))
+    if expected_hub_id or expected_actor_id:
+        guard_dispatch_scope(scope, expected_hub_id, expected_actor_id)
+    row = conn.execute("""
+        SELECT room_id,task_ids FROM room_team_operations WHERE actor_id=? AND operation_id=?
+    """, (me["id"], operation_id)).fetchone()
+    ids = json.loads(row["task_ids"]) if row else []
+    if row and (row["room_id"] != room_id or not isinstance(ids, list) or not 1 <= len(ids) <= MAX_LANES
+                or any(type(x) is not int or x < 1 for x in ids) or len(set(ids)) != len(ids)):
+        raise ValueError("original operation is not a launch in this room")
+    return {"version": 1, **scope, "operation_id": operation_id,
+            "observed": "recorded" if row else "not_found", "task_ids": ids}
 
 
 def operation(conn, actor_id, operation_id, request):
@@ -356,6 +404,61 @@ def lane(conn, task_id):
     return conn.execute("SELECT * FROM room_team_lanes WHERE task_id=?", (task_id,)).fetchone()
 
 
+def _reserved_actors(conn, task_id):
+    """Stable Hub member IDs, including actors from already recorded handoffs."""
+    row = conn.execute("""
+        SELECT l.primary_id,l.backup_ids,t.assignee FROM room_team_lanes l
+        JOIN tasks t ON t.id=l.task_id WHERE l.task_id=?
+    """, (task_id,)).fetchone()
+    if not row:
+        return set()
+    reserved = {row["primary_id"], *json.loads(row["backup_ids"])}
+    if row["assignee"] is not None:
+        reserved.add(row["assignee"])
+    reserved.update(r["member_id"] for r in conn.execute("SELECT member_id FROM runs WHERE task_id=?", (task_id,)))
+    reserved.update(r["id"] for r in conn.execute("""
+        SELECT m.id FROM task_transfers x
+        JOIN members m ON m.name=x.from_member OR m.name=x.to_member WHERE x.task_id=?
+    """, (task_id,)))
+    return reserved
+
+
+def review_role_compatible(conn, task_id, member_id):
+    """Keep work and review seats disjoint inside their explicit Hub dependency graph.
+
+    This does not infer identity from names, provider configurations or model
+    text, and never grants an assignment or permission on its own.
+    """
+    sources = conn.execute("""
+        SELECT source_task_id FROM room_team_review_inputs WHERE reviewer_task_id=?
+    """, (task_id,)).fetchall()
+    if sources:
+        for source in sources:
+            source_id = source["source_task_id"]
+            if member_id in _reserved_actors(conn, source_id):
+                return False
+            children = conn.execute("""
+                SELECT t.id FROM room_teams x JOIN tasks t ON t.room_id=x.room_id
+                JOIN room_team_lanes l ON t.id=l.task_id WHERE x.parent_task_id=?
+            """, (source_id,)).fetchall()
+            if any(member_id in _reserved_actors(conn, row["id"]) for row in children):
+                return False
+    parent = conn.execute("""
+        SELECT x.parent_task_id FROM tasks t JOIN room_teams x ON x.room_id=t.room_id
+        WHERE t.id=?
+    """, (task_id,)).fetchone()
+    source_id = (parent["parent_task_id"] if parent else None) or task_id
+    reviewers = conn.execute("""
+        SELECT reviewer_task_id FROM room_team_review_inputs WHERE source_task_id=?
+    """, (source_id,)).fetchall()
+    return not any(member_id in _reserved_actors(conn, row["reviewer_task_id"]) for row in reviewers)
+
+
+def require_review_role(conn, task_id, member_id):
+    if not review_role_compatible(conn, task_id, member_id):
+        raise ValueError("this task's work and review assignments must remain separate")
+
+
 def live_holder(conn, task, now):
     active(conn, task["room_id"])
     if task["lease_expires"] is None or task["lease_expires"] <= now:
@@ -391,7 +494,8 @@ def standby(conn, task, now, heartbeat_fresh, quota_fresh, threshold):
         member = conn.execute("SELECT * FROM members WHERE id=? AND removed_at IS NULL", (member_id,)).fetchone()
         if (not member or member["id"] == task["assignee"] or member["name"] in used
                 or member["role"] != "member" or member["kind"] == "external"
-                or member["access_mode"] == "readonly" or not allowed(conn, dict(member), task["room_id"])):
+                or member["access_mode"] == "readonly" or not allowed(conn, dict(member), task["room_id"])
+                or not review_role_compatible(conn, task["id"], member_id)):
             continue
         if local_api(dict(member)):
             # API providers need not expose account balance. Use explicit, task-scoped
@@ -469,6 +573,91 @@ def release_ready_reviews(conn, source_task_id, now):
                      (now, reviewer["id"]))
 
 
+def progress(conn, room_id, task_id, now):
+    """Snapshot metadata only; never include checkpoint text or dispatch authority."""
+    row = conn.execute("""
+        SELECT t.id,t.status,t.attempts,m.name AS assignee,l.task_id AS lane,
+               c.revision,x.room_id AS child_id,x.return_message_id AS returned
+        FROM tasks t
+        LEFT JOIN room_team_lanes l ON l.task_id=t.id
+        LEFT JOIN members m ON m.id=t.assignee AND m.removed_at IS NULL
+        LEFT JOIN room_task_checkpoints c ON c.task_id=t.id
+        LEFT JOIN room_teams x ON x.parent_task_id=t.id
+        WHERE t.id=? AND t.room_id=?
+    """, (task_id, room_id)).fetchone()
+    if not row:
+        raise ValueError("task is not in the selected room")
+    output = {"version": 1, "room_id": room_id, "task_id": task_id, "progress": None}
+    if row["lane"] is None:
+        return output
+    total, ready = conn.execute("""
+        SELECT COUNT(*),COUNT(snapshot) FROM room_team_review_inputs
+        WHERE reviewer_task_id=?
+    """, (task_id,)).fetchone()
+    pending = row["status"] == "claimed" and conn.execute("""
+        SELECT 1 FROM task_transfers WHERE task_id=? AND to_member=? AND status='pending'
+        AND (expires_at IS NULL OR expires_at>?)
+    """, (task_id, row["assignee"], now)).fetchone()
+    recorded = conn.execute("""
+        SELECT 1 FROM runs WHERE task_id=?
+        UNION ALL SELECT 1 FROM room_team_api_slots WHERE task_id=? AND dispatched_at IS NOT NULL
+        LIMIT 1
+    """, (task_id, task_id)).fetchone()
+    # Old/non-API workers need not register runs. Only never-claimed work is
+    # marked so; after any claim, missing receipts cannot imply no dispatch.
+    if row["status"] in ("review", "done"):
+        dispatch = "result_recorded"
+    elif recorded:
+        dispatch = "execution_recorded"
+    elif row["status"] == "open" and row["attempts"] == 0 and not pending:
+        dispatch = "not_claimed"
+    else:
+        dispatch = "uncertain"
+    output["progress"] = {
+        "status": row["status"], "assignee": row["assignee"], "handoff_awaiting": bool(pending),
+        "checkpoint_revision": row["revision"], "dispatch": dispatch, "review_total": total, "review_ready": ready,
+        "child": ("returned" if row["returned"] is not None else "waiting") if row["child_id"] else "none",
+    }
+    return output
+
+
+def batch_progress(conn, room_id, task_id, now, ids):
+    """Report an already verified originating receipt in this read snapshot."""
+    if (not isinstance(ids, list) or not 1 <= len(ids) <= MAX_LANES
+            or any(type(i) is not int or i <= 0 for i in ids)
+            or len(set(ids)) != len(ids) or task_id not in ids):
+        raise ValueError("invalid room team delivery")
+    output = []
+    for other_id in ids:
+        info = progress(conn, room_id, other_id, now)["progress"]
+        if info is None:
+            raise ValueError("delivery includes an unmanaged task")
+        # Do not return any result, checkpoint text, routing notes or member
+        # identities in the batch. The per-task card retains its normal view.
+        state = dict(info)
+        del state["assignee"]
+        output.append({"task_id": other_id, "progress": state})
+    reviewers = [r for r in output if r["progress"]["review_total"]]
+    if (len(reviewers) > 1 or (reviewers and
+            (reviewers[0]["task_id"] != ids[-1] or reviewers[0]["progress"]["review_total"] != len(ids) - 1))):
+        raise ValueError("unverified room team review linkage")
+    if reviewers:
+        actual = {row["source_task_id"] for row in conn.execute("""
+            SELECT source_task_id FROM room_team_review_inputs WHERE reviewer_task_id=?
+        """, (reviewers[0]["task_id"],))}
+        if actual != set(ids[:-1]):
+            raise ValueError("unverified room team review linkage")
+    return output
+
+
+def child_result_pending(conn, task_id):
+    """The same write transaction must guard the parent completion."""
+    return conn.execute(
+        "SELECT 1 FROM room_teams WHERE parent_task_id=? AND return_message_id IS NULL",
+        (task_id,),
+    ).fetchone() is not None
+
+
 def return_child(conn, room_id, now):
     link = conn.execute("SELECT * FROM room_teams WHERE room_id=?", (room_id,)).fetchone()
     if not link or not link["parent_task_id"] or link["return_message_id"]:
@@ -537,7 +726,7 @@ def move_batch(conn, room_id, task_id, recipient, confirm, now, pinned):
     if saved:
         if saved["recipient"] != recipient or (confirm and confirm != saved["digest"]):
             raise ValueError("已移交的批次只能补发给原设备")
-        return {"snapshot": json.loads(saved["snapshot"]), "digest": saved["digest"], "moved": True}
+        return {"snapshot": json.loads(saved["snapshot"]), "digest": saved["digest"], "moved": True, "fresh_stop": False}
 
     summary = conn.execute("SELECT data FROM room_summaries WHERE room_id=?", (room_id,)).fetchone()
     prior_memory = origin(conn, ids[0])
@@ -590,4 +779,6 @@ def move_batch(conn, room_id, task_id, recipient, confirm, now, pinned):
                 raise ValueError("任务状态已变化，请重新预览")
         conn.execute("INSERT INTO room_team_moves VALUES(?,?,?,?)",
                      (ids[0], recipient, digest, json.dumps(snapshot, ensure_ascii=False)))
-    return {"snapshot": snapshot, "digest": digest, "moved": bool(confirm)}
+    # Set only for the call that atomically stopped the source. A replay is
+    # never authority to issue another external Drive POST.
+    return {"snapshot": snapshot, "digest": digest, "moved": bool(confirm), "fresh_stop": bool(confirm)}

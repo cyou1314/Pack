@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -18,6 +19,13 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         var allocations = 0
         var authorizeReads = true
         var objectReads = 0
+        var fullBlocks: [String] = []
+        var checks: [String] = []
+        var disconnectAt: Int?
+        var denyDownload = false
+        var omitChecksum = false
+        var onNextMetadata: (() throws -> Void)?
+        var afterMediaRead: ((Int) throws -> Void)?
         var beforeNextObjectRead: (() throws -> Void)?
         var loseOnCreate: Int?
         var properties: [String: [String: String]] = [:]
@@ -91,11 +99,38 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
                 beforeNextObjectRead = nil
                 try probe?()
                 XCTAssertTrue(url.path.hasPrefix("/drive/v3/files/"))
-                XCTAssertEqual(query["alt"], "media")
-                let remote = folder.appendingPathComponent(url.lastPathComponent)
+                let id = url.lastPathComponent
+                let remote = folder.appendingPathComponent(id)
                 guard FileManager.default.fileExists(atPath: remote.path) else {
                     throw WorkspaceMediaDriveFiles.Response.missing
                 }
+                if let fields = query["fields"] {
+                    XCTAssertEqual(fields, "id,trashed,capabilities(canDownload),size,sha256Checksum")
+                    XCTAssertEqual(limit, 4096)
+                    XCTAssertEqual(request.cachePolicy, .reloadIgnoringLocalCacheData)
+                    checks.append(id)
+                    let callback = onNextMetadata
+                    onNextMetadata = nil
+                    try callback?()
+                    let data = try Data(contentsOf: remote)
+                    var result: [String: Any] = [
+                        "id": id, "trashed": false, "size": String(data.count),
+                        "capabilities": ["canDownload": !denyDownload]
+                    ]
+                    if !omitChecksum {
+                        result["sha256Checksum"] = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                    }
+                    return try JSONSerialization.data(withJSONObject: result)
+                }
+                XCTAssertEqual(query["alt"], "media")
+                if limit == WorkspaceLargeMediaArchive.chunkBytes + 28 {
+                    if fullBlocks.count + 1 == disconnectAt {
+                        disconnectAt = nil
+                        throw URLError(.networkConnectionLost)
+                    }
+                    fullBlocks.append(id)
+                }
+                try afterMediaRead?(limit)
                 let handle = try FileHandle(forReadingFrom: remote)
                 defer { try? handle.close() }
                 let value = try handle.read(upToCount: limit + 1) ?? Data()
@@ -208,11 +243,48 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         XCTAssertEqual(try reopened.pendingPlans(), [])
         XCTAssertNotEqual(a, b)
 
+        XCTAssertFalse(fm.fileExists(atPath: trialB.appendingPathComponent("Agents").path))
+        let firstReceiver = WorkspaceMediaBackupController(files: cloud.client(), origin: b, root: backupB, trial: trialB)
+        let originalPreview = try await firstReceiver.inspect(published)
+        cloud.fullBlocks = []
+        cloud.disconnectAt = 4
+        var interrupted: [WorkspaceLargeMediaArchive.RestoreProgress] = []
+        do {
+            _ = try await firstReceiver.recover(originalPreview, resumable: true) { interrupted.append($0) }
+            XCTFail("a dropped download cannot be accepted")
+        } catch let error as URLError { XCTAssertEqual(error.code, .networkConnectionLost) }
+        XCTAssertEqual(cloud.fullBlocks.count, 3)
+        XCTAssertEqual(interrupted.map(\.checkedBytes), (1...3).map { $0 * WorkspaceLargeMediaArchive.chunkBytes })
+        XCTAssertEqual(interrupted.last?.reused, 0)
+        XCTAssertEqual(interrupted.last?.downloaded, 3)
+        let remaining = try fm.contentsOfDirectory(at: backupB, includingPropertiesForKeys: nil)
+        XCTAssertEqual(remaining.count, 1, "no plaintext stage or partial delivery")
+        let retry = try XCTUnwrap(remaining.first)
+        XCTAssertTrue(retry.lastPathComponent.hasPrefix(".pack-media-retry-"))
+        let sealed = try Data(contentsOf: retry)
+        var encrypted = Data()
+        for remote in cloud.fullBlocks {
+            encrypted.append(try Data(contentsOf: cloud.folder.appendingPathComponent(remote)))
+        }
+        XCTAssertEqual(Data(sealed.suffix(encrypted.count)), encrypted)
+        XCTAssertLessThan(sealed.count - encrypted.count, 128)
+        XCTAssertEqual(try Data(contentsOf: existing), Data("independent workspace".utf8))
+        XCTAssertEqual(cloud.creates, 68)
+
         let epoch = UUID()
         let receiver = WorkspaceMediaBackupController(files: cloud.client(), origin: b, root: backupB, trial: trialB,
                                                       epoch: epoch)
+        let reads = cloud.objectReads
+        let anotherDevice = WorkspaceMediaBackupController(files: cloud.client(), origin: UUID(),
+                                                            root: backupB, trial: trialB, epoch: originalPreview.sessionEpoch)
+        for denied in [receiver, anotherDevice] {
+            do {
+                _ = try await denied.recover(originalPreview, resumable: true)
+                XCTFail("approval cannot cross a login epoch or destination")
+            } catch WorkspaceIssue.unavailable {}
+        }
+        XCTAssertEqual(cloud.objectReads, reads)
         XCTAssertEqual(try receiver.pendingPlans(), [])
-        XCTAssertFalse(fm.fileExists(atPath: trialB.appendingPathComponent("Agents").path))
         let listed = try await receiver.list()
         XCTAssertEqual(listed.map(\.id), [published.id])
         XCTAssertEqual(try Data(contentsOf: existing), Data("independent workspace".utf8))
@@ -222,8 +294,69 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         XCTAssertEqual(preview.assets.count, 1)
         XCTAssertEqual(preview.assets.first?.length, 65 * WorkspaceLargeMediaArchive.chunkBytes)
         XCTAssertEqual(preview.assets.first?.kind, .mp4)
-        XCTAssertFalse(fm.fileExists(atPath: trialB.appendingPathComponent("Agents").path))
-        let recovered = try await receiver.recover(preview)
+        XCTAssertEqual(preview.revision, originalPreview.revision)
+        let forged = WorkspaceMediaRecoveryPreview(item: item, revision: String(repeating: "0", count: 64),
+                                                   sessionEpoch: epoch, destinationWorkspace: b, plan: preview.plan)
+        do {
+            _ = try await receiver.recover(forged, resumable: true)
+            XCTFail("a different reviewed revision cannot use the retry file")
+        } catch WorkspaceIssue.invalid {}
+        XCTAssertTrue(cloud.checks.isEmpty)
+
+        // A local hit is never sufficient after remote deletion, permission
+        // changes, or logout during an in-flight metadata request.
+        let firstID = try XCTUnwrap(cloud.fullBlocks.first)
+        let firstObject = cloud.folder.appendingPathComponent(firstID)
+        let hold = root.appendingPathComponent("held-object")
+        try fm.moveItem(at: firstObject, to: hold)
+        do {
+            _ = try await receiver.recover(preview, resumable: true)
+            XCTFail("missing remote object must not be resurrected")
+        } catch WorkspaceMediaDriveFiles.Response.missing {}
+        try fm.moveItem(at: hold, to: firstObject)
+        cloud.denyDownload = true
+        do {
+            _ = try await receiver.recover(preview, resumable: true)
+            XCTFail("revoked download rights cannot be bypassed")
+        } catch WorkspaceIssue.unavailable {}
+        cloud.denyDownload = false
+        cloud.onNextMetadata = { cloud.authorizeReads = false }
+        do {
+            _ = try await receiver.recover(preview, resumable: true)
+            XCTFail("session loss during a cache check cannot succeed")
+        } catch WorkspaceIssue.unavailable {}
+        cloud.authorizeReads = true
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: backupB.path), [retry.lastPathComponent])
+        XCTAssertEqual(try Data(contentsOf: retry), sealed)
+        XCTAssertEqual(try Data(contentsOf: existing), Data("independent workspace".utf8))
+        let previousBlocks = cloud.fullBlocks
+        let originalObject = try Data(contentsOf: firstObject)
+        var modified = originalObject
+        modified[0] ^= 0x08
+        try modified.write(to: firstObject)
+        do {
+            _ = try await receiver.recover(preview, resumable: true)
+            XCTFail("changed remote ciphertext cannot be hidden behind a valid partial cache")
+        } catch WorkspaceLargeMediaArchive.Issue.invalid {}
+        XCTAssertEqual(cloud.fullBlocks, previousBlocks + [firstID], "digest mismatch must fetch and authenticate")
+        XCTAssertEqual(try Data(contentsOf: retry), sealed)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: backupB.path), [retry.lastPathComponent])
+        try originalObject.write(to: firstObject)
+        cloud.checks = []
+        cloud.fullBlocks = []
+        var verified: [WorkspaceLargeMediaArchive.RestoreProgress] = []
+        let recovered = try await receiver.recover(preview, resumable: true) { verified.append($0) }
+        XCTAssertEqual(verified.count, 65)
+        XCTAssertEqual(verified.map(\.checkedBytes), (1...65).map { $0 * WorkspaceLargeMediaArchive.chunkBytes })
+        XCTAssertEqual(verified.last?.totalBytes, 65 * WorkspaceLargeMediaArchive.chunkBytes)
+        XCTAssertEqual(verified.last?.reused, 3)
+        XCTAssertEqual(verified.last?.downloaded, 62)
+        XCTAssertEqual(cloud.checks, previousBlocks)
+        XCTAssertEqual(cloud.fullBlocks.count, 62)
+        XCTAssertEqual(Set(previousBlocks + cloud.fullBlocks).count, 65)
+        XCTAssertFalse(fm.fileExists(atPath: retry.path))
+        XCTAssertEqual(cloud.creates, 68)
+        print("PASS interrupted media recovery: 3 encrypted blocks revalidated online, 62 fetched on fresh review; changed scope, lost permission and missing object blocked")
         let stage = recovered.stage
         XCTAssertEqual(stage.plan.assets.first?.approvedSelection, id)
         let asset = try XCTUnwrap(stage.plan.assets.first)
@@ -277,6 +410,107 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         print("PASS recovered media catalog: reviewed 65 MiB file, current epoch and read authorization, non-overwriting explicit copy")
         print("PASS media backup scope: blank listing leaves no files, full restore and different desktop client block writes")
         print("PASS selected 65 MiB Drive fixture: two workspaces, preallocation, lost ACK resume, authenticated staged restore")
+    }
+
+    func testReopenedGrantRotatesDuringApprovedRetryWithoutChangingTheTrial() async throws {
+        let fm = FileManager.default
+        let root = try directory(fm.temporaryDirectory, UUID().uuidString)
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let first = try directory(root, "source")
+        let second = try directory(root, "destination")
+        let output = try directory(root, "copies")
+        let cloud = try DriveFixture(root.appendingPathComponent("appData"))
+        let actual = root.appendingPathComponent("fixture.mp4")
+        let data = Data(repeating: 13, count: WorkspaceLargeMediaArchive.chunkBytes * 2)
+        try data.write(to: actual)
+        let producer = WorkspaceMediaBackupController(files: cloud.client(), origin: UUID(),
+            root: first.appendingPathComponent("media", isDirectory: true), trial: first,
+            checkContent: { _, _ in }) // opaque fixture; no video decoding claim
+        let id = try await producer.prepare(producer.review([actual]))
+        let item = try await producer.resume(id)
+        let creates = cloud.creates
+        cloud.fullBlocks = []
+
+        // Memory-only credential slot, independently reconstructed preferences,
+        // actual broker and media adapter. No real Google account or Keychain.
+        let suite = "pack-media-login-" + UUID().uuidString
+        let session = PackTrialLaunch.Session(workspace: second, id: suite)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var slot: Data?
+        func vault() -> GoogleLoginVault {
+            GoogleLoginVault(preferences: PackPreferences(launch: .trial(session), store: defaults),
+                read: { slot }, put: { slot = $0 }, erase: { slot = nil })
+        }
+        let subject = "fixture-account", client = "fixture-desktop-client"
+        let epoch = UUID()
+        try vault().remember(GoogleRememberedGrant(clientID: client, subject: subject, token: "fixture-initial"))
+        let reopened = vault()
+        let grant = try XCTUnwrap(try reopened.restore(clientID: client))
+        var renewals = 0
+        let broker = GoogleLoginRenewal(clientID: client, subject: subject, epoch: epoch,
+            remembered: grant, exchange: { incoming in
+                renewals += 1
+                guard incoming == "fixture-initial", renewals <= 2 else { throw GoogleConnectionError.revoked }
+                let access = GoogleIdentity(subject: subject, email: "fixture@example.test",
+                    token: "fixture-\(renewals)", expires: Date().addingTimeInterval(300),
+                    clientID: client, epoch: UUID())
+                return GoogleGrant(identity: access, refreshToken: renewals == 2 ? "fixture-rotated" : nil)
+            }, save: { try reopened.remember($0) }, invalidated: { _, _ in XCTFail("unexpected invalidation") })
+        let original = try await broker.access()
+        let drive = PackDrive(identity: original, cipher: GoogleRoomCipher(subject: subject, secret: .init()),
+                              renewal: broker) { _, _ in throw WorkspaceIssue.invalid }
+        var active: PackDrive? = drive
+        var sameTrial = true
+        var challenges = 0
+        let adapter = WorkspaceMediaDriveFiles(drive: drive, currentTrial: { sameTrial },
+            currentDrive: { active }, transport: { request, limit in
+                guard request.httpMethod == "GET" else { throw WorkspaceIssue.invalid }
+                if request.url?.query?.contains("sha256Checksum") == true && challenges == 0 {
+                    challenges += 1
+                    throw GoogleConnectionError.expired
+                }
+                guard request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture-\(renewals)"
+                else { throw WorkspaceIssue.unavailable }
+                return try cloud.exchange(request, limit: limit)
+            })
+        let receiver = WorkspaceMediaBackupController(files: adapter, origin: UUID(),
+            root: second.appendingPathComponent("media", isDirectory: true), trial: second, epoch: epoch)
+        let preview = try await receiver.inspect(item)
+        cloud.disconnectAt = 2
+        do {
+            _ = try await receiver.recover(preview, resumable: true)
+            XCTFail("network loss must not publish a stage")
+        } catch let error as URLError { XCTAssertEqual(error.code, .networkConnectionLost) }
+        XCTAssertEqual(cloud.fullBlocks.count, 1)
+        let staged = try await receiver.recover(preview, resumable: true)
+        XCTAssertEqual(renewals, 2, "one login restore and one 401 renewal")
+        XCTAssertEqual(challenges, 1)
+        XCTAssertEqual(cloud.fullBlocks.count, 2)
+        XCTAssertEqual(cloud.checks, Array(cloud.fullBlocks.prefix(1)))
+        XCTAssertEqual(try reopened.restore(clientID: client)?.token, "fixture-rotated")
+        let current = try await broker.access()
+        XCTAssertTrue(current.matchesSession(original))
+        XCTAssertEqual(staged.preview, preview)
+        let asset = try XCTUnwrap(staged.preview.assets.first)
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(staged.stage.file(for: asset))), data)
+        let before = cloud.objectReads
+        sameTrial = false
+        do {
+            _ = try await receiver.saveCopy(asset, from: staged, in: output)
+            XCTFail("a switched trial cannot reuse an earlier approval")
+        } catch WorkspaceIssue.unavailable {}
+        sameTrial = true
+        active = nil
+        do {
+            _ = try await receiver.saveCopy(asset, from: staged, in: output)
+            XCTFail("a disconnected drive cannot deliver a local copy")
+        } catch WorkspaceIssue.unavailable {}
+        XCTAssertEqual(cloud.objectReads, before)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: output.path), [])
+        XCTAssertEqual(cloud.creates, creates)
+        XCTAssertFalse(defaults.dictionaryRepresentation().description.contains("fixture-rotated"))
+        print("PASS media session bridge: restored grant, single 401 rotation on resume, approval retained; trial switch and logout block delivery")
     }
 
     func testApprovalScopeAndStagedBytesStayPinnedBeforeAnyUpload() async throws {
@@ -350,6 +584,257 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         print("PASS approved media byte fence: wrong client/account/epoch/workspace and changed stage block before upload")
     }
 
+    private static let restartEnv = "PACK_TEST_INTERRUPTED_MEDIA_STAGE"
+    private static let destination = UUID(uuidString: "F4C3A998-DC06-4CEE-98A3-EBD9EF49504B")!
+
+    private struct StageFixtureEvidence: Codable {
+        let oldStage: String
+        let asset: String
+        let digest: String
+        let cloud: [String: String]
+    }
+
+    private func digests(in folder: URL) throws -> [String: String] {
+        let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        return try Dictionary(uniqueKeysWithValues: files.map {
+            ($0.lastPathComponent, SHA256.hash(data: try Data(contentsOf: $0))
+                .map { String(format: "%02x", $0) }.joined())
+        })
+    }
+
+    private func createInterruptedStage(_ root: URL) async throws {
+        let fm = FileManager.default
+        let input = try directory(root, "input")
+        let a = try directory(root, "source-trial")
+        let b = try directory(root, "destination-trial")
+        let agents = try directory(b, "Agents")
+        let scratch = agents.appendingPathComponent("LargeMediaBackup", isDirectory: true)
+        let sourceMovie = try await WorkspaceMediaMovieFixture.make(in: input)
+        // Use a valid top-level free-space MP4 box so this short decodable
+        // synthetic video spans multiple chunks without GPU/codec variance.
+        let padSize = 2 * WorkspaceLargeMediaArchive.chunkBytes
+        var boxLength = UInt32(padSize + 8).bigEndian
+        var box = withUnsafeBytes(of: &boxLength) { Data($0) }
+        box.append(contentsOf: "free".utf8)
+        box.append(Data(count: padSize))
+        let padded = try FileHandle(forWritingTo: sourceMovie)
+        _ = try padded.seekToEnd()
+        try padded.write(contentsOf: box)
+        try padded.close()
+        let duration = try await WorkspaceMediaMovieFixture.decode(sourceMovie)
+        guard duration > 0 else { throw WorkspaceIssue.invalid }
+        let remote = try DriveFixture(root.appendingPathComponent("fixture-cloud"))
+        let source = WorkspaceMediaBackupController(files: remote.client(), origin: UUID(),
+            root: a.appendingPathComponent("media", isDirectory: true), trial: a)
+        let receiver = WorkspaceMediaBackupController(files: remote.client(), origin: Self.destination,
+                                                        root: scratch, trial: b)
+        let id = try await source.prepare(source.review([sourceMovie]))
+        let item = try await source.resume(id)
+        let before = remote.creates
+        let preview = try await receiver.inspect(item)
+        let complete = try await receiver.recover(preview)
+        let asset = try XCTUnwrap(complete.preview.assets.first)
+        let verified = try XCTUnwrap(complete.stage.file(for: asset))
+        let evidence = StageFixtureEvidence(oldStage: complete.stage.directory.lastPathComponent,
+            asset: verified.lastPathComponent, digest: SHA256.hash(data: try Data(contentsOf: verified))
+                .map { String(format: "%02x", $0) }.joined(),
+            cloud: try digests(in: remote.folder))
+        try JSONEncoder().encode(evidence).write(to: root.appendingPathComponent("evidence"), options: .atomic)
+        let report = WorkspaceMediaStageReview(workspace: Self.destination, trial: b, scratch: scratch)
+        guard report.scan().waiting == 0 else { throw WorkspaceIssue.invalid }
+        _ = try await receiver.recover(preview) { progress in
+            guard progress.checkedBytes > 0, progress.checkedBytes < progress.totalBytes,
+                  remote.creates == before, report.scan().waiting == 0 else {
+                XCTFail("must be own active plaintext stage without a Drive write")
+                return
+            }
+            do {
+                let all = try fm.contentsOfDirectory(atPath: scratch.path)
+                let staged = try XCTUnwrap(all.first { $0.hasPrefix(".pack-media-stage-") && $0 != evidence.oldStage })
+                let partial = scratch.appendingPathComponent(staged, isDirectory: true).appendingPathComponent(evidence.asset)
+                guard try Data(contentsOf: partial).count == progress.checkedBytes
+                else { throw WorkspaceIssue.invalid }
+                // Parent can kill only this subprocess after its checked write.
+                try Data(String(getpid()).utf8).write(to: root.appendingPathComponent("ready-media"), options: .atomic)
+                if Darwin.raise(SIGSTOP) != 0 { XCTFail("failed to stop owned fixture child") }
+            } catch { XCTFail("fixture couldn't prove staged bytes before interruption") }
+        }
+        XCTFail("did not simulate hard interruption")
+    }
+
+    private func auditInterruptedStage(_ root: URL) throws {
+        let fm = FileManager.default
+        let b = root.appendingPathComponent("destination-trial", isDirectory: true)
+        let scratch = b.appendingPathComponent("Agents/LargeMediaBackup", isDirectory: true)
+        let evidence = try JSONDecoder().decode(StageFixtureEvidence.self, from:
+            Data(contentsOf: root.appendingPathComponent("evidence")))
+        let audit = WorkspaceMediaStageReview(workspace: Self.destination, trial: b, scratch: scratch)
+        XCTAssertEqual(audit.scan().waiting, 1)
+        XCTAssertFalse(audit.scan().uncertain)
+        let listed = try fm.contentsOfDirectory(atPath: scratch.path)
+        let ticketName = try XCTUnwrap(listed.first { $0.hasPrefix(".pack-media-inflight-") })
+        let stageName = try XCTUnwrap(listed.first { $0.hasPrefix(".pack-media-stage-") && $0 != evidence.oldStage })
+        let originalTicket = scratch.appendingPathComponent(ticketName)
+        let originalFolder = scratch.appendingPathComponent(stageName, isDirectory: true)
+        let old = scratch.appendingPathComponent(evidence.oldStage).appendingPathComponent(evidence.asset)
+        let partial = originalFolder.appendingPathComponent(evidence.asset)
+        let oldData = try Data(contentsOf: old)
+        let partialData = try Data(contentsOf: partial)
+        let marker = try Data(contentsOf: originalTicket)
+        XCTAssertNil(marker.range(of: Data(root.path.utf8)))
+        XCTAssertGreaterThan(partialData.count, 0)
+        XCTAssertEqual(SHA256.hash(data: oldData).map { String(format: "%02x", $0) }.joined(), evidence.digest)
+
+        let wrongID = WorkspaceMediaStageReview(workspace: UUID(), trial: b, scratch: scratch)
+        XCTAssertEqual(wrongID.scan().waiting, 0)
+        XCTAssertTrue(wrongID.scan().uncertain)
+        let anotherTrial = try directory(root, "another-trial")
+        let transplanted = anotherTrial.appendingPathComponent("media", isDirectory: true)
+        try fm.copyItem(at: scratch, to: transplanted)
+        let foreign = WorkspaceMediaStageReview(workspace: Self.destination, trial: anotherTrial, scratch: transplanted)
+        XCTAssertEqual(foreign.scan().waiting, 0)
+        XCTAssertTrue(foreign.scan().uncertain)
+
+        let held = root.appendingPathComponent("held-fixture-stage", isDirectory: true)
+        try fm.moveItem(at: originalFolder, to: held)
+        try fm.createSymbolicLink(at: originalFolder, withDestinationURL: held)
+        XCTAssertEqual(audit.scan().waiting, 0)
+        XCTAssertTrue(audit.scan().uncertain)
+        try fm.removeItem(at: originalFolder) // only the test's symbolic link
+        try fm.createDirectory(at: originalFolder, withIntermediateDirectories: false,
+                               attributes: [.posixPermissions: 0o700])
+        XCTAssertEqual(audit.scan().waiting, 0)
+        XCTAssertTrue(audit.scan().uncertain)
+        try fm.removeItem(at: originalFolder) // only the test's empty replacement
+        try fm.moveItem(at: held, to: originalFolder)
+        try Data("bad-fixture-receipt".utf8).write(to: originalTicket)
+        XCTAssertEqual(audit.scan().waiting, 0)
+        XCTAssertTrue(audit.scan().uncertain)
+        try marker.write(to: originalTicket)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: originalTicket.path)
+        XCTAssertEqual(audit.scan().waiting, 1)
+        XCTAssertEqual(try Data(contentsOf: old), oldData)
+        XCTAssertEqual(try Data(contentsOf: partial), partialData)
+        XCTAssertEqual(try digests(in: root.appendingPathComponent("fixture-cloud")), evidence.cloud)
+        try Data(String(getpid()).utf8).write(to: root.appendingPathComponent("audited-media"), options: .withoutOverwriting)
+    }
+
+    private func runMediaChild(_ root: URL, id: UUID, seed: Bool) async throws {
+        let runner = try XCTUnwrap(Bundle.main.executableURL)
+        guard runner.lastPathComponent == "xctest" else { throw WorkspaceIssue.invalid }
+        let child = Process()
+        child.executableURL = runner
+        child.arguments = ["-XCTest",
+            "PackCoreTests.WorkspaceMediaBackupControllerTests/testInterruptedMediaRecoveryOwnedStageAfterHardRestart",
+            Bundle(for: WorkspaceMediaBackupControllerTests.self).bundleURL.path]
+        var env = ProcessInfo.processInfo.environment
+        env.removeValue(forKey: "XCTestConfigurationFilePath")
+        env[Self.restartEnv] = id.uuidString
+        env[Self.restartEnv + "_PHASE"] = seed ? "seed" : "audit"
+        child.environment = env
+        let log = root.appendingPathComponent(seed ? "seed.log" : "audit.log")
+        try Data().write(to: log, options: .withoutOverwriting)
+        let output = try FileHandle(forWritingTo: log)
+        defer { try? output.close() }
+        child.standardOutput = output
+        child.standardError = output
+        try child.run()
+        defer {
+            if child.isRunning { _ = Darwin.kill(child.processIdentifier, SIGKILL) }
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(35))
+        let marker = root.appendingPathComponent("ready-media")
+        var killed = false
+        while child.isRunning {
+            if seed, !killed, FileManager.default.fileExists(atPath: marker.path) {
+                guard try String(contentsOf: marker, encoding: .utf8) == String(child.processIdentifier),
+                      child.isRunning, Darwin.kill(child.processIdentifier, SIGKILL) == 0
+                else { throw WorkspaceIssue.invalid }
+                killed = true
+            }
+            if ContinuousClock.now >= deadline { throw WorkspaceIssue.unavailable }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        child.waitUntilExit()
+        let result = seed ? (killed && child.terminationReason == .uncaughtSignal && child.terminationStatus == SIGKILL)
+            : (child.terminationReason == .exit && child.terminationStatus == 0)
+        guard result else {
+            XCTFail("owned media restart fixture failed: \(try String(contentsOf: log, encoding: .utf8).suffix(2400))")
+            throw WorkspaceIssue.invalid
+        }
+        if !seed {
+            XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("audited-media"), encoding: .utf8),
+                           String(child.processIdentifier))
+        }
+    }
+
+    func testInterruptedMediaRecoveryOwnedStageAfterHardRestart() async throws {
+        let temp = FileManager.default.temporaryDirectory
+        let env = ProcessInfo.processInfo.environment
+        if let value = env[Self.restartEnv] {
+            let id = try XCTUnwrap(UUID(uuidString: value))
+            let root = temp.appendingPathComponent("PackInterruptedMedia-" + id.uuidString, isDirectory: true)
+            guard try String(contentsOf: root.appendingPathComponent("nonce"), encoding: .utf8) == value
+            else { throw WorkspaceIssue.invalid }
+            switch env[Self.restartEnv + "_PHASE"] {
+            case "seed": try await createInterruptedStage(root)
+            case "audit": try auditInterruptedStage(root)
+            default: throw WorkspaceIssue.invalid
+            }
+            return
+        }
+        let id = UUID()
+        let root = try directory(temp, "PackInterruptedMedia-" + id.uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data(id.uuidString.utf8).write(to: root.appendingPathComponent("nonce"), options: .withoutOverwriting)
+        try await runMediaChild(root, id: id, seed: true)
+        try await runMediaChild(root, id: id, seed: false)
+        print("PASS media hard restart: owned partial synthetic MP4 reported read-only; verified stage and fixture Drive bytes unchanged; foreign, replaced and damaged evidence refused")
+    }
+
+    func testPortraitMovieThroughPickerDriveStagingAndExport() async throws {
+        let fm = FileManager.default
+        let root = try directory(fm.temporaryDirectory, UUID().uuidString)
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let a = try directory(root, "source-trial")
+        let b = try directory(root, "destination-trial")
+        let input = try directory(root, "selected")
+        let output = try directory(root, "copies")
+        let original = try await WorkspaceMediaMovieFixture.make(in: input)
+        let bytes = try Data(contentsOf: original)
+        let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        let remote = try DriveFixture(root.appendingPathComponent("appData"))
+        let source = WorkspaceMediaBackupController(files: remote.client(), origin: UUID(),
+            root: a.appendingPathComponent("media", isDirectory: true), trial: a)
+        let destination = WorkspaceMediaBackupController(files: remote.client(), origin: UUID(),
+            root: b.appendingPathComponent("media", isDirectory: true), trial: b)
+
+        // No checkContent override: production AVFoundation validation is required.
+        let approved = try source.review([original])
+        let plan = try await source.prepare(approved)
+        let published = try await source.resume(plan)
+        let writes = remote.creates
+        let listed = try await destination.list()
+        XCTAssertEqual(listed, [published])
+        let preview = try await destination.inspect(published)
+        let asset = try XCTUnwrap(preview.assets.first)
+        XCTAssertEqual(asset.kind, .mp4)
+        XCTAssertEqual(asset.sha256, digest)
+        XCTAssertEqual(asset.length, bytes.count)
+        let recovered = try await destination.recover(preview, resumable: true)
+        let staged = try XCTUnwrap(recovered.stage.file(for: asset))
+        let copy = try await destination.saveCopy(asset, from: recovered, in: output)
+        for file in [original, staged, copy] {
+            let value = try Data(contentsOf: file)
+            XCTAssertTrue(value == bytes)
+            XCTAssertEqual(SHA256.hash(data: value).map { String(format: "%02x", $0) }.joined(), digest)
+        }
+        let duration = try await WorkspaceMediaMovieFixture.decode(copy)
+        XCTAssertEqual(remote.creates, writes, "recovery must remain read-only in Drive")
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: output.path), [copy.lastPathComponent])
+        print("PASS synthetic MP4: 360x640 silent, decoded frames 0s + 4s, duration=\(duration)s, source=stage=copy bytes=\(bytes.count) SHA256=\(digest)")
+    }
+
     func testVerifiedPNGPickerAndCorruptRecoveredCopyRefusal() async throws {
         let fm = FileManager.default
         let root = try directory(fm.temporaryDirectory, UUID().uuidString)
@@ -383,6 +868,57 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         let successful = try await client.saveCopy(asset, from: staged, in: folder)
         XCTAssertEqual(try Data(contentsOf: successful), direct)
         let localStage = try XCTUnwrap(staged.stage.file(for: asset))
+        let restoreMarker = b.appendingPathComponent(".pack-restore-request")
+        let retryRoot = b.appendingPathComponent("media", isDirectory: true)
+        var payloadReads = 0
+        cloud.afterMediaRead = { limit in
+            if limit == direct.count + 28 { payloadReads += 1 }
+            if limit == 32 && payloadReads > 0 {
+                try Data("pending full workspace".utf8).write(to: restoreMarker, options: .withoutOverwriting)
+            }
+        }
+        do {
+            _ = try await client.recover(preview, resumable: true)
+            XCTFail("a full restore staged during final inspection blocks delivery")
+        } catch WorkspaceIssue.occupied {}
+        cloud.afterMediaRead = nil
+        XCTAssertEqual(payloadReads, 1)
+        XCTAssertEqual(try Data(contentsOf: localStage), direct, "previously completed stage must survive")
+        let retained = try fm.contentsOfDirectory(atPath: retryRoot.path)
+        XCTAssertEqual(retained.count, 2)
+        XCTAssertTrue(retained.contains(staged.stage.directory.lastPathComponent))
+        XCTAssertEqual(retained.filter { $0.hasPrefix(".pack-media-retry-") }.count, 1)
+        try fm.removeItem(at: restoreMarker)
+        cloud.omitChecksum = true
+        cloud.afterMediaRead = { limit in
+            if limit == direct.count + 28 { payloadReads += 1 }
+        }
+        let resumed = try await client.recover(preview, resumable: true)
+        cloud.afterMediaRead = nil
+        XCTAssertEqual(cloud.checks.count, 1)
+        XCTAssertEqual(payloadReads, 2, "no online SHA-256 means a full authenticated download")
+        let resumedFile = try XCTUnwrap(resumed.stage.file(for: asset))
+        XCTAssertEqual(try Data(contentsOf: resumedFile), direct)
+        XCTAssertNotEqual(resumedFile, localStage)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: retryRoot.path).count, 2)
+        print("PASS final media restore race: pending workspace blocks delivery, previous PNG survives, absent Drive digest requires full authenticated read")
+        // Stop after the last authenticated write but before the final
+        // receipt. A progress update at the total is not a completed stage.
+        let interrupted = Task { @MainActor in
+            do {
+                _ = try await client.recover(preview) { update in
+                    XCTAssertEqual(update.checkedBytes, update.totalBytes)
+                    XCTAssertEqual(update.downloaded, 1)
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
+                return false
+            } catch is CancellationError { return true }
+        }
+        let stopped = try await interrupted.value
+        XCTAssertTrue(stopped)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: retryRoot.path).count, 2)
+        XCTAssertEqual(try Data(contentsOf: localStage), direct)
+        print("PASS media progress: cancellation after last checked chunk does not deliver a new stage")
         let edited = try FileHandle(forWritingTo: localStage)
         try edited.seek(toOffset: 4)
         try edited.write(contentsOf: Data([0]))

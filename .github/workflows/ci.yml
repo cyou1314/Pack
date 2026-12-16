@@ -113,6 +113,9 @@ jobs:
 
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           PACK_TRIAL_REVISION="$GITHUB_SHA" bash app/make-bundle.sh "$APP"
+          cmp app/FreefallFixture/freefall-preview.py "$APP/Contents/Resources/freefall-preview.py"
+          RECEIPT="$(env -i "$(command -v python3)" -I -S -B "$APP/Contents/Resources/freefall-preview.py")"
+          test "$RECEIPT" = '{"mode":"synthetic-read-only","provider":"fake:demo","point":[80,48],"executed":false}'
           ARCH="$(lipo -archs "$APP/Contents/MacOS/PackApp")"
           test "$ARCH" = "arm64"
           ditto -c -k --sequesterRsrc --keepParent "$APP" "$KIT/Pack.app.zip"
@@ -121,6 +124,7 @@ jobs:
           printf '%s\n' "$GITHUB_SHA" > "$KIT/Hub/SOURCE-REVISION"
           python -m venv "$STAGE/hub-venv"
           HUB_PYTHON="$STAGE/hub-venv/bin/python"
+          "$HUB_PYTHON" -I app/test-freefall-acceptance.py --require-bound --app-zip "$KIT/Pack.app.zip"
           "$HUB_PYTHON" -m pip install --disable-pip-version-check -r hub/requirements-ci.txt
           "$HUB_PYTHON" -m pip freeze --local > "$KIT/Hub/requirements-trial.lock"
           test -s "$KIT/Hub/requirements-trial.lock"
@@ -139,6 +143,12 @@ jobs:
             echo 'Hub dependencies: bundled wheels for CPython 3.12 and Apple silicon'
           } > "$KIT/SOURCE.txt"
           cp docs/PACK-MAC-FIRST-TRY.md "$KIT/ACCEPTANCE.md"
+          printf '\n\n' >> "$KIT/ACCEPTANCE.md"
+          cat docs/FREEFALL-SAMPLE-WINDOWS.md >> "$KIT/ACCEPTANCE.md"
+          printf '\n\n' >> "$KIT/ACCEPTANCE.md"
+          cat docs/FREEFALL-SINGLE-WINDOW-READ-BOUNDARY.md >> "$KIT/ACCEPTANCE.md"
+          printf '\n\n' >> "$KIT/ACCEPTANCE.md"
+          cat docs/PACK-COMBINED-ACCEPTANCE.md >> "$KIT/ACCEPTANCE.md"
           install -m 755 app/Start-Pack-Trial.command "$KIT/Start-Pack-Trial.command"
           cp app/{trial-launch.py,trial-upgrade.py} "$KIT/"
           (cd "$KIT" && shasum -a 256 Pack.app.zip SOURCE.txt ACCEPTANCE.md Start-Pack-Trial.command trial-launch.py trial-upgrade.py Hub/* > SHA256SUMS)

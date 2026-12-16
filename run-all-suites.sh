@@ -22,7 +22,7 @@ while (($#)); do
       shift 2
       ;;
     --list)
-      echo "default suites: 15 16 17 18 19 23 24 38 39 40 41 42 43 44 45 46"
+      echo "default suites: shared-coordination 15 16 17 18 19 23 24 38 39 40 41 42 43 44 45 46"
       echo "with --full:    default suites + 21 (adversarial / pressure)"
       exit 0
       ;;
@@ -527,7 +527,16 @@ log "base: $ROOT"
 log "hub under test: $HUB"
 log "python: $PY"
 log "temporary root: $TMP_ROOT"
-log "default suite order: 15 16 17 18 19 23 24 38 39 40 41 42 43 44 45 46"
+log "default suite order: shared-coordination 15 16 17 18 19 23 24 38 39 40 41 42 43 44 45 46"
+
+# Isolated coordination uses temporary databases and loopback TLS only.
+# Explicit modules make missing tests fail instead of silently skipping them.
+log "--- shared-coordination: signed device, crash and lease tests, loopback only"
+if (cd "$ROOT/runtime/shared-coordination" && "$PY" -B -m unittest -v test_coordination test_transport test_process_recovery); then
+  record_result "shared-coordination" 0 "isolated task-lock tests passed"
+else
+  record_result "shared-coordination" "$?" "isolated task-lock tests failed"
+fi
 
 run_legacy_stage 15 8813
 run_legacy_stage 16 8814

@@ -144,7 +144,14 @@ package struct AgentLongTaskDelivery: Sendable {
             if snapshot.waitingForNetwork { return at + "等待联网；请保持 Pack 运行。" }
             if snapshot.retryAfter != nil { return at + "等待钥匙串可用。" }
             return at + "排队中。"
-        case .paused: return "可从" + at + "继续；继续可能产生费用。"
+        case .paused:
+            // Skipping changes the queue cursor, not the provider's receipt.
+            if first.evidence == .notSent,
+               let skipped = items.first(where: { $0.state == .omitted && $0.evidence == .uncertain }) {
+                return "第 \(skipped.number) 项已跳过，费用仍待核。请先查服务商记录和账单，不要重发该项。"
+                    + "可从" + at + "继续（尚未发送），可能产生费用。"
+            }
+            return "可从" + at + "继续；继续可能产生费用。"
         case .budget: return at + "等待重新批准预算。"
         case .expired: return at + "需要重新授权执行时间。"
         case .blocked: return at + "暂停，请检查模型、凭证和工作区。"

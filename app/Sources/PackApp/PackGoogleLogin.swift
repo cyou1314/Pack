@@ -78,9 +78,9 @@ enum GoogleDeviceVault {
     }
 }
 
-private final class GoogleNoRedirect: NSObject, URLSessionTaskDelegate {
+private final class GoogleNoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         completionHandler(nil)
     }
 }
@@ -95,10 +95,19 @@ enum GoogleHTTP {
         return URLSession(configuration: configuration, delegate: GoogleNoRedirect(), delegateQueue: nil)
     }()
 
+    static func checkHandoffResponse(_ response: HTTPURLResponse, for request: URLRequest) throws {
+        guard response.url == request.url, !(300..<400).contains(response.statusCode)
+        else { throw GoogleConnectionError.drive }
+    }
+
     static func data(_ request: URLRequest, limit: Int = 524_288,
-                     refreshExchange: Bool = false) async throws -> Data {
-        let (bytes, response) = try await session.bytes(for: request)
+                     refreshExchange: Bool = false, strictHandoff: Bool = false) async throws -> Data {
+        // Explicit task-level redirect rejection for the one-shot handoff
+        // POST only. Ordinary credential and Drive read paths are unchanged.
+        let taskGuard: (any URLSessionTaskDelegate)? = strictHandoff ? GoogleNoRedirect() : nil
+        let (bytes, response) = try await session.bytes(for: request, delegate: taskGuard)
         guard let http = response as? HTTPURLResponse else { throw GoogleConnectionError.drive }
+        if strictHandoff { try checkHandoffResponse(http, for: request) }
         if http.statusCode == 401 { throw GoogleConnectionError.expired }
         guard (200..<300).contains(http.statusCode) || (refreshExchange && http.statusCode == 400)
         else { throw GoogleConnectionError.drive }

@@ -81,7 +81,7 @@ Built UTC: $(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
 # Build the .app directly into the disposable staging directory. A clean
 # clone has no app/Pack.app yet, and we must not delete a developer's bundle.
-bash "$ROOT/app/make-bundle.sh" "$STAGE/Pack.app"
+bash "$ROOT/installer/stage-release-app.sh" "$STAGE/Pack.app" "$PYROOT/bin/python3"
 mkdir -p "$STAGE/python/bin" "$STAGE/python/lib/python3.12/site-packages" "$STAGE/hub" "$STAGE/engine/app"
 rsync -a --exclude='site-packages' --exclude='__pycache__' "$PYROOT/lib/python3.12/" "$STAGE/python/lib/python3.12/"
 rsync -a "$PYROOT/bin/python3.12" "$STAGE/python/bin/"

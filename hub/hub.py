@@ -75,6 +75,8 @@ ATTACH_MIME_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"
 LEASE_SECONDS = int(os.environ.get("PACK_LEASE_SECONDS", "1800"))
 MAX_ATTEMPTS = 3
 TRANSFER_CAP = 3  # 规格 §4.8/§4.7：同一任务转交链（接力）上限，含转交在内
+EXTENSION_RELEASE_REVIEW_TTL_SECONDS = 120
+_extension_release_clock_ns = time.monotonic_ns
 TRANSFER_ACCEPT_TTL = 1800  # 转交待接受有效期（秒）：接收方须在此内 task_accept_transfer 领令牌，过期由 sweeper 回收
 # 消息软删占位文本（全角括号用转义构建，避开含全角符号源码落盘的编码坑）：
 # 渲染出来是「（已删除）」。删除即把 body 替换为它、原正文不留存。
@@ -3265,12 +3267,16 @@ def build_server():
             try:
                 _extension_room(conn, me, room_id)
                 rows = conn.execute(
-                    "SELECT family_id,active_ref,previous_ref FROM collaboration_room_extensions "
-                    "WHERE room_id=? ORDER BY family_id", (room_id,),
+                    """SELECT e.family_id,e.active_ref,e.previous_ref,r.revision AS release_revision
+                       FROM collaboration_room_extensions e
+                       LEFT JOIN collaboration_extension_release_revisions r USING(room_id,family_id)
+                       WHERE e.room_id=? ORDER BY e.family_id""", (room_id,),
                 )
                 result = {"room_id": room_id, "extensions": [dict(row) for row in rows]}
                 if include_submission_scope:
                     result["submission_scope"] = _extension_submission_scope(conn, me, room_id)
+                    result["scoped_release_version"] = 2
+                    result["scoped_submission_version"] = 1
                 return result
             finally:
                 conn.close()
@@ -3334,50 +3340,120 @@ def build_server():
             finally:
                 conn.close()
 
-        @mcp.tool
-        def collaboration_extension_set(room_id: int, family_id: str, workflow_ref: str,
-                                        expected_ref: str = "") -> dict:
-            """Owner activates a Git-pinned release, with a conditional update."""
+        # Deliberately not persisted or shared across server processes. A
+        # restarted/replaced Hub cannot honor an earlier review token.
+        extension_release_review_key = secrets.token_bytes(32)
+
+        def _extension_release_values(conn, room_id, family_id):
+            item = conn.execute(
+                """SELECT e.active_ref,e.previous_ref,r.revision
+                   FROM collaboration_room_extensions e
+                   LEFT JOIN collaboration_extension_release_revisions r USING(room_id,family_id)
+                   WHERE e.room_id=? AND e.family_id=?""",
+                (room_id, family_id),
+            ).fetchone()
+            if item is None:
+                return None, None, 0
+            if type(item["revision"]) is not int or item["revision"] <= 0:
+                raise ValueError("extension release revision unavailable")
+            return item["active_ref"], item["previous_ref"], item["revision"]
+
+        def _extension_check_review(conn, me, room_id, family_id, workflow_ref, expected_ref,
+                                    expected_previous_ref, expected_instance_id, expected_owner_id,
+                                    expected_revision):
             if (not re.fullmatch(r"[a-f0-9]{32}", family_id)
-                    or (workflow_ref and not _extension_ref(workflow_ref, family_id))
-                    or (expected_ref and not _extension_ref(expected_ref, family_id))):
-                raise ValueError("invalid extension reference")
+                    or any(ref and not _extension_ref(ref, family_id)
+                           for ref in (workflow_ref, expected_ref, expected_previous_ref))
+                    or type(expected_revision) is not int or not 0 <= expected_revision < 2**63 - 1):
+                raise ValueError("invalid extension release review")
+            _extension_room(conn, me, room_id)
+            scope = _extension_submission_scope(conn, me, room_id)
+            if expected_instance_id != scope["instance_id"] or expected_owner_id != scope["owner_id"]:
+                raise ValueError("extension release scope changed")
+            active, previous, revision = _extension_release_values(conn, room_id, family_id)
+            if ((active or "") != expected_ref or (previous or "") != expected_previous_ref
+                    or revision != expected_revision):
+                raise ValueError("extension release changed; reopen review")
+            if workflow_ref == expected_ref:
+                raise ValueError("extension release would not change")
+            return scope, active, previous, revision
+
+        def _extension_review_digest(scope, family, ref, active, previous, revision, issued):
+            fields = [scope["instance_id"], scope["owner_id"], scope["room_id"],
+                      family, ref, active, previous, revision, issued]
+            data = json.dumps(fields, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+            return hmac.new(extension_release_review_key, data, hashlib.sha256).hexdigest()
+
+        @mcp.tool
+        def collaboration_extension_review_v2(room_id: int, family_id: str, workflow_ref: str,
+                                              expected_ref: str, expected_previous_ref: str,
+                                              expected_instance_id: str, expected_owner_id: int,
+                                              expected_revision: int) -> dict:
+            """Capture this exact version transition for a short-lived review, without changing it."""
+            me = authenticate()
+            conn = db()
+            try:
+                conn.execute("BEGIN")
+                scope, active, previous, revision = _extension_check_review(
+                    conn, me, room_id, family_id, workflow_ref, expected_ref, expected_previous_ref,
+                    expected_instance_id, expected_owner_id, expected_revision)
+                issued = _extension_release_clock_ns()
+                signature = _extension_review_digest(scope, family_id, workflow_ref, active, previous, revision, issued)
+                return {"room_id": room_id, "family_id": family_id, "workflow_ref": workflow_ref,
+                        "release_revision": revision, "submission_scope": scope,
+                        "review_proof": f"{issued}.{signature}", "expires_in": EXTENSION_RELEASE_REVIEW_TTL_SECONDS}
+            finally:
+                conn.close()
+
+        @mcp.tool
+        def collaboration_extension_set_v2(room_id: int, family_id: str, workflow_ref: str,
+                                           expected_ref: str, expected_previous_ref: str, expected_instance_id: str,
+                                           expected_owner_id: int, expected_revision: int, review_proof: str) -> dict:
+            """Consume a current review and change the pinned release under the same write lock."""
+            if not re.fullmatch(r"[0-9]{1,24}\.[a-f0-9]{64}", review_proof):
+                raise ValueError("invalid extension release proof")
             me = authenticate()
             from collaboration_store import write_transaction
             conn = db()
             try:
                 with write_transaction(conn):
-                    _extension_room(conn, me, room_id)
-                    item = conn.execute(
-                        "SELECT active_ref,previous_ref FROM collaboration_room_extensions "
-                        "WHERE room_id=? AND family_id=?", (room_id, family_id),
-                    ).fetchone()
-                    active = item["active_ref"] if item else None
-                    previous = item["previous_ref"] if item else None
+                    scope, active, previous, revision = _extension_check_review(
+                        conn, me, room_id, family_id, workflow_ref, expected_ref, expected_previous_ref,
+                        expected_instance_id, expected_owner_id, expected_revision)
+                    # Deadline checked only AFTER acquiring the same lock
+                    # protecting the version comparison and change.
+                    issued_text, signature = review_proof.split(".", 1)
+                    issued = int(issued_text)
+                    age = _extension_release_clock_ns() - issued
+                    expected = _extension_review_digest(scope, family_id, workflow_ref, active, previous, revision, issued)
+                    if (not hmac.compare_digest(expected, signature)
+                            or not 0 <= age < EXTENSION_RELEASE_REVIEW_TTL_SECONDS * 1_000_000_000):
+                        raise ValueError("extension release review expired; reopen review")
+                    if revision == 0 and conn.execute(
+                        "SELECT COUNT(*) FROM collaboration_room_extensions WHERE room_id=?", (room_id,),
+                    ).fetchone()[0] >= 256:
+                        raise ValueError("extension activation limit reached")
                     next_ref = workflow_ref or None
-                    if next_ref != active:
-                        if (active or "") != expected_ref:
-                            raise ValueError("active extension version changed")
-                        if item is None and conn.execute(
-                            "SELECT COUNT(*) FROM collaboration_room_extensions WHERE room_id=?", (room_id,),
-                        ).fetchone()[0] >= 256:
-                            raise ValueError("extension activation limit reached")
-                        previous = active or previous
-                        conn.execute(
-                            """INSERT INTO collaboration_room_extensions(room_id,family_id,active_ref,previous_ref)
-                               VALUES(?,?,?,?) ON CONFLICT(room_id,family_id)
-                               DO UPDATE SET active_ref=excluded.active_ref,previous_ref=excluded.previous_ref""",
-                            (room_id, family_id, next_ref, previous),
-                        )
-                        audit(conn, me["name"], "collaboration_extension_set", f"room_id={room_id} family_id={family_id}")
-                return {"room_id": room_id, "family_id": family_id, "active_ref": next_ref, "previous_ref": previous}
+                    previous = active or previous
+                    conn.execute(
+                        """INSERT INTO collaboration_room_extensions(room_id,family_id,active_ref,previous_ref)
+                           VALUES(?,?,?,?) ON CONFLICT(room_id,family_id)
+                           DO UPDATE SET active_ref=excluded.active_ref,previous_ref=excluded.previous_ref""",
+                        (room_id, family_id, next_ref, previous),
+                    )
+                    _, _, new_revision = _extension_release_values(conn, room_id, family_id)
+                    if new_revision != revision + 1:
+                        raise ValueError("extension release revision did not advance")
+                    audit(conn, me["name"], "collaboration_extension_set", f"room_id={room_id} family_id={family_id}")
+                return {"room_id": room_id, "family_id": family_id, "active_ref": next_ref,
+                        "previous_ref": previous, "release_revision": new_revision, "submission_scope": scope}
             finally:
                 conn.close()
 
         @mcp.tool
-        def collaboration_extension_input(room_id: int, workflow_ref: str, operation_id: str, body: str,
-                                          expected_instance_id: str = "", expected_owner_id: int = 0) -> dict:
-            """Post a confirmed form input once as the owner, without running the Provider."""
+        def collaboration_extension_input_v1(room_id: int, workflow_ref: str, operation_id: str, body: str,
+                                             expected_instance_id: str, expected_owner_id: int) -> dict:
+            """Post a confirmed owner-scoped form once, without running the Provider."""
             family_id = workflow_ref.split(":", 1)[0]
             if (not _extension_ref(workflow_ref, family_id)
                     or not re.fullmatch(r"[a-f0-9]{32}", operation_id) or not body.strip()
@@ -3390,10 +3466,9 @@ def build_server():
             try:
                 with write_transaction(conn):
                     _extension_room(conn, me, room_id)
-                    if expected_instance_id or expected_owner_id:
-                        scope = _extension_submission_scope(conn, me, room_id)
-                        if scope["instance_id"] != expected_instance_id or scope["owner_id"] != expected_owner_id:
-                            raise ValueError("extension submission scope changed")
+                    scope = _extension_submission_scope(conn, me, room_id)
+                    if scope["instance_id"] != expected_instance_id or scope["owner_id"] != expected_owner_id:
+                        raise ValueError("extension submission scope changed")
                     prior = conn.execute(
                         "SELECT owner_id,workflow_ref,message_id,body_sha256 FROM collaboration_extension_inputs "
                         "WHERE room_id=? AND operation_id=?", (room_id, operation_id),
@@ -3421,7 +3496,8 @@ def build_server():
                         )
                         audit(conn, me["name"], "collaboration_extension_input",
                               f"room_id={room_id} message_id={mid} family_id={family_id}")
-                return {"room_id": room_id, "workflow_ref": workflow_ref, "message_id": mid}
+                return {"room_id": room_id, "workflow_ref": workflow_ref, "message_id": mid,
+                        "operation_id": operation_id, "submission_scope": scope}
             finally:
                 conn.close()
 
@@ -3686,14 +3762,56 @@ def build_server():
             conn.close()
 
     @mcp.tool
-    def room_team_move(room_id: int, task_id: int, recipient: str, confirm: str = "") -> dict:
-        """Preview a batch or commit the reviewed snapshot to one recipient fingerprint."""
+    def room_team_progress(room_id: int, task_id: int, expected_hub_id: str = "",
+                           expected_actor_id: int = 0, expected_operation_id: str = "") -> dict:
+        """Bounded read-only team progress for the owner in the selected live room."""
         me = authenticate()
-        require(me, "dispatcher")
+        require(me)
+        if _is_external(me) or not room_team.administrator(me):
+            raise ValueError("forbidden: room owner or dispatcher required")
+        conn = db()
+        try:
+            conn.execute("BEGIN")
+            # Authenticate again against the same snapshot used for the read.
+            owner = conn.execute("""
+                SELECT name,role,kind,access_mode FROM members
+                WHERE id=? AND token_hash=? AND removed_at IS NULL
+            """, (me["id"], me["token_hash"])).fetchone()
+            if (not owner or not room_team.administrator(dict(owner))
+                    or owner["kind"] == "external" or owner["access_mode"] == "readonly"):
+                raise ValueError("forbidden: active room owner or dispatcher required")
+            room_team.require_room(conn, dict(owner), room_id)
+            room_team.active(conn, room_id)
+            now = _now()
+            receipt = room_team.progress(conn, room_id, task_id, now)
+            if expected_hub_id or expected_actor_id or expected_operation_id:
+                if (not expected_operation_id or not re.fullmatch(r"[0-9a-f]{32}", expected_hub_id)
+                        or type(expected_actor_id) is not int or expected_actor_id <= 0):
+                    raise ValueError("original dispatch identity required for batch delivery")
+                original = room_team.dispatch_status(conn, me, room_id, expected_operation_id,
+                                                     expected_hub_id, expected_actor_id)
+                if original["observed"] != "recorded" or receipt["progress"] is None:
+                    raise ValueError("original batch receipt not available")
+                receipt["batch"] = room_team.batch_progress(conn, room_id, task_id, now, original["task_ids"])
+                receipt["batch_scope"] = {k: original[k] for k in ("actor_id", "hub_id", "room_id", "operation_id")}
+            return receipt
+        finally:
+            conn.close()
+
+    # Bound to the original serving Hub instance, not a hostname or cloned
+    # workspace. Deliberately not portable or resumed after a restart.
+    handoff_instance = secrets.token_hex(16)
+
+    def _execute_room_handoff(me, room_id, task_id, recipient, confirm, expected_instance, expected_actor):
         conn = db()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            if confirm and (expected_instance != handoff_instance or expected_actor != me["id"]):
+                raise ValueError("交接预览的 Hub 或操作身份已变化，请回原群核对")
             result = room_team.move_batch(conn, room_id, task_id, recipient, confirm, _now(), _is_executor_pinned)
+            fresh = result.pop("fresh_stop")
+            result["handoff"] = {"instance": handoff_instance, "actor": me["id"], "room": room_id,
+                                 "task": task_id, "recipient": recipient, "fresh_stop": fresh}
             if confirm:
                 audit(conn, me["name"], "room_team_move",
                       f"task {task_id} room {room_id} transfer={result['snapshot']['id']}")
@@ -3703,10 +3821,62 @@ def build_server():
             conn.close()
 
     @mcp.tool
+    def room_team_launch_status(room_id: int, operation_id: str, expected_hub_id: str = "",
+                                expected_actor_id: int = 0) -> dict:
+        """Read the original room launch number; never sends or authorizes any task."""
+        me = authenticate()
+        require(me)
+        if _is_external(me) or not room_team.administrator(me):
+            raise ValueError("forbidden: room owner or dispatcher required")
+        conn = db()
+        try:
+            conn.execute("BEGIN")
+            return room_team.dispatch_status(conn, me, room_id, operation_id, expected_hub_id, expected_actor_id)
+        finally:
+            conn.close()
+
+    @mcp.tool
+    def room_team_move(room_id: int, task_id: int, recipient: str, confirm: str = "") -> dict:
+        """Inspect the source batch without freezing it."""
+        me = authenticate()
+        require(me, "dispatcher")
+        if confirm:
+            raise ValueError("当前 Hub 的旧交接入口只能预览，请使用匹配版本的 Pack 确认")
+        return _execute_room_handoff(me, room_id, task_id, recipient, "", "", 0)
+
+    @mcp.tool
+    def room_team_move_v1(room_id: int, task_id: int, recipient: str, confirm: str,
+                          expected_instance: str, expected_actor: int) -> dict:
+        """Freeze only the bound source, returning a one-use fresh-stop receipt."""
+        me = authenticate()
+        require(me, "dispatcher")
+        if not confirm:
+            raise ValueError("交接需要核对过的停源确认")
+        return _execute_room_handoff(me, room_id, task_id, recipient, confirm, expected_instance, expected_actor)
+
+    @mcp.tool
     def room_team_launch(room_id: int, title: str, brief: str, lanes: list[dict],
                          operation_id: str, delegate: bool = False, reviewer: dict | None = None,
                          api_members: list[str] | None = None, resume: dict | None = None) -> dict:
-        """Assign parallel work in a selected room. Optionally authorize the first assignee to form one subteam."""
+        """Legacy explicit team dispatch. Not used by a pinned trial dispatcher."""
+        return _room_team_launch(room_id, title, brief, lanes, operation_id, delegate, reviewer, api_members, resume)
+
+    @mcp.tool
+    def room_team_launch_v1(room_id: int, title: str, brief: str, lanes: list[dict],
+                            operation_id: str, expected_hub_id: str, expected_actor_id: int,
+                            delegate: bool = False, reviewer: dict | None = None,
+                            api_members: list[str] | None = None, resume: dict | None = None) -> dict:
+        """Pinned room-team dispatch. Missing or changed original scope never falls back."""
+        if (not isinstance(expected_hub_id, str) or not re.fullmatch(r"[0-9a-f]{32}", expected_hub_id)
+                or type(expected_actor_id) is not int or expected_actor_id <= 0):
+            raise ValueError("valid original room-team dispatch scope required")
+        receipt = _room_team_launch(room_id, title, brief, lanes, operation_id, delegate, reviewer, api_members, resume,
+                                    expected_hub_id=expected_hub_id, expected_actor_id=expected_actor_id)
+        return {"version": 1, "hub_id": expected_hub_id, "actor_id": expected_actor_id,
+                "operation_id": operation_id, **receipt}
+
+    def _room_team_launch(room_id, title, brief, lanes, operation_id, delegate, reviewer, api_members, resume,
+                          *, expected_hub_id="", expected_actor_id=0):
         me = authenticate()
         require(me)
         if not room_team.administrator(me) or _is_external(me):
@@ -3716,6 +3886,9 @@ def build_server():
         conn = db()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            if expected_hub_id or expected_actor_id:
+                pinned = room_team.dispatch_scope(conn, me, room_id)
+                room_team.guard_dispatch_scope(pinned, expected_hub_id, expected_actor_id)
             request = ["launch", room_id, title, brief, lanes, delegate, reviewer]
             if api_members:
                 request.append(sorted(api_members))
@@ -3783,7 +3956,8 @@ def build_server():
             route = room_team.live_holder(conn, task, _now())
             row = conn.execute("SELECT data FROM room_summaries WHERE room_id=?", (task["room_id"],)).fetchone()
             member = conn.execute("SELECT * FROM members WHERE id=? AND removed_at IS NULL", (me["id"],)).fetchone()
-            existing = conn.execute("SELECT room_id FROM room_teams WHERE parent_task_id=?", (task_id,)).fetchone()
+            existing = conn.execute("SELECT room_id, return_message_id FROM room_teams WHERE parent_task_id=?",
+                                    (task_id,)).fetchone()
             may_create = bool(route["may_delegate"] and not existing and not _is_external(me) and not room_team.local_api(me))
             return {"room_id": task["room_id"], "checkpoint": room_team.checkpoint(conn, task_id),
                     "summary": json.loads(row["data"]) if row else {key: [] for key in SUMMARY_SECTIONS},
@@ -3794,9 +3968,11 @@ def build_server():
                     "quota_exhausted": bool(member and room_team.quota_exhausted(member, _now(), RELAY_QUOTA_FRESH)),
                     "has_standby": bool(json.loads(route["backup_ids"])),
                     "may_delegate": may_create, "child_room_id": existing["room_id"] if existing else None,
+                    "child_return_message_id": existing["return_message_id"] if existing else None,
                     "allowed_team": [m["name"] for m in room_team.members(conn, task["room_id"])
                                      if m["id"] != me["id"] and m["kind"] != "external"
-                                     and m["access_mode"] != "readonly" and not room_team.local_api(dict(m))]
+                                     and m["access_mode"] != "readonly" and not room_team.local_api(dict(m))
+                                     and room_team.review_role_compatible(conn, task_id, m["id"])]
                                      if may_create else []}
         finally:
             conn.close()
@@ -3845,6 +4021,8 @@ def build_server():
             plan = room_team.lane_plan(conn, task["room_id"], lanes, child=True)
             if any(m["id"] == me["id"] for m, _, _ in plan):
                 raise ValueError("the coordinator cannot also claim a child work item")
+            for candidate, _, _ in plan:
+                room_team.require_review_role(conn, task_id, candidate["id"])
             if any(_is_executor_pinned(title, brief + "\n" + work) for _, work, _ in plan):
                 raise ValueError("delegated work must use the selected agents' normal route")
             now = _now()
@@ -4746,7 +4924,11 @@ def build_server():
         now = _now()
         with _lock:
             t0 = conn.execute("SELECT room_id,assignee FROM tasks WHERE id=?", (task_id,)).fetchone()
-            if t0 and room_team.local_api(me) and room_team.lane(conn, task_id):
+            scoped_lane = bool(t0 and room_team.lane(conn, task_id))
+            if scoped_lane:
+                conn.execute("BEGIN IMMEDIATE")
+                t0 = conn.execute("SELECT room_id,assignee FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if t0 and room_team.local_api(me) and scoped_lane:
                 if not room_team.ready_api_slot(conn, task_id, me["id"], now):
                     conn.close()
                     raise ValueError("API assignment expired or consumed")
@@ -4784,6 +4966,9 @@ def build_server():
                     if _is_executor_pinned(t0["title"], t0["body"]):
                         conn.close()
                         raise ValueError("forbidden: executor-pinned task")
+            if scoped_lane and not room_team.review_role_compatible(conn, task_id, me["id"]):
+                conn.close()
+                raise ValueError("this task's work and review assignments must remain separate")
             cur = conn.execute(
                 """UPDATE tasks SET status='claimed', assignee=?, claim_token=?,
                    lease_expires=?, attempts=attempts+1, next_claim_at=NULL, sched_at=NULL, updated_at=?
@@ -4898,7 +5083,13 @@ def build_server():
         require(me)
         conn = db()
         try:
+            # Serialize with child-room creation and completion. Once a child
+            # exists, the coordinator cannot bypass its return and unblock
+            # downstream reviewers with an incomplete parent result.
+            conn.execute("BEGIN IMMEDIATE")
             t0 = _holder(conn, me, task_id, claim_token)
+            if room_team.child_result_pending(conn, task_id):
+                raise ValueError("wait for the child room's submitted results before completing the coordinator task")
             if _is_external(me) and t0["room_id"] != me["bound_room_id"]:
                 raise ValueError("forbidden: task is outside the bound room")
             env = None
@@ -5410,6 +5601,7 @@ def build_server():
         conn = db()
         try:
             with _lock:
+                conn.execute("BEGIN IMMEDIATE")
                 t = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
                 if not t:
                     raise ValueError(f"no such task: {task_id}")
@@ -5473,6 +5665,8 @@ def build_server():
                     raise ValueError("transfer target cannot be an external member")
                 room_team.require_room(conn, dict(target), t["room_id"])
                 team_lane = room_team.lane(conn, task_id)
+                if team_lane:
+                    room_team.require_review_role(conn, task_id, target["id"])
                 if team_lane and me["role"] != "dispatcher" and target["id"] not in json.loads(team_lane["backup_ids"]):
                     raise ValueError("target is not an authorized standby for this work item")
                 if target["id"] == t["assignee"]:
@@ -5540,6 +5734,7 @@ def build_server():
         conn = db()
         try:
             with _lock:
+                conn.execute("BEGIN IMMEDIATE")
                 t = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
                 if not t:
                     raise ValueError(f"no such task: {task_id}")
@@ -5575,6 +5770,8 @@ def build_server():
                         f"task {task_id} is not assigned to {me['name']}")
                 if x["status"] != "pending":
                     raise ValueError(f"transfer {x['id']} is not pending")
+                if room_team.lane(conn, task_id):
+                    room_team.require_review_role(conn, task_id, me["id"])
                 new_tok = secrets.token_urlsafe(24)
                 cur = conn.execute(
                     "UPDATE tasks SET claim_token=?, lease_expires=?, updated_at=? "
