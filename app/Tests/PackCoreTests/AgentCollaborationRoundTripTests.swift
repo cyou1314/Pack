@@ -115,6 +115,9 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
                 ready.replace("port")
 
     with socket.socket() as listener:
+        # Adjacent XCTest cases use the same pinned trial port after full
+        # shutdown. Allow TIME_WAIT reuse, never a second listening socket.
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind(("127.0.0.1", 8794))
         app = hub.build_server().http_app(path="/mcp", transport="streamable-http")
         config = uvicorn.Config(app, log_level="warning", timeout_graceful_shutdown=2)
