@@ -85,9 +85,44 @@ jobs:
   app:
     name: macOS App / build
     runs-on: macos-latest
+    outputs:
+      browser-outcome: ${{ steps.browser-smoke.outcome }}
+      browser-revision: ${{ steps.browser-smoke.outputs.revision }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      # Do the independently reported Chromium smoke before App packaging,
+      # using this same Apple-silicon runner instead of queuing a second Mac.
+      - name: Set up Node for Chromium isolation
+        id: browser-node
+        continue-on-error: true
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Pinned Chromium isolation smoke
+        id: browser-smoke
+        if: ${{ steps.browser-node.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: bash
+        working-directory: runtime/browser-driver
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          npm install --ignore-scripts --no-audit --no-fund --no-package-lock
+          node node_modules/playwright-core/cli.js install chromium
+          PROOF="$(mktemp "$RUNNER_TEMP/pack-browser-tap.XXXXXX")"
+          trap 'rm -f "$PROOF"' EXIT
+          node --test --test-reporter=tap chromium.smoke.mjs | tee "$PROOF"
+          grep -Fxq 'TAP version 13' "$PROOF"
+          grep -Fxq 'ok 1 - Chromium isolated persistent session on a loopback fixture' "$PROOF"
+          for row in 'tests 1' 'pass 1' 'fail 0' 'cancelled 0' 'skipped 0' 'todo 0'; do
+            grep -Fxq "# $row" "$PROOF"
+          done
+          printf 'revision=%s\n' "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
@@ -192,19 +227,38 @@ jobs:
 
   browser:
     name: Browser / Chromium isolation
-    runs-on: macos-latest
-    timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: runtime/browser-driver
+    needs: app
+    # A plain dependency can skip the required check after an App failure.
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 2
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - name: Install pinned Playwright Core
-        run: npm install --ignore-scripts --no-audit --no-fund --no-package-lock
-      - name: Install matching Chromium
-        run: node node_modules/playwright-core/cli.js install chromium
-      - name: Local browser isolation smoke
-        run: node --test chromium.smoke.mjs
+      - name: Reject cancelled execution
+        if: ${{ cancelled() }}
+        run: |
+          echo '::error::Chromium evidence is not accepted from a cancelled run'
+          exit 1
+      - name: Require the same-revision hosted Chromium proof
+        if: ${{ always() }}
+        shell: bash
+        env:
+          GATE_RESULT: ${{ job.status }}
+          MACOS_RESULT: ${{ needs.app.result }}
+          BROWSER_RESULT: ${{ needs.app.outputs.browser-outcome }}
+          BROWSER_SHA: ${{ needs.app.outputs.browser-revision }}
+        run: |
+          set -euo pipefail
+          if [[ "$GATE_RESULT" != success || "$MACOS_RESULT" != success ]]; then
+            printf '::error::macOS prerequisite did not complete successfully (App=%s, Chromium=%s)\n' "$MACOS_RESULT" "$BROWSER_RESULT"
+            exit 1
+          fi
+          if [[ "$BROWSER_RESULT" != success ]]; then
+            printf '::error::Hosted Chromium smoke failed or was not run (%s)\n' "$BROWSER_RESULT"
+            exit 1
+          fi
+          if [[ -z "$BROWSER_SHA" || "$BROWSER_SHA" != "$GITHUB_SHA" ]]; then
+            printf '::error::Missing or wrong-revision Chromium smoke proof\n'
+            exit 1
+          fi
+          printf 'Hosted Chromium isolation smoke passed on this revision.\n'
