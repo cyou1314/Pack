@@ -673,7 +673,7 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let fields = try XCTUnwrap(original.extensionConfig?.inputFields)
         let body = try original.extensionSource(values: [fields[0].id: "EXTENSION_FORM_FIXTURE ACTUAL_RUN_INPUT",
                                                          fields[1].id: "Cite the source"])
-        let initial = try await owner.roomExtensions(roomID: roomID)
+        let (initial, submissionScope) = try await owner.scopedRoomExtensions(roomID: roomID, requireReleaseChecks: true)
         XCTAssertTrue(initial.isEmpty)
         do {
             _ = try await owner.postExtensionInput(roomID: roomID, reference: first.id, operationID: UUID(), body: body)
@@ -681,9 +681,9 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         } catch is HubError { }
 
         let active = try await owner.setRoomExtension(roomID: roomID, familyKey: original.familyKey,
-                                                      reference: first.id, expected: nil)
+                                                      reference: first.id, expected: nil,
+                                                      expectedPrevious: nil, reviewScope: submissionScope)
         XCTAssertEqual(active.activeReference, first.id)
-        let (_, submissionScope) = try await owner.scopedRoomExtensions(roomID: roomID)
         let intent = try await AgentExtensionSubmissionStore(directory: directory)
             .stage(scope: submissionScope, reference: first.id, body: body)
         let operation = intent.id
@@ -713,7 +713,8 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         // An inactive version vanishes from the normal list, but the local
         // intent can still find the exact receipt without posting another form.
         _ = try await owner.setRoomExtension(roomID: roomID, familyKey: original.familyKey,
-                                            reference: nil, expected: first.id)
+                                            reference: nil, expected: first.id,
+                                            expectedPrevious: nil, reviewScope: submissionScope)
         let inactive = try await owner.roomExtensionSubmissions(roomID: roomID)
         XCTAssertTrue(inactive.isEmpty)
         let pendingLocal = try await reopened.intents(scope: submissionScope)
@@ -730,7 +731,8 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
             XCTFail("A receipt must stay scoped to its original owner")
         } catch is HubError {}
         _ = try await owner.setRoomExtension(roomID: roomID, familyKey: original.familyKey,
-                                            reference: first.id, expected: nil)
+                                            reference: first.id, expected: nil,
+                                            expectedPrevious: first.id, reviewScope: submissionScope)
 
         // Recover the committed message from the Hub without using the launch's operation ID.
         let listed = try await owner.roomExtensionSubmissions(roomID: roomID)
@@ -781,7 +783,8 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         revision.outputSections[1].title = "Sources"
         let second = try await privateCatalog.savePrivate(revision)
         let switched = try await owner.setRoomExtension(roomID: roomID, familyKey: original.familyKey,
-                                                        reference: second.id, expected: first.id)
+                                                        reference: second.id, expected: first.id,
+                                                        expectedPrevious: first.id, reviewScope: submissionScope)
         XCTAssertEqual(switched.previousReference, first.id)
         let whileInactive = try await owner.roomExtensionSubmissions(roomID: roomID)
         XCTAssertTrue(whileInactive.isEmpty)
@@ -840,7 +843,9 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         XCTAssertTrue(returned.returnedForRevision)
 
         let restored = try await owner.setRoomExtension(roomID: roomID, familyKey: original.familyKey,
-                                                        reference: switched.previousReference, expected: second.id)
+                                                        reference: switched.previousReference, expected: second.id,
+                                                        expectedPrevious: switched.previousReference,
+                                                        reviewScope: submissionScope)
         XCTAssertEqual(restored.activeReference, first.id)
         let resumed = try await owner.roomExtensionSubmissions(roomID: roomID)
         XCTAssertEqual(resumed.map(\.id), [waitingID])
@@ -876,8 +881,10 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         let pinned = try await catalog.version(reference: saved.id)
         let schemas = await repository.writtenSchemas
         XCTAssertEqual(schemas, [4])
+        let (_, scope) = try await owner.scopedRoomExtensions(roomID: roomID, requireReleaseChecks: true)
         _ = try await owner.setRoomExtension(roomID: roomID, familyKey: pinned.template.familyKey,
-                                            reference: pinned.id, expected: nil)
+                                            reference: pinned.id, expected: nil, expectedPrevious: nil,
+                                            reviewScope: scope)
 
         let fixture = AgentGitHubReviewFixture()
         let linkField = try XCTUnwrap(pinned.template.extensionConfig?.githubReview?.linkFieldID)

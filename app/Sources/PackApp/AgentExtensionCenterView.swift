@@ -281,7 +281,8 @@ struct AgentExtensionCenterView: View {
     }
 
     private func activate(reference: String?, family: String, replacing expected: String?) async {
-        guard !busy, let target, state.agentReplyTarget() == target else { return }
+        guard !busy, let target, let scope = submissionScope, state.agentReplyTarget() == target else { return }
+        let previous = roomVersions.first { $0.familyKey == family }?.previousReference
         busy = true
         defer { busy = false }
         do {
@@ -293,7 +294,8 @@ struct AgentExtensionCenterView: View {
             }
             let client = try state.collaborationClient(for: target)
             let saved = try await client.setRoomExtension(roomID: target.roomID, familyKey: family,
-                                                         reference: reference, expected: expected)
+                                                         reference: reference, expected: expected,
+                                                         expectedPrevious: previous, reviewScope: scope)
             guard state.agentReplyTarget() == target else { return }
             roomVersions.removeAll { $0.familyKey == family }
             roomVersions.append(saved)
