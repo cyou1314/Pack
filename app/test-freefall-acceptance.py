@@ -15,6 +15,7 @@ import ast
 import hashlib
 import json
 from pathlib import Path
+import plistlib
 import stat
 import subprocess
 import sys
@@ -67,6 +68,45 @@ def check_archive(path: Path, source: bytes):
         require(stat.S_IFMT(entry.external_attr >> 16) in (0, stat.S_IFREG), "expected ordinary trial resource")
         require(entry.file_size == len(source) and zf.read(entry) == source, "different helper in App zip")
 
+        # Confirm the signed resource inventory names the exact helper bytes.
+        # The macOS codesign verification remains a separate, required CI step.
+        name = "Pack.app/Contents/_CodeSignature/CodeResources"
+        manifests = [entry for entry in zf.infolist() if entry.filename.casefold() == name.casefold()]
+        require(len(manifests) == 1 and manifests[0].orig_filename == name,
+                "missing or ambiguous resource inventory")
+        require(0 < manifests[0].file_size <= 2_097_152, "unexpected resource inventory size")
+        resources = plistlib.loads(zf.read(manifests[0]))
+        record = resources["files2"]["Resources/freefall-preview.py"]
+        require(record.get("hash2") == hashlib.sha256(source).digest(), "unsealed trial helper")
+
+
+# Observe the trusted source, not anything loaded from the archive. This is
+# regression evidence for both fixtures, not a substitute for OS isolation.
+OBSERVE = r"""
+import runpy
+import sys
+sys.argv = sys.argv[1:]
+events = {
+    "socket.connect", "socket.bind", "socket.getaddrinfo", "socket.gethostbyname",
+    "subprocess.Popen", "os.system", "os.exec", "os.spawn", "os.posix_spawn",
+    "os.fork", "ctypes.dlopen",
+}
+desktop_modules = {
+    "AppKit", "AVFoundation", "CoreGraphics", "Quartz", "ScreenCaptureKit",
+    "pyautogui", "pynput", "sounddevice",
+}
+blocked = []
+def observe(event, args):
+    if (event in events or
+            (event == "import" and args[0].split(".", 1)[0] in desktop_modules)):
+        blocked.append(event)
+        raise PermissionError("unexpected desktop, process, or network operation")
+sys.addaudithook(observe)
+runpy.run_path(sys.argv[0], run_name="__main__")
+if blocked:
+    raise SystemExit(3)
+"""
+
 
 def receipt(point, **binding):
     values = dict(**binding, mode="synthetic-read-only", provider="fake:demo", point=point, executed=False)
@@ -78,10 +118,10 @@ def exercise(source: bytes, bound: bool):
         script = Path(directory) / "freefall-preview.py"
         script.write_bytes(source)
 
-        def run(*arguments, expect=None):
+        def run(*arguments, expect=None, flags=("-I", "-S", "-B")):
             # Match Swift's isolated Python flags and absence of a user environment.
             result = subprocess.run(
-                [sys.executable, "-I", "-S", "-B", str(script), *arguments],
+                [sys.executable, *flags, str(script), *arguments],
                 cwd=directory, env={}, stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5, check=False,
             )
@@ -93,14 +133,19 @@ def exercise(source: bytes, bound: bool):
 
         run(expect=receipt([80, 48]))
         run("unexpected")
+        run(flags=("-E", "-s", "-S", "-B"))  # missing -I
+        run(flags=("-I", "-B"))              # missing -S
         if bound:
             for window, frame, point, request in [
                 ("compose", [160, 96], [80, 48], FIRST),
                 ("delivery", [704, 416], [640, 360], NEXT),
                 ("compose", [160, 96], [80, 48], NEXT),
             ]:
-                run("--window", window, "--request", request,
-                    expect=receipt(point, version=1, window=window, request=request, frame=frame))
+                expected = receipt(point, version=1, window=window, request=request, frame=frame)
+                run("--window", window, "--request", request, expect=expected)
+                if request == FIRST or window == "delivery":
+                    run("--window", window, "--request", request, expect=expected,
+                        flags=("-I", "-S", "-B", "-c", OBSERVE))
             for args in (
                 ("--request", FIRST),
                 ("--window", "compose"),
@@ -134,10 +179,12 @@ def main():
     if args.app_zip:
         check_archive(args.app_zip, source)
         print("PASS Freefall: exact trial helper bytes in App archive", hashlib.sha256(source).hexdigest())
+        print("PASS Freefall: CodeResources SHA-256 matches the trial helper")
     exercise(source, args.require_bound)
     print("PASS Freefall: legacy receipt, extra argument refusal, altered notice rejection")
     if args.require_bound:
         print("PASS Freefall: three bound receipts, eight invalid requests and altered notice rejected")
+        print("PASS Freefall: missing -I/-S rejected; no monitored network, process or desktop event in both samples")
 
 
 if __name__ == "__main__":

@@ -143,6 +143,8 @@ jobs:
             echo 'Hub dependencies: bundled wheels for CPython 3.12 and Apple silicon'
           } > "$KIT/SOURCE.txt"
           cp docs/PACK-MAC-FIRST-TRY.md "$KIT/ACCEPTANCE.md"
+          printf '\n\n' >> "$KIT/ACCEPTANCE.md"
+          cat docs/FREEFALL-SAMPLE-WINDOWS.md >> "$KIT/ACCEPTANCE.md"
           install -m 755 app/Start-Pack-Trial.command "$KIT/Start-Pack-Trial.command"
           cp app/{trial-launch.py,trial-upgrade.py} "$KIT/"
           (cd "$KIT" && shasum -a 256 Pack.app.zip SOURCE.txt ACCEPTANCE.md Start-Pack-Trial.command trial-launch.py trial-upgrade.py Hub/* > SHA256SUMS)
