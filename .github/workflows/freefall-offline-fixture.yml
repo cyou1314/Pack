@@ -1,0 +1,27 @@
+name: Freefall offline fixture
+on:
+  push:
+    branches: [codex/pack-freefall-offline-bridge-20261216]
+permissions:
+  contents: read
+jobs:
+  freefall-fixture:
+    name: Pack to pinned Freefall provider
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out Pack
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Fetch pinned public Freefall source (not installed)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: walidboulanouar/freefall
+          ref: 3353e6265c6103ae8f437257df86f4077e17bda8
+          path: freefall-fixture-source
+          persist-credentials: false
+      - name: Pass synthetic frames and validate read-only receipts
+        run: |
+          test "$(git -C freefall-fixture-source rev-parse HEAD)" = 3353e6265c6103ae8f437257df86f4077e17bda8
+          env -i PATH="$PATH" python3 -I tools/freefall_fixture_bridge.py freefall-fixture-source
