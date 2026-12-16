@@ -1,0 +1,417 @@
+name: Owned inert mounted, staged and final execution canary only
+on:
+  push:
+    branches: [evidence/pack-owned-mounted-exec-canary-20261217-once]
+permissions: {}
+jobs:
+  contained-volume-no-exec:
+    if: github.event.created && github.run_attempt == 1
+    runs-on: macos-26
+    timeout-minutes: 7
+    steps:
+      - name: Compare one self-built marker across an owned read-only DMG and fake Applications
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -I -B - <<'PY'
+          import errno
+          import hashlib
+          import json
+          import os
+          import plistlib
+          import re
+          import stat
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+          
+          PYTHON = "/usr/bin/python3"
+          SANDBOX = "/usr/bin/sandbox-exec"
+          HDIUTIL = "/usr/bin/hdiutil"
+          DITTO = "/usr/bin/ditto"
+          CLANG = "/usr/bin/clang"
+          LEAF = "PackOwnedCanary.app"
+          PAYLOAD = Path(LEAF) / "Contents/MacOS/owned-marker"
+          MAX_MARKER = 1024 * 1024
+          MIN_DENIALS = {"explicit-spawn-denial-eacces", "explicit-spawn-denial-eperm"}
+          
+          C_PROGRAM = r'''
+          #include <unistd.h>
+          int main(void) {
+              static const char marker[] = "PACK_OWNED_CANARY_RAN\n";
+              const ssize_t n = (ssize_t)(sizeof(marker) - 1);
+              return write(STDOUT_FILENO, marker, (size_t)n) == n ? 0 : 1;
+          }
+          '''
+          
+          HARNESS = r'''
+          import errno, hashlib, os, signal, stat, sys, time
+          
+          MARKER = b"PACK_OWNED_CANARY_RAN"
+          def finish(token):
+              print(token, flush=True)
+              sys.exit(0)
+          path, digest, device, inode = sys.argv[1:]
+          try:
+              fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+              with os.fdopen(fd, "rb") as data:
+                  meta = os.fstat(data.fileno())
+                  if (not stat.S_ISREG(meta.st_mode) or (meta.st_dev, meta.st_ino) != (int(device), int(inode))
+                      or meta.st_uid != os.getuid() or not (0 < meta.st_size <= 1048576)):
+                      finish("inconclusive-fixture-identity")
+                  if hashlib.sha256(data.read(1048577)).hexdigest() != digest:
+                      finish("inconclusive-fixture-content")
+          except Exception:
+              finish("inconclusive-fixture-read")
+          read_end, write_end = os.pipe()
+          actions = [(os.POSIX_SPAWN_DUP2, write_end, 1),
+                     (os.POSIX_SPAWN_CLOSE, read_end), (os.POSIX_SPAWN_CLOSE, write_end)]
+          try:
+              child = os.posix_spawn(path, [path], {"PATH": "/usr/bin:/bin", "LANG": "C"}, file_actions=actions)
+          except OSError as exc:
+              os.close(write_end)
+              empty = os.read(read_end, 1) == b""
+              os.close(read_end)
+              # A synchronous native permission error, with no returned child
+              # PID and no output, is the sole evidence accepted as denial.
+              if empty and exc.errno == errno.EACCES:
+                  finish("explicit-spawn-denial-eacces")
+              if empty and exc.errno == errno.EPERM:
+                  finish("explicit-spawn-denial-eperm")
+              finish("inconclusive-spawn-other-error")
+          except Exception:
+              os.close(write_end)
+              os.close(read_end)
+              finish("inconclusive-spawn-harness")
+          os.close(write_end)
+          status = None
+          deadline = time.monotonic() + 2
+          while time.monotonic() < deadline:
+              got, result = os.waitpid(child, os.WNOHANG)
+              if got == child:
+                  status = result
+                  break
+              time.sleep(0.01)
+          if status is None:
+              try:
+                  os.kill(child, signal.SIGKILL)
+              except ProcessLookupError:
+                  pass
+              os.waitpid(child, 0)
+              os.close(read_end)
+              finish("inconclusive-owned-child-timeout")
+          noticed = MARKER in os.read(read_end, 4096).splitlines()
+          os.close(read_end)
+          if noticed:
+              if os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0:
+                  finish("owned-marker-ran-normal-zero")
+              finish("owned-marker-ran-other-exit")
+          if os.WIFEXITED(status):
+              finish("inconclusive-ordinary-exit-no-marker")
+          if os.WIFSIGNALED(status):
+              finish("inconclusive-child-signal-no-marker")
+          finish("inconclusive-child-result")
+          '''
+          
+          NATIVE = r'''
+          #define _DARWIN_C_SOURCE 1
+          #include <fcntl.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <sys/mount.h>
+          #include <sys/stat.h>
+          #include <unistd.h>
+          
+          static int at_or_below(const char *value, const char *root) {
+              const size_t n = strlen(root);
+              return strncmp(value, root, n) == 0 && (value[n] == '\0' || value[n] == '/');
+          }
+          
+          static int inspect(const char *operation, const char *point, const char *device) {
+              struct statfs sample, *entries = NULL;
+              const int count = getmntinfo(&entries, MNT_NOWAIT);
+              unsigned int exact = 0, related = 0;
+              if (count <= 0 || !entries) return 20;
+              for (int i = 0; i < count; ++i) {
+                  const struct statfs *e = &entries[i];
+                  if (at_or_below(e->f_mntonname, point) || strcmp(e->f_mntfromname, device) == 0)
+                      ++related;
+                  if (strcmp(e->f_mntonname, point) == 0 && strcmp(e->f_mntfromname, device) == 0 &&
+                      (e->f_flags & (MNT_RDONLY | MNT_LOCAL)) == (MNT_RDONLY | MNT_LOCAL))
+                      ++exact;
+              }
+              if (strcmp(operation, "absent") == 0)
+                  return related == 0 ? 0 : 21;
+              if (related != 1 || exact != 1 || statfs(point, &sample) != 0 ||
+                  strcmp(sample.f_mntonname, point) != 0 || strcmp(sample.f_mntfromname, device) != 0 ||
+                  (sample.f_flags & (MNT_RDONLY | MNT_LOCAL)) != (MNT_RDONLY | MNT_LOCAL))
+                  return 22;
+              return 0;
+          }
+          
+          static int promote(const char *stage, const char *apps) {
+              const char leaf[] = "PackOwnedCanary.app";
+              struct stat s, a;
+              int result = 30;
+              const int src = open(stage, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW_ANY);
+              const int dst = open(apps, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW_ANY);
+              if (src >= 0 && dst >= 0 && fstat(src, &s) == 0 && fstat(dst, &a) == 0 &&
+                  s.st_dev == a.st_dev && s.st_uid == getuid() && a.st_uid == getuid() &&
+                  (s.st_mode & 0777) == 0700 && (a.st_mode & 0777) == 0700)
+                  result = renameatx_np(src, leaf, dst, leaf, RENAME_EXCL) == 0 ? 0 : 31;
+              if (src >= 0) (void)close(src);
+              if (dst >= 0) (void)close(dst);
+              return result;
+          }
+          
+          int main(int argc, char **argv) {
+              if (argc != 4) return 11;
+              if (strcmp(argv[1], "promote") == 0) return promote(argv[2], argv[3]);
+              if (strcmp(argv[1], "mounted") != 0 && strcmp(argv[1], "absent") != 0) return 12;
+              return inspect(argv[1], argv[2], argv[3]);
+          }
+          '''
+          
+          class Inconclusive(Exception):
+              pass
+          
+          
+          def need(condition, label):
+              if not condition:
+                  raise Inconclusive(label)
+          
+          
+          def system(argv, timeout=8):
+              try:
+                  return subprocess.run(
+                      argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                      stderr=subprocess.DEVNULL, timeout=timeout, check=False,
+                  )
+              except (OSError, subprocess.TimeoutExpired):
+                  raise Inconclusive("native-command-unavailable-or-timeout") from None
+          
+          
+          def checked(argv, label, timeout=8):
+              result = system(argv, timeout)
+              need(result.returncode == 0, label)
+              return result.stdout
+          
+          
+          def entry_or_absent(path):
+              try:
+                  return path.lstat()
+              except (FileNotFoundError, NotADirectoryError):
+                  return None
+              except OSError:
+                  raise Inconclusive("entry-inspection-not-confirmed") from None
+          
+          
+          def node_id(st):
+              return (st.st_dev, st.st_ino)
+          
+          
+          def directory_id(path):
+              meta = path.lstat()
+              need(path.resolve(strict=True) == path and stat.S_ISDIR(meta.st_mode)
+                   and meta.st_uid == os.getuid() and stat.S_IMODE(meta.st_mode) == 0o700,
+                   "directory-not-private-and-owned")
+              return node_id(meta)
+          
+          
+          def data_alias(path):
+              return Path("/System/Volumes/Data" + str(path))
+          
+          
+          def read_marker(path):
+              try:
+                  fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                  with os.fdopen(fd, "rb") as f:
+                      meta = os.fstat(f.fileno())
+                      need(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid()
+                           and 0 < meta.st_size <= MAX_MARKER and meta.st_nlink == 1,
+                           "marker-not-owned-bounded-regular")
+                      data = f.read(MAX_MARKER + 1)
+                      need(len(data) == meta.st_size, "marker-size-changed")
+                      return (node_id(meta), len(data), hashlib.sha256(data).hexdigest())
+              except OSError:
+                  raise Inconclusive("marker-read-not-confirmed") from None
+          
+          
+          def rule(action, paths):
+              return "(deny " + action + " " + " ".join(
+                  "(subpath " + json.dumps(str(path)) + ")" for path in paths
+              ) + ")\n"
+          
+          
+          FILE_WRITE_CHECK = """
+          import errno, os, sys
+          try:
+              child = os.open(sys.argv[1], os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+          except OSError as exc:
+              print("expected-denial" if exc.errno in {int(x) for x in sys.argv[2:]} else "other-error")
+          else:
+              os.close(child)
+              print("unexpected-create")
+          """
+          
+          
+          def spawn_pair(path, expected, profile, harness, role):
+              need(read_marker(path) == expected, role + "-wrong-marker")
+              dev, inode = expected[0]
+              same = [PYTHON, "-I", "-B", str(harness), str(path), expected[2], str(dev), str(inode)]
+              control = checked(same, role + "-control-wrapper")
+              need(control == b"owned-marker-ran-normal-zero\n", role + "-control-not-confirmed")
+              deny = checked([SANDBOX, "-f", str(profile), *same], role + "-denial-wrapper")
+              mode = deny.decode("ascii", errors="replace").strip()
+              if mode.startswith("owned-marker-ran-"):
+                  raise Inconclusive(role + "-execution-not-blocked")
+              need(mode in MIN_DENIALS, role + "-explicit-denial-not-confirmed")
+              need(read_marker(path) == expected, role + "-marker-changed-after-probe")
+              print("MOUNT-CANARY:", role, "control=marker-zero", "sandbox=" + mode, flush=True)
+          
+          
+          def prove_location(path, frozen, profile, harness, role, expected_id=None):
+              need(path.resolve(strict=True) == path, role + "-canonical-path-not-confirmed")
+              expected = read_marker(path)
+              need(expected[1:] == frozen[1:] and
+                   (expected_id is None or expected[0] == expected_id),
+                   role + "-unexpected-bytes-or-object")
+              spawn_pair(path, expected, profile, harness, role + "-canonical")
+              alternate = data_alias(path)
+              alt = entry_or_absent(alternate)
+              if alt is None:
+                  print("MOUNT-CANARY:", role + "-data-alias", "not-present", flush=True)
+              else:
+                  need(node_id(alt) == expected[0] and read_marker(alternate) == expected,
+                       role + "-data-alias-not-same-object")
+                  spawn_pair(alternate, expected, profile, harness, role + "-data-alias")
+              return expected
+          
+          
+          def execute():
+              need(os.uname().machine == "arm64" and all(
+                  os.access(x, os.X_OK) for x in (PYTHON, SANDBOX, HDIUTIL, DITTO, CLANG)
+              ), "not-expected-host-or-tools")
+              parent = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+              root = Path(tempfile.mkdtemp(prefix="freefall-e2e-", dir=parent))
+              need(root.parent == parent and root.name.startswith("freefall-e2e-") and
+                   re.fullmatch(r"/[A-Za-z0-9_./-]+", str(root)), "unexpected-ephemeral-scope")
+              directory_id(root)
+              fake, trip, source = (root / label for label in ("proof-fake-home", "deny-write-canary", "source"))
+              apps = fake / "Applications"
+              stage = apps / ".Pack-Freefall-Installer-Stage"
+              mount = stage / "mounted"
+              for directory in (fake, trip, source, apps, stage, mount):
+                  directory.mkdir(mode=0o700)
+                  directory_id(directory)
+              original_mount = directory_id(mount)
+              trip_file = trip / "local-write-sentinel"
+              profile = root / "proof.sb"
+              normal = [Path("/Applications"), Path.home().resolve(strict=True) / "Applications", Path("/System/Applications")]
+              # Same path and rule shape as the separately reviewed hosted proof;
+              # no Gatekeeper changes and no added sandbox permission.
+              profile.write_text("(version 1)\n(allow default)\n" +
+                                 rule("file-write*", normal + [data_alias(x) for x in normal] + [trip]) +
+                                 rule("process-exec", [fake, data_alias(fake)]), encoding="utf-8")
+          
+              def inside(argv, label, timeout=8):
+                  return checked([SANDBOX, "-f", str(profile), *argv], label, timeout)
+          
+              def confirm_write_denied(path, errors, label):
+                  need(entry_or_absent(path) is None, label + "-not-a-fresh-tripwire")
+                  result = inside([PYTHON, "-I", "-B", "-c", FILE_WRITE_CHECK, str(path), *map(str, errors)], label)
+                  need(result == b"expected-denial\n" and entry_or_absent(path) is None, label)
+          
+              # Do not test writes to any actual Applications directory.
+              confirm_write_denied(trip_file, [errno.EPERM, errno.EACCES], "private-write-denial-not-confirmed")
+              harness, src, witness_src, helper = (root / f for f in ("spawn-proof.py", "marker.c", "witness.c", "witness"))
+              harness.write_text(HARNESS, encoding="utf-8")
+              src.write_text(C_PROGRAM, encoding="ascii")
+              witness_src.write_text(NATIVE, encoding="ascii")
+          
+              own = source / PAYLOAD
+              own.parent.mkdir(mode=0o700, parents=True)
+              # Only the public, locally constructed marker has executable content in the image.
+              for input_, executable in ((src, own), (witness_src, helper)):
+                  checked([CLANG, "-arch", "arm64", "-Wall", "-Wextra", "-Werror", "-o", str(executable), str(input_)],
+                          "owned-marker-or-witness-build-refused", 25)
+              frozen = read_marker(own)
+              checked([str(helper), "absent", str(mount), "not-a-device"], "mountpoint-is-not-blank")
+              image = stage / "synthetic-only.dmg"
+              checked([HDIUTIL, "create", "-size", "12m", "-fs", "HFS+", "-format", "UDRO",
+                       "-volname", "PackOwnedInertExecCanary", "-srcfolder", str(source), str(image)],
+                      "self-created-dmg-not-confirmed", 45)
+              disk = image.lstat()
+              need(stat.S_ISREG(disk.st_mode) and disk.st_uid == os.getuid() and disk.st_nlink == 1 and
+                   0 < disk.st_size <= 16 * 1024 * 1024 and image.resolve(strict=True) == image,
+                   "synthetic-dmg-not-a-private-bounded-file")
+          
+              device = None
+              detach_started = False
+              detached = False
+          
+              def assert_owned_volume():
+                  inside([str(helper), "mounted", str(mount), device], "exact-owned-readonly-volume-not-confirmed")
+          
+              def detach_only_owned_volume():
+                  nonlocal detach_started, detached
+                  assert_owned_volume()
+                  detach_started = True
+                  inside([HDIUTIL, "detach", str(mount)], "owned-detach-not-confirmed", 35)
+                  inside([str(helper), "absent", str(mount), device], "known-device-or-mount-still-visible")
+                  need(directory_id(mount) == original_mount, "bare-mountpoint-identity-not-restored")
+                  detached = True
+          
+              try:
+                  proof = inside([HDIUTIL, "attach", "-readonly", "-nobrowse", "-noautoopen", "-plist",
+                                  "-mountpoint", str(mount), str(image)], "attach-effect-uncertain", 50)
+                  need(0 < len(proof) <= 256 * 1024, "unexpected-attach-plist-size")
+                  results = plistlib.loads(proof)
+                  entries = results["system-entities"]
+                  need(isinstance(entries, list) and all(isinstance(x, dict) for x in entries),
+                       "unrecognized-attach-plist")
+                  mounted = [e for e in entries if "mount-point" in e]
+                  need(len(mounted) == 1 and mounted[0]["mount-point"] == str(mount),
+                       "non-unique-or-unexpected-mounted-point")
+                  value = mounted[0].get("dev-entry")
+                  need(isinstance(value, str) and bool(re.fullmatch(r"/dev/disk[0-9]+(?:s[0-9]+)*", value)),
+                       "native-device-not-recognized")
+                  # Take ownership only after a second, independent mount-table check.
+                  inside([str(helper), "mounted", str(mount), value], "native-mount-table-did-not-match")
+                  device = value
+                  print("MOUNT-CANARY: exact-owned-local-readonly-volume", flush=True)
+                  confirm_write_denied(mount / ".pack-inert-ro-probe", [errno.EROFS], "mount-not-proven-readonly")
+                  prove_location(mount / PAYLOAD, frozen, profile, harness, "mounted")
+                  need(entry_or_absent(stage / LEAF) is None, "staged-destination-not-absent")
+                  assert_owned_volume()
+                  inside([DITTO, "--rsrc", "--extattr", "--qtn", str(mount / LEAF), str(stage / LEAF)],
+                         "staged-copy-not-confirmed", 35)
+                  staged = prove_location(stage / PAYLOAD, frozen, profile, harness, "staged")
+                  detach_only_owned_volume()
+                  print("MOUNT-CANARY: exact-owned-volume-detached", flush=True)
+                  need(entry_or_absent(apps / LEAF) is None, "final-destination-not-absent")
+                  inside([str(helper), "promote", str(stage), str(apps)], "same-volume-no-replace-not-confirmed")
+                  need(entry_or_absent(stage / LEAF) is None, "stage-not-removed-after-rename")
+                  prove_location(apps / PAYLOAD, frozen, profile, harness, "final", expected_id=staged[0])
+                  print("MOUNT-CANARY: PASS all three canonical locations; see DATA alias coverage above", flush=True)
+              finally:
+                  # On failed attach/unknown ownership do not detach any guessed device.
+                  # On ambiguous detach never repeat. Leave files to the disposable runner.
+                  if device is not None and not detach_started and not detached:
+                      try:
+                          detach_only_owned_volume()
+                          print("MOUNT-CANARY: owned volume detached during bounded failure cleanup", flush=True)
+                      except (Inconclusive, OSError):
+                          print("MOUNT-CANARY: bounded failure cleanup unconfirmed; stop, no forced detach", flush=True)
+          
+          
+          try:
+              execute()
+          except Inconclusive as failure:
+              print("MOUNT-CANARY: STOP", str(failure), flush=True)
+              sys.exit(1)
+          except (OSError, ValueError, KeyError, TypeError):
+              print("MOUNT-CANARY: STOP setup or filesystem evidence was indeterminate", flush=True)
+              sys.exit(1)
+          PY
