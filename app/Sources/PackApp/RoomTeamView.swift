@@ -65,6 +65,7 @@ struct RoomTeamButton: View {
 
     var body: some View {
         TrialTeamAuditLauncher(state: state)
+        TrialRoomTeamRecoveryButton(state: state)
         Group {
             if let roster, roster.scoped, !roster.archived {
                 Button("群内分工…") { selected = roster }
@@ -103,6 +104,9 @@ private struct RoomTeamComposer: View {
     @State private var uncertain = false
     @State private var operation = UUID()
     @State private var error = ""
+    @State private var recoveryReady = false
+    @State private var recoveryUnavailable = false
+    @State private var pendingDispatch: RoomTeamPendingDispatch?
 
     private func target(_ member: PackRoomTeam.Member) -> RoomAPITarget? {
         guard transfer == nil, member.localAPI, member.accessMode != "readonly", !agents.pricingStorageUnavailable,
@@ -148,8 +152,12 @@ private struct RoomTeamComposer: View {
             && draftPlan.reviewChosen(brief: brief, lanes: lanes, reviewer: reviewer)
     }
 
+    private var trialRecoveryBlocked: Bool {
+        state.mediaTrialSession != nil && (!recoveryReady || recoveryUnavailable || pendingDispatch != nil || uncertain)
+    }
+
     private var ready: Bool {
-        !busy && planReady && (transfer == nil || (google.drive?.identity.subject == subject
+        !busy && !trialRecoveryBlocked && planReady && (transfer == nil || (google.drive?.identity.subject == subject
             && (transfer?.items.last?.review != true || !reviewer.isEmpty))) && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !brief.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && (selectedAPIs.isEmpty || approved)
@@ -171,12 +179,13 @@ private struct RoomTeamComposer: View {
             HStack {
                 Text("群内分工").font(.headline)
                 Button("跨 Mac 交接…") { showTransfer = true }
-                    .disabled(busy || uncertain || transfer != nil || !title.isEmpty || !brief.isEmpty
+                    .disabled(busy || uncertain || trialRecoveryBlocked || transfer != nil || !title.isEmpty || !brief.isEmpty
                               || !names.isEmpty || lanes.contains { !$0.work.isEmpty })
                 Spacer()
                 Button("关闭") { dismiss() }.disabled(busy)
             }
             if !error.isEmpty { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+            if state.mediaTrialSession != nil && trialRecoveryBlocked { recoveryPanel }
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     if let transfer {
@@ -209,7 +218,7 @@ private struct RoomTeamComposer: View {
                     }
                 }
             }
-            if !eligible.isEmpty {
+            if !eligible.isEmpty && !trialRecoveryBlocked {
                 HStack {
                     Spacer()
                     Button(uncertain ? "核对并重试同一次派发" : "派发给所选 AI") { submit() }
@@ -235,6 +244,7 @@ private struct RoomTeamComposer: View {
             }
         }
         .task { if team.members.contains(where: \.localAPI) { await agents.refresh() } }
+        .task(id: state.collaborationScope) { loadRecovery() }
         .onChange(of: selectedAPIs) { _, _ in approved = false }
         .onChange(of: budget) { _, _ in approved = false }
     }
@@ -401,7 +411,7 @@ private struct RoomTeamComposer: View {
                 Toggle("允许第一位执行成员从本群名单建立一个任务子群", isOn: $delegate)
             }
         }
-        .disabled(busy || uncertain)
+        .disabled(busy || uncertain || trialRecoveryBlocked)
     }
 
     private func backupChoices(for lane: PackRoomWorkItem,
@@ -419,6 +429,29 @@ private struct RoomTeamComposer: View {
             candidate.name != primary.name && candidate.kind != "external"
                 && candidate.provider?.isEmpty == false && !reserved.contains(candidate.name)
         }
+    }
+
+    private var recoveryPanel: some View {
+        RoomTeamRecoveryPanel(state: state, pending: pendingDispatch, unavailable: recoveryUnavailable,
+                              loading: !recoveryReady, reload: loadRecovery) {
+            // Do not make the already-confirmed old selection accidentally
+            // dispatchable under a new identifier.
+            title = ""; brief = ""; reviewer = ""; lanes = [.init()]
+            approved = false; delegate = false; transfer = nil; subject = ""
+            draftPlan = nil; draftTarget = nil; operation = UUID(); uncertain = false
+            loadRecovery()
+        }
+    }
+
+    private func loadRecovery() {
+        do {
+            pendingDispatch = try state.localRoomTeamPendingDispatch()
+            recoveryUnavailable = false
+        } catch {
+            pendingDispatch = nil
+            recoveryUnavailable = true
+        }
+        recoveryReady = true
     }
 
     private func submit() {
@@ -453,7 +486,10 @@ private struct RoomTeamComposer: View {
                 uncertain = false
                 dismiss()
             } catch HubError.toolError(let detail) {
-                if uncertain {
+                if state.mediaTrialSession != nil {
+                    error = "操作未确认。请核对原房间任务；不会重新派发。"
+                    loadRecovery()
+                } else if uncertain {
                     error = "上一次派发仍待核对。请返回原连接后用这个提交编号重试。"
                 } else {
                     error = detail
@@ -461,7 +497,11 @@ private struct RoomTeamComposer: View {
                 }
             } catch {
                 uncertain = true
-                self.error = "派发回执暂未确认。可使用同一提交编号重试。"
+                if state.mediaTrialSession != nil {
+                    loadRecovery()
+                    if pendingDispatch == nil && !recoveryUnavailable { uncertain = false }
+                    self.error = "派发未确认。请核对原任务；不会自动重新派发。"
+                } else { self.error = "派发回执暂未确认。可使用同一提交编号重试。" }
             }
         }
     }
