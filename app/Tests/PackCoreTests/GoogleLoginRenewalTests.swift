@@ -20,6 +20,59 @@ final class GoogleLoginRenewalTests: XCTestCase {
 
     private let listing = "https://www.googleapis.com/drive/v3/files?spaces=appDataFolder"
 
+    @MainActor
+    func testMissingSigningPermissionNeverUsesExistingReminderOrPersistsANewOne() throws {
+        let bundle = "com.cyou.pack.trial"
+        let noPermission = GoogleLoginPersistencePreflight.evaluate(bundleID: bundle, appID: nil, groups: [])
+        XCTAssertEqual(noPermission, .missingEntitlement)
+        XCTAssertFalse(noPermission.requestOfflineConsent(userOptedIn: true))
+        XCTAssertTrue(noPermission.detail.contains("仅本次会话"))
+        XCTAssertTrue(noPermission.detail.contains("钥匙串签名权限"))
+        let comparable = GoogleLoginPersistencePreflight.evaluate(bundleID: bundle,
+            appID: "AB12345XYZ." + bundle, groups: [])
+        XCTAssertEqual(comparable, .eligible)
+        XCTAssertFalse(comparable.requestOfflineConsent(userOptedIn: false))
+        XCTAssertTrue(comparable.requestOfflineConsent(userOptedIn: true))
+        let group = GoogleLoginPersistencePreflight.evaluate(bundleID: bundle,
+            appID: nil, groups: ["AB12345XYZ.pack-only"])
+        XCTAssertEqual(group, .eligible)
+        let malformed = GoogleLoginPersistencePreflight.evaluate(bundleID: bundle,
+            appID: "AB12345XYZ.other", groups: ["com.apple.token", "AB12345XYZ.*", "bad/group"])
+        XCTAssertEqual(malformed, .missingEntitlement)
+        XCTAssertEqual(GoogleLoginPersistencePreflight.evaluate(bundleID: "", appID: nil, groups: []), .unavailable)
+
+        let suite = "pack-keychain-signing-test-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = PackPreferences(launch: .regular, store: defaults)
+        var bytes: Data?
+        let prior = GoogleLoginVault(preferences: preferences, read: { bytes },
+                                     put: { bytes = $0 }, erase: { bytes = nil })
+        try prior.remember(persisted)
+        let existing = try XCTUnwrap(bytes)
+        let blocked = GoogleLoginVault(preferences: preferences, read: {
+            XCTFail("blocked app must not read old token"); return nil
+        }, put: { _ in
+            XCTFail("blocked app must not save a token or fall back")
+        }, erase: {
+            XCTFail("the preflight itself must not attempt credential cleanup")
+        }, persistenceAllowed: noPermission.allowsSelection)
+        XCTAssertTrue(blocked.enabled)
+        XCTAssertNil(try blocked.restore(clientID: client))
+        XCTAssertThrowsError(try blocked.remember(persisted))
+        XCTAssertEqual(bytes, existing)
+        XCTAssertFalse(defaults.dictionaryRepresentation().description.contains(persisted.token))
+
+        let configured = GoogleDesktopClient(client_id: client, client_secret: "fixture")
+        let consent = noPermission.requestOfflineConsent(userOptedIn: true)
+        let url = try XCTUnwrap(GoogleOAuth.authorizationURL(client: configured, redirect: "http://127.0.0.1:49100/",
+                                        state: "fixture-state", verifier: "fixture-verifier", remember: consent))
+        let query = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
+        XCTAssertFalse(query.contains(where: { $0.name == "access_type" }))
+        XCTAssertTrue(query.contains(where: { $0.name == "prompt" && $0.value == "select_account" }))
+        print("PASS Google persistence preflight: unsigned profile stays session-only, no OAuth offline grant or token vault I/O")
+    }
+
     func testOfflineConsentIsOnlyRequestedWhenExplicitlySelected() throws {
         let desktop = GoogleDesktopClient(client_id: client, client_secret: "not-in-a-browser-link")
         func items(_ remember: Bool) throws -> [String: String] {

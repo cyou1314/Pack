@@ -18,6 +18,7 @@ final class PackGoogleAccount: ObservableObject {
     @Published private(set) var registration: GoogleHandoffDirectory.State = .unknown
     private let handoff = GoogleHandoffDirectory()
     @Published var rememberLogin = false
+    let loginPersistence = GoogleLoginPersistencePreflight.current
     private var login: GoogleBrowserLogin?
     private var expiry: Task<Void, Never>?
     private var renewal: GoogleLoginRenewal?
@@ -58,7 +59,8 @@ final class PackGoogleAccount: ObservableObject {
 
     func connect() async {
         guard !busy, drive == nil else { return }
-        let selected = rememberLogin
+        let selected = loginPersistence.requestOfflineConsent(userOptedIn: rememberLogin)
+        if !selected { rememberLogin = false }
         let id = UUID()
         operation = id
         attemptedRestore = true
@@ -112,7 +114,8 @@ final class PackGoogleAccount: ObservableObject {
     }
 
     func restoreRemembered(retry: Bool = false) async {
-        guard (retry || !attemptedRestore), !busy, drive == nil, GoogleLoginVault.current.enabled else { return }
+        guard loginPersistence.allowsSelection, (retry || !attemptedRestore),
+              !busy, drive == nil, GoogleLoginVault.current.enabled else { return }
         attemptedRestore = true
         busy = true
         let id = UUID()
@@ -280,16 +283,20 @@ struct GoogleAccountPanel: View {
                 } else {
                     Text("登录和刷新只读取交接名录，不自动登记。仅在你确认交接、保存备份或开启本次会话的增量备份后上传工作内容。")
                         .font(.caption).foregroundStyle(.secondary)
-                    Toggle("在这台 Mac 保持 Google 登录", isOn: $account.rememberLogin).disabled(account.busy)
-                    Text("保存到本机钥匙串；保持登录不等于启用自动备份。")
+                    if account.loginPersistence.allowsSelection {
+                        Toggle("在这台 Mac 保持 Google 登录", isOn: $account.rememberLogin).disabled(account.busy)
+                    }
+                    Text(verbatim: account.loginPersistence.detail)
                         .font(.caption).foregroundStyle(.secondary)
                     HStack {
                         if account.busy {
                             ProgressView().controlSize(.small)
                             Button("取消登录") { account.disconnect() }
                         } else {
-                            Button("使用 Google 登录") { Task { await account.connect() } }
-                            if account.isRemembered {
+                            Button(account.loginPersistence.allowsSelection ? "使用 Google 登录" : "仅本次会话登录") {
+                                Task { await account.connect() }
+                            }
+                            if account.loginPersistence.allowsSelection, account.isRemembered {
                                 Button("重试本机登录") { Task { await account.restoreRemembered(retry: true) } }
                             }
                             if account.isRemembered || account.cleanupPending {

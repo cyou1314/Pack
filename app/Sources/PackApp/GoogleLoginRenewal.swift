@@ -23,19 +23,31 @@ struct GoogleLoginVault {
     let read: () throws -> Data?
     let put: (Data) throws -> Void
     let erase: () throws -> Void
+    let persistenceAllowed: Bool
+
+    init(preferences: PackPreferences, read: @escaping () throws -> Data?,
+         put: @escaping (Data) throws -> Void, erase: @escaping () throws -> Void,
+         persistenceAllowed: Bool = true) {
+        self.preferences = preferences
+        self.read = read
+        self.put = put
+        self.erase = erase
+        self.persistenceAllowed = persistenceAllowed
+    }
 
     static var current: Self {
         Self(preferences: .current,
              read: { try GoogleDeviceVault.read(slot, deviceOnly: true) },
              put: { try GoogleDeviceVault.insert($0, account: slot, replace: true, deviceOnly: true) },
-             erase: { try GoogleDeviceVault.remove(slot, deviceOnly: true) })
+             erase: { try GoogleDeviceVault.remove(slot, deviceOnly: true) },
+             persistenceAllowed: GoogleLoginPersistencePreflight.current.allowsSelection)
     }
 
     var enabled: Bool { preferences.bool(forKey: Self.consent) }
     var cleanupPending: Bool { preferences.bool(forKey: Self.cleanup) }
 
     func restore(clientID: String) throws -> GoogleRememberedGrant? {
-        guard enabled, !cleanupPending else { return nil }
+        guard persistenceAllowed, enabled, !cleanupPending else { return nil }
         guard let record = try read(), record.count <= 16_384,
               let grant = try? JSONDecoder().decode(GoogleRememberedGrant.self, from: record)
         else { throw GoogleConnectionError.keychain }
@@ -44,6 +56,7 @@ struct GoogleLoginVault {
     }
 
     func remember(_ grant: GoogleRememberedGrant) throws {
+        guard persistenceAllowed else { throw GoogleConnectionError.keychain }
         try grant.validate(clientID: grant.clientID)
         try put(JSONEncoder().encode(grant))
         preferences.set(false, forKey: Self.cleanup)
