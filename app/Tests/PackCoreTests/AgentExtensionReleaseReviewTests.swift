@@ -129,6 +129,60 @@ final class AgentExtensionReleaseReviewTests: XCTestCase {
         XCTAssertThrowsError(try AgentExtensionReleaseReview(scope: scope, family: family, current: nil, version: nil))
     }
 
+    func testSingleRecoverySlotProjectsUpgradeRestoreAndDisableBeforeApproval() throws {
+        let original = try pin(.documentReviewExample())
+        let family = original.template.familyKey
+        let current = try pin(.init(from: original.template), "c")
+        let next = try pin(.init(from: current.template), "d")
+        let pair = AgentRoomExtension(familyKey: family, activeReference: current.id,
+                                      previousReference: original.id, releaseRevision: 2)
+
+        let first = try AgentExtensionReleaseReview(scope: scope, family: family, current: nil, version: original)
+        XCTAssertNil(first.recoveryPreview.candidate)
+        XCTAssertNil(first.recoveryPreview.warning)
+        for target in [next, nil] as [AgentWorkflowVersion?] {
+            let review = try AgentExtensionReleaseReview(scope: scope, family: family, current: pair, version: target)
+            let preview = review.recoveryPreview
+            XCTAssertEqual(preview.candidate, current.id)
+            XCTAssertEqual(preview.displaced, original.id)
+            XCTAssertTrue(preview.summary.contains("v2 · cccccccc · 仓库 #42"))
+            XCTAssertTrue(preview.summary.contains("上方「当前」版本"))
+            XCTAssertTrue(preview.summary.contains("重新核对权限"))
+            XCTAssertTrue(try XCTUnwrap(preview.warning).contains("v1 · bbbbbbbb · 仓库 #42"))
+            XCTAssertThrowsError(try review.approve(checked: [], scope: scope, current: pair, version: target))
+        }
+        let restore = try AgentExtensionReleaseReview(scope: scope, family: family, current: pair,
+                                                       version: original, restoring: true)
+        XCTAssertEqual(restore.recoveryPreview.candidate, current.id)
+        XCTAssertNil(restore.recoveryPreview.displaced, "The old recovery target becomes active")
+        XCTAssertNil(restore.recoveryPreview.warning)
+    }
+
+    func testRecoveryAfterDisableDoesNotInventHistoryOrConflateSameVersionPins() throws {
+        let original = try pin(.documentReviewExample())
+        let family = original.template.familyKey
+        let stopped = AgentRoomExtension(familyKey: family, activeReference: nil,
+                                         previousReference: original.id, releaseRevision: 2)
+        let same = try AgentExtensionReleaseReview(scope: scope, family: family, current: stopped,
+                                                    version: original, restoring: true)
+        XCTAssertNil(same.recoveryPreview.candidate)
+        XCTAssertEqual(same.recoveryPreview.summary, "没有其他版本可直接恢复。")
+        XCTAssertNil(same.recoveryPreview.warning)
+
+        let sharedPrefix = String(repeating: "b", count: 39)
+        for different in [
+            AgentWorkflowVersion(template: original.template, blobSHA: sharedPrefix + "c", repositoryID: 42),
+            AgentWorkflowVersion(template: original.template, blobSHA: sharedPrefix + "b", repositoryID: 43)
+        ] {
+            let switchPin = try AgentExtensionReleaseReview(scope: scope, family: family,
+                                                             current: stopped, version: different)
+            XCTAssertNotEqual(different.id, original.id)
+            XCTAssertEqual(switchPin.recoveryPreview.candidate, original.id)
+            XCTAssertTrue(switchPin.recoveryPreview.summary.contains("上方「上次」版本"))
+            XCTAssertNil(switchPin.recoveryPreview.warning)
+        }
+    }
+
     func testForeignFamilyMalformedPinAndUnscopedHubCannotActivate() throws {
         let original = try pin(.documentReviewExample())
         let other = try pin(.documentReviewExample())
