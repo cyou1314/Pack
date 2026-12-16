@@ -23,6 +23,7 @@ CONFIG = "config.json"
 MARKER = ".pack-trial-revision"
 INSTANCE_ID = ".pack-trial-id"
 LAYOUT = ".pack-trial-layout"
+UPGRADE_TRANSACTION = ".pack-trial-upgrade-transaction"
 
 
 def private_file(path):

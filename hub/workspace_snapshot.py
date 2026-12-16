@@ -357,6 +357,18 @@ def restore(path, revision, trial):
                 mark_profiles(db, doc["agents"])
         for name in ("config.json", ".dispatcher_token", ".pack-trial-id", ".pack-trial-layout", ".pack-trial-revision"):
             trial["write_new"](stage / name, trial["private_file"](path / name).read_text())
+        # Carry the destination kit's local upgrade ownership across the
+        # directory swap. It is not part of export or the portable schema.
+        name = trial["UPGRADE_TRANSACTION"]
+        local_transaction = path / name
+        try:
+            local_transaction.lstat()
+        except FileNotFoundError:
+            pass  # Existing non-upgraded workspaces have no local marker.
+        else:
+            marker = read(trial["private_file"](local_transaction), 33)
+            check(re.fullmatch(rb"[0-9a-f]{32}\n", marker) is not None)
+            trial["write_new"](stage / name, marker.decode("ascii"))
         for name, value in doc["agents"].items():
             data = agent_content(name, base64.b64decode(value, validate=True))
             dest = stage / "Agents" / name

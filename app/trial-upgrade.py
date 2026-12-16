@@ -1,6 +1,7 @@
 """Switch the live, uniquely identified trial workspace between compatible builds."""
 import contextlib
 import dataclasses
+import hashlib
 import json
 import os
 import re
@@ -8,6 +9,7 @@ import shutil
 import socket
 import stat
 import tempfile
+import uuid
 from pathlib import Path
 
 STATE = "workspace-upgrade.json"
@@ -32,6 +34,10 @@ class Handover:
     target_revision: str
     instance_id: str
     opened: bool = False
+    source_digest: str | None = None
+    prepared_digest: str | None = None
+    transaction_id: str | None = None
+    opening: bool = False
 
     @property
     def live(self):
@@ -59,7 +65,14 @@ def read_state(runtime, revision, private_file):
         raise ValueError("升级记录大小异常，已保留原目录。")
     try:
         state = Handover(**json.loads(path.read_text(encoding="utf-8")))
-        if (type(state.opened) is not bool or state.target_revision != revision
+        for digest in (state.source_digest, state.prepared_digest):
+            if digest is not None and not re.fullmatch(r"[a-f0-9]{64}", digest):
+                raise ValueError
+        if (state.transaction_id is not None
+                and not re.fullmatch(r"[a-f0-9]{32}", state.transaction_id)):
+            raise ValueError
+        if (type(state.opened) is not bool or type(state.opening) is not bool
+                or (state.opened and state.opening) or state.target_revision != revision
                 or state.source_revision == revision
                 or not re.fullmatch(r"[a-f0-9]{40}", state.source_revision)
                 or not re.fullmatch(r"[a-f0-9]{32}", state.instance_id)
@@ -71,16 +84,25 @@ def read_state(runtime, revision, private_file):
     return state
 
 
-def write_state(runtime, state):
-    descriptor, temporary = tempfile.mkstemp(prefix=".upgrade-", dir=runtime)
+def private_replace(path, data):
+    descriptor, temporary = tempfile.mkstemp(prefix=".upgrade-", dir=path.parent)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as file:
-            json.dump(dataclasses.asdict(state), file)
+            file.write(data)
             file.flush()
             os.fsync(file.fileno())
-        os.replace(temporary, runtime / STATE)
+        os.replace(temporary, path)
+        folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
     finally:
         Path(temporary).unlink(missing_ok=True)
+
+
+def write_state(runtime, state):
+    private_replace(runtime / STATE, json.dumps(dataclasses.asdict(state)))
 
 
 @contextlib.contextmanager
@@ -128,6 +150,42 @@ def source_revision(workspace, private_file, validate):
     return revision, identity
 
 
+def workspace_digest(root):
+    """Pin the logical directory tree, including SQLite sidecars and local receipts."""
+    def stamp(info):
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    def visit(path, parent=None):
+        before = os.stat(path, dir_fd=parent, follow_symlinks=False)
+        is_directory = stat.S_ISDIR(before.st_mode)
+        if before.st_uid != os.getuid() or not (is_directory or stat.S_ISREG(before.st_mode)):
+            raise ValueError("无法核对升级目录中的项目；未切换工作区。")
+        result = hashlib.sha256(b"directory" if is_directory else b"file")
+        result.update(stat.S_IMODE(before.st_mode).to_bytes(4, "big"))
+        flags = os.O_RDONLY | os.O_NOFOLLOW | (os.O_DIRECTORY if is_directory else os.O_NONBLOCK)
+        fd = os.open(path, flags, dir_fd=parent)
+        try:
+            if stamp(os.fstat(fd)) != stamp(before):
+                raise ValueError("读取时文件已变化；未切换工作区。")
+            if is_directory:
+                for name in sorted(map(os.fsencode, os.listdir(fd))):
+                    result.update(len(name).to_bytes(4, "big"))
+                    result.update(name)
+                    result.update(visit(name, fd))
+            else:
+                with os.fdopen(fd, "rb", closefd=False) as stream:
+                    result.update(hashlib.file_digest(stream, "sha256").digest())
+            if (stamp(os.fstat(fd)) != stamp(before)
+                    or stamp(os.stat(path, dir_fd=parent, follow_symlinks=False)) != stamp(before)):
+                raise ValueError("核对期间目录内容已变化；未切换工作区。")
+        finally:
+            os.close(fd)
+        return result.digest()
+
+    return visit(root).hex()
+
+
 def copy_workspace(source, target):
     def check_entries(directory, names):
         for name in names:
@@ -140,6 +198,27 @@ def copy_workspace(source, target):
         return {"pack.db-shm"} if Path(directory) == source else set()
 
     shutil.copytree(source, target, ignore=check_entries, dirs_exist_ok=True)
+
+
+def check_transaction(path, state, hub):
+    message = "当前工作区不属于这份试用包的升级记录。已保留原数据和升级副本，请从完成切换的试用包打开。"
+    try:
+        owner = hub["private_file"](path / hub["UPGRADE_TRANSACTION"])
+        if (not state.transaction_id or owner.stat().st_size != 33
+                or owner.read_bytes() != (state.transaction_id + "\n").encode("ascii")):
+            raise ValueError
+    except (OSError, ValueError):
+        raise ValueError(message) from None
+
+
+def check_switched(workspace, revision, state, hub, *, verify_backup=False):
+    validate = hub["validate_workspace"]
+    check_identity(validate, workspace, revision, state.instance_id)
+    check_transaction(workspace, state, hub)
+    if verify_backup or not (state.opened or state.opening):
+        check_identity(validate, state.backup, state.source_revision, state.instance_id)
+    if verify_backup and (not state.source_digest or workspace_digest(state.backup) != state.source_digest):
+        raise ValueError("旧版备份已变化或无法证实完整，已保留两份数据，不会继续切换或启动。")
 
 
 def upgrade(root, runtime, workspace, revision, state, hub, prepare):
@@ -155,13 +234,18 @@ def upgrade(root, runtime, workspace, revision, state, hub, prepare):
             previous, identity = source_revision(workspace, private_file, validate)
             if previous == revision:
                 raise ValueError("这个工作区已经属于相同版本，请从已关联的试用包打开。")
+            source_digest = workspace_digest(workspace)
             snapshot = Path(tempfile.mkdtemp(prefix=SNAPSHOT_PREFIX, dir=workspace.parent))
             try:
                 copy_workspace(workspace, snapshot)
                 prepare(snapshot)
                 check_identity(validate, snapshot, revision, identity)
                 check_identity(validate, workspace, previous, identity)
-                state = Handover(str(workspace), snapshot.name, previous, revision, identity)
+                transaction = uuid.uuid4().hex
+                private_replace(snapshot / hub["UPGRADE_TRANSACTION"], transaction + "\n")
+                state = Handover(str(workspace), snapshot.name, previous, revision, identity,
+                                 source_digest=source_digest, prepared_digest=workspace_digest(snapshot),
+                                 transaction_id=transaction)
                 # Persist the route before exchanging directories. Retry can
                 # distinguish prepared from committed by reading the live marker.
                 write_state(runtime, state)
@@ -175,9 +259,31 @@ def upgrade(root, runtime, workspace, revision, state, hub, prepare):
         if current != revision:
             check_identity(validate, workspace, state.source_revision, state.instance_id)
             check_identity(validate, state.backup, revision, state.instance_id)
+            # Between launches the old kit can legitimately receive new work.
+            # Revision and identity alone cannot establish snapshot freshness.
+            if (state.opened or state.opening or not state.transaction_id
+                    or not state.source_digest or not state.prepared_digest
+                    or workspace_digest(state.backup) != state.prepared_digest
+                    or workspace_digest(workspace) != state.source_digest):
+                raise ValueError("升级前后内容已变化或缺少核对记录，未切换工作区。"
+                                 "请保留原目录和升级副本，核对旧版后将新版解压到新目录，重新升级。")
+            check_transaction(state.backup, state, hub)
             exchange(state.backup, workspace)
-        check_identity(validate, workspace, revision, state.instance_id)
+        check_switched(workspace, revision, state, hub)
         return state
+
+
+def mark_starting(workspace, runtime, revision, state, hub):
+    if state is None:
+        return None
+    first = not (state.opening or state.opened)
+    check_switched(workspace, revision, state, hub, verify_backup=first)
+    if first:
+        # The Hub may write before it is ready. Persist uncertainty before
+        # the process is started, not just when it becomes ready.
+        state = dataclasses.replace(state, opening=True)
+        write_state(runtime, state)
+    return state
 
 
 def mark_opened(workspace, runtime, revision, state, hub):
@@ -186,9 +292,11 @@ def mark_opened(workspace, runtime, revision, state, hub):
     current = hub["private_file"](workspace / MARKER).read_text(encoding="utf-8").strip()
     if current == state.source_revision:
         raise ValueError("升级尚未切换。请用相同的数据目录再次运行 --upgrade-from。")
-    check_identity(hub["validate_workspace"], workspace, revision, state.instance_id)
+    check_switched(workspace, revision, state, hub)
     if not state.opened:
-        write_state(runtime, dataclasses.replace(state, opened=True))
+        if not state.opening:
+            raise ValueError("缺少本次已记录的启动尝试，已保留试用数据和旧版备份。")
+        write_state(runtime, dataclasses.replace(state, opened=True, opening=False))
 
 
 def rollback(runtime, revision, state, hub):
@@ -196,12 +304,13 @@ def rollback(runtime, revision, state, hub):
         raise ValueError("这个试用包没有可回退的升级记录。")
     if state.opened:
         raise ValueError("新版已开始试用。原备份仍保留，回退会丢失新回执，因此已阻止。")
+    if state.opening:
+        raise ValueError("新版已尝试启动，结果未确认。已保留旧版备份；为保护可能产生的新回执，不能直接回退。")
     validate = hub["validate_workspace"]
     with idle_port():
         current = hub["private_file"](state.live / MARKER).read_text(encoding="utf-8").strip()
         if current == revision:
-            check_identity(validate, state.live, revision, state.instance_id)
-            check_identity(validate, state.backup, state.source_revision, state.instance_id)
+            check_switched(state.live, revision, state, hub, verify_backup=True)
             hub["exchange_workspaces"](state.backup, state.live)
         check_identity(validate, state.live, state.source_revision, state.instance_id)
         (runtime / STATE).unlink()
