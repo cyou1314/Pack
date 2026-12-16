@@ -1,0 +1,215 @@
+name: Pack d7435f4 Swift diagnostics (evidence only)
+
+on:
+  push:
+    branches: ["evidence/pack-d7435f4-swift-diagnostics-once"]
+
+permissions:
+  contents: read
+
+env:
+  PACK_PRODUCT_REVISION: "d7435f4fdb4fe846f047ab9c42197fe23f3c83d0"
+  PACK_TEST_REVISION: "414fdcef386ee4abcd044ecc8407452f47649495"
+
+jobs:
+  swift_diagnostics:
+    name: Swift build and four serial XCTest suites (evidence only)
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && github.ref == 'refs/heads/evidence/pack-d7435f4-swift-diagnostics-once' && github.run_attempt == 1
+    runs-on: macos-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out diagnostic test source without retaining credentials
+        timeout-minutes: 1
+        uses: actions/checkout@v6
+        with:
+          ref: "414fdcef386ee4abcd044ecc8407452f47649495"
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: "PACK_DIAG preflight | identities and evidence directory"
+        id: preflight
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$(mktemp -d "$RUNNER_TEMP/pack-swift-diagnostics.XXXXXXXX")"
+          mkdir "$root/logs" "$root/home" "$root/tmp"
+          printf 'PACK_DIAG_ROOT=%s\nPACK_DIAG_LOGS=%s\n' "$root" "$root/logs" >> "$GITHUB_ENV"
+          echo 'logs_ready=yes' >> "$GITHUB_OUTPUT"
+          {
+            echo 'PACK_DIAG begin preflight'
+            test "$(uname -m)" = arm64
+            test "$(git rev-parse HEAD)" = "$PACK_TEST_REVISION"
+            test "$(git rev-parse HEAD^)" = "$PACK_PRODUCT_REVISION"
+            test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"
+            test "$GITHUB_WORKFLOW_SHA" != "$PACK_TEST_REVISION"
+            test "$GITHUB_WORKFLOW_SHA" != "$PACK_PRODUCT_REVISION"
+            test -z "$(git status --porcelain=v1 --untracked-files=all)"
+            actual="$(git diff --name-only "$PACK_PRODUCT_REVISION" "$PACK_TEST_REVISION" --)"
+            expected="$(printf '%s\n' \
+              app/Tests/PackCoreTests/AgentCollaborationRoundTripTests.swift \
+              app/Tests/PackCoreTests/OwnedTemporaryHubFixture.swift \
+              app/Tests/PackCoreTests/RoomTeamWorkflowRoundTripTests.swift)"
+            test "$actual" = "$expected"
+            printf 'product=%s\ntest-source=%s\nworkflow=%s\nrun=%s attempt=%s\n' \
+              "$PACK_PRODUCT_REVISION" "$PACK_TEST_REVISION" "$GITHUB_WORKFLOW_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            swift --version
+            echo 'PACK_DIAG end preflight'
+          } 2>&1 | tee "$root/logs/preflight.log"
+
+      - name: Prepare Python for isolated loopback fixtures
+        timeout-minutes: 1
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: "PACK_DIAG dependencies | disposable fixture venv"
+        id: dependencies
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          umask 077
+          {
+            echo 'PACK_DIAG begin dependencies'
+            python3 -I -B -m venv "$PACK_DIAG_ROOT/fixture-python"
+            env -i PATH="$PATH" HOME="$PACK_DIAG_ROOT/home" TMPDIR="$PACK_DIAG_ROOT/tmp" \
+              PIP_CONFIG_FILE=/dev/null "$PACK_DIAG_ROOT/fixture-python/bin/python" \
+              -I -B -m pip install --disable-pip-version-check --no-input -r hub/requirements-ci.txt
+            echo 'PACK_DIAG end dependencies'
+          } 2>&1 | tee "$PACK_DIAG_LOGS/dependencies.log"
+          cat > "$PACK_DIAG_ROOT/swift-only.sh" <<'SH'
+          #!/bin/bash
+          set -euo pipefail
+          # Only runner-local toolchain paths and fixture mode, never the
+          # workflow token, service credentials, home directory, or browser.
+          exec /usr/bin/env -i PATH="$PACK_DIAG_ROOT/fixture-python/bin:$PATH" \
+            HOME="$PACK_DIAG_ROOT/home" TMPDIR="$PACK_DIAG_ROOT/tmp" LC_ALL=C \
+            DEVELOPER_DIR="$(xcode-select -p)" NSUnbufferedIO=YES \
+            PACK_TEST_COLLABORATION_E2E=1 \
+            swift "$@"
+          SH
+          cat > "$PACK_DIAG_ROOT/test-suite.sh" <<'SH'
+          #!/bin/bash
+          set -euo pipefail
+          phase="$1"
+          suite="$2"
+          expected_count="$3"
+          log="$PACK_DIAG_LOGS/$phase-$suite.log"
+          {
+            printf 'PACK_DIAG begin %s %s\n' "$phase" "$suite"
+            bash "$PACK_DIAG_ROOT/swift-only.sh" test --package-path app \
+              --scratch-path "$PACK_DIAG_ROOT/swift-build" --configuration debug \
+              --skip-build --no-parallel --enable-xctest --disable-swift-testing \
+              --filter "^PackCoreTests[.]$suite/"
+          } 2>&1 | tee "$log"
+
+          # SwiftPM can report success for an empty filter. Check exact
+          # XCTest receipts against discovery; skipped tests don't count.
+          "$PACK_DIAG_ROOT/fixture-python/bin/python" -I -B -S - \
+            "$PACK_DIAG_LOGS/test-inventory.log" "$log" "$suite" "$expected_count" <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+
+          inventory, suite_log, suite, count = sys.argv[1:]
+          ident = r"PackCoreTests\." + re.escape(suite)
+          expected = re.findall(r"^" + ident + r"/(test[A-Za-z0-9_]+)$",
+                                Path(inventory).read_text(), re.M)
+          passed = re.findall(r"Test Case '-\[" + ident + r" (test[A-Za-z0-9_]+)\]' passed \(",
+                              Path(suite_log).read_text())
+          if len(expected) != int(count) or len(set(expected)) != len(expected) or sorted(passed) != sorted(expected):
+              raise SystemExit("PACK_DIAG unresolved: expected XCTest receipts missing, skipped or duplicated")
+          print(f"PACK_DIAG verified {len(passed)} XCTest passes for {suite}")
+          PY
+          printf 'PACK_DIAG end %s %s\n' "$phase" "$suite" | tee -a "$log"
+          SH
+
+      - name: "PACK_DIAG build | build tests without running them"
+        id: build
+        timeout-minutes: 7
+        run: |
+          set -euo pipefail
+          {
+            echo 'PACK_DIAG begin build'
+            bash "$PACK_DIAG_ROOT/swift-only.sh" build --package-path app \
+              --scratch-path "$PACK_DIAG_ROOT/swift-build" --configuration debug \
+              --build-tests --enable-xctest --disable-swift-testing
+            echo 'PACK_DIAG end build'
+          } 2>&1 | tee "$PACK_DIAG_LOGS/build.log"
+
+      - name: "PACK_DIAG inventory | discover already-built XCTest cases"
+        id: test_inventory
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          echo 'PACK_DIAG begin test-inventory'
+          bash "$PACK_DIAG_ROOT/swift-only.sh" test list --package-path app \
+            --scratch-path "$PACK_DIAG_ROOT/swift-build" --configuration debug \
+            --skip-build --enable-xctest --disable-swift-testing 2>&1 | tee "$PACK_DIAG_LOGS/test-inventory.log"
+          for suite in GoogleHandoffRotationFailureTests WorkspaceMediaBackupControllerTests AgentCollaborationRoundTripTests RoomTeamWorkflowRoundTripTests; do
+            if ! grep -Eq "^PackCoreTests[.]$suite/test[A-Za-z0-9_]+$" "$PACK_DIAG_LOGS/test-inventory.log"; then
+              echo "::error::PACK_DIAG discovery found no XCTest cases for $suite"
+              exit 1
+            fi
+          done
+          echo 'PACK_DIAG end test-inventory'
+
+      - name: "PACK_DIAG 01 XCTest | GoogleHandoffRotationFailureTests"
+        id: handoff
+        if: ${{ !cancelled() && steps.test_inventory.outcome == 'success' }}
+        timeout-minutes: 5
+        run: bash "$PACK_DIAG_ROOT/test-suite.sh" "01" "GoogleHandoffRotationFailureTests" "1"
+
+      - name: "PACK_DIAG 02 XCTest | WorkspaceMediaBackupControllerTests"
+        id: media
+        if: ${{ !cancelled() && steps.handoff.outcome == 'success' }}
+        timeout-minutes: 5
+        run: bash "$PACK_DIAG_ROOT/test-suite.sh" "02" "WorkspaceMediaBackupControllerTests" "11"
+
+      - name: "PACK_DIAG 03 XCTest | AgentCollaborationRoundTripTests"
+        id: collaboration
+        if: ${{ !cancelled() && steps.media.outcome == 'success' }}
+        timeout-minutes: 5
+        run: bash "$PACK_DIAG_ROOT/test-suite.sh" "03" "AgentCollaborationRoundTripTests" "3"
+
+      - name: "PACK_DIAG 04 XCTest | RoomTeamWorkflowRoundTripTests"
+        id: roomteam
+        if: ${{ !cancelled() && steps.test_inventory.outcome == 'success' && steps.collaboration.outcome == 'success' }}
+        timeout-minutes: 5
+        run: bash "$PACK_DIAG_ROOT/test-suite.sh" "04" "RoomTeamWorkflowRoundTripTests" "3"
+
+      - name: "PACK_DIAG summary | reported Actions stage outcomes"
+        if: ${{ !cancelled() && steps.preflight.outputs.logs_ready == 'yes' }}
+        timeout-minutes: 1
+        env:
+          DIAG_PREFLIGHT: ${{ steps.preflight.outcome }}
+          DIAG_DEPENDENCIES: ${{ steps.dependencies.outcome }}
+          DIAG_BUILD: ${{ steps.build.outcome }}
+          DIAG_INVENTORY: ${{ steps.test_inventory.outcome }}
+          DIAG_HANDOFF: ${{ steps.handoff.outcome }}
+          DIAG_MEDIA: ${{ steps.media.outcome }}
+          DIAG_COLLABORATION: ${{ steps.collaboration.outcome }}
+          DIAG_ROOMTEAM: ${{ steps.roomteam.outcome }}
+        run: |
+          set -euo pipefail
+          printf 'PACK_DIAG outcomes\npreflight=%s\ndependencies=%s\nbuild=%s\ninventory=%s\nhandoff=%s\nmedia=%s\ncollaboration=%s\nroomteam=%s\n' \
+            "$DIAG_PREFLIGHT" "$DIAG_DEPENDENCIES" "$DIAG_BUILD" "$DIAG_INVENTORY" \
+            "$DIAG_HANDOFF" "$DIAG_MEDIA" "$DIAG_COLLABORATION" "$DIAG_ROOMTEAM" \
+            | tee "$PACK_DIAG_LOGS/outcomes.log"
+          if [[ "$DIAG_ROOMTEAM" == skipped && "$DIAG_COLLABORATION" != success ]]; then
+            echo 'PACK_DIAG stopped before room-team: prior suites did not complete with clean evidence; fixed Hub port not reused' \
+              | tee -a "$PACK_DIAG_LOGS/outcomes.log"
+          fi
+
+      - name: Retain only this job's diagnostic text logs
+        if: ${{ !cancelled() && steps.preflight.outputs.logs_ready == 'yes' }}
+        timeout-minutes: 1
+        uses: actions/upload-artifact@v4
+        with:
+          name: pack-swift-diagnostics-text-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.PACK_DIAG_LOGS }}/*.log
+          if-no-files-found: warn
+          retention-days: 7
