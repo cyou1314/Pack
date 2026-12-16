@@ -4928,9 +4928,6 @@ def build_server():
             if scoped_lane:
                 conn.execute("BEGIN IMMEDIATE")
                 t0 = conn.execute("SELECT room_id,assignee FROM tasks WHERE id=?", (task_id,)).fetchone()
-                if not room_team.review_role_compatible(conn, task_id, me["id"]):
-                    conn.close()
-                    raise ValueError("this task's work and review assignments must remain separate")
             if t0 and room_team.local_api(me) and scoped_lane:
                 if not room_team.ready_api_slot(conn, task_id, me["id"], now):
                     conn.close()
@@ -4969,6 +4966,9 @@ def build_server():
                     if _is_executor_pinned(t0["title"], t0["body"]):
                         conn.close()
                         raise ValueError("forbidden: executor-pinned task")
+            if scoped_lane and not room_team.review_role_compatible(conn, task_id, me["id"]):
+                conn.close()
+                raise ValueError("this task's work and review assignments must remain separate")
             cur = conn.execute(
                 """UPDATE tasks SET status='claimed', assignee=?, claim_token=?,
                    lease_expires=?, attempts=attempts+1, next_claim_at=NULL, sched_at=NULL, updated_at=?
