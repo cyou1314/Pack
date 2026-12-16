@@ -247,11 +247,15 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         let originalPreview = try await firstReceiver.inspect(published)
         cloud.fullBlocks = []
         cloud.disconnectAt = 4
+        var interrupted: [WorkspaceLargeMediaArchive.RestoreProgress] = []
         do {
-            _ = try await firstReceiver.recover(originalPreview, resumable: true)
+            _ = try await firstReceiver.recover(originalPreview, resumable: true) { interrupted.append($0) }
             XCTFail("a dropped download cannot be accepted")
         } catch let error as URLError { XCTAssertEqual(error.code, .networkConnectionLost) }
         XCTAssertEqual(cloud.fullBlocks.count, 3)
+        XCTAssertEqual(interrupted.map(\.checkedBytes), (1...3).map { $0 * WorkspaceLargeMediaArchive.chunkBytes })
+        XCTAssertEqual(interrupted.last?.reused, 0)
+        XCTAssertEqual(interrupted.last?.downloaded, 3)
         let remaining = try fm.contentsOfDirectory(at: backupB, includingPropertiesForKeys: nil)
         XCTAssertEqual(remaining.count, 1, "no plaintext stage or partial delivery")
         let retry = try XCTUnwrap(remaining.first)
@@ -339,7 +343,13 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         try originalObject.write(to: firstObject)
         cloud.checks = []
         cloud.fullBlocks = []
-        let recovered = try await receiver.recover(preview, resumable: true)
+        var verified: [WorkspaceLargeMediaArchive.RestoreProgress] = []
+        let recovered = try await receiver.recover(preview, resumable: true) { verified.append($0) }
+        XCTAssertEqual(verified.count, 65)
+        XCTAssertEqual(verified.map(\.checkedBytes), (1...65).map { $0 * WorkspaceLargeMediaArchive.chunkBytes })
+        XCTAssertEqual(verified.last?.totalBytes, 65 * WorkspaceLargeMediaArchive.chunkBytes)
+        XCTAssertEqual(verified.last?.reused, 3)
+        XCTAssertEqual(verified.last?.downloaded, 62)
         XCTAssertEqual(cloud.checks, previousBlocks)
         XCTAssertEqual(cloud.fullBlocks.count, 62)
         XCTAssertEqual(Set(previousBlocks + cloud.fullBlocks).count, 65)
@@ -640,6 +650,23 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         XCTAssertNotEqual(resumedFile, localStage)
         XCTAssertEqual(try fm.contentsOfDirectory(atPath: retryRoot.path).count, 2)
         print("PASS final media restore race: pending workspace blocks delivery, previous PNG survives, absent Drive digest requires full authenticated read")
+        // Stop after the last authenticated write but before the final
+        // receipt. A progress update at the total is not a completed stage.
+        let interrupted = Task { @MainActor in
+            do {
+                _ = try await client.recover(preview) { update in
+                    XCTAssertEqual(update.checkedBytes, update.totalBytes)
+                    XCTAssertEqual(update.downloaded, 1)
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
+                return false
+            } catch is CancellationError { return true }
+        }
+        let stopped = try await interrupted.value
+        XCTAssertTrue(stopped)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: retryRoot.path).count, 2)
+        XCTAssertEqual(try Data(contentsOf: localStage), direct)
+        print("PASS media progress: cancellation after last checked chunk does not deliver a new stage")
         let edited = try FileHandle(forWritingTo: localStage)
         try edited.seek(toOffset: 4)
         try edited.write(contentsOf: Data([0]))

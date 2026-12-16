@@ -351,7 +351,9 @@ final class WorkspaceMediaBackupController {
     }
 
     func recover(_ previous: WorkspaceMediaRecoveryPreview,
-                 resumable: Bool = false) async throws -> WorkspaceMediaRecoveredCatalog {
+                 resumable: Bool = false,
+                 progress: (@MainActor @Sendable (WorkspaceLargeMediaArchive.RestoreProgress) -> Void)? = nil)
+        async throws -> WorkspaceMediaRecoveredCatalog {
         try Task.checkCancellation()
         try requireReview(previous)
         let (archive, current, mapping) = try await authenticatedArchive(previous.item)
@@ -372,7 +374,7 @@ final class WorkspaceMediaBackupController {
             }
             defer { try? retry?.handle.close() }
             let stage = try await archive.restore(current.item.archive, stagingIn: root, approvedPlan: current.plan,
-                                                  checkpoint: checkpoint)
+                                                  checkpoint: checkpoint, progress: progress)
             do {
                 // A full restore, session change or catalog replacement can
                 // race the final block and sync. No stale stage is delivered.

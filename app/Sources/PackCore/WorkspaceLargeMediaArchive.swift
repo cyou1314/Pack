@@ -174,8 +174,14 @@ package struct WorkspaceLargeMediaArchive {
                                info: Data("pack-large-media-v3/archive".utf8), outputByteCount: 32)
     }
 
-    private func read(_ address: Address, limit: Int,
-                      checkpoint: (any WorkspaceMediaRestoreCheckpoint)? = nil) async throws -> Data? {
+    private func read(_ address: Address, limit: Int) async throws -> Data? {
+        let result = try await readAuthenticated(address, limit: limit, checkpoint: nil)
+        return result?.value
+    }
+
+    private func readAuthenticated(_ address: Address, limit: Int,
+                                   checkpoint: (any WorkspaceMediaRestoreCheckpoint)?) async throws
+        -> (value: Data, reused: Bool)? {
         try Task.checkCancellation()
         let (id, aad) = try locator(address)
         let count = limit + Self.overhead
@@ -196,7 +202,7 @@ package struct WorkspaceLargeMediaArchive {
             guard value.count == limit else { throw Issue.invalid }
             if reused == nil { try await checkpoint.appendAuthenticated(sealed) }
         }
-        return value
+        return (value, reused != nil)
     }
 
     /// Verify what actually became durable. A retry after a lost successful
@@ -279,11 +285,21 @@ package struct WorkspaceLargeMediaArchive {
         return manifest.plan
     }
 
+    /// Chunk authentication and a successful staging write are not a final
+    /// file hash, fsync, account recheck or delivery receipt.
+    package struct RestoreProgress: Sendable {
+        package let checkedBytes: Int
+        package let totalBytes: Int
+        package let reused: Int
+        package let downloaded: Int
+    }
+
     /// Restore under a private caller-owned scratch parent. Never replace an
     /// existing file or live workspace. Partial stages are discarded on error;
     /// no remote objects or previously staged content are removed.
     package func restore(_ id: UUID, stagingIn root: URL, approvedPlan: Plan? = nil,
-                         checkpoint: (any WorkspaceMediaRestoreCheckpoint)? = nil) async throws -> Stage {
+                         checkpoint: (any WorkspaceMediaRestoreCheckpoint)? = nil,
+                         progress: (@MainActor @Sendable (RestoreProgress) -> Void)? = nil) async throws -> Stage {
         guard let plan = try await publishedPlan(id) else { throw Issue.missing }
         // Check the second manifest read before consulting a retry file.
         if let approvedPlan {
@@ -302,6 +318,8 @@ package struct WorkspaceLargeMediaArchive {
         try fm.createDirectory(at: folder, withIntermediateDirectories: false,
                                attributes: [.posixPermissions: 0o700])
         let stage = Stage(directory: folder, plan: plan)
+        let total = plan.assets.reduce(0) { $0 + $1.length }
+        var checked = 0, reused = 0, downloaded = 0
         do {
             for asset in plan.assets {
                 guard let file = stage.file(for: asset),
@@ -312,11 +330,19 @@ package struct WorkspaceLargeMediaArchive {
                 var hash = SHA256()
                 for offset in chunks(asset) {
                     let count = min(Self.chunkBytes, asset.length - offset)
-                    guard let bytes = try await read(chunkAddress(for: plan, asset: asset, offset: offset),
-                                                     limit: count, checkpoint: checkpoint) else { throw Issue.missing }
-                    guard bytes.count == count else { throw Issue.invalid }
-                    hash.update(data: bytes)
-                    try handle.write(contentsOf: bytes)
+                    let address = chunkAddress(for: plan, asset: asset, offset: offset)
+                    guard let result = try await readAuthenticated(address, limit: count, checkpoint: checkpoint)
+                    else { throw Issue.missing }
+                    guard result.value.count == count else { throw Issue.invalid }
+                    hash.update(data: result.value)
+                    try handle.write(contentsOf: result.value)
+                    if let progress {
+                        try Task.checkCancellation()
+                        checked += result.value.count
+                        if result.reused { reused += 1 } else { downloaded += 1 }
+                        await progress(RestoreProgress(checkedBytes: checked, totalBytes: total,
+                                                       reused: reused, downloaded: downloaded))
+                    }
                 }
                 guard Self.hex(hash.finalize()) == asset.sha256 else { throw Issue.invalid }
                 try handle.synchronize()

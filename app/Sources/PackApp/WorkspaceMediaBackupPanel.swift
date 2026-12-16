@@ -131,15 +131,31 @@ struct WorkspaceMediaBackupPanel: View {
         guard let controller, preview == selection else { return }
         run(controller) { client in
             do {
-                let result = try await client.recover(selection, resumable: resumable)
-                guard !Task.isCancelled, session == PackTrialLaunch.current.session, preview == selection else { return }
+                let result = try await client.recover(selection, resumable: resumable) { update in
+                    guard !Task.isCancelled, preview == selection, session == PackTrialLaunch.current.session,
+                          drive.identity.matchesSession(PackGoogleAccount.shared.drive?.identity) else { return }
+                    let checked = ByteCountFormatter.string(fromByteCount: Int64(update.checkedBytes), countStyle: .file)
+                    let total = ByteCountFormatter.string(fromByteCount: Int64(update.totalBytes), countStyle: .file)
+                    let phase = update.checkedBytes == update.totalBytes ? "正在核对完整文件和账号" : "正在恢复"
+                    status = "\(phase) · 已校验分块 \(checked) / \(total) · 复用 \(update.reused) 块，新下载 \(update.downloaded) 块"
+                }
+                guard !Task.isCancelled, session == PackTrialLaunch.current.session, preview == selection,
+                      let active = PackGoogleAccount.shared.drive, drive.identity.matchesSession(active.identity),
+                      drive.renewal === active.renewal else { return }
                 recovered = result
                 status = "文件已验证并暂存。可单独保存每个副本，工作区未被覆盖。"
+            } catch WorkspaceIssue.unavailable {
+                guard preview == selection else { return }
+                status = "恢复已暂停。请核对当前账号、工作区和下载权限，未交付新副本。"
             } catch {
                 guard preview == selection else { return }
-                status = resumable
-                    ? "恢复未完成，未覆盖工作区。请检查账号、网络和磁盘空间，重新核对此版本后继续。"
-                    : "恢复未完成，未覆盖工作区。请重新核对账号和备份。"
+                if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                    status = resumable
+                        ? "恢复已停止，未交付新副本。再次核对该版本后，可尝试复用已校验分块。"
+                        : "恢复已停止，未交付新副本。"
+                } else {
+                    status = "恢复未完成，未覆盖工作区。请检查账号、网络和磁盘空间，重新核对此版本后继续。"
+                }
             }
         }
     }
