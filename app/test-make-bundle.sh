@@ -2,6 +2,7 @@
 # Regression tests for make-bundle.sh path safety and no-clobber publication.
 # All negative cases must fail before invoking a real Swift toolchain.
 set -euo pipefail
+unset PACK_TRIAL_REVISION  # Only the dedicated DMG test below injects a trial revision.
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/pack-bundle-test.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
@@ -131,3 +132,43 @@ for flag in --force --verify; do
 done
 
 echo "PASS make-bundle output and signature safety"
+
+# Use the real DMG staging entry with a throwaway builder: no Swift,
+# signing, Engine, hdiutil, network or user workspace is involved.
+SCOPE="$TMP/release scope"
+mkdir -p "$SCOPE/app" "$SCOPE/installer"
+cp "$ROOT/../installer/stage-release-app.sh" "$SCOPE/installer/"
+cat > "$SCOPE/app/make-bundle.sh" <<'SH'
+set -euo pipefail
+[ -z "${PACK_TRIAL_REVISION+x}" ] || { echo "Trial variable leaked" >&2; exit 3; }
+res="$1/Contents/Resources"
+mkdir -p "$res"
+id=com.cyou.pack
+revision=''
+case "$SAMPLE" in
+  regular) ;;
+  trial-id) id=com.cyou.pack.trial ;;
+  revision) revision='<key>PackTrialRevision</key><string></string>' ;;
+  helper) : > "$res/freefall-preview.py" ;;
+  dangling) ln -s absent "$res/freefall-preview.py" ;;
+  *) exit 4 ;;
+esac
+cat > "$1/Contents/Info.plist" <<PLIST
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>$id</string>$revision
+</dict></plist>
+PLIST
+SH
+stage_sample() {
+  PACK_TRIAL_REVISION=0123456789abcdef0123456789abcdef01234567 SAMPLE="$1" \
+    bash "$SCOPE/installer/stage-release-app.sh" "$SCOPE/$1.app" "${PACK_PYTHON:-python3}"
+}
+stage_sample regular
+for sample in trial-id revision helper dangling; do
+  if stage_sample "$sample" >"$TMP/release.log" 2>&1; then
+    echo "FAIL: non-release App accepted: $sample" >&2
+    exit 1
+  fi
+  grep -Fq "Refusing non-release App in DMG" "$TMP/release.log"
+done
+echo "PASS DMG App isolation: trial environment filtered; trial ID, revision, helper and link refused"
