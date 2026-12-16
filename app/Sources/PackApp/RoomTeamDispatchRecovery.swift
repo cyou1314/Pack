@@ -8,6 +8,9 @@ struct RoomTeamPendingDispatch: Codable, Equatable {
     let version: Int
     let operationID: UUID
     let scope: Scope
+    let stage: Stage
+
+    enum Stage: String, Codable { case prepared, possiblySent }
 
     struct Scope: Codable, Equatable {
         let hubID: String
@@ -31,6 +34,12 @@ struct RoomTeamPendingDispatch: Codable, Equatable {
         pinned["expected_hub_id"] = scope.hubID
         pinned["expected_actor_id"] = scope.actorID
         return pinned
+    }
+
+    func dispatchArguments(_ arguments: [String: Any]) throws -> [String: Any] {
+        guard stage == .possiblySent, arguments["operation_id"] as? String == operationKey,
+              optIntVal(arguments["room_id"]) == scope.roomID else { throw RoomTeamDispatchRecovery.Problem.stale }
+        return pin(arguments)
     }
 }
 
@@ -97,21 +106,46 @@ struct RoomTeamDispatchRecovery {
         return try locked(create: false) { try read($0) }
     }
 
-    func hold(_ pending: RoomTeamPendingDispatch) throws {
+    private func write(_ pending: RoomTeamPendingDispatch, dir: Int32) throws {
         guard pending.valid else { throw Problem.unavailable }
         let bytes = try JSONEncoder().encode(pending)
+        let scratch = ".room-team-hold-" + UUID().uuidString
+        let fd = openat(dir, scratch, O_WRONLY | O_EXCL | O_CREAT | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        guard fd >= 0 else { throw Problem.unavailable }
+        defer { unlinkat(dir, scratch, 0) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        try handle.write(contentsOf: bytes)
+        try handle.synchronize()
+        try handle.close()
+        guard renameat(dir, scratch, dir, file) == 0, fsync(dir) == 0 else { throw Problem.unavailable }
+    }
+
+    func hold(_ pending: RoomTeamPendingDispatch) throws {
+        guard pending.stage == .prepared else { throw Problem.stale }
         try locked(create: true) { dir in
             guard try read(dir) == nil else { throw Problem.unresolved }
-            let scratch = ".room-team-hold-" + UUID().uuidString
-            let fd = openat(dir, scratch, O_WRONLY | O_EXCL | O_CREAT | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
-            guard fd >= 0 else { throw Problem.unavailable }
-            defer { unlinkat(dir, scratch, 0) }
-            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-            try handle.write(contentsOf: bytes)
-            try handle.synchronize()
-            try handle.close()
-            guard renameat(dir, scratch, dir, file) == 0, fsync(dir) == 0 else { throw Problem.unavailable }
+            try write(pending, dir: dir)
         }
+    }
+
+    /// Mark before starting any transport. A crash after this point is
+    /// intentionally uncertain, even if the transport had not started yet.
+    func markAttempt(_ pending: RoomTeamPendingDispatch) throws -> RoomTeamPendingDispatch {
+        guard pending.stage == .prepared else { throw Problem.stale }
+        return try locked(create: false) { dir in
+            guard try read(dir) == pending else { throw Problem.stale }
+            let next = RoomTeamPendingDispatch(version: 1, operationID: pending.operationID,
+                                               scope: pending.scope, stage: .possiblySent)
+            try write(next, dir: dir)
+            return next
+        }
+    }
+
+    func cancelPrepared(_ pending: RoomTeamPendingDispatch) throws {
+        guard pending.stage == .prepared else { throw Problem.unresolved }
+        // The same lock also guards markAttempt: a racing sender cannot use
+        // a prepared marker erased here, and cannot be erased after marking.
+        try clear(pending)
     }
 
     /// Called only after a validated receipt, or upon explicit acknowledgment
@@ -146,7 +180,7 @@ struct RoomTeamDispatchRecovery {
             throw Problem.unavailable
         }
         let marker = RoomTeamPendingDispatch(version: 1, operationID: operationID,
-                        scope: .init(hubID: hubID, actorID: actorID, roomID: roomID))
+                        scope: .init(hubID: hubID, actorID: actorID, roomID: roomID), stage: pin?.stage ?? .prepared)
         guard marker.valid, pin.map({ $0 == marker }) ?? true else { throw Problem.stale }
         return Observation(pending: marker, taskIDs: ids)
     }

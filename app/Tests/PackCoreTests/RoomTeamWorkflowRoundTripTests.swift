@@ -277,17 +277,27 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         let lost = RoomTeamDispatch(roomID: roomID, title: "Lost-receipt fixture", brief: "Local fixture only",
             work: [.init(member: "script", work: "Use only the fixture data")], reviewer: nil,
             delegate: false, operation: UUID())
+        let notCalled = try await local.reserve(client: owner, roomID: roomID, operationID: UUID()) { true }
+        XCTAssertEqual(notCalled.stage, .prepared)
+        XCTAssertThrowsError(try notCalled.dispatchArguments(lost.arguments))
+        try local.cancelPrepared(notCalled)
+        XCTAssertThrowsError(try local.markAttempt(notCalled))
+        XCTAssertNil(try local.pending())
+
         let held = try await local.reserve(client: owner, roomID: roomID, operationID: lost.operation) { true }
         XCTAssertThrowsError(try local.hold(held))
-        _ = try await owner.roomWorkerCall("room_team_launch", held.pin(lost.arguments))
-        XCTAssertEqual(try local.pending(), held)
+        let attempted = try local.markAttempt(held)
+        XCTAssertThrowsError(try local.cancelPrepared(held))
+        XCTAssertThrowsError(try local.cancelPrepared(attempted))
+        _ = try await owner.roomWorkerCall("room_team_launch", attempted.dispatchArguments(lost.arguments))
+        XCTAssertEqual(try local.pending(), attempted)
         try await rejected("not the current holder") {
             try await script.roomWorkerCall("task_team_checkpoint", save)
         }
         stop(first)
         // Offline, the opaque pending marker is readable even with no Hub.
         let relaunchedLocal = RoomTeamDispatchRecovery(session: localSession)
-        XCTAssertEqual(try relaunchedLocal.pending(), held)
+        XCTAssertEqual(try relaunchedLocal.pending(), attempted)
         do {
             _ = try await relaunchedLocal.reserve(client: owner, roomID: roomID, operationID: UUID()) { true }
             XCTFail("A pending original dispatch must block even an offline attempt")
@@ -298,17 +308,17 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         let replacement = try client("standby")
         let currentOwner = try client("owner")
         let originalReceipt = try await RoomTeamDispatchRecovery.lookup(client: currentOwner, roomID: roomID,
-            operationID: lost.operation, pin: held)
+            operationID: lost.operation, pin: attempted)
         XCTAssertEqual(originalReceipt.taskIDs.count, 1)
         let again = try await RoomTeamDispatchRecovery.lookup(client: currentOwner, roomID: roomID,
-            operationID: lost.operation, pin: held)
+            operationID: lost.operation, pin: attempted)
         XCTAssertEqual(again.taskIDs, originalReceipt.taskIDs)
         let recoveredBoard = try await currentOwner.roomWorkerCall("task_list", ["room": roomName])
         let recoveredRows = try XCTUnwrap(recoveredBoard["tasks"] as? [[String: Any]])
         let onlyOriginal = recoveredRows.filter { ($0["title"] as? String)?.hasPrefix("Lost-receipt fixture") == true }
         XCTAssertEqual(onlyOriginal.compactMap { $0["id"] as? Int }, originalReceipt.taskIDs)
         XCTAssertEqual(try relaunchedLocal.pending(), held, "Lookup is not permission to unlock")
-        try relaunchedLocal.clear(held) // Represents explicit acknowledgment of verified receipt.
+        try relaunchedLocal.clear(attempted) // Represents explicit acknowledgment of verified receipt.
         XCTAssertNil(try relaunchedLocal.pending())
         let reopened = try await RoomTeamProgress.read(currentOwner, room: roomID, task: scriptID)
         XCTAssertEqual(reopened, handoff)
@@ -374,11 +384,16 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         let delivered = try await RoomTeamProgress.read(currentOwner, room: roomID, task: reviewID)
         XCTAssertEqual(delivered.progress?.dispatch, .resultRecorded)
         XCTAssertEqual(delivered.progress?.stage, "已验收")
-        let unresolved = try await relaunchedLocal.reserve(client: currentOwner, roomID: roomID, operationID: UUID()) { true }
+        let beforePossible = try await relaunchedLocal.reserve(client: currentOwner, roomID: roomID, operationID: UUID()) { true }
+        let unresolved = try relaunchedLocal.markAttempt(beforePossible)
         let absent = try await RoomTeamDispatchRecovery.lookup(client: currentOwner, roomID: roomID,
             operationID: unresolved.operationID, pin: unresolved)
         XCTAssertTrue(absent.taskIDs.isEmpty)
         XCTAssertEqual(try relaunchedLocal.pending(), unresolved, "Missing receipt must stay blocked")
+        _ = try await newDispatcher.roomWorkerCall("room_archive", ["room": roomName, "archived": true])
+        let archived = try await RoomTeamDispatchRecovery.lookup(client: currentOwner, roomID: roomID,
+            operationID: attempted.operationID, pin: attempted)
+        XCTAssertEqual(archived.taskIDs, originalReceipt.taskIDs)
         _ = try await newDispatcher.roomWorkerCall("member_token_rotate", ["name": "owner"])
         try await rejected("unauthorized") {
             try await currentOwner.roomWorkerCall("room_team_progress", ["room_id": roomID, "task_id": reviewID])
@@ -415,12 +430,12 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
             brief: "Duplicate fixture", work: [.init(member: "script", work: "No work should be created")],
             reviewer: nil, delegate: false, operation: unresolved.operationID)
         try await rejected("dispatch context changed") {
-            try await otherOwner.roomWorkerCall("room_team_launch", unresolved.pin(unsafeReissue.arguments))
+            try await otherOwner.roomWorkerCall("room_team_launch", unresolved.dispatchArguments(unsafeReissue.arguments))
         }
         let emptyBoard = try await otherOwner.roomWorkerCall("task_list", ["room": roomName])
         XCTAssertEqual((emptyBoard["tasks"] as? [[String: Any]])?.count, 0)
         XCTAssertEqual(try relaunchedLocal.pending(), unresolved)
-        print("PASS unresolved team launch: same receipt after restart, offline no retry, same-URL replacement denied; zero provider calls")
+        print("PASS unresolved team launch: prepared cancel, offline no retry, archived receipt, same-URL replacement denied; zero provider calls")
         print("PASS room-team progress: safe same-room metadata and revoked credentials; wait for child, handoff, and independent review; zero provider calls")
     }
 }

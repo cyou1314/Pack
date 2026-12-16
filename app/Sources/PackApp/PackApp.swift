@@ -1218,10 +1218,12 @@ final class AppState: ObservableObject {
             }
         }
         let response: [String: Any]
-        if let pending {
-            guard scope == collaborationScope else { throw RoomTeamDispatchRecovery.Problem.stale }
+        if let prepared = pending, let recovery {
+            guard scope == collaborationScope, connected else { throw RoomTeamDispatchRecovery.Problem.stale }
+            let attempted = try recovery.markAttempt(prepared)
+            pending = attempted
             // No generic transport retry for an ambiguous trial group send.
-            response = try await client.roomWorkerCall("room_team_launch", pending.pin(arguments))
+            response = try await client.roomWorkerCall("room_team_launch", attempted.dispatchArguments(arguments))
         } else {
             response = try await client.call(name: "room_team_launch", args: arguments)
         }
@@ -1256,26 +1258,34 @@ final class AppState: ObservableObject {
         return try RoomTeamDispatchRecovery(session: session).pending()
     }
 
+    func cancelPreparedRoomTeamDispatch(_ pending: RoomTeamPendingDispatch) throws {
+        guard let session = mediaTrialSession else { throw RoomTeamDispatchRecovery.Problem.stale }
+        try RoomTeamDispatchRecovery(session: session).cancelPrepared(pending)
+    }
+
     func readRoomTeamPendingDispatch(_ pending: RoomTeamPendingDispatch) async throws -> [Int] {
-        guard let session = mediaTrialSession, let target = agentReplyTarget(), let client,
-              target.roomID == pending.scope.roomID,
+        guard pending.stage == .possiblySent, let session = mediaTrialSession, connected, let client,
               try RoomTeamDispatchRecovery(session: session).pending() == pending else {
             throw RoomTeamDispatchRecovery.Problem.stale
         }
-        let observation = try await RoomTeamDispatchRecovery.lookup(client: client, roomID: target.roomID,
+        // Only a saved exact scope may look up an old (possibly archived)
+        // room. Never query an arbitrary other room from this surface.
+        let scope = collaborationScope
+        let observation = try await RoomTeamDispatchRecovery.lookup(client: client, roomID: pending.scope.roomID,
             operationID: pending.operationID, pin: pending)
-        guard agentReplyTarget() == target, mediaTrialSession == session else {
+        guard scope == collaborationScope, connected, mediaTrialSession == session else {
             throw RoomTeamDispatchRecovery.Problem.stale
         }
         return observation.taskIDs
     }
 
     func acknowledgeRoomTeamPendingDispatch(_ pending: RoomTeamPendingDispatch, observedIDs: [Int]) async throws {
-        guard !observedIDs.isEmpty, let session = mediaTrialSession, let context = agentReplyTarget() else {
+        guard !observedIDs.isEmpty, let session = mediaTrialSession, connected else {
             throw RoomTeamDispatchRecovery.Problem.unresolved
         }
+        let context = collaborationScope
         let verified = try await readRoomTeamPendingDispatch(pending)
-        guard observedIDs == verified, mediaTrialSession == session, agentReplyTarget() == context else {
+        guard observedIDs == verified, mediaTrialSession == session, connected, collaborationScope == context else {
             throw RoomTeamDispatchRecovery.Problem.stale
         }
         try RoomTeamDispatchRecovery(session: session).clear(pending)

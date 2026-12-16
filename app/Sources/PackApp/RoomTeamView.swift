@@ -65,6 +65,7 @@ struct RoomTeamButton: View {
 
     var body: some View {
         TrialTeamAuditLauncher(state: state)
+        TrialRoomTeamRecoveryButton(state: state)
         Group {
             if let roster, roster.scoped, !roster.archived {
                 Button("群内分工…") { selected = roster }
@@ -106,7 +107,6 @@ private struct RoomTeamComposer: View {
     @State private var recoveryReady = false
     @State private var recoveryUnavailable = false
     @State private var pendingDispatch: RoomTeamPendingDispatch?
-    @State private var reconciledIDs: [Int]?
 
     private func target(_ member: PackRoomTeam.Member) -> RoomAPITarget? {
         guard transfer == nil, member.localAPI, member.accessMode != "readonly", !agents.pricingStorageUnavailable,
@@ -432,39 +432,18 @@ private struct RoomTeamComposer: View {
     }
 
     private var recoveryPanel: some View {
-        GroupBox("原派发待核对 · 已阻止新派发") {
-            VStack(alignment: .leading, spacing: 6) {
-                if let pendingDispatch {
-                    Text("提交编号 \(pendingDispatch.operationKey.prefix(8))…")
-                    if let reconciledIDs, !reconciledIDs.isEmpty {
-                        Text("原 Hub 已记录任务 \(reconciledIDs.map { "#\($0)" }.joined(separator: "、"))。请在原房间任务板查看。")
-                        Button("确认原批次已记录，解除保护") { inspectPending(acknowledge: true) }.disabled(busy)
-                    } else if reconciledIDs != nil {
-                        Text("未查到可靠回执。暂时查不到不代表没有派发，请勿重发。")
-                    }
-                    if pendingDispatch.scope.roomID == team.id {
-                        Button("只读核对原提交") { inspectPending(acknowledge: false) }
-                            .disabled(busy || state.agentReplyTarget()?.roomID != team.id)
-                    } else {
-                        Text("请回到原来的 Hub 和房间，再只读核对。")
-                    }
-                } else if recoveryUnavailable {
-                    Text("无法确认本机记录。请保留原目录，不要重复派发。")
-                    Button("重新读取本机状态") { loadRecovery() }.disabled(busy)
-                } else if uncertain {
-                    Text("未确认原派发，不会自动重发。请回原房间核对任务。")
-                    Button("重新读取本机状态") { loadRecovery() }.disabled(busy)
-                } else {
-                    Text("正在读取本机的派发保护记录…")
-                }
-            }
-            .font(.callout)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        RoomTeamRecoveryPanel(state: state, pending: pendingDispatch, unavailable: recoveryUnavailable,
+                              loading: !recoveryReady, reload: loadRecovery) {
+            // Do not make the already-confirmed old selection accidentally
+            // dispatchable under a new identifier.
+            title = ""; brief = ""; reviewer = ""; lanes = [.init()]
+            approved = false; delegate = false; transfer = nil; subject = ""
+            draftPlan = nil; draftTarget = nil; operation = UUID(); uncertain = false
+            loadRecovery()
         }
     }
 
     private func loadRecovery() {
-        reconciledIDs = nil
         do {
             pendingDispatch = try state.localRoomTeamPendingDispatch()
             recoveryUnavailable = false
@@ -473,31 +452,6 @@ private struct RoomTeamComposer: View {
             recoveryUnavailable = true
         }
         recoveryReady = true
-    }
-
-    private func inspectPending(acknowledge: Bool) {
-        guard !busy, let pendingDispatch else { return }
-        busy = true
-        error = ""
-        Task {
-            defer { busy = false }
-            do {
-                if acknowledge {
-                    guard let reconciledIDs, !reconciledIDs.isEmpty else { return }
-                    try await state.acknowledgeRoomTeamPendingDispatch(pendingDispatch, observedIDs: reconciledIDs)
-                    // Empty the old draft; acknowledging it does not queue a new batch.
-                    title = ""; brief = ""; reviewer = ""; lanes = [.init()]
-                    approved = false; delegate = false; transfer = nil; subject = ""
-                    draftPlan = nil; draftTarget = nil; operation = UUID(); uncertain = false
-                    loadRecovery()
-                } else {
-                    reconciledIDs = try await state.readRoomTeamPendingDispatch(pendingDispatch)
-                }
-            } catch {
-                reconciledIDs = nil
-                error = "未确认原提交。请检查原 Hub、房间和登录状态；派发保护仍在。"
-            }
-        }
     }
 
     private func submit() {

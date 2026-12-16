@@ -145,7 +145,7 @@ def candidate(conn, name, room_id=None):
     return member
 
 
-def dispatch_scope(conn, me, room_id):
+def dispatch_scope(conn, me, room_id, *, allow_archived=False):
     """Read account, installation and target in the same database snapshot."""
     actor = conn.execute("""
         SELECT id,name,role,kind,access_mode FROM members
@@ -154,7 +154,8 @@ def dispatch_scope(conn, me, room_id):
     if (not actor or actor["kind"] == "external" or actor["access_mode"] == "readonly"
             or not administrator(dict(actor))):
         raise ValueError("forbidden: active room owner or dispatcher required")
-    active(conn, room_id)
+    if not allow_archived:
+        active(conn, room_id)
     team = conn.execute("SELECT parent_task_id FROM room_teams WHERE room_id=?", (room_id,)).fetchone()
     if not team or team["parent_task_id"] is not None:
         raise ValueError("select an active explicitly scoped team room")
@@ -172,7 +173,8 @@ def guard_dispatch_scope(scope, expected_hub_id, expected_actor_id):
 def dispatch_status(conn, me, room_id, operation_id, expected_hub_id="", expected_actor_id=0):
     if not isinstance(operation_id, str) or not re.fullmatch(r"[0-9a-f]{32}", operation_id):
         raise ValueError("invalid room operation ID")
-    scope = dispatch_scope(conn, me, room_id)
+    scope = dispatch_scope(conn, me, room_id,
+                           allow_archived=bool(expected_hub_id and expected_actor_id))
     if expected_hub_id or expected_actor_id:
         guard_dispatch_scope(scope, expected_hub_id, expected_actor_id)
     row = conn.execute("""
