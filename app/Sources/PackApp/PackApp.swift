@@ -81,7 +81,11 @@ final class AppState: ObservableObject {
     @Published var showAddMenu = false
     @Published var showSearch = false
     @Published var notificationStatus = "正在检查系统通知状态"
-    @Published var selection: String? = "room"
+    @Published var selection: String? = "room" {
+        didSet { if oldValue != selection && selection != "room" { stopLocalExtensionComposer() } }
+    }
+    @Published var extensionChatComposer: AgentExtensionChatComposer?
+    @Published var extensionChatPreview: AgentExtensionChatPreview?
     @Published var selectedTaskId: Int?
     @Published var boardFilter: String = "全部"
     @Published var highlightedMessageId: Int?
@@ -102,6 +106,7 @@ final class AppState: ObservableObject {
     @Published var currentRoom = "pack-main" {
         didSet {
             if oldValue != currentRoom {
+                stopLocalExtensionComposer()
                 chatMedia?.forgetCharacter()
                 if privateDrafts[oldValue] != nil || privateDrafts[currentRoom] != nil { showCurrentDraft() }
             }
@@ -246,9 +251,9 @@ final class AppState: ObservableObject {
     private var loadingWorkspaceDraft = false
     @Published var draftMessage: String = "" {
         didSet {
-            if !loadingWorkspaceDraft, composerArchiveFenced {
-                // A stale editor, IME completion or quick action cannot
-                // create a private slot or turn its text into a synced draft.
+            if !loadingWorkspaceDraft, composerArchiveFenced || extensionChatComposer != nil {
+                // Late callbacks from the ordinary editor cannot change a
+                // frozen room draft or copy in-memory extension text into it.
                 loadingWorkspaceDraft = true
                 draftMessage = oldValue
                 loadingWorkspaceDraft = false
@@ -355,6 +360,7 @@ final class AppState: ObservableObject {
     /// Displaying a missing draft is not an edit. In particular, do not turn a
     /// synced deletion into an empty string on receipt or the next app launch.
     func loadWorkspaceDrafts(from preferences: PackPreferences = .current) {
+        stopLocalExtensionComposer()
         chatMedia?.forgetCharacter()
         if chatMedia?.store.session != preferences.launch.session { chatMedia = nil }
         if draftPreferences.launch.session != preferences.launch.session { archiving = [:] }
@@ -1417,7 +1423,7 @@ final class AppState: ObservableObject {
 
     func addAttachments(_ urls: [URL]) {
         let room = currentRoom
-        guard !composerArchiveFenced else { return }
+        guard !composerArchiveFenced, extensionChatComposer == nil else { return }
         guard let ownerClient else { attachmentNoticeByRoom[room] = "缺少 owner 凭证，无法上传图片。"; return }
         let available = max(0, AttachmentLimits.maxCount - (attachmentsByRoom[room]?.count ?? 0))
         guard available > 0 else { attachmentNoticeByRoom[room] = "每条消息最多添加 4 张图片。"; return }
@@ -1432,7 +1438,7 @@ final class AppState: ObservableObject {
     /// Use the validated bytes, including on retry. Never follow a file path
     /// that could have changed after the user previewed this result.
     func attachMediaImage(_ card: MediaCard, from conversation: ChatMediaConversation) throws {
-        guard chatMedia === conversation, conversation.authorized(room: card.room),
+        guard extensionChatComposer == nil, chatMedia === conversation, conversation.authorized(room: card.room),
               card.plan.kind == .image, card.status == .completed, let ownerClient,
               let target = agentReplyTarget(), target.roomID == card.room,
               attachments.count < AttachmentLimits.maxCount else { throw ChatMediaError.stale }
@@ -1843,7 +1849,7 @@ final class AppState: ObservableObject {
     }
 
     func sendDraft() {
-        guard !composerArchiveFenced else { return }
+        guard !composerArchiveFenced, extensionChatComposer == nil else { return }
         let room = currentRoom
         let selected = attachmentsByRoom[room] ?? []
         guard sendingMessage == nil, attachmentPostReview == nil else { return }
@@ -2020,7 +2026,7 @@ final class AppState: ObservableObject {
     }
 
     func replyTo(_ message: RoomMessage) {
-        guard !composerArchiveFenced else { return }
+        guard !composerArchiveFenced, extensionChatComposer == nil else { return }
         let visible = message.deleted ? "（已删除）" : ReplyCodec.decode(message.body).body
         let snapshot = String(visible.prefix(DesignTokens.replySnapshotLimit))
         replyByRoom[currentRoom] = ReplySnapshot(author: message.author, text: snapshot)
@@ -2072,7 +2078,9 @@ final class AppState: ObservableObject {
     }
 
     func submitComposer() {
-        guard !composerArchiveFenced else { return }
+        // Ignore callbacks from a replaced ordinary text editor. The local field
+        // has its own handler, bound to one exact composer session.
+        guard !composerArchiveFenced, extensionChatComposer == nil else { return }
         if showInlineTask {
             if characterModeActive || (mediaTrialSession != nil && CharacterChat.claims(draftMessage)) {
                 inlineTaskError = "请关闭派活。角色参考仅在本机对话处理。" + CharacterChat.draftNote
