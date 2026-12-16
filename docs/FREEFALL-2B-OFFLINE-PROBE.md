@@ -16,7 +16,7 @@
 {"approval":"ONE_PUBLIC_2B_SYNTHETIC_CPU_PROBE","reviewed_sha":"<已审核父提交的完整 SHA>","max_model_and_runtime_bytes":3600000000,"expires_utc":"<审核者按实际许可填写 UTC YYYY-MM-DDTHH:MM:SSZ>"}
 ```
 
-文件路径为 `tools/freefall-offline-2b-approved.json`。到期时间必须在进入准备时还剩 0 至 60 分钟，进入推理前还须覆盖完整 8 分钟上限窗口，否则不启动。批准提交进入专用分支的**创建 push** 才会触发，普通更新、重跑、独立工作流的后续运行编号、错误仓库、非目标 ref、缺失/过期标记、父提交或文件差异不符均跳过或在下载前失败。这个 JSON 是执行意图和版本绑定，不是 GitHub 受保护环境的独立审批，也不能阻止其他具仓库权限的人自行形成有效提交。没有确认/修改仓库的环境或分支保护配置；若现有规则不允许操作，应停止。不要预创建该分支，也不要为重跑而重建。本仓库此前用于 #171 的固定分支计划已经由首次创建 ref 触发过 [push 事件](https://github.com/cyou1314/Pack/actions/runs/49721959185)；新执行分支仍可能受仓库规则限制，不能绕过。权限或规则不允许新增专用分支就保留草稿。需要停下时不要创建分支；若 GitHub 已排队或运行，可在 Actions 页面取消该次运行，不必合并或删除其他分支。
+文件路径为 `tools/freefall-offline-2b-approved.json`。授权在校验 job 时必须还剩 25 至 60 分钟；进入准备以及镜像/ABI 检查之后、开始多 GB 下载之前都必须还剩至少 15 分钟。进入推理前还须覆盖完整 8 分钟窗口。排队或前置步骤耗完授权时直接拒绝，不拉模型。批准提交进入专用分支的**创建 push** 才会触发，普通更新、重跑、独立工作流的后续运行编号、错误仓库、非目标 ref、缺失/过期标记、父提交或文件差异不符均跳过或在下载前失败。这个 JSON 是执行意图和版本绑定，不是 GitHub 受保护环境的独立审批，也不能阻止其他具仓库权限的人自行形成有效提交。没有确认/修改仓库的环境或分支保护配置；若现有规则不允许操作，应停止。不要预创建该分支，也不要为重跑而重建。本仓库此前用于 #171 的固定分支计划已经由首次创建 ref 触发过 [push 事件](https://github.com/cyou1314/Pack/actions/runs/49721959185)；新执行分支仍可能受仓库规则限制，不能绕过。权限或规则不允许新增专用分支就保留草稿。需要停下时不要创建分支；若 GitHub 已排队或运行，可在 Actions 页面取消该次运行，不必合并或删除其他分支。
 
 保留 `workflow_dispatch` 是便于审阅的备选，并非当前可直接启动。[GitHub 官方要求](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow) 该 workflow 已在默认分支登记；本新增文件没有登记。理论上可在另一个仅执行的版本复用默认分支已存在的 `.github/workflows/ci.yml` 路径并指定 `--ref`（[官方 CLI 文档](https://cli.github.com/manual/gh_workflow_run)），这也需要对复用路径的运行编号另行审阅。这里不改既有 CI，也不合入默认分支去开启它。GitHub 的 workflow 权限和执行分支规则需要操作者核实。
 

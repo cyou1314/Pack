@@ -62,7 +62,7 @@ jobs:
           }, "wrong one-run approval marker"
           end = dt.datetime.strptime(expiry, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
           remaining = (end - dt.datetime.now(dt.timezone.utc)).total_seconds()
-          assert 0 < remaining <= 3600, "approval is expired or lasts over 60 minutes"
+          assert 1500 <= remaining <= 3600, "approval must cover the 25-minute job and last at most 60 minutes"
           with open(os.environ["GITHUB_ENV"], "a", encoding="ascii") as job_env:
               job_env.write("FREEFALL_APPROVAL_EXPIRES_UTC=" + expiry + "\n")
           if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
@@ -81,6 +81,17 @@ jobs:
           set -euo pipefail
           test "$(git -C ff-source rev-parse HEAD)" = 3353e6265c6103ae8f437257df86f4077e17bda8
           stage="$RUNNER_TEMP/freefall-2b-stage"
+          require_preparation_window() {
+            python3 - <<'PY'
+          import datetime as dt, os
+          end = dt.datetime.strptime(os.environ["FREEFALL_APPROVAL_EXPIRES_UTC"],
+                                     "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+          assert (end - dt.datetime.now(dt.timezone.utc)).total_seconds() >= 900, (
+              "approval cannot cover the 15-minute preparation; no model download"
+          )
+          PY
+          }
+          require_preparation_window
           test "$(id -u)" -ne 0
           docker info >/dev/null
           docker pull --platform linux/amd64 "$IMAGE"
@@ -89,6 +100,7 @@ jobs:
           docker run --rm --pull never --platform linux/amd64 --network none \
             --read-only --user 65532:65532 --cap-drop ALL --security-opt no-new-privileges \
             "$IMAGE" python3 -I -B -c 'import platform,sys,sysconfig; assert sys.implementation.name == "cpython" and sys.version_info[:3] == (3,12,16) and platform.machine() == "x86_64" and sysconfig.get_config_var("SOABI") == "cpython-312-x86_64-linux-gnu"'
+          require_preparation_window
           python3 -B tools/freefall_offline_2b_prepare.py ff-source "$stage"
           mkdir "$stage/wheels" "$stage/locks" "$stage/program/vendor"
           cp tools/freefall-provider-httpx.lock tools/freefall-offline-2b-pillow.lock "$stage/locks/"
