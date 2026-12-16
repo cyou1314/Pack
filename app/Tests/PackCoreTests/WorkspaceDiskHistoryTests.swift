@@ -147,6 +147,12 @@ final class WorkspaceDiskHistoryTests: XCTestCase {
         guard root.lastPathComponent.hasPrefix("pack-trial-zero-cost-") else { throw HistoryIssue.invalid }
         let suite = "com.cyou.pack.integration." + root.lastPathComponent
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        if phase == "uncertain-publish" || phase == "uncertain-stage" {
+            defer { store.removePersistentDomain(forName: suite) }
+            try await exerciseUncertainCopy(phase, root: root, defaults: store)
+            try Data(phase.utf8).write(to: root.appendingPathComponent("phase-ok"), options: .withoutOverwriting)
+            return
+        }
         if phase == "manual-stage" {
             defer { store.removePersistentDomain(forName: suite) }
             try await stageManualFixture(root, defaults: store)
@@ -161,6 +167,47 @@ final class WorkspaceDiskHistoryTests: XCTestCase {
         if phase == "verify-c" { store.removePersistentDomain(forName: suite) }
         _ = store.synchronize()
         try Data(phase.utf8).write(to: root.appendingPathComponent("phase-ok"), options: .withoutOverwriting)
+    }
+
+    @MainActor
+    private func exerciseUncertainCopy(_ phase: String, root: URL, defaults: UserDefaults) async throws {
+        let source = try TrialDevice(root.appendingPathComponent("uncertain-source"), defaults: defaults)
+        let destination = try TrialDevice(root.appendingPathComponent("uncertain-destination"), defaults: defaults)
+        XCTAssertNotEqual(source.session, destination.session)
+        let drive = try DiskDrive(root, subject: "fixture-uncertain-copy")
+        if phase == "uncertain-publish" { _ = try await drive.createHistory() }
+        let spaces = try await drive.versions(in: "pack-room-v1")
+        XCTAssertEqual(spaces.count, 1)
+        let journal = try await WorkspaceHistory(drive: drive, root: XCTUnwrap(spaces.first))
+        let graph = try await journal.list()
+        if phase == "uncertain-publish" {
+            XCTAssertTrue(graph.versions.isEmpty)
+            // pack() consumes the actual packaged Hub export. DiskDrive
+            // provides only storage, with the production history encoding.
+            let content = try await source.pack(source.reopen())
+            _ = try await journal.backup(content, cursor: nil, graph: graph)
+            for file in try FileManager.default.contentsOfDirectory(at: drive.folder, includingPropertiesForKeys: nil) {
+                let bytes = try Data(contentsOf: file)
+                for sentinel in ["SYNTHETIC-ITEM-02", "synthetic-long-task-key"] {
+                    XCTAssertNil(bytes.range(of: Data(sentinel.utf8)))
+                }
+            }
+            return
+        }
+        XCTAssertEqual(graph.byID.count, 1)
+        let version = try XCTUnwrap(graph.versions.first)
+        let content = try await journal.content(version)
+        let state = destination.reopen()
+        let session = destination.session
+        let identity = GoogleIdentity(subject: drive.historySubject, email: "fixture@example.test",
+                                      token: "in-memory-fixture-only", expires: Date().addingTimeInterval(120))
+        let authorized = try await WorkspaceRecovery.authorize(identity.accountLabel,
+            current: { identity.accountLabel }, session: session, active: { session }, access: { identity })
+        let count = try drive.fileCount()
+        try destination.coordinator.stageRestore(content, version: version.id, history: journal,
+            state: state, session: session, authorization: authorized, expected: identity.accountLabel,
+            current: identity.accountLabel, active: session)
+        XCTAssertEqual(try drive.fileCount(), count, "review and staging must not upload")
     }
 
     @MainActor
