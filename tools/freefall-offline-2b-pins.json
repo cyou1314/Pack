@@ -1,0 +1,45 @@
+{
+  "manifest": {
+    "bytes": 893,
+    "sha256": "0635d9d857d497aeadba3d7d27485746c50554446f9f6ec01ef39788221adbe8",
+    "url": "https://registry.ollama.ai/v2/library/qwen3-vl/manifests/2b"
+  },
+  "manifest_items": [
+    [
+      "application/vnd.docker.container.image.v1+json",
+      "sha256:b1b0036de383cfacd2f6f0ec14c43139d08a215e673fadaf4f3601eac4bd5490",
+      551
+    ],
+    [
+      "application/vnd.ollama.image.model",
+      "sha256:ebabfa59b71a5b96e0281ec2994977e785284e0939807a99fc340dec3c6f10de",
+      1889496384
+    ],
+    [
+      "application/vnd.ollama.image.license",
+      "sha256:7339fa418c9ad3e8e12e74ad0fd26a9cc4be8703f9c110728a992b193be85cb2",
+      11355
+    ],
+    [
+      "application/vnd.ollama.image.license",
+      "sha256:7339fa418c9ad3e8e12e74ad0fd26a9cc4be8703f9c110728a992b193be85cb2",
+      11355
+    ],
+    [
+      "application/vnd.ollama.image.params",
+      "sha256:f6417cb1e26962991f8e875a93f3cb0f92bc9b4955e004881251ccbf934a19d2",
+      42
+    ]
+  ],
+  "linux": {
+    "bytes": 1681162041,
+    "sha256": "6145ff43ff5238ad5ff4ddec271f45ab87e6f068dd6be8c288b95417e78c4bc2",
+    "url": "https://github.com/ollama/ollama/releases/download/v0.40.22/ollama-linux-amd64.tar.zst"
+  },
+  "image": {
+    "ref": "docker.io/library/python@sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217",
+    "id": "sha256:d497f3e5689c500c07dd6c13dee73cd21ed4da604e09ecd99059843c09ab8cd6"
+  },
+  "version": "0.40.22",
+  "name": "qwen3-vl:2b"
+}
