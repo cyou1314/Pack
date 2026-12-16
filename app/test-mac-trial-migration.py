@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Rehearse the published older Hub's trial data on the matching successor kit."""
 import asyncio
+import contextlib
 import json
 import os
 import runpy
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -126,6 +128,51 @@ def main():
         pending = upgrade["read_state"](new_runtime, new_revision, hub["private_file"])
         assert pending and pending.backup.is_dir()
         assert (pending.backup / ".pack-trial-revision").read_text().strip() == new_revision
+
+        # The old launcher can legitimately record work after COPY but before
+        # EXCHANGE. Retry through the shipped command, not a mocked publisher.
+        journal = new_runtime / upgrade["STATE"]
+        original_record = journal.read_bytes()
+        old_tree = upgrade["workspace_digest"](workspace)
+        staged_tree = upgrade["workspace_digest"](pending.backup)
+
+        def refuse_changed_retry(file, changed):
+            saved = file.read_bytes()
+            stat = file.stat()
+            assert saved != changed
+            file.write_bytes(changed)
+            os.utime(file, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            before_live = upgrade["workspace_digest"](workspace)
+            before_staged = upgrade["workspace_digest"](pending.backup)
+            before_record = journal.read_bytes()
+            refused = run_command(new_kit, "--upgrade-from", workspace)
+            assert refused.returncode == 1 and "未切换工作区" in refused.stderr, refused.stderr
+            assert upgrade["workspace_digest"](workspace) == before_live
+            assert upgrade["workspace_digest"](pending.backup) == before_staged
+            assert journal.read_bytes() == before_record
+            assert file.read_bytes() == changed
+            file.write_bytes(saved)  # Restore only the synthetic fixture between cases.
+
+        db_copy = root / "later-receipt.sqlite"
+        db_copy.write_bytes(original_database)
+        with contextlib.closing(sqlite3.connect(db_copy)) as db:
+            db.execute("PRAGMA journal_mode=DELETE")
+            db.execute("CREATE TABLE fixture_later_receipt (receipt TEXT)")
+            db.execute("INSERT INTO fixture_later_receipt VALUES ('new-old-kit-receipt')")
+            db.commit()
+        refuse_changed_retry(workspace / "pack.db", db_copy.read_bytes())
+        note = "attachments/fixture.txt"
+        same_size = b"X" + LOCAL_FILES[note][1:]
+        refuse_changed_retry(workspace / note, same_size)
+        refuse_changed_retry(pending.backup / note, same_size)
+        unpinned = json.loads(original_record)
+        del unpinned["source_digest"], unpinned["prepared_digest"]
+        refuse_changed_retry(journal, json.dumps(unpinned).encode())
+        assert upgrade["workspace_digest"](workspace) == old_tree
+        assert upgrade["workspace_digest"](pending.backup) == staged_tree
+        assert journal.read_bytes() == original_record
+        print("PASS upgrade retry guard: later SQLite receipt, same-size attachment, "
+              "changed prepared copy and unpinned handover blocked; both trees and record retained")
 
         def confirm_migration():
             adopted = run_command(new_kit, "--upgrade-from", workspace)

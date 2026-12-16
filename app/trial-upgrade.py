@@ -1,6 +1,7 @@
 """Switch the live, uniquely identified trial workspace between compatible builds."""
 import contextlib
 import dataclasses
+import hashlib
 import json
 import os
 import re
@@ -32,6 +33,8 @@ class Handover:
     target_revision: str
     instance_id: str
     opened: bool = False
+    source_digest: str | None = None
+    prepared_digest: str | None = None
 
     @property
     def live(self):
@@ -59,6 +62,9 @@ def read_state(runtime, revision, private_file):
         raise ValueError("升级记录大小异常，已保留原目录。")
     try:
         state = Handover(**json.loads(path.read_text(encoding="utf-8")))
+        for digest in (state.source_digest, state.prepared_digest):
+            if digest is not None and not re.fullmatch(r"[a-f0-9]{64}", digest):
+                raise ValueError
         if (type(state.opened) is not bool or state.target_revision != revision
                 or state.source_revision == revision
                 or not re.fullmatch(r"[a-f0-9]{40}", state.source_revision)
@@ -128,6 +134,42 @@ def source_revision(workspace, private_file, validate):
     return revision, identity
 
 
+def workspace_digest(root):
+    """Pin the logical directory tree, including SQLite sidecars and local receipts."""
+    def stamp(info):
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    def visit(path, parent=None):
+        before = os.stat(path, dir_fd=parent, follow_symlinks=False)
+        is_directory = stat.S_ISDIR(before.st_mode)
+        if before.st_uid != os.getuid() or not (is_directory or stat.S_ISREG(before.st_mode)):
+            raise ValueError("无法核对升级目录中的项目；未切换工作区。")
+        result = hashlib.sha256(b"directory" if is_directory else b"file")
+        result.update(stat.S_IMODE(before.st_mode).to_bytes(4, "big"))
+        flags = os.O_RDONLY | os.O_NOFOLLOW | (os.O_DIRECTORY if is_directory else os.O_NONBLOCK)
+        fd = os.open(path, flags, dir_fd=parent)
+        try:
+            if stamp(os.fstat(fd)) != stamp(before):
+                raise ValueError("读取时文件已变化；未切换工作区。")
+            if is_directory:
+                for name in sorted(map(os.fsencode, os.listdir(fd))):
+                    result.update(len(name).to_bytes(4, "big"))
+                    result.update(name)
+                    result.update(visit(name, fd))
+            else:
+                with os.fdopen(fd, "rb", closefd=False) as stream:
+                    result.update(hashlib.file_digest(stream, "sha256").digest())
+            if (stamp(os.fstat(fd)) != stamp(before)
+                    or stamp(os.stat(path, dir_fd=parent, follow_symlinks=False)) != stamp(before)):
+                raise ValueError("核对期间目录内容已变化；未切换工作区。")
+        finally:
+            os.close(fd)
+        return result.digest()
+
+    return visit(root).hex()
+
+
 def copy_workspace(source, target):
     def check_entries(directory, names):
         for name in names:
@@ -155,13 +197,15 @@ def upgrade(root, runtime, workspace, revision, state, hub, prepare):
             previous, identity = source_revision(workspace, private_file, validate)
             if previous == revision:
                 raise ValueError("这个工作区已经属于相同版本，请从已关联的试用包打开。")
+            source_digest = workspace_digest(workspace)
             snapshot = Path(tempfile.mkdtemp(prefix=SNAPSHOT_PREFIX, dir=workspace.parent))
             try:
                 copy_workspace(workspace, snapshot)
                 prepare(snapshot)
                 check_identity(validate, snapshot, revision, identity)
                 check_identity(validate, workspace, previous, identity)
-                state = Handover(str(workspace), snapshot.name, previous, revision, identity)
+                state = Handover(str(workspace), snapshot.name, previous, revision, identity,
+                                 source_digest=source_digest, prepared_digest=workspace_digest(snapshot))
                 # Persist the route before exchanging directories. Retry can
                 # distinguish prepared from committed by reading the live marker.
                 write_state(runtime, state)
@@ -175,6 +219,13 @@ def upgrade(root, runtime, workspace, revision, state, hub, prepare):
         if current != revision:
             check_identity(validate, workspace, state.source_revision, state.instance_id)
             check_identity(validate, state.backup, revision, state.instance_id)
+            # Between launches the old kit can legitimately receive new work.
+            # Revision and identity alone cannot establish snapshot freshness.
+            if (state.opened or not state.source_digest or not state.prepared_digest
+                    or workspace_digest(state.backup) != state.prepared_digest
+                    or workspace_digest(workspace) != state.source_digest):
+                raise ValueError("升级前后内容已变化或缺少核对记录，未切换工作区。"
+                                 "请保留原目录和升级副本，核对旧版后将新版解压到新目录，重新升级。")
             exchange(state.backup, workspace)
         check_identity(validate, workspace, revision, state.instance_id)
         return state
