@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pinned Freefall provider contract; runs no service and opens no socket."""
+"""Pinned Freefall provider contract; runs no service and uses no IP sockets."""
 from __future__ import annotations
 
 import argparse
@@ -47,6 +47,7 @@ FAKE_MODEL_ID = "pack-fixture-not-a-model"
 FIXED_PROMPT = "Name the single prominent label in this synthetic fixture; no actions."
 ALLOWED_REPLY = '{"label":"GENERATE"}'
 OUTPUT_LIMIT = 512
+MOCK_SSE_LIMIT = 4096
 
 # Deliberately useless strings and a reserved DNS name. None goes to a service.
 UNTRUSTED_ENV = {
@@ -174,6 +175,44 @@ def expect_wire(request, jpeg: bytes) -> None:
             "unexpected body: require exactly one pinned inline JPEG and no tools")
 
 
+def inspect_mock_stream(body: bytes) -> None:
+    """Fixture-only strict envelope. The adapter itself does not require [DONE].
+
+    The in-memory MockTransport response is bounded and checked before the
+    real upstream parser sees its original bytes. This is not an Ollama or
+    general-purpose SSE protocol implementation.
+    """
+    require(len(body) <= MOCK_SSE_LIMIT, "mock SSE exceeded its byte bound")
+    events = body.split(b"\n\n")
+    require(len(events) >= 3 and events[-1] == b"" and events[-2] == b"data: [DONE]",
+            "missing exact final SSE termination")
+
+    def unique_object(pairs):
+        output = {}
+        for key, value in pairs:
+            require(key not in output, "duplicate SSE field")
+            output[key] = value
+        return output
+
+    for raw in events[:-2]:
+        require(raw.startswith(b"data: ") and b"\n" not in raw and b"\r" not in raw,
+                "unexpected SSE framing")
+        payload = raw.removeprefix(b"data: ")
+        require(payload != b"[DONE]", "duplicate or premature SSE termination")
+        try:
+            event = json.loads(payload.decode("utf-8", "strict"), object_pairs_hook=unique_object)
+        except (UnicodeDecodeError, ValueError) as error:
+            raise Refused("malformed SSE JSON") from error
+        require(isinstance(event, dict) and set(event) == {"choices"}, "unexpected SSE event shape")
+        choices = event["choices"]
+        require(isinstance(choices, list) and len(choices) == 1, "unexpected SSE choices")
+        choice = choices[0]
+        require(isinstance(choice, dict) and set(choice) == {"delta"}, "unexpected SSE choice shape")
+        delta = choice["delta"]
+        require(isinstance(delta, dict) and set(delta) == {"content"} and isinstance(delta["content"], str),
+                "unexpected SSE delta, including tool or mixed fields")
+
+
 async def once(jpeg: bytes, seen: list[str], scripted_response, base: str = FIXED_BASE) -> Receipt:
     import httpx
     from freefall.providers import _http
@@ -192,6 +231,7 @@ async def once(jpeg: bytes, seen: list[str], scripted_response, base: str = FIXE
     async def inspect(response):
         require(response.status_code == 200, "redirect or non-200 refused")
         require(response.headers.get("content-type") == "text/event-stream", "not pinned SSE media type")
+        inspect_mock_stream(await response.aread())
 
     # Only replace the upstream network client seam. Upstream payload creation,
     # pinned SSE reader and provider token processing below are all real.
@@ -267,12 +307,33 @@ async def check_matrix(jpeg: bytes) -> None:
             sse('{"label":"GENERATE","action":"click"}'),
             sse('{"label":"GENERATE"}', '{"label":"GENERATE"}'),
             sse("unknown"),
-            b'data: {"choices":[{"delta":{"tool_calls":[{"type":"function"}]}}]}\n\n'
-            b"data: [DONE]\n\n",
         )
         for content in evil_replies:
             await reject(lambda h: h.Response(200, headers=text_event, content=content),
                          "inconclusive or non-whitelisted reply", [])
+        valid = sse(ALLOWED_REPLY)
+        good_delta = valid.removesuffix(b"data: [DONE]\n\n")
+        mixed = {
+            "choices": [{"delta": {"content": ALLOWED_REPLY, "tool_calls": [{"type": "function"}]}}],
+        }
+        bad_envelopes = (
+            (good_delta, "missing exact final SSE termination"),
+            (valid[:-1], "missing exact final SSE termination"),
+            (valid + good_delta, "missing exact final SSE termination"),
+            (valid + b"data: [DONE]\n\n", "duplicate or premature SSE termination"),
+            (b"data: " + json.dumps(mixed).encode() + b"\n\ndata: [DONE]\n\n",
+             "unexpected SSE delta, including tool or mixed fields"),
+            (b'data: {"choices":[{"delta":{"tool_calls":[{"type":"function"}]}}]}\n\n'
+             b"data: [DONE]\n\n", "unexpected SSE delta, including tool or mixed fields"),
+            (b'data: {"choices":[],"choices":[{"delta":{"content":"untrusted"}}]}\n\n'
+             b"data: [DONE]\n\n", "duplicate SSE field"),
+            (b'data: {"choices":[\n\ndata: [DONE]\n\n', "malformed SSE JSON"),
+            (b"A" * (MOCK_SSE_LIMIT + 1), "mock SSE exceeded its byte bound"),
+        )
+        for body, reason in bad_envelopes:
+            log = []
+            await reject(lambda h: h.Response(200, headers=text_event, content=body), reason, log)
+            require(log == [FIXED_URL], "bad SSE opened another request")
         await reject(lambda h: h.Response(200, headers=text_event, content=sse("A" * (OUTPUT_LIMIT + 1))),
                      "reply exceeded local byte bound", [])
         await reject(lambda h: h.Response(200, content=sse(ALLOWED_REPLY)), "not pinned SSE media type", [])
@@ -304,7 +365,8 @@ def exercise(files: Mapping[str, bytes], jpeg: bytes) -> None:
         finally:
             sys.path.remove(directory)
     print("PASS actual upstream OpenAI-compatible adapter and SSE parser; one synthetic JPEG, one loopback MockTransport request")
-    print("PASS no keys, tools, proxy use, redirects, cloud fallback, live model, actions or real network; malformed/oversize replies refuse")
+    print("PASS no keys, proxy use, redirects, cloud fallback, live model, actions or real network")
+    print("PASS fixture SSE gate: [DONE] exactly once; truncated, post-termination, duplicate and mixed content/tool events refused")
 
 
 def main() -> None:
