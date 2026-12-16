@@ -418,8 +418,15 @@ def main():
     hub = kit / "Hub"
     launcher = runpy.run_path(str(kit / "trial-launch.py"))
     run_hub = launcher["running_hub"]
+    probe = runpy.run_path(str(Path(__file__).with_name("test-pack-keychain-probe.py")))
     with tempfile.TemporaryDirectory(prefix="pack-trial-zero-cost-") as directory:
         root = Path(directory)
+        if probe["hosted"]():
+            stage_app = root / "synthetic-keychain-probe"
+            stage_app.mkdir(mode=0o700)
+            # No trial workspace/Hub/profile exists yet. The candidate's
+            # checked bundle will exit before the SwiftUI normal entry point.
+            probe["run_synthetic_probe"](launcher["unpack_verified"](kit, stage_app))
         work = root / "trial workspace"
         log = root / "trial.log"
         # The CI invokes us using its isolated, same-version Hub Python. We

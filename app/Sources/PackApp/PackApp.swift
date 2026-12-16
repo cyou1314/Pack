@@ -1,6 +1,7 @@
 import SwiftUI
 import CryptoKit
 import AppKit
+import Darwin
 import Security
 import PackCore
 
@@ -2265,6 +2266,16 @@ final class AppState: ObservableObject {
 }
 
 @main
+enum PackEntryPoint {
+    @MainActor static func main() {
+        if let result = PackKeychainProbe.runIfRequested(arguments: Array(CommandLine.arguments.dropFirst()),
+                                                        environment: ProcessInfo.processInfo.environment) {
+            Darwin.exit(result)
+        }
+        PackApp.main()
+    }
+}
+
 struct PackApp: App {
     @NSApplicationDelegateAdaptor(AgentLongTaskAppDelegate.self) private var longTaskLifecycle
     @Environment(\.openWindow) private var openWindow
