@@ -1,12 +1,12 @@
 name: Freefall small hosted source and sandbox preflight only
 on:
   push:
-    branches: [evidence/freefall-small-native-preflight-prefix-execute-20261216-once]
+    branches: [evidence/freefall-small-native-preflight-arm64-alt-execute-20261216-once]
 permissions: {}
 jobs:
   no-installer:
     if: github.event.created && github.run_attempt == 1
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 4
     steps:
       - name: Classify raw public source availability and private test scope
