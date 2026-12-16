@@ -64,6 +64,7 @@ struct RoomTeamButton: View {
     @State private var selected: PackRoomTeam?
 
     var body: some View {
+        TrialTeamAuditLauncher(state: state)
         Group {
             if let roster, roster.scoped, !roster.archived {
                 Button("群内分工…") { selected = roster }
@@ -93,6 +94,8 @@ private struct RoomTeamComposer: View {
     @State private var subject = ""
     @State private var title = ""
     @State private var brief = ""
+    @State private var draftPlan: RoomTeamPlan?
+    @State private var draftTarget: AgentRoomReplyTarget?
     @State private var lanes = [PackRoomWorkItem()]
     @State private var delegate = false
     @State private var reviewer = ""
@@ -139,8 +142,14 @@ private struct RoomTeamComposer: View {
         return eligible.contains { $0.name != selected.name && $0.kind != "external" && !$0.localAPI }
     }
 
+    private var planReady: Bool {
+        guard let draftPlan else { return true }
+        return draftTarget != nil && draftTarget == state.agentReplyTarget() && !state.characterModeActive
+            && draftPlan.reviewChosen(brief: brief, lanes: lanes, reviewer: reviewer)
+    }
+
     private var ready: Bool {
-        !busy && (transfer == nil || (google.drive?.identity.subject == subject
+        !busy && planReady && (transfer == nil || (google.drive?.identity.subject == subject
             && (transfer?.items.last?.review != true || !reviewer.isEmpty))) && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !brief.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && (selectedAPIs.isEmpty || approved)
@@ -246,11 +255,92 @@ private struct RoomTeamComposer: View {
         .disabled(busy || uncertain)
     }
 
+    /// No prior assignments or approvals can be overwritten by a draft.
+    /// In particular, transfers and ambiguous dispatches are never replanned.
+    private var suggestedPlan: RoomTeamPlan? {
+        guard !busy, !uncertain, transfer == nil, draftPlan == nil,
+              !approved, !delegate, reviewer.isEmpty, lanes.count == 1,
+              let lane = lanes.first, lane.member.isEmpty, lane.work.isEmpty, lane.backups.isEmpty,
+              team.scoped, !team.archived, state.agentReplyTarget()?.roomID == team.id,
+              state.mediaTrialSession != nil, !state.characterModeActive else { return nil }
+        return RoomTeamPlan(goal: brief, memberCount: eligible.count)
+    }
+
+    private var suggestedMembers: String {
+        let snapshots = state.members.map { member in
+            let idle = member.role == "member" && member.kind != "external"
+                && member.accessMode != "readonly" && state.loginStatus(member.loginState) == nil
+                && member.isOnline && !member.quotaIsStale && !member.quotaExhausted
+                && !state.tasks.contains { $0.assignee == member.name && ["claimed", "working"].contains($0.status) }
+            return RoomTeamPlan.Status(name: member.name, provider: member.provider,
+                idle: idle, heartbeat: member.lastHeartbeat, used: member.quotaWeekUsedPct,
+                updated: member.quotaUpdatedAt, reset: member.quotaWeekResetAt)
+        }
+        let choices = RoomTeamPlan.suggest(roster: team.members, statuses: snapshots,
+                                           now: Date().timeIntervalSince1970)
+        guard !choices.isEmpty else { return "未找到空闲且近期有额度记录的队列成员，请手动核实。" }
+        let labels = choices.prefix(6).map { "\($0.name)（周已用 \(Int($0.used.rounded()))%）" }
+        return "队列参考顺序：" + labels.joined(separator: "、") + "。仅按最近可见周用量排序，不代表报价或实时可用。"
+    }
+
+    private var comparison: [String] {
+        var examples: [(name: String, cost: Int64)] = []
+        for member in eligible where member.localAPI {
+            guard let rate = target(member)?.pricing,
+                  let cost = RoomTeamPlan.samplePrice(rate) else { continue }
+            examples.append((label(member), cost))
+        }
+        return examples.sorted {
+            $0.cost == $1.cost ? $0.name < $1.name : $0.cost < $1.cost
+        }.map { item in
+            let value = String(format: "$%.6f", Double(item.cost) / 1_000_000)
+            return "\(item.name) · \(value)"
+        }
+    }
+
+    @ViewBuilder private var planning: some View {
+        if let draftPlan {
+            if draftTarget != state.agentReplyTarget() || state.characterModeActive {
+                Text("连接或房间已变化，请关闭后在原群重新拟定。").foregroundStyle(.orange)
+            } else if !draftPlan.goal.utf8.elementsEqual(brief.utf8) {
+                Text("目标已改变。请恢复原目标，或转回手动分工并检查各项内容。").foregroundStyle(.orange)
+            }
+            Text("草稿已填入。请核对每项内容，选择执行成员和另一位复核成员。草稿不会自动选账号、建子群或派发。")
+                .font(.callout)
+            if draftTarget == state.agentReplyTarget(), !state.characterModeActive {
+                Text(verbatim: suggestedMembers).font(.caption).foregroundStyle(.secondary)
+                let examples = comparison
+                if !examples.isEmpty {
+                    DisclosureGroup("对比 API 单价示例（非本批预算）") {
+                        Text("按本机配置费率，每个模型均以输入、输出各 1,000 Token 比较。不是实时报价、余额或本次费用。")
+                        Text(verbatim: examples.joined(separator: "\n")).monospacedDigit()
+                    }.font(.caption)
+                }
+            }
+            Button("转回手动分工，保留草稿") {
+                self.draftPlan = nil
+                draftTarget = nil
+            }.disabled(draftTarget != state.agentReplyTarget() || state.characterModeActive)
+        } else if let plan = suggestedPlan {
+            HStack {
+                Button("按目标拟分工") {
+                    guard let fresh = suggestedPlan else { return }
+                    lanes = fresh.tasks.map { PackRoomWorkItem(work: $0) }
+                    self.draftPlan = fresh
+                    draftTarget = state.agentReplyTarget()
+                }
+                Text("本机规则 · \(plan.tasks.count) 项分工 + 1 位独立复核 · 仅填草稿，不选账号")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
     private var editor: some View {
         VStack(alignment: .leading, spacing: 12) {
             TextField("任务标题", text: $title).disabled(transfer != nil)
             Text("共同目标").font(.caption)
             TextEditor(text: $brief).frame(height: 70).border(.quaternary).accessibilityLabel("共同目标").disabled(transfer != nil)
+            planning
             ForEach($lanes) { $lane in
                 GroupBox {
                     VStack(alignment: .leading, spacing: 8) {
@@ -297,10 +387,10 @@ private struct RoomTeamComposer: View {
                 .onChange(of: lane.member) { _, _ in lane.backups = [] }
             }
             Button("添加并行分工") { lanes.append(.init()) }
-                    .disabled(transfer != nil || lanes.count + (reviewer.isEmpty ? 0 : 1) >= min(eligible.count, 6))
+                    .disabled(transfer != nil || lanes.count + (reviewer.isEmpty && draftPlan == nil ? 0 : 1) >= min(eligible.count, 6))
             if lanes.count < 6 && (transfer == nil || transfer?.items.last?.review == true) {
                 Picker("完成后汇总复核", selection: $reviewer) {
-                    Text(transfer == nil ? "不另设复核" : "请选择复核成员").tag("")
+                    Text(transfer == nil && draftPlan == nil ? "不另设复核" : "请选择复核成员").tag("")
                     ForEach(eligible) { Text(label($0)).tag($0.name) }
                 }
                 if !reviewer.isEmpty {
