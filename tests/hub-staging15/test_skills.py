@@ -56,7 +56,7 @@ async def call_err(token, tool, **kw):
 
 async def tools_of(token):
     async with client(token) as c:
-        return [t.name for t in await c.list_tools()]
+        return await c.list_tools()
 
 
 def sql(q, args=()):
@@ -71,9 +71,16 @@ async def main():
     disp = open(f"{BASE}/.dispatcher_token").read().strip()
 
     # ---------- 工具面 ----------
-    tools = await tools_of(disp)
-    check("工具数 87", len(tools) == 87, f"got {len(tools)}")
-    check("含八个房间分工工具", all(name in tools for name in (
+    entries = await tools_of(disp)
+    tools = [tool.name for tool in entries]
+    check("工具数 88", len(tools) == 88 and len(set(tools)) == 88, f"got {len(tools)}")
+    entry = next((tool for tool in entries if tool.name == "room_team_progress"), None)
+    schema = entry.inputSchema if entry else {}
+    fields = schema.get("properties", {})
+    check("只读协作进度接口仅接受 room_id 与 task_id",
+          set(fields) == set(schema.get("required", [])) == {"room_id", "task_id"}
+          and all(field.get("type") == "integer" for field in fields.values()))
+    check("原有八个房间分工工具保留", all(name in tools for name in (
         "room_team_create", "room_team_get", "room_team_launch", "room_team_move",
         "task_team_api_poll", "task_team_context", "task_team_checkpoint", "task_team_child_create",
     )))
@@ -87,6 +94,21 @@ async def main():
     # ---------- 成员 ----------
     absent = (await call(disp, "member_register", name="absent"))["token"]
     bert = (await call(disp, "member_register", name="bert"))["token"]
+
+    # ---------- scoped recovery read, without a runner or credentials ----------
+    progress_room = await call(disp, "room_team_create", name="metadata-contract",
+                               member_names=["absent", "bert"], operation_id="aa"*16)
+    progress_id = progress_room["room_id"]
+    batch = await call(disp, "room_team_launch", room_id=progress_id, title="metadata",
+                       brief="bounded QA", lanes=[{"member": "absent", "work": "check"}],
+                       operation_id="ab"*16)
+    progress_task = batch["task_ids"][0]
+    observed = await call(disp, "room_team_progress", room_id=progress_id, task_id=progress_task)
+    check("调度员只读本房未认领状态",
+          observed.get("room_id") == progress_id and observed.get("task_id") == progress_task
+          and observed.get("progress", {}).get("dispatch") == "not_claimed")
+    denied = await call_err(absent, "room_team_progress", room_id=progress_id, task_id=progress_task)
+    check("同房执行者不能读取群主协作恢复视图", "room owner or dispatcher" in denied)
 
     # ---------- publish 与版本 ----------
     r = await call(disp, "skill_publish", name="web-research",

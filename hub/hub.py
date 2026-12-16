@@ -3693,6 +3693,30 @@ def build_server():
             conn.close()
 
     @mcp.tool
+    def room_team_progress(room_id: int, task_id: int) -> dict:
+        """Bounded read-only team progress for the owner in the selected live room."""
+        me = authenticate()
+        require(me)
+        if _is_external(me) or not room_team.administrator(me):
+            raise ValueError("forbidden: room owner or dispatcher required")
+        conn = db()
+        try:
+            conn.execute("BEGIN")
+            # Authenticate again against the same snapshot used for the read.
+            owner = conn.execute("""
+                SELECT name,role,kind,access_mode FROM members
+                WHERE id=? AND token_hash=? AND removed_at IS NULL
+            """, (me["id"], me["token_hash"])).fetchone()
+            if (not owner or not room_team.administrator(dict(owner))
+                    or owner["kind"] == "external" or owner["access_mode"] == "readonly"):
+                raise ValueError("forbidden: active room owner or dispatcher required")
+            room_team.require_room(conn, dict(owner), room_id)
+            room_team.active(conn, room_id)
+            return room_team.progress(conn, room_id, task_id, _now())
+        finally:
+            conn.close()
+
+    @mcp.tool
     def room_team_move(room_id: int, task_id: int, recipient: str, confirm: str = "") -> dict:
         """Preview a batch or commit the reviewed snapshot to one recipient fingerprint."""
         me = authenticate()
