@@ -50,17 +50,23 @@ final class HubPresenceSession {
         self.exchange = exchange
     }
 
-    static func local(_ state: AppState, session: PackTrialLaunch.Session) throws -> HubPresenceSession {
-        guard let target = state.agentReplyTarget(),
+    static func local(_ state: AppState, session: PackTrialLaunch.Session,
+                      expected target: AgentRoomReplyTarget) throws -> HubPresenceSession {
+        guard state.agentReplyTarget() == target,
               SharedHubPreflight.inspect(session, launched: PackTrialLaunch.current.session,
                   active: state.mediaTrialSession, ownerEndpoint: target.hubURL).permitsLocalPresence else {
             throw Problem.inactive
         }
         let client = try state.collaborationClient(for: target)
         return HubPresenceSession(session: session) { [weak state] packet, proof in
-            guard let state, state.agentReplyTarget() == target else { throw Problem.inactive }
+            @MainActor func stillLocal(_ state: AppState) -> Bool {
+                state.agentReplyTarget() == target && SharedHubPreflight.inspect(session,
+                    launched: PackTrialLaunch.current.session, active: state.mediaTrialSession,
+                    ownerEndpoint: target.hubURL).permitsLocalPresence
+            }
+            guard let state, stillLocal(state) else { throw Problem.inactive }
             let response = try await client.roomWorkerCall("trial_device_presence", ["packet": packet, "proof": proof])
-            guard state.agentReplyTarget() == target else { throw Problem.inactive }
+            guard stillLocal(state) else { throw Problem.inactive }
             return response
         }
     }
@@ -152,15 +158,41 @@ final class HubPresenceSession {
 
 @MainActor
 final class HubPresenceMonitor: ObservableObject {
+    struct StartScope: Equatable {
+        let session: PackTrialLaunch.Session
+        let target: AgentRoomReplyTarget
+    }
+
+    struct StartReview: Equatable {
+        fileprivate let id: UUID
+        let scope: StartScope
+    }
+
     @Published private(set) var active: HubPresenceSession?
     @Published private(set) var busy = false
     @Published private(set) var note = ""
     private var timer: Task<Void, Never>?
+    private var pending: StartReview?
 
-    func start(_ state: AppState, _ session: PackTrialLaunch.Session) {
-        guard active == nil else { return }
+    func prepare(_ scope: StartScope?) -> StartReview? {
+        pending = nil
+        guard active == nil, !busy, let scope,
+              scope.target.hubURL == PackTrialLaunch.hubURL else { return nil }
+        let review = StartReview(id: UUID(), scope: scope)
+        pending = review
+        return review
+    }
+
+    func start(_ review: StartReview, current: StartScope?,
+               open: @MainActor (StartScope) throws -> HubPresenceSession) {
+        guard active == nil, !busy, pending == review else { return }
+        pending = nil // The explicit review is consumed, even on loss or mismatch.
+        guard current == review.scope else {
+            note = "本机工作区或群主连接已变化。未登记，请重新核对后开启。"
+            return
+        }
         do {
-            let channel = try HubPresenceSession.local(state, session: session)
+            let channel = try open(review.scope)
             active = channel
             update(channel, action: "register")
         } catch { note = "请先连接当前试用目录的本机 Hub，并确认群主身份。" }
@@ -175,7 +207,7 @@ final class HubPresenceMonitor: ObservableObject {
     private func update(_ channel: HubPresenceSession, action: String, target: String = "") {
         timer?.cancel()
         busy = true
-        note = ""
+        note = action == "register" ? "正在登记本机临时会话并核对首次心跳…" : ""
         timer = Task { [weak self] in
             do {
                 try await channel.perform(action, target: target)
@@ -183,6 +215,7 @@ final class HubPresenceMonitor: ObservableObject {
                 try Task.checkCancellation()
                 guard let self, self.active === channel else { return }
                 self.busy = false
+                self.note = ""
                 try await Task.sleep(for: .seconds(30))
                 guard !Task.isCancelled, self.active === channel else { return }
                 self.update(channel, action: "beat")
@@ -190,12 +223,15 @@ final class HubPresenceMonitor: ObservableObject {
                 guard let self, !Task.isCancelled, self.active === channel else { return }
                 self.active = nil
                 self.busy = false
-                self.note = "本次会话已中止或回执未确认，已停止心跳。不会自动重新登记。"
+                self.note = action == "revoke"
+                    ? "撤销结果未确认，本机已停止心跳。重新确认开启后再核对，不会自动重复撤销。"
+                    : "本机心跳已停止，登记或回执结果未确认。检查本机 Hub 后需重新确认；不会自动重连。"
             }
         }
     }
 
     func stop() {
+        pending = nil
         guard let channel = active else { return }
         timer?.cancel()
         timer = nil
@@ -211,10 +247,23 @@ struct HubPresencePanel: View {
     @ObservedObject var state: AppState
     let session: PackTrialLaunch.Session
     @StateObject private var monitor = HubPresenceMonitor()
-    @State private var confirm = false
+    @State private var requested: HubPresenceMonitor.StartReview?
     @State private var selection: Selection?
 
     private struct Selection { let peer: String; let channel: HubPresenceSession }
+
+    private var currentScope: HubPresenceMonitor.StartScope? {
+        guard let target = state.agentReplyTarget(),
+              SharedHubPreflight.inspect(session, launched: PackTrialLaunch.current.session,
+                  active: state.mediaTrialSession, ownerEndpoint: target.hubURL).permitsLocalPresence else { return nil }
+        return .init(session: session, target: target)
+    }
+
+    private func reset() {
+        requested = nil
+        selection = nil
+        monitor.stop()
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -238,14 +287,21 @@ struct HubPresencePanel: View {
                 }
                 Button("停止并退出") { monitor.stop() }
             } else {
-                Button("开启本次心跳…") { confirm = true }.disabled(!state.connected)
+                Button("确认开启本机心跳…") { requested = monitor.prepare(currentScope) }
+                    .disabled(currentScope == nil)
             }
             if !monitor.note.isEmpty { Text(monitor.note).font(.caption) }
         }
-        .confirmationDialog("向当前本机 Hub 登记临时会话？", isPresented: $confirm) {
-            Button("确认开启") { monitor.start(state, session) }
-        } message: {
-            Text("使用随机会话标识，在此面板打开期间每 30 秒发送心跳。退出面板即停，重启 Hub 后清空。不会上传设备名称或开启远程服务。")
+        .confirmationDialog("向当前本机 Hub 登记临时会话？", isPresented: Binding(
+            get: { requested != nil }, set: { if !$0 { requested = nil } }
+        ), presenting: requested) { review in
+            Button("确认开启") {
+                monitor.start(review, current: currentScope) { approved in
+                    try HubPresenceSession.local(state, session: approved.session, expected: approved.target)
+                }
+            }
+        } message: { review in
+            Text("仅当前试用目录和群组「\(review.scope.target.room)」。使用随机会话标识，每 30 秒向本机 Hub 发心跳；回执丢失不会自动重连。不上传设备名称，不开启远程服务。")
         }
         .confirmationDialog("仅撤销此会话的心跳资格？", isPresented: Binding(
             get: { selection != nil }, set: { if !$0 { selection = nil } }
@@ -254,8 +310,9 @@ struct HubPresencePanel: View {
         } message: { item in
             Text("会话 \(String(item.peer.prefix(8))) 不再能用原凭证发心跳；不撤销账号、删除备份或禁用设备重新登记。")
         }
-        .onDisappear { confirm = false; selection = nil; monitor.stop() }
-        .onChange(of: state.collaborationScope) { _, _ in confirm = false; selection = nil; monitor.stop() }
-        .onChange(of: state.connected) { _, connected in if !connected { confirm = false; selection = nil; monitor.stop() } }
+        .onDisappear { reset() }
+        .onReceive(state.$connected) { connected in if !connected { reset() } }
+        .onChange(of: currentScope) { _, _ in reset() }
+        .onChange(of: state.collaborationScope) { _, _ in reset() }
     }
 }
