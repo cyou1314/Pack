@@ -3790,7 +3790,8 @@ def build_server():
             route = room_team.live_holder(conn, task, _now())
             row = conn.execute("SELECT data FROM room_summaries WHERE room_id=?", (task["room_id"],)).fetchone()
             member = conn.execute("SELECT * FROM members WHERE id=? AND removed_at IS NULL", (me["id"],)).fetchone()
-            existing = conn.execute("SELECT room_id FROM room_teams WHERE parent_task_id=?", (task_id,)).fetchone()
+            existing = conn.execute("SELECT room_id, return_message_id FROM room_teams WHERE parent_task_id=?",
+                                    (task_id,)).fetchone()
             may_create = bool(route["may_delegate"] and not existing and not _is_external(me) and not room_team.local_api(me))
             return {"room_id": task["room_id"], "checkpoint": room_team.checkpoint(conn, task_id),
                     "summary": json.loads(row["data"]) if row else {key: [] for key in SUMMARY_SECTIONS},
@@ -3801,6 +3802,7 @@ def build_server():
                     "quota_exhausted": bool(member and room_team.quota_exhausted(member, _now(), RELAY_QUOTA_FRESH)),
                     "has_standby": bool(json.loads(route["backup_ids"])),
                     "may_delegate": may_create, "child_room_id": existing["room_id"] if existing else None,
+                    "child_return_message_id": existing["return_message_id"] if existing else None,
                     "allowed_team": [m["name"] for m in room_team.members(conn, task["room_id"])
                                      if m["id"] != me["id"] and m["kind"] != "external"
                                      and m["access_mode"] != "readonly" and not room_team.local_api(dict(m))]
@@ -4905,7 +4907,13 @@ def build_server():
         require(me)
         conn = db()
         try:
+            # Serialize with child-room creation and completion. Once a child
+            # exists, the coordinator cannot bypass its return and unblock
+            # downstream reviewers with an incomplete parent result.
+            conn.execute("BEGIN IMMEDIATE")
             t0 = _holder(conn, me, task_id, claim_token)
+            if room_team.child_result_pending(conn, task_id):
+                raise ValueError("wait for the child room's submitted results before completing the coordinator task")
             if _is_external(me) and t0["room_id"] != me["bound_room_id"]:
                 raise ValueError("forbidden: task is outside the bound room")
             env = None

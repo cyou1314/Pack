@@ -22,7 +22,9 @@ final class RoomTeamPlanTests: XCTestCase {
         let goal = "逐字检查西语台词和镜头连续性"
         XCTAssertNil(RoomTeamPlan(goal: goal, memberCount: 1))
         XCTAssertNil(RoomTeamPlan(goal: " \n ", memberCount: 4))
-        XCTAssertNil(RoomTeamPlan(goal: String(repeating: "字", count: 4001), memberCount: 4))
+        XCTAssertNotNil(RoomTeamPlan(goal: String(repeating: "字", count: 2000), memberCount: 4))
+        XCTAssertNil(RoomTeamPlan(goal: String(repeating: "字", count: 2001), memberCount: 4))
+        XCTAssertNil(RoomTeamPlan(goal: "a\0b", memberCount: 4))
         for n in 2...12 {
             let plan = try XCTUnwrap(RoomTeamPlan(goal: goal, memberCount: n))
             XCTAssertEqual(plan.goal, goal)

@@ -1,0 +1,303 @@
+import Foundation
+import XCTest
+@testable import PackApp
+@testable import PackCore
+
+/// Real Swift MCP transport and real SQLite-backed Hub; all actors are fixture
+/// tokens. No runner, browser, model credentials, endpoint or billable work.
+final class RoomTeamWorkflowRoundTripTests: XCTestCase {
+    private static let hubFixture = """
+    import os
+    import socket
+    import sys
+    from pathlib import Path
+    import uvicorn
+
+    sys.path.insert(0, sys.argv[1])
+    import hub
+    hub.BASE = os.getcwd()
+    hub.DB_PATH = os.path.join(hub.BASE, "pack.db")
+    hub.ATTACH_DIR = os.path.join(hub.BASE, "attachments")
+    hub.init()
+
+    class FixtureServer(uvicorn.Server):
+        async def startup(self, sockets=None):
+            await super().startup(sockets=sockets)
+            if self.started:
+                ready = Path("ready.tmp")
+                ready.write_text(str(sockets[0].getsockname()[1]), encoding="utf-8")
+                ready.replace("ready")
+
+    with socket.socket() as listener:
+        # Match the production loopback allowlist. Never connect if our own
+        # fixture cannot bind it first. REUSEADDR handles TIME_WAIT on restart.
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 8794))
+        listener.listen(socket.SOMAXCONN)
+        app = hub.build_server().http_app(path="/mcp", transport="streamable-http")
+        FixtureServer(uvicorn.Config(app, log_level="warning",
+                      timeout_graceful_shutdown=2)).run(sockets=[listener])
+    """
+
+    private func start(_ directory: URL) throws -> Process {
+        let hubSource = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("hub")
+        let ready = directory.appendingPathComponent("ready")
+        if FileManager.default.fileExists(atPath: ready.path) { try FileManager.default.removeItem(at: ready) }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["python3", "-c", Self.hubFixture, hubSource.path]
+        process.currentDirectoryURL = directory
+        process.environment = [
+            "PATH": ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin",
+            "HOME": directory.path,
+            "PYTHONDONTWRITEBYTECODE": "1"
+        ]
+        try process.run()
+        return process
+    }
+
+    private func stop(_ process: Process) {
+        if process.isRunning { process.terminate() }
+        process.waitUntilExit()
+    }
+
+    private func endpoint(_ directory: URL, process: Process) async throws -> String {
+        let ready = directory.appendingPathComponent("ready")
+        for _ in 0..<150 {
+            if let text = try? String(contentsOf: ready, encoding: .utf8),
+               let port = Int(text), port == 8794 {
+                return "http://127.0.0.1:\(port)/mcp"
+            }
+            guard process.isRunning else { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        throw HubError.badResponse("Temporary team Hub did not start; verify Python Hub dependencies")
+    }
+
+    private func rejected(_ reason: String, _ action: () async throws -> [String: Any],
+                          file: StaticString = #filePath, line: UInt = #line) async throws {
+        do {
+            _ = try await action()
+            XCTFail("MCP unexpectedly accepted \(reason)", file: file, line: line)
+        } catch HubError.toolError(let detail) {
+            XCTAssertTrue(detail.contains(reason), detail, file: file, line: line)
+        }
+    }
+
+    private func claim(_ client: HubClient, _ taskID: Int) async throws -> String {
+        let response = try await client.roomWorkerCall("task_claim", ["task_id": taskID])
+        return try XCTUnwrap(response["claim_token"] as? String)
+    }
+
+    private func context(_ client: HubClient, _ taskID: Int, _ token: String) async throws -> [String: Any] {
+        try await client.roomWorkerCall("task_team_context", ["task_id": taskID, "claim_token": token])
+    }
+
+    private func complete(_ client: HubClient, _ taskID: Int, _ token: String,
+                          _ result: String) async throws -> [String: Any] {
+        try await client.roomWorkerCall("task_complete",
+            ["task_id": taskID, "claim_token": token, "result": result])
+    }
+
+    func testLiveHubDraftCheckpointsHandoffAndImmutableReview() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard environment["GITHUB_ACTIONS"] == "true" || environment["PACK_TEST_COLLABORATION_E2E"] == "1" else {
+            throw XCTSkip("Requires isolated Hub dependencies; set PACK_TEST_COLLABORATION_E2E=1")
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "PackRoomTeamWorkflow-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = try start(root)
+        defer { stop(first) }
+        var url = try await endpoint(root, process: first)
+        let dispatcherToken = try String(contentsOf: root.appendingPathComponent(".dispatcher_token"),
+                                         encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        var tokens = ["dispatcher": dispatcherToken]
+        func client(_ name: String) throws -> HubClient {
+            let token = try XCTUnwrap(tokens[name])
+            return HubClient(cfg: .init(hubUrl: url, token: token,
+                                         ownerToken: name == "owner" ? token : nil))
+        }
+        let names = ["script", "continuity", "format", "checker", "standby", "child"]
+        let dispatcher = try client("dispatcher")
+        for name in ["owner", "outsider"] + names {
+            let registered = try await dispatcher.roomWorkerCall("member_register",
+                ["name": name, "provider": name == "owner" ? "" : "fixture"])
+            tokens[name] = try XCTUnwrap(registered["token"] as? String)
+        }
+        let owner = try client("owner")
+        let roomName = "dialogue-verify"
+        let room = try await owner.roomWorkerCall("room_team_create",
+            ["name": roomName, "member_names": names, "operation_id": UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")])
+        let roomID = try XCTUnwrap(room["room_id"] as? Int)
+        let roster = try await owner.roomTeamRoster(room: roomName)
+        XCTAssertTrue(roster.scoped)
+        XCTAssertEqual(Set(roster.members.map(\.name)), Set(names))
+        XCTAssertFalse(roster.members.contains(where: \.localAPI))
+
+        let goal = "检查台词原文、镜头连续性与交付格式"
+        let plan = try XCTUnwrap(RoomTeamPlan(goal: goal, memberCount: roster.members.count))
+        let drafts = plan.tasks.map { PackRoomWorkItem(work: $0) }
+        XCTAssertFalse(plan.reviewChosen(brief: goal, lanes: drafts, reviewer: "checker"))
+        let assigned = zip(Array(names.prefix(3)), drafts).map { name, item in
+            PackRoomWorkItem(member: name, work: item.work, backups: name == "script" ? ["standby"] : [])
+        }
+        XCTAssertTrue(plan.reviewChosen(brief: goal, lanes: assigned, reviewer: "checker"))
+        let dispatch = RoomTeamDispatch(roomID: roomID, title: "台词工作验收", brief: goal,
+            work: assigned, reviewer: .init(member: "checker", work: "核对交稿，列出待本人确认事项。"),
+            delegate: true, operation: UUID())
+        let args = dispatch.arguments
+        XCTAssertNil(args["api_members"])
+        XCTAssertNil(args["resume"])
+        let outsider = try client("outsider")
+        try await rejected("room owner or dispatcher") {
+            try await outsider.roomWorkerCall("room_team_launch", args)
+        }
+        let launched = try await owner.call(name: "room_team_launch", args: args)
+        let ids = try dispatch.taskIDs(launched)
+        let replay = try await owner.call(name: "room_team_launch", args: args)
+        XCTAssertEqual(try dispatch.taskIDs(replay), ids)
+        XCTAssertEqual(replay["replayed"] as? Bool, true)
+        XCTAssertThrowsError(try dispatch.taskIDs(["room_id": roomID, "task_ids": [1, 1, 1, 1]]))
+        XCTAssertThrowsError(try dispatch.taskIDs(["room_id": roomID + 1, "task_ids": ids]))
+        var changedArgs = args
+        changedArgs["brief"] = goal + "；改变已授权的目标"
+        try await rejected("different request") { try await owner.call(name: "room_team_launch", args: changedArgs) }
+        let reviewID = ids[3]
+        let checker = try client("checker")
+        try await rejected("review awaits") {
+            try await checker.roomWorkerCall("task_claim", ["task_id": reviewID])
+        }
+        let board = try await owner.roomWorkerCall("task_list", ["room": roomName])
+        let rows = try XCTUnwrap(board["tasks"] as? [[String: Any]])
+        XCTAssertEqual(Set(rows.compactMap { $0["id"] as? Int }), Set(ids))
+
+        let script = try client("script")
+        let scriptID = ids[0]
+        let lease = try await claim(script, scriptID)
+        let initial = try await context(script, scriptID, lease)
+        XCTAssertEqual(initial["may_delegate"] as? Bool, true)
+        XCTAssertTrue((initial["allowed_team"] as? [String] ?? []).contains("child"))
+        let text = "第 1 镜原文已核对；等待第二位只核对第 2 镜。"
+        let save: [String: Any] = ["task_id": scriptID, "claim_token": lease, "expected_revision": 0, "body": text]
+        let saved = try await script.roomWorkerCall("task_team_checkpoint", save)
+        let repeated = try await script.roomWorkerCall("task_team_checkpoint", save)
+        XCTAssertEqual(saved["revision"] as? Int, 1)
+        XCTAssertEqual(repeated["revision"] as? Int, 1)
+        var stale = save
+        stale["body"] = "不得覆盖已经确认的检查点"
+        try await rejected("revision changed") { try await script.roomWorkerCall("task_team_checkpoint", stale) }
+
+        let childName = "dialogue-evidence"
+        let childArgs: [String: Any] = ["task_id": scriptID, "claim_token": lease, "name": childName,
+            "title": "核对第二镜", "brief": "仅比较给定两句台词", "operation_id": String(repeating: "b", count: 32),
+            "lanes": [PackRoomWorkItem(member: "child", work: "核对标点并返回逐字差异").arguments]]
+        let childReceipt = try await script.roomWorkerCall("task_team_child_create", childArgs)
+        let childRoomID = try XCTUnwrap(childReceipt["room_id"] as? Int)
+        let childTaskID = try XCTUnwrap((childReceipt["task_ids"] as? [Int])?.first)
+        let duplicateChild = try await script.roomWorkerCall("task_team_child_create", childArgs)
+        XCTAssertEqual(duplicateChild["room_id"] as? Int, childRoomID)
+        XCTAssertEqual(duplicateChild["task_ids"] as? [Int], [childTaskID])
+        var extra = childArgs
+        extra["operation_id"] = String(repeating: "c", count: 32)
+        extra["name"] = "other-child"
+        try await rejected("no remaining child-room") {
+            try await script.roomWorkerCall("task_team_child_create", extra)
+        }
+
+        for (name, id) in zip(["continuity", "format"], ids.dropFirst().prefix(2)) {
+            let worker = try client(name)
+            let token = try await claim(worker, id)
+            _ = try await complete(worker, id, token, name + " v1 evidence")
+        }
+        try await rejected("wait for the child") {
+            try await self.complete(script, scriptID, lease, "EARLY RESULT MUST NOT OPEN REVIEW")
+        }
+        try await rejected("review awaits") {
+            try await checker.roomWorkerCall("task_claim", ["task_id": reviewID])
+        }
+
+        // Explicitly verified pre-send only. Neither fixture queues nor Hub
+        // can call a real model; no execution run was started by this test.
+        let standby = try client("standby")
+        _ = try await standby.roomWorkerCall("heartbeat", [:])
+        _ = try await dispatcher.roomWorkerCall("member_quota_set", ["member_name": "standby", "week_used_pct": 5])
+        try await rejected("fresh, exhausted") {
+            try await script.roomWorkerCall("task_block", ["task_id": scriptID, "claim_token": lease,
+                "reason": "fake quota", "fail_class": "quota", "verified_not_sent": true])
+        }
+        _ = try await dispatcher.roomWorkerCall("member_quota_set", ["member_name": "script", "week_used_pct": 100])
+        let blocked = try await script.roomWorkerCall("task_block", ["task_id": scriptID, "claim_token": lease,
+            "reason": "fake quota", "fail_class": "quota", "verified_not_sent": true])
+        XCTAssertEqual(blocked["relayed_to"] as? String, "standby")
+        try await rejected("not the current holder") {
+            try await script.roomWorkerCall("task_team_checkpoint", save)
+        }
+        stop(first)
+        let restarted = try start(root)
+        defer { stop(restarted) }
+        url = try await endpoint(root, process: restarted)
+        let replacement = try client("standby")
+        let accepted = try await replacement.roomWorkerCall("task_accept_transfer", ["task_id": scriptID])
+        let resumedToken = try XCTUnwrap(accepted["claim_token"] as? String)
+        let restored = try await context(replacement, scriptID, resumedToken)
+        let checkpoint = try XCTUnwrap(restored["checkpoint"] as? [String: Any])
+        XCTAssertEqual(checkpoint["body"] as? String, text)
+        XCTAssertEqual(checkpoint["revision"] as? Int, 1)
+        XCTAssertEqual(restored["child_room_id"] as? Int, childRoomID)
+        XCTAssertEqual(restored["may_delegate"] as? Bool, false)
+        XCTAssertNil(restored["child_return_message_id"] as? Int)
+        try await rejected("wait for the child") {
+            try await self.complete(replacement, scriptID, resumedToken, "EARLY STANDBY")
+        }
+
+        let child = try client("child")
+        let childToken = try await claim(child, childTaskID)
+        _ = try await complete(child, childTaskID, childToken, "Child evidence: ¡No! differs from No.")
+        try await rejected("not actively held") {
+            try await self.complete(child, childTaskID, childToken, "Duplicate child result")
+        }
+        let resumedContext = try await context(replacement, scriptID, resumedToken)
+        let returnID = try XCTUnwrap(resumedContext["child_return_message_id"] as? Int)
+        let reports = try await replacement.roomWorkerCall("room_read_new", ["room": roomName])
+        let messages = try XCTUnwrap(reports["messages"] as? [[String: Any]])
+        let returns = messages.filter { ($0["body"] as? String)?.contains("Child evidence") == true }
+        XCTAssertEqual(returns.compactMap { $0["id"] as? Int }, [returnID])
+
+        let finalEvidence = "原文第 2 镜：¡No!；待核 No.；证据消息 #\(returnID)"
+        _ = try await complete(replacement, scriptID, resumedToken, finalEvidence)
+        let reviewer = try client("checker")
+        let reviewerToken = try await claim(reviewer, reviewID)
+        let reading = try await context(reviewer, reviewID, reviewerToken)
+        let inputs = try XCTUnwrap(reading["review_inputs"] as? [[String: Any]])
+        XCTAssertEqual(inputs.compactMap { $0["task_id"] as? Int }, Array(ids.prefix(3)))
+        let expectedExcerpts = [finalEvidence, "continuity v1 evidence", "format v1 evidence"]
+        XCTAssertEqual(inputs.compactMap { $0["excerpt"] as? String }, expectedExcerpts)
+
+        // Do not rewrite the earlier review evidence if an earlier task is
+        // sent back and delivers a newer result after this review has started.
+        let newDispatcher = try client("dispatcher")
+        _ = try await newDispatcher.roomWorkerCall("task_review", ["task_id": scriptID, "approve": false])
+        _ = try await newDispatcher.roomWorkerCall("task_clear_backoff", ["task_id": scriptID])
+        let revisionToken = try await claim(replacement, scriptID)
+        _ = try await complete(replacement, scriptID, revisionToken, "Later revision (not current review input)")
+        let stillFrozen = try await context(reviewer, reviewID, reviewerToken)
+        let preserved = try XCTUnwrap(stillFrozen["review_inputs"] as? [[String: Any]])
+        XCTAssertEqual(preserved.compactMap { $0["excerpt"] as? String }, expectedExcerpts)
+        let delivery = try await complete(reviewer, reviewID, reviewerToken, "独立复核：三份证据已核，等待本人验收。")
+        XCTAssertEqual(delivery["status"] as? String, "review")
+        try await rejected("requires role dispatcher") {
+            try await reviewer.roomWorkerCall("task_review", ["task_id": reviewID, "approve": true])
+        }
+        let confirmed = try await newDispatcher.roomWorkerCall("task_review", ["task_id": reviewID, "approve": true])
+        XCTAssertEqual(confirmed["status"] as? String, "done")
+        try await rejected("not in review") {
+            try await newDispatcher.roomWorkerCall("task_review", ["task_id": reviewID, "approve": true])
+        }
+        print("PASS room-team: planned lanes, exact replay, durable handoff, child return gate, frozen independent review, explicit acceptance; zero provider calls")
+    }
+}
