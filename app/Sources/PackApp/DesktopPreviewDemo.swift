@@ -76,9 +76,12 @@ struct FreefallAdviceSession {
     typealias Sample = FreefallFixtureBridge.Sample
     typealias Request = FreefallFixtureBridge.Request
     typealias Point = FreefallFixtureBridge.Point
+    typealias Scope = SampleWindowVision.Scope
 
     enum Source: Hashable { case freefall, vision }
 
+    private var readScope = Scope()
+    private(set) var visionTicket: Scope.Ticket?
     private(set) var source: Source = .freefall
     private(set) var frame: SampleWindowVision.Frame?
     private(set) var highlight: CGRect?
@@ -96,10 +99,9 @@ struct FreefallAdviceSession {
     mutating func select(_ sample: Sample?) {
         edit("")
         selection = sample
-        frame = nil
-        if source == .vision, let sample {
-            frame = SampleWindowVision.Frame(sample: sample, layout: sample == .compose ? .left : .right)
-        }
+        setVisionFrame(source == .vision ? sample.flatMap {
+            SampleWindowVision.Frame(sample: $0, layout: $0 == .compose ? .left : .right)
+        } : nil)
     }
 
     mutating func choose(_ next: Source) {
@@ -111,10 +113,17 @@ struct FreefallAdviceSession {
     mutating func flipLayout() {
         guard source == .vision, let current = frame else { return }
         edit(text)
-        frame = SampleWindowVision.Frame(sample: current.sample, layout: current.layout.flipped)
+        setVisionFrame(SampleWindowVision.Frame(sample: current.sample, layout: current.layout.flipped))
+    }
+
+    private mutating func setVisionFrame(_ next: SampleWindowVision.Frame?) {
+        frame = next
+        if let next { readScope.choose(next.sample, sourceID: next.id) } else { readScope.clear() }
     }
 
     mutating func edit(_ next: String) {
+        readScope.cancelRequest()
+        visionTicket = nil
         text = next
         pending = nil
         point = nil
@@ -122,7 +131,7 @@ struct FreefallAdviceSession {
         note = next.utf8.count > 192 ? "问题太长，请用一句简短的话，例如「下一步看哪里？」。" : nil
     }
 
-    mutating func begin() {
+    mutating func begin(now: ContinuousClock.Instant = ContinuousClock().now) {
         guard canSubmit, let sample = selection else { return }
         note = nil
         point = nil
@@ -131,7 +140,15 @@ struct FreefallAdviceSession {
         let planned = DesktopPreviewDemo.preview(phrase)
         if phrase == "下一步" || phrase == "下一步看哪里" || phrase == "下一步看哪里？"
             || planned.highlighted == sample.target {
-            pending = Request(sample: sample)
+            let request = Request(sample: sample)
+            if source == .vision {
+                guard let ticket = readScope.start(requestID: request.id, now: now) else {
+                    clearVisionChoice("没有可读的样例。请选择窗口后重试。")
+                    return
+                }
+                visionTicket = ticket
+            }
+            pending = request
         } else if sample == .compose && planned.highlighted == .attachment {
             note = "本机样例：参考图已就绪。没有检查电脑中的真实文件。"
         } else if planned.highlighted != nil {
@@ -152,10 +169,43 @@ struct FreefallAdviceSession {
         note = request.sample.advice
     }
 
-    mutating func completeVision(_ request: Request, reading: SampleWindowVision.Reading?) {
+    /// Called with the actual immutable frame used by the view, not a
+    /// source identity supplied from the request or from provider content.
+    mutating func acceptVision(_ image: SampleWindowVision.Frame, for request: Request,
+                               now: ContinuousClock.Instant = ContinuousClock().now) -> Scope.FramePass? {
+        guard source == .vision, request == pending, let ticket = visionTicket else { return nil }
+        let pass = readScope.accept(ticket, actualWindow: image.sample, sourceID: image.id,
+                                    frameID: image.id, now: now)
+        if pass == nil && readScope.selected == nil {
+            clearVisionChoice("只读选择已失效。请选择窗口后重试。")
+        }
+        return pass
+    }
+
+    mutating func expireVision(_ ticket: Scope.Ticket, now: ContinuousClock.Instant = ContinuousClock().now) {
+        guard readScope.expire(ticket, now: now) else { return }
+        clearVisionChoice("本次本机识字超时，已取消样例选择。请重新选择。")
+    }
+
+    private mutating func clearVisionChoice(_ message: String) {
+        select(nil)
+        note = message
+    }
+
+    mutating func completeVision(_ request: Request, permission: Scope.FramePass,
+                                 reading: SampleWindowVision.Reading?,
+                                 now: ContinuousClock.Instant = ContinuousClock().now) {
         guard source == .vision, request == pending, request.sample == selection else { return }
+        switch readScope.finish(permission, now: now) {
+        case .ignored: return
+        case .expired:
+            clearVisionChoice("本次本机识字超时，已取消样例选择。请重新选择。")
+            return
+        case .publish: break
+        }
         pending = nil
-        guard let reading, reading.request == request, reading.frameID == frame?.id else {
+        visionTicket = nil
+        guard let reading, reading.permission == permission else {
             note = "没能可靠地识别出唯一标签。请交换布局或重试，不会改用预设位置。"
             return
         }
@@ -182,6 +232,7 @@ struct DesktopPreviewDemoView: View {
     @ViewBuilder
     private var rehearsal: some View {
         let request = session.pending
+        let visionTicket = session.visionTicket
         let source = session.source
         let frame = session.frame
         ScrollView {
@@ -239,10 +290,6 @@ struct DesktopPreviewDemoView: View {
                     if request != nil {
                         ProgressView("核对所选样例…").controlSize(.small)
                     }
-                    if let note = session.note {
-                        Text(note).fixedSize(horizontal: false, vertical: true)
-                            .accessibilityIdentifier("desktopPreviewReceipt")
-                    }
                     if let point = session.point {
                         Text("Freefall · \(sample.title) · 样例坐标 (\(point.x), \(point.y))")
                             .font(.caption).foregroundStyle(.secondary)
@@ -250,13 +297,17 @@ struct DesktopPreviewDemoView: View {
                     }
                     Text(source == .freefall
                         ? "Freefall 的演示脚本按画幅返回位置，Pack 给出预设建议。这不是模型识屏。"
-                        : "Pack 使用 Apple Vision 读取合成图上的英文标签。不会调用 Freefall 脚本、上传图片或读取屏幕。")
+                        : "Pack 每次只确认所选样例的一帧。Apple Vision 在本机读取英文标签，不上传、不读屏。")
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
                     Text("先选定妆生成器或成片交付，再问「下一步看哪里？」。换窗口会清除上一条建议。")
                         .fixedSize(horizontal: false, vertical: true)
                         .foregroundStyle(.secondary)
+                }
+                if let note = session.note {
+                    Text(note).fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("desktopPreviewReceipt")
                 }
             }
             .padding(22)
@@ -271,11 +322,19 @@ struct DesktopPreviewDemoView: View {
                 guard !Task.isCancelled else { return }
                 session.complete(request, point: point)
             case .vision:
-                guard let frame else { return }
-                let reading = await SampleWindowVisionWorker.shared.inspect(frame, for: request)
+                guard let frame, let permission = session.acceptVision(frame, for: request) else { return }
+                let reading = await SampleWindowVisionWorker.shared.inspect(frame, for: request, permission: permission)
                 guard !Task.isCancelled else { return }
-                session.completeVision(request, reading: reading)
+                session.completeVision(request, permission: permission, reading: reading)
             }
+        }
+        .task(id: visionTicket?.requestID) {
+            guard let visionTicket else { return }
+            do {
+                try await ContinuousClock().sleep(until: visionTicket.deadline, tolerance: .zero)
+            } catch { return }
+            guard !Task.isCancelled else { return }
+            session.expireVision(visionTicket)
         }
         .onDisappear { session.select(nil) }
     }
