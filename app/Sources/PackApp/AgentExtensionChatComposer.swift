@@ -146,7 +146,7 @@ struct AgentExtensionChatInputView: View {
             Text(slot.note.isEmpty ? "回车预览。此输入不进群、不进同步草稿、不接收附件，也不连接外部服务。" : slot.note)
                 .font(.caption).foregroundStyle(.secondary)
         }.padding(DesignTokens.composerPadding)
-            .background(PackStyle.surface, in: RoundedRectangle(cornerRadius: DesignTokens.composerRadius))
+            .background(DesignTokens.shellSurface, in: RoundedRectangle(cornerRadius: DesignTokens.composerRadius))
             .frame(maxWidth: DesignTokens.composerWidth).frame(maxWidth: .infinity)
             .padding(.horizontal, DesignTokens.chatInset).padding(.top, DesignTokens.composerSpacing)
     }
