@@ -1,0 +1,179 @@
+name: Pack exact d7435f4f macOS and Chromium evidence
+
+on:
+  push:
+    branches: ["evidence/pack-cross-device-d7435f4f-same-mac-once"]
+
+permissions:
+  contents: read
+
+env:
+  PACK_PRODUCT_SHA: "d7435f4fdb4fe846f047ab9c42197fe23f3c83d0"
+
+jobs:
+  app:
+    name: macOS App + Chromium (evidence only)
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && github.ref == 'refs/heads/evidence/pack-cross-device-d7435f4f-same-mac-once' && github.run_attempt == 1
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.PACK_PRODUCT_SHA }}
+          persist-credentials: false
+      - name: Verify frozen product and workflow identities
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$PACK_PRODUCT_SHA"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          test "$(git hash-object .github/workflows/ci.yml)" = "18cc7b37eade9635a87dd9bd56dcdb7507c82ca8"
+          test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"
+          test "$GITHUB_WORKFLOW_SHA" != "$PACK_PRODUCT_SHA"
+          printf 'Pinned product checkout: %s\nEvidence workflow revision: %s\n' "$PACK_PRODUCT_SHA" "$GITHUB_WORKFLOW_SHA"
+
+      - name: Set up Node for Chromium isolation
+        id: browser-node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Pinned Chromium isolation smoke
+        id: browser-smoke
+        timeout-minutes: 15
+        shell: bash
+        working-directory: runtime/browser-driver
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = "$PACK_PRODUCT_SHA"
+          test "$(git hash-object package.json)" = "c585869ac58d79f48dcdc0fee0708b5964d8eb76"
+          test "$(git hash-object chromium.smoke.mjs)" = "4c90818dfcb23844f6e463f89670e47355640b2f"
+          npm install --ignore-scripts --no-audit --no-fund --no-package-lock
+          test "$(node -p 'require("./node_modules/playwright-core/package.json").version')" = '1.65.1'
+          node node_modules/playwright-core/cli.js install chromium
+          PROOF="$(mktemp "$RUNNER_TEMP/pack-browser-tap.XXXXXX")"
+          trap 'rm -f "$PROOF"' EXIT
+          node --test --test-reporter=tap chromium.smoke.mjs | tee "$PROOF"
+          grep -Fxq 'TAP version 13' "$PROOF"
+          grep -Fxq 'ok 1 - Chromium isolated persistent session on a loopback fixture' "$PROOF"
+          for row in 'tests 1' 'pass 1' 'fail 0' 'cancelled 0' 'skipped 0' 'todo 0'; do
+            grep -Fxq "# $row" "$PROOF"
+          done
+          printf 'product_revision=%s\nworkflow_revision=%s\n' "$PACK_PRODUCT_SHA" "$GITHUB_WORKFLOW_SHA" >> "$GITHUB_OUTPUT"
+          printf 'Chromium isolation verified on pinned product %s by evidence workflow %s (1 passed, no skips).\n' "$PACK_PRODUCT_SHA" "$GITHUB_WORKFLOW_SHA"
+
+      - name: Require same-checkout Chromium proof before App tests
+        shell: bash
+        env:
+          BROWSER_OUTCOME: ${{ steps.browser-smoke.outcome }}
+          BROWSER_PRODUCT: ${{ steps.browser-smoke.outputs.product_revision }}
+          BROWSER_WORKFLOW: ${{ steps.browser-smoke.outputs.workflow_revision }}
+        run: |
+          test "$BROWSER_OUTCOME" = success
+          test "$BROWSER_PRODUCT" = "$PACK_PRODUCT_SHA"
+          test "$BROWSER_WORKFLOW" = "$GITHUB_WORKFLOW_SHA"
+          test "$(git rev-parse HEAD)" = "$PACK_PRODUCT_SHA"
+          git diff --exit-code HEAD --
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install Hub CI dependencies
+        run: python -m pip install --disable-pip-version-check -r hub/requirements-ci.txt
+      - name: Hub SQLite migration and query-plan smoke
+        run: python hub/test_db_query_indexes.py
+      - name: Engine payload lock regression
+        run: python installer/test_engine_lock.py
+      - name: App bundle output path safety
+        run: bash app/test-make-bundle.sh
+      - name: Swift unit tests
+        run: swift test --package-path app
+      - name: Build and verify the first-use candidate
+        run: |
+          STAGE="$(mktemp -d "${TMPDIR:-/tmp}/pack-app-ci.XXXXXX")"
+          trap 'rm -rf "$STAGE"' EXIT
+          OUT="$RUNNER_TEMP/pack-macos-first-try"
+          KIT="$STAGE/Pack-First-Run"
+          mkdir "$OUT" "$KIT" "$KIT/Hub" "$STAGE/relocated-kit"
+          APP="$STAGE/Pack.app"
+
+          test "$(git rev-parse HEAD)" = "$PACK_PRODUCT_SHA"
+          PACK_TRIAL_REVISION="$PACK_PRODUCT_SHA" bash app/make-bundle.sh "$APP"
+          cmp app/FreefallFixture/freefall-preview.py "$APP/Contents/Resources/freefall-preview.py"
+          RECEIPT="$(env -i "$(command -v python3)" -I -S -B "$APP/Contents/Resources/freefall-preview.py")"
+          test "$RECEIPT" = '{"mode":"synthetic-read-only","provider":"fake:demo","point":[80,48],"executed":false}'
+          ARCH="$(lipo -archs "$APP/Contents/MacOS/PackApp")"
+          test "$ARCH" = "arm64"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "$KIT/Pack.app.zip"
+
+          cp hub/{hub.py,collaboration_policy.py,collaboration_store.py,collaboration_task_adapter.py,room_team.py,workspace_snapshot.py,workspace_presence.py,mac-trial.py} "$KIT/Hub/"
+          printf '%s\n' "$PACK_PRODUCT_SHA" > "$KIT/Hub/SOURCE-REVISION"
+          python -m venv "$STAGE/hub-venv"
+          HUB_PYTHON="$STAGE/hub-venv/bin/python"
+          "$HUB_PYTHON" -I app/test-freefall-acceptance.py --require-bound --app-zip "$KIT/Pack.app.zip"
+          "$HUB_PYTHON" -m pip install --disable-pip-version-check -r hub/requirements-ci.txt
+          "$HUB_PYTHON" -m pip freeze --local > "$KIT/Hub/requirements-trial.lock"
+          test -s "$KIT/Hub/requirements-trial.lock"
+          WHEEL_DIR="$STAGE/wheelhouse"
+          mkdir "$WHEEL_DIR"
+          "$HUB_PYTHON" -m pip download --disable-pip-version-check --no-deps --only-binary=:all: \
+            --platform macosx_14_0_arm64 --implementation cp --python-version 3.12 \
+            --dest "$WHEEL_DIR" -r "$KIT/Hub/requirements-trial.lock"
+          "$HUB_PYTHON" -m zipfile -c "$KIT/Hub/wheelhouse.zip" "$WHEEL_DIR"/*.whl
+
+          {
+            printf 'Pack app commit: %s\nHub source commit: %s\n' "$PACK_PRODUCT_SHA" "$PACK_PRODUCT_SHA"
+            printf 'Evidence workflow commit: %s\n' "$GITHUB_WORKFLOW_SHA"
+            echo 'Chromium isolation evidence: pinned Playwright Core 1.65.1; one hosted loopback smoke passed, no skips'
+            printf 'Actions run: %s (attempt %s)\nArchitecture: %s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$ARCH"
+            printf 'Minimum macOS: %s\n' "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$APP/Contents/Info.plist")"
+            echo 'Signature: ad-hoc development signature'
+            echo 'Hub dependencies: bundled wheels for CPython 3.12 and Apple silicon'
+          } > "$KIT/SOURCE.txt"
+          cp docs/PACK-MAC-FIRST-TRY.md "$KIT/ACCEPTANCE.md"
+          printf '\n\n' >> "$KIT/ACCEPTANCE.md"
+          cat docs/FREEFALL-SAMPLE-WINDOWS.md >> "$KIT/ACCEPTANCE.md"
+          printf '\n\n' >> "$KIT/ACCEPTANCE.md"
+          cat docs/FREEFALL-SINGLE-WINDOW-READ-BOUNDARY.md >> "$KIT/ACCEPTANCE.md"
+          printf '\n\n' >> "$KIT/ACCEPTANCE.md"
+          cat docs/PACK-COMBINED-ACCEPTANCE.md >> "$KIT/ACCEPTANCE.md"
+          install -m 755 app/Start-Pack-Trial.command "$KIT/Start-Pack-Trial.command"
+          cp app/{trial-launch.py,trial-upgrade.py} "$KIT/"
+          (cd "$KIT" && shasum -a 256 Pack.app.zip SOURCE.txt ACCEPTANCE.md Start-Pack-Trial.command trial-launch.py trial-upgrade.py Hub/* > SHA256SUMS)
+
+          ditto -c -k --sequesterRsrc --keepParent "$KIT" "$OUT/Pack-First-Run.zip"
+          ditto -x -k "$OUT/Pack-First-Run.zip" "$STAGE/relocated-kit"
+          VERIFIED="$STAGE/relocated-kit/Pack-First-Run"
+          test -x "$VERIFIED/Start-Pack-Trial.command"
+          "$VERIFIED/Start-Pack-Trial.command" --check
+          DOCTOR_OUTPUT="$("$VERIFIED/Start-Pack-Trial.command" --doctor)"
+          printf '%s\n' "$DOCTOR_OUTPUT"
+          grep -Fxq 'PACK_TRIAL_DOCTOR=READY' <<< "$DOCTOR_OUTPUT"
+          grep -Fxq 'DEPENDENCIES=INSTALL_ON_START' <<< "$DOCTOR_OUTPUT"
+          test ! -e "$VERIFIED/Pack-Trial"
+          test ! -e "$VERIFIED/.trial-runtime"
+          "$HUB_PYTHON" app/test-mac-trial.py "$VERIFIED"
+          "$HUB_PYTHON" app/test-mac-trial-zero-cost.py "$VERIFIED"
+          OLD_TRIAL_REVISION="d28991fde0b223ec7cb78c97e5f1fa36a4d4e0b4"
+          git fetch --no-tags --depth=1 origin "$OLD_TRIAL_REVISION"
+          mkdir "$STAGE/previous"
+          git archive "$OLD_TRIAL_REVISION" hub/{hub.py,collaboration_policy.py,collaboration_store.py,collaboration_task_adapter.py,mac-trial.py} | tar -xf - -C "$STAGE/previous"
+          printf '%s\n' "$OLD_TRIAL_REVISION" > "$STAGE/previous/hub/SOURCE-REVISION"
+          "$HUB_PYTHON" app/test-mac-trial-migration.py "$VERIFIED" "$STAGE/previous/hub"
+          (cd "$OUT" && shasum -a 256 Pack-First-Run.zip > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+
+      - name: Upload first-use candidate
+        id: trial
+        uses: actions/upload-artifact@v4
+        with:
+          name: pack-first-try-same-mac-evidence-${{ runner.arch }}-${{ env.PACK_PRODUCT_SHA }}
+          path: ${{ runner.temp }}/pack-macos-first-try/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Link the verified build
+        env:
+          CANDIDATE_URL: ${{ steps.trial.outputs.artifact-url }}
+        run: |
+          printf '### Pack Apple 芯片与 Chromium 同机联验工件（非发布）\n\n[下载本次联验试用包](%s)\n\n冻结产品提交：`%s`\n\n独立联验流程提交：`%s`\n' \
+            "$CANDIDATE_URL" "$PACK_PRODUCT_SHA" "$GITHUB_WORKFLOW_SHA" >> "$GITHUB_STEP_SUMMARY"
