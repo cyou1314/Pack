@@ -3717,15 +3717,29 @@ def build_server():
         finally:
             conn.close()
 
+    # Bound to the original serving Hub instance, not a hostname or cloned
+    # workspace. Deliberately not portable or resumed after a restart.
+    handoff_instance = secrets.token_hex(16)
+
     @mcp.tool
-    def room_team_move(room_id: int, task_id: int, recipient: str, confirm: str = "") -> dict:
+    def room_team_move(room_id: int, task_id: int, recipient: str, confirm: str = "",
+                       expected_instance: str = "", expected_actor: int = 0) -> dict:
         """Preview a batch or commit the reviewed snapshot to one recipient fingerprint."""
         me = authenticate()
         require(me, "dispatcher")
+        if expected_instance or expected_actor:
+            if expected_instance != handoff_instance or expected_actor != me["id"]:
+                raise ValueError("交接预览的 Hub 或操作身份已变化，请回原群核对")
         conn = db()
         try:
             conn.execute("BEGIN IMMEDIATE")
             result = room_team.move_batch(conn, room_id, task_id, recipient, confirm, _now(), _is_executor_pinned)
+            # Older clients may only get the legacy moved indicator. A fresh
+            # outbound capability requires an explicitly bound modern call.
+            fresh = result.pop("fresh_stop")
+            result["handoff"] = {"instance": handoff_instance, "actor": me["id"], "room": room_id,
+                                 "task": task_id, "recipient": recipient,
+                                 "fresh_stop": bool(fresh and expected_instance and expected_actor)}
             if confirm:
                 audit(conn, me["name"], "room_team_move",
                       f"task {task_id} room {room_id} transfer={result['snapshot']['id']}")

@@ -12,7 +12,7 @@ struct GoogleHandoffCatalogStatus {
     struct Snapshot: Equatable {
         let count: Int
         let checkedAt: Date
-        fileprivate let tick: TimeInterval
+        fileprivate let tick: ContinuousClock.Instant
     }
 
     enum Phase: Equatable { case notRead, reading, checked, stale, failed }
@@ -48,7 +48,7 @@ struct GoogleHandoffCatalogStatus {
         static let limits = "只核对 Google 交接登记及公钥。其他 Mac 是否在线或已撤销没有核实，退出本机不会撤销登记。"
     }
 
-    static let maxAge: TimeInterval = 300
+    static let maxAge = Duration.seconds(300)
     private var epoch: UUID?
     private var pending: Request?
     private var last: Snapshot?
@@ -66,15 +66,14 @@ struct GoogleHandoffCatalogStatus {
     }
 
     @discardableResult
-    mutating func accepted(_ request: Request, count: Int, at date: Date, uptime: TimeInterval) -> Bool {
+    mutating func accepted(_ request: Request, count: Int, at date: Date, tick: ContinuousClock.Instant) -> Bool {
         guard epoch == request.epoch, request == pending else { return false }
         pending = nil
-        guard count >= 0, uptime.isFinite, uptime >= 0,
-              last.map({ uptime >= $0.tick }) ?? true else {
+        guard count >= 0, last.map({ tick >= $0.tick }) ?? true else {
             failed = true
             return false
         }
-        last = Snapshot(count: count, checkedAt: date, tick: uptime)
+        last = Snapshot(count: count, checkedAt: date, tick: tick)
         return true
     }
 
@@ -86,12 +85,12 @@ struct GoogleHandoffCatalogStatus {
 
     mutating func clear() { self = Self() }
 
-    func review(epoch: UUID?, uptime: TimeInterval) -> Review {
+    func review(epoch: UUID?, now: ContinuousClock.Instant) -> Review {
         guard let epoch, epoch == self.epoch else { return Review(phase: .notRead, last: nil) }
         if pending != nil { return Review(phase: .reading, last: last) }
         if failed { return Review(phase: .failed, last: last) }
         guard let last else { return Review(phase: .notRead, last: nil) }
-        let elapsed = uptime - last.tick
-        return Review(phase: elapsed.isFinite && elapsed >= 0 && elapsed < Self.maxAge ? .checked : .stale, last: last)
+        let elapsed = last.tick.duration(to: now)
+        return Review(phase: elapsed >= .zero && elapsed < Self.maxAge ? .checked : .stale, last: last)
     }
 }

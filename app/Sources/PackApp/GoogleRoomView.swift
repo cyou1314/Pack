@@ -170,7 +170,7 @@ final class PackGoogleAccount: ObservableObject {
     }
 
     func handoffDirectoryReview() -> GoogleHandoffCatalogStatus.Review {
-        directoryStatus.review(epoch: drive?.identity.epoch, uptime: ProcessInfo.processInfo.systemUptime)
+        directoryStatus.review(epoch: drive?.identity.epoch, now: ContinuousClock().now)
     }
 
     func readyRecipient(_ id: String, in identity: GoogleIdentity) -> PackMac? {
@@ -224,7 +224,7 @@ final class PackGoogleAccount: ObservableObject {
         let all = files.compactMap(\.device).filter { seen.insert($0.id).inserted }
         let peers = all.filter { $0.id != me.id }
         guard directoryStatus.accepted(check, count: peers.count, at: Date(),
-                                       uptime: ProcessInfo.processInfo.systemUptime)
+                                       tick: ContinuousClock().now)
         else { throw GoogleConnectionError.unavailable }
         registration = handoff.state
         histories = files.filter { $0.appProperties?["kind"] == "journal-v2" }
@@ -367,7 +367,7 @@ struct GoogleRoomView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var taskID = 0
     @State private var recipient = ""
-    @State private var preview: GoogleRoomReceipt?
+    @State private var preview: GoogleRoomHandoffWitness?
     @State private var incoming: RoomTransfer?
     @State private var message = ""
     @State private var busy = false
@@ -376,12 +376,49 @@ struct GoogleRoomView: View {
 
     private func requireCurrentRecipient(_ id: String, drive: PackDrive) throws -> PackMac {
         guard let current = account.readyRecipient(id, in: drive.identity) else {
-            message = preview?.moved == true
-                ? "原批次已停止，但尚未上传资料。请刷新名录并核对原接收方，再选择补发。"
-                : "接收方登记未重新核对。请刷新交接名录并重新选择；未发送资料。"
+            if let preview, preview.phase != .reviewed {
+                message = preview.status
+            } else {
+                message = "接收方登记未重新核对。请刷新交接名录并重新选择；本次未启动上传。"
+            }
             throw GoogleConnectionError.unavailable
         }
         return current
+    }
+
+    private func scope(drive: PackDrive, task: Int, recipient: String) throws -> GoogleRoomHandoffWitness.Binding {
+        guard state.connected, drive.identity.matchesSession(account.drive?.identity),
+              let active = account.drive, active.renewal === drive.renewal
+        else { throw GoogleConnectionError.unavailable }
+        return .init(loginEpoch: drive.identity.epoch, senderPublicKey: drive.cipher.publicKey,
+                     endpoint: state.agentBindingHubURL, scope: state.collaborationScope,
+                     room: roomID, task: task, recipient: recipient)
+    }
+
+    private func confirmHandoff(_ reviewed: GoogleRoomHandoffWitness, peer: PackMac, drive: PackDrive) async throws {
+        var witness = reviewed
+        let chosen = try requireCurrentRecipient(peer.id, drive: drive)
+        guard chosen == peer else { throw GoogleConnectionError.unavailable }
+        let current = try scope(drive: drive, task: witness.binding.task, recipient: peer.id)
+        let sealed = try drive.cipher.seal(witness.receipt.snapshot, to: peer)
+        let authority = try witness.beginStop(current: current)
+        self.preview = witness
+
+        let stopped = try await state.moveTeam(room: roomID, task: current.task, recipient: peer.id,
+                                               confirm: witness.receipt.digest, source: authority)
+        let observed = try scope(drive: drive, task: current.task, recipient: peer.id)
+        try witness.confirmStop(stopped, current: observed)
+        self.preview = witness
+        guard witness.phase == .stoppedHere else { return }
+        guard try requireCurrentRecipient(peer.id, drive: drive) == peer else { throw GoogleConnectionError.unavailable }
+        try Task.checkCancellation()
+        let payload = try witness.beginUpload(current: try scope(drive: drive, task: current.task, recipient: peer.id))
+        self.preview = witness // mark unknown before making the one POST
+        try await drive.send(payload, to: peer, sealed: sealed)
+        try witness.acknowledgeUpload(current: try scope(drive: drive, task: current.task, recipient: peer.id))
+        self.preview = witness
+        message = witness.status
+        await state.refresh()
     }
 
     var body: some View {
@@ -406,32 +443,20 @@ struct GoogleRoomView: View {
                                 }
                                 Button("返回") { self.incoming = nil }
                             } else if let preview {
-                                if let target, checked.canSelectListedDevice {
+                                if let target, target.id == preview.binding.recipient, checked.canSelectListedDevice {
                                     Text("名录中的接收设备 · " + target.label).font(.headline)
                                     Text("只核对登记，不代表接收 Mac 在线。").font(.caption).foregroundStyle(.secondary)
-                                    details(preview.snapshot)
-                                    Text(preview.moved ? "原批次已移交。可重新上传至同一设备。" :
-                                        "确认后将停止原批次未完成的分工，再向指定 Mac 上传加密资料。若上传中断，可选择原卡和同一设备补发。")
-                                    Button(preview.moved ? "重新上传" : "停止原批次并交接") {
-                                        perform {
-                                            let confirmed = try requireCurrentRecipient(target.id, drive: drive)
-                                            guard confirmed == target else { throw GoogleConnectionError.unavailable }
-                                            let sealed = try drive.cipher.seal(preview.snapshot, to: target)
-                                            let receipt = try await state.moveTeam(room: roomID, task: taskID,
-                                                recipient: target.id, confirm: preview.digest)
-                                            guard receipt.moved, receipt.digest == preview.digest else { throw GoogleConnectionError.invalid }
-                                            self.preview = receipt
-                                            guard try requireCurrentRecipient(target.id, drive: drive) == target
-                                            else { throw GoogleConnectionError.unavailable }
-                                            try await drive.send(receipt.snapshot, to: target, sealed: sealed)
-                                            self.preview = nil
-                                            message = "已上传。请在接收 Mac 刷新待接手任务。"
-                                            await state.refresh()
-                                        }
-                                    }.buttonStyle(.borderedProminent)
+                                    details(preview.receipt.snapshot)
+                                    Text(verbatim: preview.status)
+                                    if preview.phase == .reviewed {
+                                        Button("停止原批次并交接") {
+                                            perform { try await confirmHandoff(preview, peer: target, drive: drive) }
+                                        }.buttonStyle(.borderedProminent)
+                                    }
                                 } else {
-                                    Text("原接收方目前未核对。请刷新名录；名单缺失不等于确认撤销。无法发送本批。")
+                                    Text("原接收方目前未核对。名单缺失不等于确认撤销。无法发送本批。")
                                         .foregroundStyle(.orange)
+                                    Text(verbatim: preview.status)
                                 }
                                 Button("返回") { self.preview = nil }
                             } else {
@@ -462,7 +487,11 @@ struct GoogleRoomView: View {
                                     Button("预览整批交接") {
                                         perform {
                                             let selected = try requireCurrentRecipient(recipient, drive: drive)
-                                            preview = try await state.moveTeam(room: roomID, task: taskID, recipient: selected.id)
+                                            let current = try scope(drive: drive, task: taskID, recipient: selected.id)
+                                            let receipt = try await state.moveTeam(room: roomID, task: current.task, recipient: selected.id)
+                                            let after = try scope(drive: drive, task: taskID, recipient: recipient)
+                                            guard current == after else { throw GoogleConnectionError.unavailable }
+                                            preview = .init(binding: current, receipt: receipt)
                                         }
                                     }.disabled(target == nil || taskID <= 0)
                                 }
@@ -476,12 +505,16 @@ struct GoogleRoomView: View {
         }
         .frame(width: 540, height: 480).padding(20)
         .interactiveDismissDisabled(busy)
-        .onChange(of: account.drive?.identity.epoch) { _, _ in
-            preview = nil
-            incoming = nil
-            recipient = ""
-            message = ""
-        }
+        .onChange(of: account.drive?.identity.epoch) { _, _ in clearContext() }
+        .onChange(of: state.collaborationScope) { _, _ in clearContext() }
+        .onChange(of: state.agentBindingHubURL) { _, _ in clearContext() }
+    }
+
+    private func clearContext() {
+        preview = nil
+        incoming = nil
+        recipient = ""
+        message = ""
     }
 
     private func details(_ batch: RoomTransfer) -> some View {
@@ -508,8 +541,11 @@ struct GoogleRoomView: View {
                 if token != account.drive?.identity.epoch { incoming = nil; preview = nil }
             }
             do { try await action() }
-            catch HubError.toolError(let detail) { message = detail }
-            catch {
+            catch HubError.toolError(let detail) {
+                if let preview, preview.phase != .reviewed { message = preview.status }
+                else { message = detail }
+            } catch {
+                if message.isEmpty, let preview, preview.phase != .reviewed { message = preview.status }
                 if message.isEmpty {
                     message = (error as? GoogleConnectionError)?.localizedDescription
                         ?? "操作回执未确认。请用同一设备和原任务卡重新检查。"

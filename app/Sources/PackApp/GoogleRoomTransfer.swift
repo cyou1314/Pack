@@ -36,9 +36,34 @@ struct RoomTransfer: Codable, Identifiable {
 }
 
 struct GoogleRoomReceipt: Decodable {
+    struct HandoffProof: Decodable {
+        let instance: String
+        let actor: Int
+        let room: Int
+        let task: Int
+        let recipient: String
+        let freshStop: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case instance, actor, room, task, recipient
+            case freshStop = "fresh_stop"
+        }
+
+        func matches(room: Int, task: Int, recipient: String) -> Bool {
+            self.room == room && self.task == task && self.recipient == recipient
+                && actor > 0 && instance.range(of: "^[a-f0-9]{32}$", options: .regularExpression) != nil
+        }
+
+        func sameOrigin(_ comparator: Self) -> Bool {
+            matches(room: comparator.room, task: comparator.task, recipient: comparator.recipient)
+                && instance == comparator.instance && actor == comparator.actor
+        }
+    }
+
     let snapshot: RoomTransfer
     let digest: String
     let moved: Bool
+    let handoff: HandoffProof?
 }
 
 struct PackMac: Identifiable, Equatable {
@@ -109,18 +134,21 @@ struct PackDrive {
     let cipher: GoogleRoomCipher
     let renewal: GoogleLoginRenewal
     private let transport: GoogleLoginRenewal.Transport
+    private let handoffTransport: GoogleLoginRenewal.Transport
 
     init(identity: GoogleIdentity, cipher: GoogleRoomCipher, renewal: GoogleLoginRenewal,
-         transport: @escaping GoogleLoginRenewal.Transport = { request, limit in
-             try await GoogleHTTP.data(request, limit: limit)
-         }) {
+         transport: GoogleLoginRenewal.Transport? = nil) {
         self.identity = identity.accountLabel
         self.cipher = cipher
         self.renewal = renewal
-        self.transport = transport
+        self.transport = transport ?? { request, limit in try await GoogleHTTP.data(request, limit: limit) }
+        self.handoffTransport = transport ?? { request, limit in
+            try await GoogleHTTP.data(request, limit: limit, strictHandoff: true)
+        }
     }
 
-    func call(_ url: String, body: Data? = nil, boundary: String = "", limit: Int = 524_288) async throws -> Data {
+    func call(_ url: String, body: Data? = nil, boundary: String = "", limit: Int = 524_288,
+              handoffWrite: Bool = false) async throws -> Data {
         guard let endpoint = URL(string: url), endpoint.host == "www.googleapis.com",
               endpoint.scheme == "https", endpoint.user == nil, endpoint.password == nil,
               endpoint.port == nil,
@@ -132,7 +160,7 @@ struct PackDrive {
             request.httpBody = body
             request.setValue("multipart/related; boundary=" + boundary, forHTTPHeaderField: "Content-Type")
         }
-        return try await renewal.send(request, limit: limit, transport: transport)
+        return try await renewal.send(request, limit: limit, transport: handoffWrite ? handoffTransport : transport)
     }
 
     func list(namespace: String = "pack-room-v1") async throws -> [File] {
@@ -159,7 +187,8 @@ struct PackDrive {
     }
 
     @discardableResult
-    func upload(name: String, properties: [String: String], data: Data, namespace: String = "pack-room-v1") async throws -> String {
+    func upload(name: String, properties: [String: String], data: Data, namespace: String = "pack-room-v1",
+                handoffWrite: Bool = false) async throws -> String {
         let boundary = UUID().uuidString
         var tags = properties
         tags["app"] = namespace
@@ -170,7 +199,7 @@ struct PackDrive {
         body.append(data)
         body.append(Data("\r\n--\(boundary)--\r\n".utf8))
         let result = try await call("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id",
-                                    body: body, boundary: boundary)
+                                    body: body, boundary: boundary, handoffWrite: handoffWrite)
         guard let record = try JSONSerialization.jsonObject(with: result) as? [String: String],
               let id = record["id"], Self.validDriveID(id) else { throw GoogleConnectionError.drive }
         return id
@@ -184,7 +213,7 @@ struct PackDrive {
     func send(_ batch: RoomTransfer, to mac: PackMac, sealed: Data) async throws {
         try await upload(name: "pack-" + batch.id, properties: [
             "kind": "transfer-v1", "receiver": mac.id, "sender": cipher.publicKey.base64EncodedString()
-        ], data: sealed)
+        ], data: sealed, handoffWrite: true)
     }
 
     func receive(_ file: File) async throws -> RoomTransfer {
