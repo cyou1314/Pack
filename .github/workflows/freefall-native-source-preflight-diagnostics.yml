@@ -1,0 +1,71 @@
+name: Diagnose Freefall hosted source and private-scope setup only
+on:
+  push:
+    branches: [evidence/freefall-v020-native-preflight-diagnostic-execute-20261216-once]
+permissions: {}
+jobs:
+  preflight-only:
+    if: github.event.created && github.run_attempt == 1
+    runs-on: macos-15
+    timeout-minutes: 8
+    steps:
+      - name: Classify frozen sources, fake Home and sandbox; never run the installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$(uname -m)" != arm64 ] || [ "$(sw_vers -productVersion | cut -d. -f1)" -lt 14 ] ||
+             [ ! -x /usr/bin/python3 ] || [ ! -x /usr/bin/sandbox-exec ] || [ ! -x /usr/bin/git ]; then
+            echo "PREFLIGHT: host unsupported-or-tools-absent"
+            exit 1
+          fi
+          root="$(mktemp -d "$RUNNER_TEMP/freefall-e2e.XXXXXX")" || { echo "PREFLIGHT: unique-root mkdir-failed"; exit 1; }
+          root="$(cd "$root" && pwd -P)" || { echo "PREFLIGHT: unique-root canonical-read-failed"; exit 1; }
+          chmod 700 "$root" || { echo "PREFLIGHT: unique-root permission-set-failed"; exit 1; }
+          # Bare read-only public Git protocol, no credentials, checkout,
+          # hooks, dependency restore, cache or checkout of unrelated source.
+          mkdir -m 700 "$root/empty-home"
+          isolated_git() {
+            /usr/bin/env -i PATH=/usr/bin:/bin HOME="$root/empty-home" \
+              GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
+              GIT_ASKPASS=/usr/bin/false /usr/bin/git -c http.followRedirects=false "$@"
+          }
+          if ! isolated_git init --bare "$root/read-objects" >/dev/null 2>&1 ||
+             ! isolated_git -C "$root/read-objects" fetch --depth=1 --no-tags \
+                   https://github.com/cyou1314/Pack.git "$GITHUB_SHA" >/dev/null 2>&1; then
+            echo "PREFLIGHT: immutable-diagnostic-blobs public-git-read-failed"
+            exit 1
+          fi
+          fetched="$(isolated_git -C "$root/read-objects" rev-parse FETCH_HEAD)"
+          if [ "$fetched" != "$GITHUB_SHA" ]; then
+            echo "PREFLIGHT: immutable-diagnostic-blobs commit-mismatch"
+            exit 1
+          fi
+          if ! isolated_git -C "$root/read-objects" show "$fetched:tools/freefall-native-preflight/diagnose.py" >"$root/diagnose.py" ||
+             ! isolated_git -C "$root/read-objects" show "$fetched:tools/freefall-native-preflight/frozen-sources.json" >"$root/frozen.json"; then
+            echo "PREFLIGHT: immutable-diagnostic-blobs could-not-materialize-exact-files"
+            exit 1
+          fi
+          echo "PREFLIGHT: only exact public diagnostic blobs materialized without a token"
+          /usr/bin/python3 -I -B "$root/diagnose.py" "$root" "$root/frozen.json"
+          /bin/cp /usr/bin/true "$root/proof-fake-home/inert-exec-canary"
+          /bin/chmod 755 "$root/proof-fake-home/inert-exec-canary"
+          if /usr/bin/sandbox-exec -f "$root/profile.sb" /bin/sh -c 'printf x > "$1/write-canary"' sh "$root/deny-write-canary" >/dev/null 2>&1 ||
+             [ -e "$root/deny-write-canary/write-canary" ]; then
+            echo "PREFLIGHT: sandbox-write-canary not-denied"
+            exit 1
+          fi
+          set +e
+          /usr/bin/sandbox-exec -f "$root/profile.sb" /bin/sh -c 'exec "$1"' sh "$root/proof-fake-home/inert-exec-canary" >/dev/null 2>&1
+          deny_exit=$?
+          set -e
+          if [ "$deny_exit" != 126 ]; then
+            echo "PREFLIGHT: sandbox-exec-canary deny-not-confirmed"
+            exit 1
+          fi
+          /bin/rm "$root/proof-fake-home/inert-exec-canary"
+          echo "PREFLIGHT: both private sandbox canaries denied"
+          if ! /usr/bin/xcrun swift build --package-path "$root/compile-only" -c release >"$root/compile-only.log" 2>&1; then
+            echo "PREFLIGHT: frozen worker compilation failed (no execution or test companion)"
+            exit 1
+          fi
+          echo "PREFLIGHT: frozen worker compiled only (no launch, installer or DMG request)"
