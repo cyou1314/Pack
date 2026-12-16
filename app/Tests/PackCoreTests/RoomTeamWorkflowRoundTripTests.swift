@@ -15,6 +15,16 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
 
     sys.path.insert(0, sys.argv[1])
     import hub
+    if sys.argv[2] == "legacy":
+        # Simulate an older Hub across the read/write boundary. Leave the old
+        # writer and the read endpoint present; omit only the versioned writer.
+        import fastmcp
+        original_tool = fastmcp.FastMCP.tool
+        def legacy_tool(self, fn, *args, **kwargs):
+            if getattr(fn, "__name__", None) == "room_team_launch_v1":
+                return fn
+            return original_tool(self, fn, *args, **kwargs)
+        fastmcp.FastMCP.tool = legacy_tool
     hub.BASE = os.getcwd()
     hub.DB_PATH = os.path.join(hub.BASE, "pack.db")
     hub.ATTACH_DIR = os.path.join(hub.BASE, "attachments")
@@ -39,7 +49,7 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
                       timeout_graceful_shutdown=2)).run(sockets=[listener])
     """
 
-    private func start(_ directory: URL) throws -> Process {
+    private func start(_ directory: URL, legacy: Bool = false) throws -> Process {
         let hubSource = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("hub")
@@ -47,7 +57,7 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         if FileManager.default.fileExists(atPath: ready.path) { try FileManager.default.removeItem(at: ready) }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["python3", "-c", Self.hubFixture, hubSource.path]
+        process.arguments = ["python3", "-c", Self.hubFixture, hubSource.path, legacy ? "legacy" : "v1"]
         process.currentDirectoryURL = directory
         process.environment = [
             "PATH": ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin",
@@ -289,7 +299,7 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         let attempted = try local.markAttempt(held)
         XCTAssertThrowsError(try local.cancelPrepared(held))
         XCTAssertThrowsError(try local.cancelPrepared(attempted))
-        _ = try await owner.roomWorkerCall("room_team_launch", attempted.dispatchArguments(lost.arguments))
+        _ = try await RoomTeamDispatchRecovery.dispatch(client: owner, pending: attempted, arguments: lost.arguments)
         XCTAssertEqual(try local.pending(), attempted)
         try await rejected("not the current holder") {
             try await script.roomWorkerCall("task_team_checkpoint", save)
@@ -430,11 +440,38 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
             brief: "Duplicate fixture", work: [.init(member: "script", work: "No work should be created")],
             reviewer: nil, delegate: false, operation: unresolved.operationID)
         try await rejected("dispatch context changed") {
-            try await otherOwner.roomWorkerCall("room_team_launch", unresolved.dispatchArguments(unsafeReissue.arguments))
+            try await RoomTeamDispatchRecovery.dispatch(client: otherOwner, pending: unresolved, arguments: unsafeReissue.arguments)
         }
         let emptyBoard = try await otherOwner.roomWorkerCall("task_list", ["room": roomName])
         XCTAssertEqual((emptyBoard["tasks"] as? [[String: Any]])?.count, 0)
         XCTAssertEqual(try relaunchedLocal.pending(), unresolved)
+
+        // An old writer must not be selected even when it would accept the
+        // room, credentials, assignment and UUID. Reopen that same DB/URL
+        // with only its v1 writer absent, after taking a valid local marker.
+        let legacyTrial = root.appendingPathComponent("CompatibilityTrial", isDirectory: true)
+        try FileManager.default.createDirectory(at: legacyTrial, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        let compatibility = RoomTeamDispatchRecovery(session: .init(workspace: legacyTrial, id: "fixture"))
+        let legacyOp = UUID()
+        let legacyPlan = RoomTeamDispatch(roomID: roomID, title: "Compatibility-only", brief: "No live action",
+            work: [.init(member: "script", work: "Fixture")], reviewer: nil, delegate: false, operation: legacyOp)
+        let readyForSwap = try await compatibility.reserve(client: otherOwner, roomID: roomID, operationID: legacyOp) { true }
+        let swapTicket = try compatibility.markAttempt(readyForSwap)
+        stop(other)
+        let legacyHub = try start(otherRoot, legacy: true)
+        defer { stop(legacyHub) }
+        let oldURL = try await endpoint(otherRoot, process: legacyHub)
+        let oldClient = HubClient(cfg: .init(hubUrl: oldURL, token: otherOwnerToken, ownerToken: otherOwnerToken))
+        try await rejected("room_team_launch_v1") {
+            try await RoomTeamDispatchRecovery.dispatch(client: oldClient, pending: swapTicket, arguments: legacyPlan.arguments)
+        }
+        let oldBoard = try await oldClient.roomWorkerCall("task_list", ["room": roomName])
+        XCTAssertEqual((oldBoard["tasks"] as? [[String: Any]])?.count, 0, "No fallback to legacy writer")
+        XCTAssertEqual(try compatibility.pending(), swapTicket)
+        let oldToolStillExists = try await oldClient.roomWorkerCall("room_team_launch", legacyPlan.arguments)
+        XCTAssertEqual(try legacyPlan.taskIDs(oldToolStillExists).count, 1)
+        print("PASS legacy floor: v1 absent never falls back to existing legacy write tool")
         print("PASS unresolved team launch: prepared cancel, offline no retry, archived receipt, same-URL replacement denied; zero provider calls")
         print("PASS room-team progress: safe same-room metadata and revoked credentials; wait for child, handoff, and independent review; zero provider calls")
     }

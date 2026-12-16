@@ -73,7 +73,7 @@ async def main():
     # ---------- 工具面 ----------
     entries = await tools_of(disp)
     tools = [tool.name for tool in entries]
-    check("工具数 89", len(tools) == 89 and len(set(tools)) == 89, f"got {len(tools)}")
+    check("工具数 90", len(tools) == 90 and len(set(tools)) == 90, f"got {len(tools)}")
     entry = next((tool for tool in entries if tool.name == "room_team_progress"), None)
     schema = entry.inputSchema if entry else {}
     fields = schema.get("properties", {})
@@ -115,6 +115,13 @@ async def main():
           set(status_schema.get("required", [])) == {"room_id", "operation_id"}
           and set(status_schema.get("properties", {})) == {
               "room_id", "operation_id", "expected_hub_id", "expected_actor_id"})
+    legacy_write = next((tool for tool in entries if tool.name == "room_team_launch"), None)
+    pinned_write = next((tool for tool in entries if tool.name == "room_team_launch_v1"), None)
+    scoped = {"expected_hub_id", "expected_actor_id"}
+    check("新旧写入工具独立，v1 作用域必填",
+          legacy_write is not None and pinned_write is not None
+          and not (scoped & set(legacy_write.inputSchema.get("properties", {})))
+          and scoped <= set(pinned_write.inputSchema.get("required", [])))
     original = await call(disp, "room_team_launch_status", room_id=progress_id, operation_id="ab"*16)
     check("原编号只读返回已记录工作项",
           original.get("observed") == "recorded" and original.get("task_ids") == [progress_task])

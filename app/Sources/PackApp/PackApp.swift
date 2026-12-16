@@ -1223,7 +1223,8 @@ final class AppState: ObservableObject {
             let attempted = try recovery.markAttempt(prepared)
             pending = attempted
             // No generic transport retry for an ambiguous trial group send.
-            response = try await client.roomWorkerCall("room_team_launch", attempted.dispatchArguments(arguments))
+            response = try await RoomTeamDispatchRecovery.dispatch(client: client, pending: attempted,
+                                                                   arguments: arguments)
         } else {
             response = try await client.call(name: "room_team_launch", args: arguments)
         }

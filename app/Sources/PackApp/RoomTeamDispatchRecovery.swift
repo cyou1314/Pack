@@ -157,6 +157,20 @@ struct RoomTeamDispatchRecovery {
         }
     }
 
+    /// Version-specific tool name is the compatibility fence. Older Hubs
+    /// cannot apply this request to their legacy permissive schema.
+    static func dispatch(client: HubClient, pending: RoomTeamPendingDispatch,
+                         arguments: [String: Any]) async throws -> [String: Any] {
+        let scoped = try pending.dispatchArguments(arguments)
+        let receipt = try await client.roomWorkerCall("room_team_launch_v1", scoped)
+        guard optIntVal(receipt["version"]) == 1,
+              (receipt["hub_id"] as? String) == pending.scope.hubID,
+              optIntVal(receipt["actor_id"]) == pending.scope.actorID,
+              optIntVal(receipt["room_id"]) == pending.scope.roomID,
+              (receipt["operation_id"] as? String) == pending.operationKey else { throw Problem.stale }
+        return receipt
+    }
+
     struct Observation {
         let pending: RoomTeamPendingDispatch
         let taskIDs: [Int] // empty is inconclusive, not proof of no dispatch
