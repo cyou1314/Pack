@@ -218,7 +218,17 @@ final class FreefallNativeDeployment: FreefallDeploymentIO {
         try requireEmptyDestination()
         // Matching file descriptors exclude directory/symlink replacement
         // and the kernel rename will not replace a concurrent final entry.
-        try FreefallDeploymentMacPrimitives.promoteFreefallBundleExclusively(stageFD: stageFD, applicationsFD: appsFD)
+        try operationState.begin(.postCommitVerification)
+        do {
+            try FreefallDeploymentMacPrimitives.promoteFreefallBundleExclusively(stageFD: stageFD, applicationsFD: appsFD)
+        } catch FreefallDeploymentError.targetExists {
+            // A kernel no-replace refusal is positive evidence that this
+            // promotion did not touch the existing destination.
+            try operationState.resolveAfterPositiveEvidence(.postCommitVerification)
+            throw FreefallDeploymentError.targetExists
+        }
+        // No cleanup permission yet, even across a successful rename. The
+        // fixed stage remains the durable gate until full postcheck succeeds.
         promoted = true
     }
 
@@ -229,6 +239,7 @@ final class FreefallNativeDeployment: FreefallDeploymentIO {
         guard let copiedSnapshot,
               try FreefallNativeBundleAudit.snapshot(at: app, cancelled: { false }) == copiedSnapshot
         else { throw FreefallDeploymentError.invalidBundle }
+        try operationState.resolveAfterPositiveEvidence(.postCommitVerification)
         return evidence()
     }
 

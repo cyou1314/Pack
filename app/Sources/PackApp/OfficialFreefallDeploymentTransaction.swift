@@ -152,7 +152,7 @@ enum FreefallDeploymentMacPrimitives {
 /// evidence is checked. A thrown process result or cancellation cannot clear
 /// it; cleanup must leave the private on-disk marker alone in that case.
 struct FreefallDeploymentStageSafety {
-    enum Operation: Equatable { case attach, copy, detach }
+    enum Operation: Equatable { case attach, copy, detach, postCommitVerification }
     private(set) var pending: Operation?
     var mayCleanupKnownLeaves: Bool { pending == nil }
 

@@ -258,6 +258,19 @@ final class OfficialFreefallDeploymentTests: XCTestCase {
         }
     }
 
+    func testPromotionWithoutPositivePostcheckKeepsMarkerEvenWithNoStageApp() throws {
+        var safety = FreefallDeploymentStageSafety()
+        try safety.begin(.postCommitVerification)
+        // The App may already have moved out of staging or vanished from
+        // the final path. Neither absence proves a non-installation.
+        XCTAssertFalse(safety.mayRemoveOnlyKnownLeaves([]))
+        XCTAssertFalse(safety.mayRemoveOnlyKnownLeaves(["release.dmg", "mounted"]))
+        XCTAssertThrowsError(try safety.resolveAfterPositiveEvidence(.detach))
+        XCTAssertEqual(safety.pending, .postCommitVerification)
+        try safety.resolveAfterPositiveEvidence(.postCommitVerification)
+        XCTAssertTrue(safety.mayRemoveOnlyKnownLeaves(["release.dmg", "mounted"]))
+    }
+
     func testUncertainResultBlocksASecondWindowOrReopenedPaneInTheSameProcess() {
         for outcome: FreefallDeploymentOutcome in [.cleanupPending, .installedCleanupPending, .unableToConfirmInstall] {
             XCTAssertTrue(outcome.blocksRetry)
