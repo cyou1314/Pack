@@ -276,7 +276,7 @@ private struct RoomTeamComposer: View {
         return RoomTeamPlan(goal: brief, memberCount: eligible.count)
     }
 
-    private var suggestedMembers: String {
+    private func queueAdvice() -> RoomTeamPlan.QueueAdvice {
         let snapshots = state.members.map { member in
             let idle = member.role == "member" && member.kind != "external"
                 && member.accessMode != "readonly" && state.loginStatus(member.loginState) == nil
@@ -286,11 +286,45 @@ private struct RoomTeamComposer: View {
                 idle: idle, heartbeat: member.lastHeartbeat, used: member.quotaWeekUsedPct,
                 updated: member.quotaUpdatedAt, reset: member.quotaWeekResetAt)
         }
-        let choices = RoomTeamPlan.suggest(roster: team.members, statuses: snapshots,
-                                           now: Date().timeIntervalSince1970)
+        return RoomTeamPlan.queueAdvice(roster: team.members, statuses: snapshots,
+                                        now: Date().timeIntervalSince1970)
+    }
+
+    private func suggestedMembers(_ choices: [RoomTeamPlan.Suggestion]) -> String {
         guard !choices.isEmpty else { return "未找到空闲且近期有额度记录的队列成员，请手动核实。" }
         let labels = choices.prefix(6).map { "\($0.name)（周已用 \(Int($0.used.rounded()))%）" }
         return "队列参考顺序：" + labels.joined(separator: "、") + "。仅按最近可见周用量排序，不代表报价或实时可用。"
+    }
+
+    private func observedTime(_ seconds: Double?) -> String {
+        guard let seconds else { return "未知" }
+        return Date(timeIntervalSince1970: seconds).formatted()
+    }
+
+    private func queueEvidence(_ advice: RoomTeamPlan.QueueAdvice) -> some View {
+        DisclosureGroup("队列建议依据") {
+            Text("来源：当前 Hub 的成员上报、心跳和本房间任务记录。不代表全局空闲、实际余额、任务质量或实时价格。")
+                .foregroundStyle(.secondary)
+            if advice.evidence.isEmpty {
+                Text("当前没有可用于队列比较的成员记录。")
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(Array(advice.evidence.enumerated()), id: \.offset) { _, item in
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: item.name).fontWeight(.medium)
+                    Text(item.exclusion == nil ? "可参考：\(item.reason)" : "未纳入：\(item.reason)")
+                    if let used = item.used {
+                        Text("上报周用量：\(used.formatted(.number.precision(.fractionLength(0...2))))%")
+                    } else {
+                        Text("上报周用量：未知")
+                    }
+                    Text("周用量更新：\(observedTime(item.quotaUpdated)) · 心跳：\(observedTime(item.heartbeat))")
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 2)
+            }
+        }
+        .font(.caption)
     }
 
     private var comparison: [String] {
@@ -318,7 +352,9 @@ private struct RoomTeamComposer: View {
             Text("草稿已填入。请核对每项内容，选择执行成员和另一位复核成员。草稿不会自动选账号、建子群或派发。")
                 .font(.callout)
             if draftTarget == state.agentReplyTarget(), !state.characterModeActive {
-                Text(verbatim: suggestedMembers).font(.caption).foregroundStyle(.secondary)
+                let advice = queueAdvice()
+                Text(verbatim: suggestedMembers(advice.suggestions)).font(.caption).foregroundStyle(.secondary)
+                queueEvidence(advice)
                 let examples = comparison
                 if !examples.isEmpty {
                     DisclosureGroup("对比 API 单价示例（非本批预算）") {
