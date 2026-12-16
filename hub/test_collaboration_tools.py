@@ -145,6 +145,85 @@ async def verify_scoped_releases(port, token, room_id):
     print("PASS extension scoped release: owner, instance, stale pair, enable, switch, rollback, disable")
 
 
+async def verify_scoped_form_publish(port, token, room_id):
+    listed = await call(port, token, "collaboration_extension_list",
+                        {"room_id": room_id, "include_submission_scope": True})
+    assert listed["scoped_submission_version"] == 1, listed
+    scope = listed["submission_scope"]
+    family = uuid.uuid4().hex
+    version = f"{family}:1@" + "c" * 40
+    operation = uuid.uuid4().hex
+    owner_scope = {"expected_instance_id": scope["instance_id"], "expected_owner_id": scope["owner_id"]}
+    release = {"room_id": room_id, "family_id": family, "workflow_ref": version,
+               "expected_ref": "", "expected_previous_ref": "", **owner_scope}
+    activated = await call(port, token, "collaboration_extension_set_v1", release)
+    assert activated["active_ref"] == version
+    form = {"room_id": room_id, "workflow_ref": version, "operation_id": operation,
+            "body": "SYNTHETIC_FORM_SCOPE_TEST " + operation}
+    exact = {**form, **owner_scope}
+
+    async def publish(params):
+        return await call(port, token, "collaboration_extension_input_v1", params)
+
+    def persisted():
+        with closing(hub.db()) as conn:
+            messages = conn.execute("SELECT COUNT(*) FROM messages WHERE room_id=? AND body=?",
+                                    (room_id, form["body"])).fetchone()[0]
+            forms = conn.execute("SELECT COUNT(*) FROM collaboration_extension_inputs WHERE room_id=? AND operation_id=?",
+                                 (room_id, operation)).fetchone()[0]
+            runs = conn.execute("SELECT COUNT(*) FROM collaboration_runs WHERE room_id=?", (room_id,)).fetchone()[0]
+            return messages, forms, runs
+
+    start = persisted()
+    assert start[:2] == (0, 0)
+    assert "error" in await call(port, token, "collaboration_extension_input", form)
+    for stale in [form, {**exact, "expected_instance_id": uuid.uuid4().hex},
+                  {**exact, "expected_owner_id": scope["owner_id"] + 1}]:
+        assert "error" in await publish(stale)
+        assert persisted() == start
+
+    legacy = FastMCP("legacy-form-fixture")
+    calls = []
+
+    @legacy.tool
+    def collaboration_extension_input(room_id: int, workflow_ref: str, operation_id: str, body: str) -> dict:
+        calls.append(operation_id)
+        return {"message_id": 99}
+
+    async with Client(legacy) as older:
+        names = {tool.name for tool in await older.list_tools()}
+        assert "collaboration_extension_input" in names and "collaboration_extension_input_v1" not in names
+        try:
+            reply = await older.call_tool("collaboration_extension_input_v1", exact)
+        except Exception:
+            rejected = True
+        else:
+            rejected = getattr(reply, "isError", False)
+        assert rejected and not calls
+
+    # Ignore the first response, then reconcile as if the device stopped
+    # after committing. Same scoped operation returns the same message.
+    await publish(exact)
+    assert persisted() == (1, 1, start[2])
+    readback = await call(port, token, "collaboration_extension_submissions",
+                          {"room_id": room_id, "lookup_operation_id": operation})
+    assert readback["submission_scope"] == scope
+    previous = readback["submission"]
+    assert previous["operation_id"] == operation and previous["workflow_ref"] == version
+    repeated = await publish(exact)
+    assert repeated["submission_scope"] == scope and repeated["operation_id"] == operation
+    assert repeated["workflow_ref"] == version and repeated["message_id"] == previous["message_id"]
+    assert "error" in await publish({**exact, "body": form["body"] + " changed"})
+
+    disabled = await call(port, token, "collaboration_extension_set_v1",
+                          {**release, "workflow_ref": "", "expected_ref": version})
+    assert disabled["active_ref"] is None
+    assert "error" in await publish({**exact, "operation_id": uuid.uuid4().hex})
+    assert await publish(exact) == repeated  # reconciliation, not a second send
+    assert persisted() == (1, 1, start[2])
+    print("PASS scoped form: legacy registration absent, invalid scope refused, lost ACK reconciled once, inactive pin not posted")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="pack-collaboration-tools-") as temp:
         hub.BASE = temp
@@ -303,6 +382,7 @@ def main():
             assert capability.get("available") is True, capability
             assert capability["owner_id"] == run["owner_id"], capability
             await verify_scoped_releases(execution_port, owner["token"], lookup["room_id"])
+            await verify_scoped_form_publish(execution_port, owner["token"], lookup["room_id"])
             assert "error" in await call(execution_port, agent["token"], "collaboration_executor_status", {})
             assert "error" in await call(execution_port, dispatcher_token, "collaboration_executor_status", {})
 
