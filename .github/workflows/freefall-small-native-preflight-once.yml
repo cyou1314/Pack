@@ -1,0 +1,123 @@
+name: Freefall small hosted source and sandbox preflight only
+on:
+  push:
+    branches: [evidence/freefall-small-native-preflight-execute-20261216-once]
+permissions: {}
+jobs:
+  no-installer:
+    if: github.event.created && github.run_attempt == 1
+    runs-on: macos-15
+    timeout-minutes: 4
+    steps:
+      - name: Classify raw public source availability and private test scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ "$(uname -m)" = arm64 ] && [ -x /usr/bin/python3 ] && [ -x /usr/bin/sandbox-exec ] ||
+            { echo "PREFLIGHT: unsupported hosted runner"; exit 1; }
+          root="$(mktemp -d "$RUNNER_TEMP/freefall-e2e.XXXXXX")" || { echo "PREFLIGHT: unique root creation refused"; exit 1; }
+          root="$(cd "$root" && pwd -P)" || { echo "PREFLIGHT: cannot canonicalize private root"; exit 1; }
+          chmod 700 "$root" || { echo "PREFLIGHT: cannot set private root mode"; exit 1; }
+          /usr/bin/python3 -I -B - "$root" <<'PY'
+          from contextlib import closing
+          import hashlib, http.client, json, os, re, socket, ssl, stat, sys
+          from pathlib import Path
+
+          PIN = "247ffc9bcd61483789f28f2de16fdf7fca64792e"
+          SOURCE = {"OfficialFreefallInstallation.swift":[8335,"5d0478e343f206c83a97241423aad7d9d7df70a920007fc1ef9c954cb8547afb","bd932ff2b226ee55d2f5e9c819d000d5d457f8d8"],"OfficialFreefallDeploymentPolicy.swift":[4839,"296743266175533f0ab674fd087b046dfbd9a07deefc6563823a44f0b68e2da2","8ef4e14d0311a29b7c21f502c18ede704ab9c84a"],"OfficialFreefallDeploymentTransaction.swift":[8162,"a8ead73bb285498afdbf6cdfd8fcebe0d3fe4ea24518bb00d1265d695c182498","3f7c4fe3e9ceeeb5ce1a6933096ec4dcecf28f43"],"FreefallNativeBundleAudit.swift":[9382,"f19f0c5154de19d24d29114391a832fd6e9c17f50ac3d783706b7efffc57d036","f904e08b69c7893958f51089be706d639a318c9e"],"FreefallPinnedDownload.swift":[8090,"dec4e18f0fa24c44d7de312f2ac546b44ce84b78e816abd73ac1b26ffd3b52eb","d745b639229c40f365fdb8e627b8f0e465580e92"],"FreefallNativeDeployment.swift":[28792,"93be1abe00bce1f9205e7592f8ad1a8c9aea71b6c8ea4ec7f7fca3f246abdb69","569aaa2dad7e73c1648c0f08eae6e76f3cf61853"],"FreefallDeploymentService.swift":[3172,"0dbd635b7a227fb6b4dc786e13702ddc0c4e24ce27957f31bd3bf999bfa1bffa","6feec0c764b47ec80f2164101348bae58acb7b04"]}
+
+          def check(ok, label):
+              if not ok:
+                  print("PREFLIGHT: scope", label, flush=True)
+                  sys.exit(1)
+          root = Path(sys.argv[1])
+          try:
+              rt = Path(os.environ["RUNNER_TEMP"]).resolve()
+              check(root.is_absolute() and root.resolve() == root, "noncanonical-root")
+              check(root.parent == rt, "root-outside-runner-temp")
+              check(root.name.startswith("freefall-e2e-") and re.fullmatch(r"/[A-Za-z0-9_./-]+", str(root)), "unexpected-root-shape")
+              meta = root.lstat()
+              check(stat.S_ISDIR(meta.st_mode) and not root.is_symlink(), "root-not-plain-directory")
+              check(meta.st_uid == os.getuid(), "wrong-root-owner")
+              check(stat.S_IMODE(meta.st_mode) == 0o700, "wrong-root-permissions")
+              fake = root/"proof-fake-home"
+              fake.mkdir(mode=0o700)
+              fm = fake.lstat()
+              check(fake.resolve() == fake and fake.parent == root and fm.st_uid == os.getuid()
+                    and stat.S_IMODE(fm.st_mode) == 0o700, "fake-home-not-private-or-unique")
+              check(not os.path.lexists(fake/"Applications"), "fake-applications-preexisting")
+              trip = root/"deny-write-canary"
+              trip.mkdir(mode=0o700)
+              alias = lambda p: Path("/System/Volumes/Data" + str(p))
+              normal = [Path("/Applications"), Path.home().resolve()/"Applications", Path("/System/Applications")]
+              form = lambda verb, paths: "(deny " + verb + " " + " ".join(
+                  "(subpath " + json.dumps(str(p)) + ")" for p in paths) + ")\n"
+              (root/"probe.sb").write_text("(version 1)\n(allow default)\n" +
+                  form("file-write*", normal + [alias(x) for x in normal] + [trip]) +
+                  form("process-exec", [fake, alias(fake)]), encoding="utf-8")
+          except Exception:
+              print("PREFLIGHT: scope creation or profile write unconfirmed", flush=True)
+              sys.exit(1)
+          print("PREFLIGHT: canonical exclusive fake Home and sandbox path ready", flush=True)
+
+          def probe(name, expected):
+              size, hex_sha, git = expected
+              try:
+                  with closing(http.client.HTTPSConnection("raw.githubusercontent.com", timeout=7, context=ssl.create_default_context())) as conn:
+                      conn.request("GET", f"/cyou1314/Pack/{PIN}/app/Sources/PackApp/{name}",
+                                   headers={"Accept-Encoding": "identity", "User-Agent": "Pack-frozen-source-proof/1"})
+                      response = conn.getresponse()
+                      if response.status != 200:
+                          return "http-" + str(response.status) if response.status in (301,302,401,403,404,429,500,502,503) else "http-other"
+                      if response.getheader("Content-Encoding", "identity") != "identity":
+                          return "encoding-mismatch"
+                      body = response.read(size + 1)
+                  if not body:
+                      return "no-network-body"
+                  if len(body) != size:
+                      return "size-mismatch"
+                  if hashlib.sha256(body).hexdigest() != hex_sha:
+                      return "sha256-mismatch"
+                  if hashlib.sha1(("blob " + str(size)).encode("ascii") + b"\x00" + body).hexdigest() != git:
+                      return "git-blob-mismatch"
+                  return "exact-match"
+              except ssl.SSLError:
+                  return "tls-error"
+              except socket.timeout:
+                  return "network-timeout"
+              except socket.gaierror:
+                  return "dns-error"
+              except http.client.IncompleteRead:
+                  return "truncated-network-body"
+              except http.client.HTTPException:
+                  return "http-transport-error"
+              except OSError:
+                  return "network-io-error"
+              except Exception:
+                  return "unclassified-raw-result"
+
+          result = []
+          for i, (name, pin) in enumerate(SOURCE.items(), 1):
+              code = probe(name, pin)
+              result.append(code)
+              print(f"PREFLIGHT: raw-source-{i} {code}", flush=True)
+          print(f"PREFLIGHT: raw exact pins {result.count('exact-match')}/7", flush=True)
+          PY
+          /bin/cp /usr/bin/true "$root/proof-fake-home/inert-exec-canary"
+          /bin/chmod 755 "$root/proof-fake-home/inert-exec-canary"
+          if /usr/bin/sandbox-exec -f "$root/probe.sb" /bin/sh -c 'printf x > "$1/write-canary"' sh "$root/deny-write-canary" >/dev/null 2>&1 ||
+             [ -e "$root/deny-write-canary/write-canary" ]; then
+            echo "PREFLIGHT: safe write canary not denied"
+            exit 1
+          fi
+          echo "PREFLIGHT: safe write canary denied"
+          set +e
+          /usr/bin/sandbox-exec -f "$root/probe.sb" /bin/sh -c 'exec "$1"' sh "$root/proof-fake-home/inert-exec-canary" >/dev/null 2>&1
+          outcome=$?
+          set -e
+          if [ "$outcome" != 126 ]; then
+            echo "PREFLIGHT: harmless executable canary denial unconfirmed"
+            exit 1
+          fi
+          /bin/rm "$root/proof-fake-home/inert-exec-canary"
+          echo "PREFLIGHT: harmless executable canary denied; no build or installer requested"
