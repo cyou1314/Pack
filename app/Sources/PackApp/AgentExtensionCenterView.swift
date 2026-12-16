@@ -21,6 +21,7 @@ struct AgentExtensionCenterView: View {
         let id = UUID()
         let target: AgentRoomReplyTarget
         let review: AgentExtensionReleaseReview
+        let proof: HubClient.ExtensionReleaseProof
     }
 
     @State private var authoring = false
@@ -120,7 +121,7 @@ struct AgentExtensionCenterView: View {
             }
         }
         .sheet(item: $releaseSheet) { item in
-            AgentExtensionReleaseSheet(review: item.review) { checked in
+            AgentExtensionReleaseSheet(review: item.review, seconds: item.proof.seconds) { checked in
                 releaseSheet = nil
                 Task { await applyRelease(item, checked: checked) }
             }.id(item.id)
@@ -345,7 +346,9 @@ struct AgentExtensionCenterView: View {
             guard state.agentReplyTarget() == target, submissionScope == scope, !Task.isCancelled else { return }
             let review = try AgentExtensionReleaseReview(scope: scope, family: family, current: current,
                                                          version: version, restoring: restoring)
-            releaseSheet = ReleaseSheet(target: target, review: review)
+            let proof = try await client.prepareRoomExtension(review)
+            guard state.agentReplyTarget() == target, submissionScope == scope, !Task.isCancelled else { return }
+            releaseSheet = ReleaseSheet(target: target, review: review, proof: proof)
         } catch {
             status = "未改动房间。请核对扩展版本及演练结果，并确认 Hub 支持新版身份校验。"
         }
@@ -354,8 +357,8 @@ struct AgentExtensionCenterView: View {
     private func applyRelease(_ item: ReleaseSheet, checked: Set<Int>) async {
         let review = item.review
         guard !busy, target == item.target, state.agentReplyTarget() == item.target,
-              submissionScope == review.scope else {
-            status = "确认已失效，请刷新后重试。"
+              submissionScope == review.scope, ContinuousClock.now < item.proof.deadline else {
+            status = "确认已过期或房间已变化，请刷新后重新核对。"
             return
         }
         busy = true
@@ -374,7 +377,7 @@ struct AgentExtensionCenterView: View {
             }
             let client = try state.collaborationClient(for: item.target)
             requesting = true
-            let saved = try await client.setRoomExtension(ticket)
+            let saved = try await client.setRoomExtension(ticket, proof: item.proof)
             guard state.agentReplyTarget() == item.target, submissionScope == scope, !Task.isCancelled else { return }
             roomVersions.removeAll { $0.familyKey == review.family }
             roomVersions.append(saved)
@@ -499,6 +502,7 @@ private struct AgentPrivateExtensionRepositoryView: View {
 @MainActor
 private struct AgentExtensionReleaseSheet: View {
     let review: AgentExtensionReleaseReview
+    let seconds: Int
     let apply: (Set<Int>) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var checked: Set<Int> = []
@@ -507,6 +511,8 @@ private struct AgentExtensionReleaseSheet: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("\(review.action)前核对").font(.headline)
             Text("房间 #\(review.scope.roomID) · 所有者 #\(review.scope.ownerID)")
+            Text("此审阅只在 \(seconds) 秒内有效。更新版本或重连后，请重新核对。")
+                .font(.caption).foregroundStyle(.secondary)
             ScrollView {
                 VStack(alignment: .leading, spacing: 9) {
                     Group {
