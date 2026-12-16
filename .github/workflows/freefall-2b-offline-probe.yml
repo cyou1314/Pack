@@ -46,16 +46,25 @@ jobs:
           test ! -L tools/freefall-offline-2b-approved.json
           test "$(wc -c < tools/freefall-offline-2b-approved.json)" -le 400
           EXPECTED_PARENT="$parent" python3 - <<'PY'
+          import datetime as dt
           import json, os, pathlib, re
           path = pathlib.Path("tools/freefall-offline-2b-approved.json")
           config = json.loads(path.read_bytes())
           parent = os.environ["EXPECTED_PARENT"]
           assert re.fullmatch("[0-9a-f]{40}", parent)
+          expiry = config.get("expires_utc", "")
+          assert re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", expiry)
           assert config == {
               "approval": "ONE_PUBLIC_2B_SYNTHETIC_CPU_PROBE",
               "reviewed_sha": parent,
               "max_model_and_runtime_bytes": 3600000000,
+              "expires_utc": expiry,
           }, "wrong one-run approval marker"
+          end = dt.datetime.strptime(expiry, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+          remaining = (end - dt.datetime.now(dt.timezone.utc)).total_seconds()
+          assert 0 < remaining <= 3600, "approval is expired or lasts over 60 minutes"
+          with open(os.environ["GITHUB_ENV"], "a", encoding="ascii") as job_env:
+              job_env.write("FREEFALL_APPROVAL_EXPIRES_UTC=" + expiry + "\n")
           if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
               assert os.environ["REQUESTED_PARENT"] == parent, "dispatch did not specify the reviewed parent"
           PY
@@ -72,27 +81,50 @@ jobs:
           set -euo pipefail
           test "$(git -C ff-source rev-parse HEAD)" = 3353e6265c6103ae8f437257df86f4077e17bda8
           stage="$RUNNER_TEMP/freefall-2b-stage"
-          python3 -B tools/freefall_offline_2b_prepare.py ff-source "$stage"
-          python3 -m venv "$RUNNER_TEMP/freefall-2b-venv"
-          mkdir "$stage/wheels"
-          PYTHON="$RUNNER_TEMP/freefall-2b-venv/bin/python"
-          env -i PATH="$PATH" PIP_CONFIG_FILE=/dev/null "$PYTHON" -I -m pip --isolated download \
-            --disable-pip-version-check --no-input --no-deps --only-binary=:all: --require-hashes \
-            --index-url https://pypi.org/simple --dest "$stage/wheels" \
-            -r tools/freefall-provider-httpx.lock -r tools/freefall-offline-2b-pillow.lock
-          test "$(du -sb "$stage/wheels" | cut -f1)" -le 20000000
-          env -i PATH="$PATH" PIP_CONFIG_FILE=/dev/null "$PYTHON" -I -m pip --isolated install \
-            --disable-pip-version-check --no-input --no-index --no-deps --only-binary=:all: --require-hashes \
-            --find-links "$stage/wheels" --target "$stage/program/vendor" \
-            -r tools/freefall-provider-httpx.lock -r tools/freefall-offline-2b-pillow.lock
+          test "$(id -u)" -ne 0
+          docker info >/dev/null
           docker pull --platform linux/amd64 "$IMAGE"
           test "$(docker image inspect --format '{{.Id}}' "$IMAGE")" = "$IMAGE_ID"
+          # Stop before the multi-GB downloads if the runtime/ABI or basic isolation is unavailable.
+          docker run --rm --pull never --platform linux/amd64 --network none \
+            --read-only --user 65532:65532 --cap-drop ALL --security-opt no-new-privileges \
+            "$IMAGE" python3 -I -B -c 'import platform,sys,sysconfig; assert sys.implementation.name == "cpython" and sys.version_info[:3] == (3,12,16) and platform.machine() == "x86_64" and sysconfig.get_config_var("SOABI") == "cpython-312-x86_64-linux-gnu"'
+          python3 -B tools/freefall_offline_2b_prepare.py ff-source "$stage"
+          mkdir "$stage/wheels" "$stage/locks" "$stage/program/vendor"
+          cp tools/freefall-provider-httpx.lock tools/freefall-offline-2b-pillow.lock "$stage/locks/"
+          # Use the exact inference image even when preparing ABI-specific wheels.
+          # This temporary connected container sees neither model files nor the checkout.
+          docker run --rm --pull never --platform linux/amd64 --network bridge \
+            --read-only --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
+            --memory 1g --cpus 1 --pids-limit 64 \
+            --tmpfs /tmp:rw,nosuid,nodev,noexec,size=134217728,mode=1777 \
+            --env HOME=/tmp --env PIP_CONFIG_FILE=/dev/null \
+            --mount "type=bind,src=$stage/locks,dst=/locks,readonly" \
+            --mount "type=bind,src=$stage/wheels,dst=/wheels" \
+            --mount "type=bind,src=$stage/program/vendor,dst=/vendor" \
+            "$IMAGE" /bin/sh -eu -c '
+            python3 -I -c "import platform,sys,sysconfig; assert sys.implementation.name == \"cpython\" and sys.version_info[:3] == (3,12,16) and platform.machine() == \"x86_64\" and sysconfig.get_config_var(\"SOABI\") == \"cpython-312-x86_64-linux-gnu\""
+            python3 -I -m pip --isolated download --disable-pip-version-check --no-input --no-deps --only-binary=:all: --require-hashes \
+              --index-url https://pypi.org/simple --dest /wheels \
+              -r /locks/freefall-provider-httpx.lock -r /locks/freefall-offline-2b-pillow.lock
+            test "$(du -sb /wheels | cut -f1)" -le 20000000
+            python3 -I -m pip --isolated install --disable-pip-version-check --no-input --no-index --no-deps --only-binary=:all: --require-hashes \
+              --find-links /wheels --target /vendor -r /locks/freefall-provider-httpx.lock -r /locks/freefall-offline-2b-pillow.lock
+            '
           test "$(du -sb "$stage" | cut -f1)" -le 6600000000
       - name: "Inference only: no external network, no host sockets or secrets"
         timeout-minutes: 9
         run: |
           set -euo pipefail
           stage="$RUNNER_TEMP/freefall-2b-stage"
+          python3 - <<'PY'
+          import datetime as dt, os
+          end = dt.datetime.strptime(os.environ["FREEFALL_APPROVAL_EXPIRES_UTC"],
+                                     "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+          assert (end - dt.datetime.now(dt.timezone.utc)).total_seconds() >= 480, (
+              "approval cannot cover the capped inference step"
+          )
+          PY
           cid="$(docker create --pull never --platform linux/amd64 --network none \
             --read-only --user 65532:65532 --cap-drop ALL --security-opt no-new-privileges \
             --ipc=private --cpus 3 --memory 9g --memory-swap 9g --pids-limit 200 \

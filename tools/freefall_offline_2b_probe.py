@@ -8,12 +8,14 @@ import hashlib
 import io
 import json
 import os
+import platform
 from pathlib import Path
 import re
 import secrets
 import signal
 import subprocess
 import sys
+import sysconfig
 from unittest.mock import patch
 
 ROOT = Path("/probe")
@@ -232,6 +234,10 @@ async def serve_cases():
 
 def run():
     isolation()
+    need(sys.implementation.name == "cpython" and sys.version_info[:3] == (3, 12, 16)
+         and platform.machine() == "x86_64"
+         and sysconfig.get_config_var("SOABI") == "cpython-312-x86_64-linux-gnu",
+         "runtime Python or binary wheel ABI drift")
     review_model_inputs()
     sys.path[:0] = [str(ROOT / "vendor"), str(ROOT / "upstream")]
     from importlib.metadata import version
