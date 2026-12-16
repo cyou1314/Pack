@@ -27,6 +27,28 @@ def run_command(kit, *args):
                           capture_output=True, text=True, timeout=100)
 
 
+def probe_launch(kit, *, owned):
+    # Run the shipped CLI, bundle validation and locks. Never actually open
+    # an App or spawn a Hub for this negative/unknown-start test.
+    script = """
+import runpy, sys
+path, owned = sys.argv[1:]
+main = runpy.run_path(path)["main"]
+def trap(*args, **kwargs):
+    raise RuntimeError("fixture intercepted launch before starting any process")
+namespace = main.__globals__
+if owned == "yes":
+    namespace["launch"] = trap
+else:
+    namespace["hub_python"] = trap
+sys.argv = [path]
+sys.exit(main())
+"""
+    return subprocess.run([sys.executable, "-I", "-B", "-c", script,
+                           str(kit / "trial-launch.py"), "yes" if owned else "no"],
+                          capture_output=True, text=True, timeout=100)
+
+
 async def add_form(trial, workspace, original):
     config = trial["settings"](workspace)
     rid = original["room_id"]
@@ -174,6 +196,56 @@ def main():
         print("PASS upgrade retry guard: later SQLite receipt, same-size attachment, "
               "changed prepared copy and unpinned handover blocked; both trees and record retained")
 
+        # Two extractions of the exact same release do not share upgrade
+        # ownership. B completes the switch while A has only prepared it.
+        other_kit = root / "competing kit same revision"
+        shutil.copytree(kit, other_kit)
+        other = run_command(other_kit, "--upgrade-from", workspace)
+        assert other.returncode == 0, other.stderr
+        other_runtime = other_kit / ".trial-runtime"
+        other_state = upgrade["read_state"](other_runtime, new_revision, hub["private_file"])
+        assert other_state.transaction_id != pending.transaction_id
+        live_tree = upgrade["workspace_digest"](workspace)
+        b_original = upgrade["workspace_digest"](other_state.backup)
+        b_journal = (other_runtime / upgrade["STATE"]).read_bytes()
+        for blocked in (
+            run_command(new_kit, "--upgrade-from", workspace),
+            run_command(new_kit, "--doctor"),
+            probe_launch(new_kit, owned=False),
+            run_command(new_kit, "--rollback-upgrade"),
+        ):
+            assert blocked.returncode == 1 and "不属于这份试用包" in blocked.stderr, blocked.stderr
+            assert "fixture intercepted launch" not in blocked.stderr
+        try:
+            upgrade["mark_opened"](workspace, new_runtime, new_revision, pending, hub)
+        except ValueError as error:
+            assert "不属于这份试用包" in str(error)
+        else:
+            raise AssertionError("stale extraction marked another handover as opened")
+        assert upgrade["workspace_digest"](workspace) == live_tree
+        assert upgrade["workspace_digest"](pending.backup) == staged_tree
+        assert upgrade["workspace_digest"](other_state.backup) == b_original == old_tree
+        assert journal.read_bytes() == original_record
+        assert (other_runtime / upgrade["STATE"]).read_bytes() == b_journal
+        own_diagnostic = run_command(other_kit, "--doctor")
+        assert own_diagnostic.returncode == 0 and "PACK_TRIAL_DOCTOR=READY" in own_diagnostic.stdout, own_diagnostic.stderr
+        # Same revision and instance alone must not authorize restoring a
+        # modified old backup belonging to the otherwise legitimate owner.
+        old_note = other_state.backup / "attachments/fixture.txt"
+        saved_note = old_note.read_bytes()
+        changed_note = b"X" + saved_note[1:]
+        old_note.write_bytes(changed_note)
+        blocked_rollback = run_command(other_kit, "--rollback-upgrade")
+        assert blocked_rollback.returncode == 1 and "旧版备份已变化" in blocked_rollback.stderr, blocked_rollback.stderr
+        assert old_note.read_bytes() == changed_note
+        assert upgrade["workspace_digest"](workspace) == live_tree
+        old_note.write_bytes(saved_note)
+        own_rollback = run_command(other_kit, "--rollback-upgrade")
+        assert own_rollback.returncode == 0, own_rollback.stderr
+        assert upgrade["workspace_digest"](workspace) == old_tree
+        print("PASS upgrade ownership: same release, separate packages; stale doctor/launch/retry/rollback blocked; "
+              "owner rollback kept both workspaces")
+
         def confirm_migration():
             adopted = run_command(new_kit, "--upgrade-from", workspace)
             assert adopted.returncode == 0, adopted.stderr
@@ -197,7 +269,18 @@ def main():
         assert (workspace / "pack.db").read_bytes() == original_database
         assert not os.path.lexists(new_runtime / upgrade["STATE"])
         confirm_migration()
+        # The real startup path records an attempt before the process boundary.
+        # Even if it never reports ready, normal rollback must not hide new work.
+        interrupted_start = probe_launch(new_kit, owned=True)
+        assert interrupted_start.returncode == 1 and "fixture intercepted launch" in interrupted_start.stderr
         state = upgrade["read_state"](new_runtime, new_revision, hub["private_file"])
+        assert state.opening and not state.opened
+        uncertain_rollback = run_command(new_kit, "--rollback-upgrade")
+        assert uncertain_rollback.returncode == 1 and "结果未确认" in uncertain_rollback.stderr, uncertain_rollback.stderr
+        assert (state.backup / "pack.db").read_bytes() == original_database
+        assert (workspace / upgrade["TRANSACTION"]).read_text().strip() == state.transaction_id
+        print("PASS upgrade startup fence: recorded before Hub start; uncertain launch stops rollback without "
+              "claiming successful opening")
         with runner["lock_runtime"](new_runtime), runner["lock_runtime"](old_runtime):
             upgrade["mark_opened"](workspace, new_runtime, new_revision, state, hub)
             with run_hub(python, new_kit / "Hub", workspace, log):
