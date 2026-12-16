@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 import XCTest
 @testable import PackApp
@@ -51,6 +52,15 @@ final class LocalScreenshotGuardTests: XCTestCase {
         XCTAssertThrowsError(try LocalScreenshot.decode(try bytes(Fixture.big), fileExtension: "png"))
     }
 
+    func testInvalidPNGChecksumIsRejectedBeforeImageIO() throws {
+        let good = try bytes(Fixture.png)
+        var badHeader = good, badData = good
+        badHeader[32] ^= 1
+        badData[badData.count - 13] ^= 1
+        XCTAssertThrowsError(try LocalScreenshot.decode(badHeader, fileExtension: "png"))
+        XCTAssertThrowsError(try LocalScreenshot.decode(badData, fileExtension: "png"))
+    }
+
     func testOnlyAnExistingRegularFileAtSelectedPathCanBeLoaded() throws {
         let fm = FileManager.default
         let directory = fm.temporaryDirectory.resolvingSymlinksInPath()
@@ -61,7 +71,11 @@ final class LocalScreenshotGuardTests: XCTestCase {
         try fm.createDirectory(at: folder, withIntermediateDirectories: false)
         let file = folder.appendingPathComponent("fresh sample.PNG")
         try bytes(Fixture.png).write(to: file)
+        let type = IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES
+        let scope = IOPOL_SCOPE_THREAD
+        let policy = getiopolicy_np(type, scope)
         let good = try LocalScreenshot.load(file)
+        XCTAssertEqual(getiopolicy_np(type, scope), policy)
         XCTAssertEqual(good.width, 2)
         XCTAssertEqual(good.height, 2)
         let link = directory.appendingPathComponent("choice.png")
@@ -71,6 +85,7 @@ final class LocalScreenshotGuardTests: XCTestCase {
         for bad in [link, alias.appendingPathComponent(file.lastPathComponent), folder,
                     directory.appendingPathComponent("missing.png")] {
             XCTAssertThrowsError(try LocalScreenshot.load(bad), bad.lastPathComponent)
+            XCTAssertEqual(getiopolicy_np(type, scope), policy)
         }
     }
 

@@ -97,6 +97,8 @@ final class ScreenshotAdviceTests: XCTestCase {
         XCTAssertNil(term.find([weak]))
         XCTAssertNil(term.find([hit, weak]))
         XCTAssertNil(term.find([approximate]))
+        let ascii = try XCTUnwrap(ScreenshotLabel("SS"))
+        XCTAssertNil(ascii.find([.init(text: "ß", confidence: 0.99, box: pt)]))
         XCTAssertNil(term.find([.init(text: "导出", confidence: 0.99,
                                       box: CGRect(x: 0.9, y: 0.2, width: 0.2, height: 0.2))]))
     }

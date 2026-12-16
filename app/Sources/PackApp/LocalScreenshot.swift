@@ -29,6 +29,15 @@ enum LocalScreenshot {
         guard selected.isFileURL, selected.host == nil || selected.host == "" || selected.host == "localhost"
         else { throw Rejected.notLocal }
         guard Kind(fileExtension: selected.pathExtension) != nil else { throw Rejected.format }
+        // This function never suspends: the policy applies only to its current
+        // thread and is restored before returning. No File Provider hydration.
+        let policyType = IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES
+        let scope = IOPOL_SCOPE_THREAD
+        let old = getiopolicy_np(policyType, scope)
+        guard old >= 0,
+              setiopolicy_np(policyType, scope, IOPOL_MATERIALIZE_DATALESS_FILES_OFF) == 0
+        else { throw Rejected.notLocal }
+        defer { _ = setiopolicy_np(policyType, scope, old) }
         let opened = selected.startAccessingSecurityScopedResource()
         defer { if opened { selected.stopAccessingSecurityScopedResource() } }
         let components = selected.standardizedFileURL.pathComponents.map { $0.lowercased() }
@@ -113,6 +122,12 @@ enum LocalScreenshot {
         return copied
     }
 
+    private static let pngCRCTable: [UInt32] = (0..<256).map { value in
+        var crc = UInt32(value)
+        for _ in 0..<8 { crc = (crc >> 1) ^ (crc & 1 == 0 ? 0 : 0xedb88320) }
+        return crc
+    }
+
     private static func pngSize(_ b: [UInt8]) -> (Int, Int)? {
         guard b.count >= 45, b.prefix(8).elementsEqual([137,80,78,71,13,10,26,10]) else { return nil }
         func word(_ i: Int) -> Int {
@@ -126,6 +141,11 @@ enum LocalScreenshot {
             guard length <= b.count - i - 12 else { return nil }
             let tag = word(i + 4)
             let end = i + length + 12
+            var checksum: UInt32 = 0xffff_ffff
+            for byte in b[(i + 4)..<(end - 4)] {
+                checksum = (checksum >> 8) ^ pngCRCTable[Int((checksum ^ UInt32(byte)) & 0xff)]
+            }
+            guard (checksum ^ 0xffff_ffff) == UInt32(word(end - 4)) else { return nil }
             if i == 8 {
                 guard tag == 0x49484452, length == 13 else { return nil } // IHDR
                 size = (word(i + 8), word(i + 12))

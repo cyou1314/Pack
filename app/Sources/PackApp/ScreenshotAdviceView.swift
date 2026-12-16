@@ -26,7 +26,7 @@ struct ScreenshotLabel: Equatable, Sendable {
     func find(_ observations: [SampleWindowVision.Observation]) -> CGRect? {
         let target = value.uppercased()
         let exact = observations.filter {
-            $0.text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == target
+            ScreenshotLabel($0.text)?.value.uppercased() == target
         }
         guard exact.count == 1, let found = exact.first, (0.72...1).contains(found.confidence) else { return nil }
         let b = found.box
@@ -190,7 +190,7 @@ struct ScreenshotAdviceView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 Text("本机截图 · 只读识字").font(.headline)
-                Text("这是你选择的一张本机文件，不是实时桌面，也不调用 Freefall 或外部模型。离开后清除；不上传、不保存副本。")
+                Text("这是你选择的一张本机文件，不是实时桌面，也不调用 Freefall 或外部模型。关闭预览或切回样例会清除，不上传、不保存副本。")
                     .foregroundStyle(.secondary)
                 HStack {
                     Button("选择一张 PNG/JPEG…") {
