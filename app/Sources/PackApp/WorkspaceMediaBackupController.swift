@@ -146,6 +146,7 @@ final class WorkspaceMediaBackupController {
         guard !chosen.isEmpty, chosen.allSatisfy({ $0.scope == reviewScope })
         else { throw WorkspaceIssue.unavailable }
         try Self.requireNoRestoreRequest(in: trial)
+        try requireNewPlan()
         let fresh = try review(chosen.map(\.url))
         guard chosen.count == fresh.count, zip(chosen, fresh).allSatisfy({ pair in
             pair.0.url == pair.1.url && pair.0.kind == pair.1.kind && pair.0.length == pair.1.length
@@ -183,6 +184,7 @@ final class WorkspaceMediaBackupController {
             let key = SymmetricKey(size: .bits256)
             let skeleton = try MediaArchive(scope: scope, key: key, transport: WorkspaceMediaMappedTransport(mapping: [:], files: files))
             let logical = try skeleton.logicalObjectIDs(plan)
+            try requireNewPlan(plan)
             let ids = try await files.reserve(logical.count + 2)
             guard ids.count == logical.count + 2, Set(ids).count == ids.count,
                   ids.allSatisfy(PackDrive.validDriveID) else { throw WorkspaceIssue.invalid }
@@ -191,6 +193,7 @@ final class WorkspaceMediaBackupController {
             let record = Pending(rootID: ids[logical.count], keyID: ids[logical.count + 1],
                                  subject: files.subject, clientID: files.clientID, catalog: catalog, plan: plan)
             try Self.requireNoRestoreRequest(in: trial)
+            try requireNewPlan(plan)
             try Self.writePrivate(key.withUnsafeBytes { Data($0) }, at: directory.appendingPathComponent("key"))
             try Self.writePrivate(JSONEncoder().encode(record), at: directory.appendingPathComponent("pending"))
             try Self.syncDirectory(directory)
@@ -207,19 +210,83 @@ final class WorkspaceMediaBackupController {
     }
 
     func pendingPlans() throws -> [UUID] {
+        let work = pendingWork()
+        guard work.allowsNewPlan else { throw WorkspaceIssue.unavailable }
+        return work.actions.map(\.id)
+    }
+
+    func pendingWork() -> PendingWork {
+        do { return try scanPending() }
+        catch { return PendingWork(actions: [], uncertain: true) }
+    }
+
+    private func requireNewPlan(_ own: MediaArchive.Plan? = nil) throws {
+        // Only disregard the directory created by this prepare call, and only
+        // while the new plan has not been published locally. Never infer a
+        // clean inventory from a damaged ticket or a failed directory read.
+        let work = try scanPending(excluding: own?.id)
+        guard work.allowsNewPlan else { throw WorkspaceIssue.unavailable }
+        guard let own else { return }
+        let selected = Set(own.assets.map(\.sha256))
+        for action in work.actions where action.verifyOnly {
+            let pending = try readPending(action.id)
+            guard selected.isDisjoint(with: pending.plan.assets.map(\.sha256))
+            else { throw WorkspaceIssue.unavailable }
+        }
+    }
+
+    private nonisolated static func exists(_ url: URL) throws -> Bool {
+        var info = stat()
+        if lstat(url.path, &info) == 0 { return true }
+        guard errno == ENOENT else { throw WorkspaceIssue.unavailable }
+        return false
+    }
+
+    private func scanPending(excluding own: UUID? = nil) throws -> PendingWork {
         try Self.privateDirectory(trial, create: false)
-        // Checking a blank trial must not create Agents or a media folder,
-        // either of which changes the launcher's full-restore eligibility.
-        guard FileManager.default.fileExists(atPath: root.path) else { return [] }
-        try Self.privateDirectory(root.deletingLastPathComponent(), create: false)
+        // A genuine absence is normal in an untouched trial. Fail closed on
+        // a non-directory parent, a dangling link or an inaccessible root.
+        let parent = root.deletingLastPathComponent()
+        guard parent.path == trial.path || parent.deletingLastPathComponent().path == trial.path
+        else { throw WorkspaceIssue.invalid }
+        guard try Self.exists(parent) else { return .init(actions: []) }
+        try Self.privateDirectory(parent, create: false)
+        guard try Self.exists(root) else { return .init(actions: []) }
         try Self.privateDirectory(root, create: false)
         let candidates = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
-        return candidates.prefix(500).compactMap { item in
+        // Unrelated cache entries and previously confirmed plans must not
+        // consume the bounded budget for opening pending records. If either
+        // budget is reached, do not present a partial count as exhaustive.
+        var work = PendingWork(actions: [])
+        var checked = 0, opened = 0
+        for item in candidates {
             guard let id = UUID(uuidString: item.lastPathComponent),
-                  let pending = try? readPending(id), pending.subject == files.subject,
-                  !FileManager.default.fileExists(atPath: item.appendingPathComponent("completed").path) else { return nil }
-            return id
-        }.sorted { $0.uuidString < $1.uuidString }
+                  id.uuidString == item.lastPathComponent else { continue }
+            guard checked < 5_000 else { work.limited = true; break }
+            checked += 1
+            if id == own { continue }
+            do {
+                try Self.privateDirectory(item, create: false)
+                let done = item.appendingPathComponent("completed")
+                if try Self.exists(done) {
+                    guard try Self.readLocal(done, limit: 9) == Data("confirmed".utf8)
+                    else { throw WorkspaceIssue.invalid }
+                    continue
+                }
+                guard opened < 500 else { work.limited = true; break }
+                opened += 1
+                let record = try decodePending(id)
+                guard record.subject == files.subject, record.clientID == files.clientID,
+                      record.catalog.workspace == origin else { continue }
+                work.actions.append(PendingAction(id: id, verifyOnly: Self.possiblySubmitted(item)))
+            } catch {
+                // Other valid plans can still be inspected. Never expose a
+                // damaged record's ID or count it as resumable.
+                work.uncertain = true
+            }
+        }
+        work.actions.sort { $0.id.uuidString < $1.id.uuidString }
+        return work
     }
 
     private func ensureRoot() throws {
@@ -231,21 +298,90 @@ final class WorkspaceMediaBackupController {
     }
 
     private func readPending(_ id: UUID) throws -> Pending {
+        let pending = try decodePending(id)
+        guard pending.subject == files.subject, pending.clientID == files.clientID,
+              pending.catalog.workspace == origin else { throw WorkspaceIssue.invalid }
+        return pending
+    }
+
+    private func decodePending(_ id: UUID) throws -> Pending {
         let folder = root.appendingPathComponent(id.uuidString, isDirectory: true)
         try Self.privateDirectory(folder, create: false)
         let content = try Self.readLocal(folder.appendingPathComponent("pending"), limit: Self.recordMax)
         let pending = try JSONDecoder().decode(Pending.self, from: content)
-        guard pending.subject == files.subject, pending.clientID == files.clientID,
-              pending.plan.id == id, pending.catalog.archive == id,
-              pending.catalog.workspace == origin, pending.plan.assets.allSatisfy({ $0.approvedSelection == id })
+        let checked = try MediaArchive.Plan(id: id, assets: pending.plan.assets)
+        guard !pending.subject.isEmpty, !pending.clientID.isEmpty,
+              pending.plan == checked, pending.catalog.archive == id,
+              PackDrive.validDriveID(pending.rootID), PackDrive.validDriveID(pending.keyID),
+              pending.rootID != pending.keyID, checked.assets.allSatisfy({ $0.approvedSelection == id })
         else { throw WorkspaceIssue.invalid }
+        try validate(pending.catalog, for: Item(id: pending.rootID, archive: id,
+            workspace: pending.catalog.workspace, keyID: pending.keyID))
         return pending
     }
 
+    // A local stop sign, never evidence of a successful write. Absence of
+    // remote objects after this point cannot authorize another submission.
+    private nonisolated static func possiblySubmitted(_ folder: URL) -> Bool {
+        for name in ["catalog-attempt", "completed"] {
+            var info = stat()
+            if lstat(folder.appendingPathComponent(name).path, &info) == 0 || errno != ENOENT { return true }
+        }
+        return false
+    }
+
+    struct PendingAction: Identifiable {
+        let id: UUID
+        let verifyOnly: Bool
+
+        var title: String {
+            (verifyOnly ? "只核对提交结果 " : "续传已批准备份 ") + String(id.uuidString.prefix(8))
+        }
+    }
+
+    struct PendingWork {
+        var actions: [PendingAction]
+        var limited = false
+        var uncertain = false
+        var allowsNewPlan: Bool { !limited && !uncertain }
+        var warning: String? {
+            if uncertain {
+                return "本机待处理记录未能完整核验。已暂停新备份；请保留原件，不要重复上传。检查磁盘和权限后，重新查看备份与待续传。"
+            }
+            if limited {
+                return "本机待处理列表只显示部分记录。已暂停新备份；未列出不代表已确认，请保留原件，不要重复上传。"
+            }
+            return nil
+        }
+        var verificationCount: Int { actions.filter(\.verifyOnly).count }
+        var resumableCount: Int { actions.count - verificationCount }
+    }
+
+    private nonisolated static func requireWritable(_ folder: URL, trial: URL, verifyOnly: Bool) throws {
+        try Task.checkCancellation()
+        try requireNoRestoreRequest(in: trial)
+        guard !verifyOnly, !possiblySubmitted(folder) else { throw WorkspaceIssue.unavailable }
+    }
+
+    private func visibleCatalog(_ item: Item) async throws -> [Item] {
+        let current = try await list()
+        guard current.filter({ $0.archive == item.archive && $0.workspace == item.workspace }) == [item]
+        else { throw WorkspaceIssue.unavailable }
+        return current
+    }
+
     func resume(_ id: UUID) async throws -> Item {
+        let receipt = try await resumeAndList(id)
+        return receipt.item
+    }
+
+    func resumeAndList(_ id: UUID, verifyOnly: Bool = false) async throws -> (item: Item, visible: [Item]) {
+        try Task.checkCancellation()
         try Self.requireNoRestoreRequest(in: trial)
         let folder = root.appendingPathComponent(id.uuidString, isDirectory: true)
         let pending = try readPending(id)
+        let readOnly = verifyOnly || Self.possiblySubmitted(folder)
+        if !readOnly { try requireNewPlan(pending.plan) }
         let secret = try Self.readLocal(folder.appendingPathComponent("key"), limit: 32)
         guard secret.count == 32 else { throw WorkspaceIssue.invalid }
         let key = SymmetricKey(data: secret)
@@ -254,7 +390,9 @@ final class WorkspaceMediaBackupController {
         let scope = try MediaArchive.Scope(accountSubject: files.subject, workspace: origin)
         let archive = try MediaArchive(scope: scope, key: key,
             transport: WorkspaceMediaMappedTransport(mapping: pending.catalog.mapping, files: files,
-                beforeCreate: { [trial] in try Self.requireNoRestoreRequest(in: trial) }))
+                beforeCreate: { [trial] in
+                    try Self.requireWritable(folder, trial: trial, verifyOnly: readOnly)
+                }))
         let addresses = try archive.logicalObjectIDs(pending.plan)
         guard Set(addresses) == Set(pending.catalog.mapping.keys) else { throw WorkspaceIssue.invalid }
         let plan = pending.plan
@@ -267,9 +405,12 @@ final class WorkspaceMediaBackupController {
         // A whole-file hash at the end of the V3 publisher is too late to
         // prevent off-device staging of a changed local source.
         try Self.requireNoRestoreRequest(in: trial)
+        // If still unlisted, avoid fetching up to 512 MiB to discover
+        // that fact. A listed result still has to prove its bytes and key.
+        if readOnly { _ = try await visibleCatalog(item) }
         try await archive.publish(plan, source: source)
         if try await files.read(id: item.keyID, limit: 32) == nil {
-            try Self.requireNoRestoreRequest(in: trial)
+            try Self.requireWritable(folder, trial: trial, verifyOnly: readOnly)
             try await files.create(id: item.keyID, data: secret, properties: [:])
         }
         guard try await files.read(id: item.keyID, limit: 32) == secret else { throw WorkspaceIssue.invalid }
@@ -277,21 +418,39 @@ final class WorkspaceMediaBackupController {
         let catalogBytes = try JSONEncoder().encode(pending.catalog)
         let catalogKey = catalogEncryptionKey(key, item: item)
         if try await files.read(id: item.id, limit: Self.recordMax) == nil {
-            try Self.requireNoRestoreRequest(in: trial)
+            try Self.requireWritable(folder, trial: trial, verifyOnly: readOnly)
             guard let sealed = try AES.GCM.seal(catalogBytes, using: catalogKey, authenticating: aad(item)).combined,
                   sealed.count <= Self.recordMax else { throw WorkspaceIssue.size }
+            try (files as? WorkspaceMediaDriveFiles)?.requireCurrentSession()
+            // Exclusive + durable before the last POST. Even a crash between
+            // this fence and handing the request to Drive leaves a read-only
+            // reconciliation, not a second submission or a success claim.
+            try Self.writePrivate(Data("v1".utf8), at: folder.appendingPathComponent("catalog-attempt"))
+            try Self.syncDirectory(folder)
+            try Self.requireNoRestoreRequest(in: trial)
             try await files.create(id: item.id, data: sealed, properties: [
                 "app": WorkspaceMediaDriveFiles.catalog, "kind": "media-root-v3",
                 "archive": item.archive.uuidString, "workspace": item.workspace.uuidString, "mediaKey": item.keyID
             ])
         }
         guard try await readCatalog(item, key: key) == pending.catalog else { throw WorkspaceIssue.invalid }
+        // Older pending plans can already have a readable catalog without
+        // a local stop sign. Preserve that evidence across this next await.
+        if !Self.possiblySubmitted(folder) {
+            try Self.writePrivate(Data("v1".utf8), at: folder.appendingPathComponent("catalog-attempt"))
+            try Self.syncDirectory(folder)
+        }
+        // A direct read by preallocated ID alone cannot establish that the
+        // recovery picker can find this publication. Require its exact row.
+        let visible = try await visibleCatalog(item)
+        try Task.checkCancellation()
+        try (files as? WorkspaceMediaDriveFiles)?.requireCurrentSession()
         try Self.requireNoRestoreRequest(in: trial)
         let complete = folder.appendingPathComponent("completed")
         if !FileManager.default.fileExists(atPath: complete.path) {
             try Self.writePrivate(Data("confirmed".utf8), at: complete)
         }
-        return item
+        return (item, visible)
     }
 
     func list() async throws -> [Item] {
