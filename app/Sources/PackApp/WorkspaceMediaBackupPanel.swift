@@ -11,8 +11,7 @@ struct WorkspaceMediaBackupPanel: View {
     let drive: PackDrive
 
     @State private var choices: [WorkspaceMediaBackupController.Choice] = []
-    @State private var pending: [UUID] = []
-    @State private var checkingOnly = Set<UUID>()
+    @State private var pending = WorkspaceMediaBackupController.PendingWork(actions: [])
     @State private var pendingSample: WorkspaceStagingReview.PendingSample?
     @State private var backups: [WorkspaceMediaBackupController.Item] = []
     @State private var preview: WorkspaceMediaRecoveryPreview?
@@ -57,14 +56,16 @@ struct WorkspaceMediaBackupPanel: View {
                     Button("核对后备份到此账号…") { approve = true }.disabled(task != nil)
                     Button("清除所选") { choices = [] }.disabled(task != nil)
                 }
-                if !checkingOnly.isEmpty {
-                    Text("有备份的提交结果未确认。不要重新选择上传。核对时只读取云端目录和分块，可能下载整份备份。")
+                if pending.limited {
+                    Text("本机待处理列表只显示部分记录。未列出不代表已确认，请保留原件，不要重复上传。")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if pending.verificationCount > 0 {
+                    Text("有 \(pending.verificationCount) 项备份的提交结果未确认。不要重新选择上传。核对时只读取云端目录和分块，可能下载整份备份。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                ForEach(pending, id: \.self) { id in
-                    let verify = checkingOnly.contains(id)
-                    Button((verify ? "只核对提交结果 " : "续传已批准备份 ") + String(id.uuidString.prefix(8))) {
-                        run(controller) { try await finish($0, id: id, verifyOnly: verify) }
+                ForEach(pending.actions) { action in
+                    Button(action.title) {
+                        run(controller) { try await finish($0, id: action.id, verifyOnly: action.verifyOnly) }
                     }.disabled(task != nil)
                 }
                 ForEach(backups) { item in
@@ -162,7 +163,7 @@ struct WorkspaceMediaBackupPanel: View {
 
     private func clear() {
         task?.cancel()
-        approve = false; restore = nil; choices = []; pending = []; checkingOnly = []; backups = []
+        approve = false; restore = nil; choices = []; pending = .init(actions: []); backups = []
         pendingSample = nil
         preview = nil; recovered = nil; status = ""
     }
@@ -211,15 +212,15 @@ struct WorkspaceMediaBackupPanel: View {
               drive.renewal === active.renewal else { return }
         backups = receipt.visible
         do { try refreshPending(controller) }
-        catch { pending = []; checkingOnly = []; pendingSample = nil }
+        catch { pending = .init(actions: []); pendingSample = nil }
         status = "已核对备份内容，当前账号的云端目录可见。"
     }
 
     private func refreshPending(_ controller: WorkspaceMediaBackupController) throws {
-        pending = try controller.pendingPlans()
-        checkingOnly = Set(pending.filter { controller.requiresVerification($0) })
-        if let destination = WorkspaceMediaBackupController.trialID(session.id) {
-            pendingSample = .init(epoch: drive.identity.epoch, destination: destination, count: pending.count)
+        pending = try controller.pendingWork()
+        pendingSample = nil
+        if !pending.limited, let destination = WorkspaceMediaBackupController.trialID(session.id) {
+            pendingSample = .init(epoch: drive.identity.epoch, destination: destination, count: pending.resumableCount)
         }
     }
 
@@ -240,11 +241,10 @@ struct WorkspaceMediaBackupPanel: View {
                       let active = PackGoogleAccount.shared.drive, drive.identity.matchesSession(active.identity),
                       drive.renewal === active.renewal else { return }
                 pendingSample = nil
-                pending = (try? controller.pendingPlans()) ?? []
-                checkingOnly = Set(pending.filter { controller.requiresVerification($0) })
-                status = checkingOnly.isEmpty
+                pending = (try? controller.pendingWork()) ?? .init(actions: [])
+                status = pending.verificationCount == 0
                     ? "操作未确认。请核对同一账号和待续传列表，现有文件未被覆盖。"
-                    : "提交结果待核对。请用原备份核对，不要重新上传。"
+                    : "操作未确认。待核对的备份请按原编号核对，不要重新上传。"
             }
         }
     }

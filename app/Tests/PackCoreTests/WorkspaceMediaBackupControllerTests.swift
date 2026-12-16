@@ -17,6 +17,7 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         var reserved = Set<String>()
         var creates = 0
         var posts = 0
+        var disconnectBeforePost: Int?
         var allocations = 0
         var authorizeReads = true
         var objectReads = 0
@@ -69,6 +70,7 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
             case "/upload/drive/v3/files":
                 posts += 1
                 XCTAssertEqual(request.httpMethod, "POST")
+                if posts == disconnectBeforePost { throw URLError(.networkConnectionLost) }
                 XCTAssertEqual(query["uploadType"], "multipart")
                 let raw = try XCTUnwrap(request.httpBody)
                 let boundary = try XCTUnwrap(request.value(forHTTPHeaderField: "Content-Type")?.components(separatedBy: "boundary=").last)
@@ -260,7 +262,7 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         }
         let source = reopen()
         let id = try await source.prepare(source.review([input]))
-        XCTAssertFalse(source.requiresVerification(id))
+        XCTAssertEqual(try source.pendingWork().resumableCount, 1)
         let complete = stash.appendingPathComponent(id.uuidString).appendingPathComponent("completed")
         pager.pages = [try pager.page()] // Direct GET succeeds, but the picker can't find it.
         do {
@@ -275,15 +277,36 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         let visible = try pager.page([row])
         let other = PackDrive.File(id: UUID().uuidString, name: row.name,
                                    appProperties: real.value, createdTime: nil)
-        func held(_ pages: [Data], only: Bool = false) async throws {
+        enum Pause: Equatable { case unavailable, incomplete, offline, cancelled, missingObject }
+        func held(_ pages: [Data], only: Bool = false, reason: Pause = .unavailable) async throws {
             let reopened = reopen()
-            XCTAssertTrue(reopened.requiresVerification(id))
+            let work = try reopened.pendingWork()
+            XCTAssertEqual(work.verificationCount, 1)
+            XCTAssertEqual(work.resumableCount, 0)
+            let action = try XCTUnwrap(work.actions.first)
+            XCTAssertEqual(action.id, id)
+            XCTAssertTrue(action.verifyOnly)
+            XCTAssertTrue(action.title.hasPrefix("只核对提交结果 "))
             pager.cursors = []
             pager.pages = pages
             do {
                 _ = try await reopened.resumeAndList(id, verifyOnly: only)
                 XCTFail("unknown publication must stay pending")
-            } catch {}
+            } catch WorkspaceIssue.unavailable {
+                XCTAssertTrue(reason == .unavailable || reason == .missingObject)
+            } catch {
+                switch reason {
+                case .unavailable: throw error
+                case .incomplete:
+                    XCTAssertEqual(error as? GoogleConnectionError, .drive)
+                case .offline:
+                    XCTAssertEqual((error as? URLError)?.code, .networkConnectionLost)
+                case .cancelled:
+                    XCTAssertTrue(error is CancellationError)
+                case .missingObject:
+                    XCTAssertEqual(error as? WorkspaceLargeMediaArchive.Issue, .missing)
+                }
+            }
             XCTAssertFalse(fm.fileExists(atPath: complete.path))
             XCTAssertEqual(try reopened.pendingPlans(), [id])
             XCTAssertEqual(cloud.posts, 4, "not even a rejected POST is permitted")
@@ -293,15 +316,15 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         }
         try await held([pager.page([other])])
         try await held([pager.page([row, other])])
-        try await held([pager.page([row], incomplete: true)])
+        try await held([pager.page([row], incomplete: true)], reason: .incomplete)
         try await held([visible, pager.page()]) // vanished during byte verification
         pager.afterPage = { if $0 == 2 { sameTrial = false } }
         try await held([visible, visible], only: true)
         sameTrial = true
         pager.afterPage = { if $0 == 2 { throw URLError(.networkConnectionLost) } }
-        try await held([visible, visible])
+        try await held([visible, visible], reason: .offline)
         pager.afterPage = { if $0 == 2 { throw CancellationError() } }
-        try await held([visible, visible])
+        try await held([visible, visible], reason: .cancelled)
         pager.afterPage = nil
 
         // A stale directory result can't authorize recreating any lost
@@ -310,7 +333,7 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
             let url = cloud.folder.appendingPathComponent(object)
             let heldBack = root.appendingPathComponent("temporarily-absent")
             try fm.moveItem(at: url, to: heldBack)
-            try await held([visible])
+            try await held([visible], reason: .missingObject)
             try fm.moveItem(at: heldBack, to: url)
         }
 
@@ -328,6 +351,58 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         XCTAssertEqual(cloud.allocations, 1)
         XCTAssertEqual(try Data(contentsOf: input), original)
         print("PASS media discovery: hidden, partial, switched trial and missing objects held; exact list recovered after reopen; repeat POSTs 0")
+    }
+
+    func testUncertainRootDoesNotTurnIntoAResumableUploadWhenNothingArrived() async throws {
+        let root = try directory(FileManager.default.temporaryDirectory, UUID().uuidString)
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let trial = try directory(root, "trial")
+        let origin = UUID()
+        let cloud = try DriveFixture(root.appendingPathComponent("appData"))
+        let a = root.appendingPathComponent("opaque-a.mp4")
+        let b = root.appendingPathComponent("opaque-b.mp4")
+        try Data(repeating: 1, count: 256).write(to: a)
+        try Data(repeating: 2, count: 256).write(to: b)
+        func reopen() -> WorkspaceMediaBackupController {
+            WorkspaceMediaBackupController(files: cloud.client(), origin: origin,
+                root: trial.appendingPathComponent("media", isDirectory: true), trial: trial,
+                checkContent: { _, _ in })
+        }
+        let original = reopen()
+        let first = try await original.prepare(original.review([a]))
+        let second = try await original.prepare(original.review([b]))
+        cloud.disconnectBeforePost = 4 // The final catalog never reaches the fixture store.
+        do {
+            _ = try await original.resumeAndList(first)
+            XCTFail("a failed request must not confirm")
+        } catch let error as URLError { XCTAssertEqual(error.code, .networkConnectionLost) }
+        let next = reopen()
+        // Completed and unrelated entries cannot hide actual pending work
+        // by exhausting the 500-record decode allowance.
+        let media = trial.appendingPathComponent("media", isDirectory: true)
+        for _ in 0..<501 {
+            let previous = try directory(media, UUID().uuidString)
+            try Data("confirmed".utf8).write(to: previous.appendingPathComponent("completed"))
+        }
+        let work = try next.pendingWork()
+        XCTAssertFalse(work.limited)
+        XCTAssertEqual(work.resumableCount, 1)
+        XCTAssertEqual(work.verificationCount, 1)
+        XCTAssertEqual(work.actions.filter(\.verifyOnly).map(\.id), [first])
+        XCTAssertEqual(work.actions.filter { !$0.verifyOnly }.map(\.id), [second])
+        do {
+            // Even a stale 'resume' button is constrained by the saved stop.
+            _ = try await next.resumeAndList(first, verifyOnly: false)
+            XCTFail("no cloud row must remain unconfirmed")
+        } catch WorkspaceIssue.unavailable {}
+        XCTAssertEqual(cloud.posts, 4)
+        XCTAssertEqual(cloud.creates, 3)
+        XCTAssertEqual(cloud.allocations, 2)
+        XCTAssertEqual(try next.pendingWork().verificationCount, 1)
+        for _ in 0..<501 { _ = try directory(media, UUID().uuidString) }
+        XCTAssertTrue(try next.pendingWork().limited)
+        XCTAssertEqual(cloud.posts, 4)
+        print("PASS media mixed pending: 1 uncertain, 1 resumable despite 501 completed; scan cap signaled; stale action did not submit")
     }
 
     func testTwoWorkspaceSelected65MiBBackupResumeAndVerifiedRecovery() async throws {
@@ -386,7 +461,8 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
             XCTFail("first lost ACK cannot report success")
         } catch DriveFixture.Fault.lostACK {}
         XCTAssertEqual(cloud.creates, 4)
-        XCTAssertFalse(picker.requiresVerification(id), "a partial chunk upload can still resume")
+        XCTAssertEqual(try picker.pendingWork().resumableCount, 1, "a partial chunk upload can still resume")
+        XCTAssertTrue(try XCTUnwrap(picker.pendingWork().actions.first).title.hasPrefix("续传已批准备份 "))
         let notPublished = try await picker.list()
         XCTAssertTrue(notPublished.isEmpty)
 
@@ -406,7 +482,7 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
             XCTFail("lost catalog ACK cannot report confirmation")
         } catch DriveFixture.Fault.lostACK {}
         XCTAssertEqual(cloud.creates, 68)
-        XCTAssertTrue(source().requiresVerification(id), "a lost root ACK is now a read-only check")
+        XCTAssertEqual(try source().pendingWork().verificationCount, 1, "a lost root ACK is now a read-only check")
         let previousPosts = cloud.posts
         let published = try await source().resume(id)
         XCTAssertEqual(cloud.creates, 68)

@@ -207,19 +207,37 @@ final class WorkspaceMediaBackupController {
     }
 
     func pendingPlans() throws -> [UUID] {
+        try pendingWork().actions.map(\.id)
+    }
+
+    func pendingWork() throws -> PendingWork {
         try Self.privateDirectory(trial, create: false)
         // Checking a blank trial must not create Agents or a media folder,
         // either of which changes the launcher's full-restore eligibility.
-        guard FileManager.default.fileExists(atPath: root.path) else { return [] }
+        guard FileManager.default.fileExists(atPath: root.path) else { return .init(actions: []) }
         try Self.privateDirectory(root.deletingLastPathComponent(), create: false)
         try Self.privateDirectory(root, create: false)
         let candidates = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
-        return candidates.prefix(500).compactMap { item in
+        // Unrelated cache entries and previously confirmed plans must not
+        // consume the bounded budget for opening pending records. If either
+        // budget is reached, do not present a partial count as exhaustive.
+        var work = PendingWork(actions: [])
+        var checked = 0, opened = 0
+        for item in candidates {
             guard let id = UUID(uuidString: item.lastPathComponent),
-                  let pending = try? readPending(id), pending.subject == files.subject,
-                  !FileManager.default.fileExists(atPath: item.appendingPathComponent("completed").path) else { return nil }
-            return id
-        }.sorted { $0.uuidString < $1.uuidString }
+                  id.uuidString == item.lastPathComponent else { continue }
+            guard checked < 5_000 else { work.limited = true; break }
+            checked += 1
+            guard (try? Self.privateDirectory(item, create: false)) != nil,
+                  !FileManager.default.fileExists(atPath: item.appendingPathComponent("completed").path)
+            else { continue }
+            guard opened < 500 else { work.limited = true; break }
+            opened += 1
+            guard (try? readPending(id)) != nil else { continue }
+            work.actions.append(PendingAction(id: id, verifyOnly: Self.possiblySubmitted(item)))
+        }
+        work.actions.sort { $0.id.uuidString < $1.id.uuidString }
+        return work
     }
 
     private func ensureRoot() throws {
@@ -252,8 +270,20 @@ final class WorkspaceMediaBackupController {
         return false
     }
 
-    func requiresVerification(_ id: UUID) -> Bool {
-        Self.possiblySubmitted(root.appendingPathComponent(id.uuidString, isDirectory: true))
+    struct PendingAction: Identifiable {
+        let id: UUID
+        let verifyOnly: Bool
+
+        var title: String {
+            (verifyOnly ? "只核对提交结果 " : "续传已批准备份 ") + String(id.uuidString.prefix(8))
+        }
+    }
+
+    struct PendingWork {
+        var actions: [PendingAction]
+        var limited = false
+        var verificationCount: Int { actions.filter(\.verifyOnly).count }
+        var resumableCount: Int { actions.count - verificationCount }
     }
 
     private nonisolated static func requireWritable(_ folder: URL, trial: URL, verifyOnly: Bool) throws {

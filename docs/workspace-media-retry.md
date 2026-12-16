@@ -15,4 +15,5 @@
 - 只核对不会创建或覆盖 Drive 文件。它先找目录，再逐块比对原批准的内容、密钥和目录，完成时再次用恢复入口相同的列表检查，可能读回整份备份。只有物理文件 ID、备份、工作区和密钥 ID 都一致且没有同工作区同备份的歧义，才在本机记录成功。已核对不代表另一台 Mac 已恢复，也不担保之后没有变化。
 - 目录的直接读取即使成功，也不能代替列表确认。[Drive 列表](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/list)明确报告搜索不完整、物理 ID 重复、翻页标记为空或重复、连续翻页超出本次预算时会停止。普通目录最多 200 页，版本目录最多 400 页，原有条数上限不变；稀疏列表也可能触及页数上限。重新核对从第一页开始，允许同名的不同文件。未报告不完整不等于已证明历史齐全。
 - 如果在本机标记落盘之后、网络请求送达之前退出，云端可能不存在这项记录。此时不会假设成功或自动补发。保留原件及本机计划，先核对再决定是否另建备份。旧版没有该标记的计划无法倒推以往的提交状态；不要手动移除核对记录。
+- 本机单次最多检查 5,000 个规范编号目录、打开 500 份未完成计划。已完成计划不占 500 份解析上限；达到限制且还有候选时显示列表不完整，不把待续传数字当总数。这个列表不能证明所有旧计划存在或完整。
 - 云端夹具：`WorkspaceMediaBackupControllerTests` 的 `testMediaCommitWaitsForVisibleCatalogAndRechecksWithoutPosting`、`testDriveTraversalRejectsPartialListsButKeepsPhysicalCopies` 和 65 MiB 断点测试。只使用合成数据和替代 HTTP 交换，不含真实 Google 或双机验收。
