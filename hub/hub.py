@@ -3734,9 +3734,25 @@ def build_server():
             conn.close()
 
     @mcp.tool
+    def room_team_launch_status(room_id: int, operation_id: str, expected_hub_id: str = "",
+                                expected_actor_id: int = 0) -> dict:
+        """Read the original room launch number; never sends or authorizes any task."""
+        me = authenticate()
+        require(me)
+        if _is_external(me) or not room_team.administrator(me):
+            raise ValueError("forbidden: room owner or dispatcher required")
+        conn = db()
+        try:
+            conn.execute("BEGIN")
+            return room_team.dispatch_status(conn, me, room_id, operation_id, expected_hub_id, expected_actor_id)
+        finally:
+            conn.close()
+
+    @mcp.tool
     def room_team_launch(room_id: int, title: str, brief: str, lanes: list[dict],
                          operation_id: str, delegate: bool = False, reviewer: dict | None = None,
-                         api_members: list[str] | None = None, resume: dict | None = None) -> dict:
+                         api_members: list[str] | None = None, resume: dict | None = None,
+                         expected_hub_id: str = "", expected_actor_id: int = 0) -> dict:
         """Assign parallel work in a selected room. Optionally authorize the first assignee to form one subteam."""
         me = authenticate()
         require(me)
@@ -3747,6 +3763,9 @@ def build_server():
         conn = db()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            if expected_hub_id or expected_actor_id:
+                pinned = room_team.dispatch_scope(conn, me, room_id)
+                room_team.guard_dispatch_scope(pinned, expected_hub_id, expected_actor_id)
             request = ["launch", room_id, title, brief, lanes, delegate, reviewer]
             if api_members:
                 request.append(sorted(api_members))

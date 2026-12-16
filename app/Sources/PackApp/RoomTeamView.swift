@@ -103,6 +103,10 @@ private struct RoomTeamComposer: View {
     @State private var uncertain = false
     @State private var operation = UUID()
     @State private var error = ""
+    @State private var recoveryReady = false
+    @State private var recoveryUnavailable = false
+    @State private var pendingDispatch: RoomTeamPendingDispatch?
+    @State private var reconciledIDs: [Int]?
 
     private func target(_ member: PackRoomTeam.Member) -> RoomAPITarget? {
         guard transfer == nil, member.localAPI, member.accessMode != "readonly", !agents.pricingStorageUnavailable,
@@ -148,8 +152,12 @@ private struct RoomTeamComposer: View {
             && draftPlan.reviewChosen(brief: brief, lanes: lanes, reviewer: reviewer)
     }
 
+    private var trialRecoveryBlocked: Bool {
+        state.mediaTrialSession != nil && (!recoveryReady || recoveryUnavailable || pendingDispatch != nil || uncertain)
+    }
+
     private var ready: Bool {
-        !busy && planReady && (transfer == nil || (google.drive?.identity.subject == subject
+        !busy && !trialRecoveryBlocked && planReady && (transfer == nil || (google.drive?.identity.subject == subject
             && (transfer?.items.last?.review != true || !reviewer.isEmpty))) && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !brief.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && (selectedAPIs.isEmpty || approved)
@@ -171,12 +179,13 @@ private struct RoomTeamComposer: View {
             HStack {
                 Text("群内分工").font(.headline)
                 Button("跨 Mac 交接…") { showTransfer = true }
-                    .disabled(busy || uncertain || transfer != nil || !title.isEmpty || !brief.isEmpty
+                    .disabled(busy || uncertain || trialRecoveryBlocked || transfer != nil || !title.isEmpty || !brief.isEmpty
                               || !names.isEmpty || lanes.contains { !$0.work.isEmpty })
                 Spacer()
                 Button("关闭") { dismiss() }.disabled(busy)
             }
             if !error.isEmpty { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+            if state.mediaTrialSession != nil && trialRecoveryBlocked { recoveryPanel }
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     if let transfer {
@@ -209,7 +218,7 @@ private struct RoomTeamComposer: View {
                     }
                 }
             }
-            if !eligible.isEmpty {
+            if !eligible.isEmpty && !trialRecoveryBlocked {
                 HStack {
                     Spacer()
                     Button(uncertain ? "核对并重试同一次派发" : "派发给所选 AI") { submit() }
@@ -235,6 +244,7 @@ private struct RoomTeamComposer: View {
             }
         }
         .task { if team.members.contains(where: \.localAPI) { await agents.refresh() } }
+        .task(id: state.collaborationScope) { loadRecovery() }
         .onChange(of: selectedAPIs) { _, _ in approved = false }
         .onChange(of: budget) { _, _ in approved = false }
     }
@@ -401,7 +411,7 @@ private struct RoomTeamComposer: View {
                 Toggle("允许第一位执行成员从本群名单建立一个任务子群", isOn: $delegate)
             }
         }
-        .disabled(busy || uncertain)
+        .disabled(busy || uncertain || trialRecoveryBlocked)
     }
 
     private func backupChoices(for lane: PackRoomWorkItem,
@@ -418,6 +428,75 @@ private struct RoomTeamComposer: View {
         return eligible.filter { candidate in
             candidate.name != primary.name && candidate.kind != "external"
                 && candidate.provider?.isEmpty == false && !reserved.contains(candidate.name)
+        }
+    }
+
+    private var recoveryPanel: some View {
+        GroupBox("原派发待核对 · 已阻止新派发") {
+            VStack(alignment: .leading, spacing: 6) {
+                if let pendingDispatch {
+                    Text("提交编号 \(pendingDispatch.operationKey.prefix(8))…")
+                    if let reconciledIDs, !reconciledIDs.isEmpty {
+                        Text("原 Hub 已记录任务 \(reconciledIDs.map { "#\($0)" }.joined(separator: "、"))。请在原房间任务板查看。")
+                        Button("确认原批次已记录，解除保护") { inspectPending(acknowledge: true) }.disabled(busy)
+                    } else if reconciledIDs != nil {
+                        Text("未查到可靠回执。暂时查不到不代表没有派发，请勿重发。")
+                    }
+                    if pendingDispatch.scope.roomID == team.id {
+                        Button("只读核对原提交") { inspectPending(acknowledge: false) }
+                            .disabled(busy || state.agentReplyTarget()?.roomID != team.id)
+                    } else {
+                        Text("请回到原来的 Hub 和房间，再只读核对。")
+                    }
+                } else if recoveryUnavailable {
+                    Text("无法确认本机记录。请保留原目录，不要重复派发。")
+                    Button("重新读取本机状态") { loadRecovery() }.disabled(busy)
+                } else if uncertain {
+                    Text("未确认原派发，不会自动重发。请回原房间核对任务。")
+                    Button("重新读取本机状态") { loadRecovery() }.disabled(busy)
+                } else {
+                    Text("正在读取本机的派发保护记录…")
+                }
+            }
+            .font(.callout)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func loadRecovery() {
+        reconciledIDs = nil
+        do {
+            pendingDispatch = try state.localRoomTeamPendingDispatch()
+            recoveryUnavailable = false
+        } catch {
+            pendingDispatch = nil
+            recoveryUnavailable = true
+        }
+        recoveryReady = true
+    }
+
+    private func inspectPending(acknowledge: Bool) {
+        guard !busy, let pendingDispatch else { return }
+        busy = true
+        error = ""
+        Task {
+            defer { busy = false }
+            do {
+                if acknowledge {
+                    guard let reconciledIDs, !reconciledIDs.isEmpty else { return }
+                    try await state.acknowledgeRoomTeamPendingDispatch(pendingDispatch, observedIDs: reconciledIDs)
+                    // Empty the old draft; acknowledging it does not queue a new batch.
+                    title = ""; brief = ""; reviewer = ""; lanes = [.init()]
+                    approved = false; delegate = false; transfer = nil; subject = ""
+                    draftPlan = nil; draftTarget = nil; operation = UUID(); uncertain = false
+                    loadRecovery()
+                } else {
+                    reconciledIDs = try await state.readRoomTeamPendingDispatch(pendingDispatch)
+                }
+            } catch {
+                reconciledIDs = nil
+                error = "未确认原提交。请检查原 Hub、房间和登录状态；派发保护仍在。"
+            }
         }
     }
 
@@ -453,7 +532,10 @@ private struct RoomTeamComposer: View {
                 uncertain = false
                 dismiss()
             } catch HubError.toolError(let detail) {
-                if uncertain {
+                if state.mediaTrialSession != nil {
+                    error = "操作未确认。请核对原房间任务；不会重新派发。"
+                    loadRecovery()
+                } else if uncertain {
                     error = "上一次派发仍待核对。请返回原连接后用这个提交编号重试。"
                 } else {
                     error = detail
@@ -461,7 +543,11 @@ private struct RoomTeamComposer: View {
                 }
             } catch {
                 uncertain = true
-                self.error = "派发回执暂未确认。可使用同一提交编号重试。"
+                if state.mediaTrialSession != nil {
+                    loadRecovery()
+                    if pendingDispatch == nil && !recoveryUnavailable { uncertain = false }
+                    self.error = "派发未确认。请核对原任务；不会自动重新派发。"
+                } else { self.error = "派发回执暂未确认。可使用同一提交编号重试。" }
             }
         }
     }

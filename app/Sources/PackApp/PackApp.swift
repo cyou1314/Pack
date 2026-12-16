@@ -1195,15 +1195,41 @@ final class AppState: ObservableObject {
             }
             arguments["resume"] = ["memory": transfer.memory, "checkpoints": transfer.items.map(\.checkpoint)] as [String: Any]
         }
+        let recovery = mediaTrialSession.map { RoomTeamDispatchRecovery(session: $0) }
+        if recovery != nil {
+            func valid(_ text: String, max: Int) -> Bool {
+                !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && text.utf8.count <= max && !text.utf8.contains(0)
+            }
+            guard valid(title, max: 180), valid(brief, max: 6000),
+                  work.allSatisfy({ valid($0.work, max: 3000) }),
+                  reviewer.map({ valid($0.work, max: 3000) }) ?? true else {
+                throw HubError.toolError("请将标题、目标或分工缩短后再派发。")
+            }
+        }
         let generation = clientGeneration
         if !workers.isEmpty {
             arguments["api_members"] = workers.map { $0.target.binding.memberName }
         }
-        let response = try await client.call(name: "room_team_launch", args: arguments)
+        var pending: RoomTeamPendingDispatch?
+        if let recovery {
+            pending = try await recovery.reserve(client: client, roomID: roomID, operationID: operation) {
+                self.collaborationScope == scope && self.mediaTrialSession == recovery.session
+            }
+        }
+        let response: [String: Any]
+        if let pending {
+            guard scope == collaborationScope else { throw RoomTeamDispatchRecovery.Problem.stale }
+            // No generic transport retry for an ambiguous trial group send.
+            response = try await client.roomWorkerCall("room_team_launch", pending.pin(arguments))
+        } else {
+            response = try await client.call(name: "room_team_launch", args: arguments)
+        }
         guard scope == collaborationScope else {
             throw HubError.badResponse("Team operation receipt could not be verified")
         }
         let taskIDs = try dispatch.taskIDs(response)
+        if let pending, let recovery { try recovery.clear(pending) }
         let batch = RoomAPIBatch(operation: operation, roomID: roomID, title: title, brief: brief,
                                  budget: budget, deadline: Date().addingTimeInterval(7200))
         let items = work + (reviewer.map { [$0] } ?? [])
@@ -1223,6 +1249,36 @@ final class AppState: ObservableObject {
             }
         }
         return taskIDs
+    }
+
+    func localRoomTeamPendingDispatch() throws -> RoomTeamPendingDispatch? {
+        guard let session = mediaTrialSession else { return nil }
+        return try RoomTeamDispatchRecovery(session: session).pending()
+    }
+
+    func readRoomTeamPendingDispatch(_ pending: RoomTeamPendingDispatch) async throws -> [Int] {
+        guard let session = mediaTrialSession, let target = agentReplyTarget(), let client,
+              target.roomID == pending.scope.roomID,
+              try RoomTeamDispatchRecovery(session: session).pending() == pending else {
+            throw RoomTeamDispatchRecovery.Problem.stale
+        }
+        let observation = try await RoomTeamDispatchRecovery.lookup(client: client, roomID: target.roomID,
+            operationID: pending.operationID, pin: pending)
+        guard agentReplyTarget() == target, mediaTrialSession == session else {
+            throw RoomTeamDispatchRecovery.Problem.stale
+        }
+        return observation.taskIDs
+    }
+
+    func acknowledgeRoomTeamPendingDispatch(_ pending: RoomTeamPendingDispatch, observedIDs: [Int]) async throws {
+        guard !observedIDs.isEmpty, let session = mediaTrialSession, let context = agentReplyTarget() else {
+            throw RoomTeamDispatchRecovery.Problem.unresolved
+        }
+        let verified = try await readRoomTeamPendingDispatch(pending)
+        guard observedIDs == verified, mediaTrialSession == session, agentReplyTarget() == context else {
+            throw RoomTeamDispatchRecovery.Problem.stale
+        }
+        try RoomTeamDispatchRecovery(session: session).clear(pending)
     }
 
     private func canArchive(_ name: String) -> Bool {

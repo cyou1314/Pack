@@ -73,7 +73,7 @@ async def main():
     # ---------- 工具面 ----------
     entries = await tools_of(disp)
     tools = [tool.name for tool in entries]
-    check("工具数 88", len(tools) == 88 and len(set(tools)) == 88, f"got {len(tools)}")
+    check("工具数 89", len(tools) == 89 and len(set(tools)) == 89, f"got {len(tools)}")
     entry = next((tool for tool in entries if tool.name == "room_team_progress"), None)
     schema = entry.inputSchema if entry else {}
     fields = schema.get("properties", {})
@@ -109,6 +109,18 @@ async def main():
           and observed.get("progress", {}).get("dispatch") == "not_claimed")
     denied = await call_err(absent, "room_team_progress", room_id=progress_id, task_id=progress_task)
     check("同房执行者不能读取群主协作恢复视图", "room owner or dispatcher" in denied)
+    status_entry = next((tool for tool in entries if tool.name == "room_team_launch_status"), None)
+    status_schema = status_entry.inputSchema if status_entry else {}
+    check("原派发核对无正文或付费参数",
+          set(status_schema.get("required", [])) == {"room_id", "operation_id"}
+          and set(status_schema.get("properties", {})) == {
+              "room_id", "operation_id", "expected_hub_id", "expected_actor_id"})
+    original = await call(disp, "room_team_launch_status", room_id=progress_id, operation_id="ab"*16)
+    check("原编号只读返回已记录工作项",
+          original.get("observed") == "recorded" and original.get("task_ids") == [progress_task])
+    foreign = await call_err(disp, "room_team_launch_status", room_id=progress_id, operation_id="ab"*16,
+                             expected_hub_id="0"*32, expected_actor_id=original["actor_id"])
+    check("换了同地址 Hub 时拒绝查原编号", "dispatch context changed" in foreign)
 
     # ---------- publish 与版本 ----------
     r = await call(disp, "skill_publish", name="web-research",
