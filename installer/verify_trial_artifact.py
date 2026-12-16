@@ -8,6 +8,7 @@ from pathlib import Path
 import plistlib
 import re
 import stat
+import struct
 import sys
 from xml.parsers.expat import ExpatError
 import zipfile
@@ -87,6 +88,37 @@ def checked_files(archive, prefix, expected):
     return hashes
 
 
+def arm64_macos_minimum(stream, file_size):
+    """Read the current trial executable's build declaration, not its code."""
+    header = stream.read(32)
+    require(len(header) == 32, "arm64 试用程序头不完整")
+    magic, cpu, subtype, kind, count, size, _, _ = struct.unpack("<8I", header)
+    # Thin little-endian arm64 (not arm64e) MH_EXECUTE.
+    require((magic, cpu, subtype & 0xffffff, kind) == (0xfeedfacf, 0x0100000c, 0, 2),
+            "不是当前 arm64 试用程序")
+    require(1 <= count <= 1024 and count * 8 <= size <= 1 << 20
+            and size % 8 == 0 and 32 + size < file_size, "App 加载命令数量或长度不符")
+    commands = stream.read(size)
+    require(len(commands) == size, "App 加载命令不完整")
+    offset, minimum = 0, None
+    for _ in range(count):
+        require(size - offset >= 8, "App 加载命令不完整")
+        command, length = struct.unpack_from("<2I", commands, offset)
+        require(8 <= length <= size - offset and length % 8 == 0, "App 加载命令长度不符")
+        if command == 0x32:  # LC_BUILD_VERSION
+            require(minimum is None and length >= 24, "App 构建版本声明重复或损坏")
+            platform, minimum_os, _, tools = struct.unpack_from("<4I", commands, offset + 8)
+            require(length == 24 + 8 * tools, "App 构建版本工具表长度不符")
+            require(platform == 1 and minimum_os >> 16 > 0, "App 构建版本不是有效的 macOS 声明")
+            minimum = minimum_os >> 16, (minimum_os >> 8) & 255, minimum_os & 255
+        # Current arm64 trials use LC_BUILD_VERSION exclusively; do not pick
+        # one of multiple or contradictory platform declarations.
+        require(command not in (0x24, 0x25, 0x2f, 0x30), "不接受旧式或冲突的 App 系统版本声明")
+        offset += length
+    require(offset == size and minimum is not None, "App 缺少完整的 macOS 构建版本声明")
+    return minimum
+
+
 def app_minimum(app, commit):
     contents = "Pack.app/Contents/"
     files = files_in(app)
@@ -104,11 +136,11 @@ def app_minimum(app, commit):
     require(isinstance(minimum, str) and re.fullmatch(r"[0-9]{1,3}(\.[0-9]{1,3}){1,2}", minimum),
             "App 缺少最低系统版本")
     binary = app.getinfo(contents + "MacOS/PackApp")
+    require(binary.external_attr >> 16 & 0o111, "arm64 试用程序不可执行")
+    version = tuple(map(int, minimum.split(".")))
     with app.open(binary) as handle:
-        header = handle.read(16)
-    # Thin little-endian Mach-O, CPU_TYPE_ARM64 and MH_EXECUTE.
-    require(binary.external_attr >> 16 & 0o111 and header[:8] == bytes.fromhex("cffaedfe0c000001")
-            and header[12:] == bytes.fromhex("02000000"), "不是当前 arm64 试用程序")
+        actual = arm64_macos_minimum(handle, binary.file_size)
+    require(actual == version + (0,) * (3 - len(version)), "App 二进制最低 macOS 与 plist 不一致")
     return minimum
 
 
