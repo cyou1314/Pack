@@ -95,7 +95,7 @@ mkdir -p "$TMP_APP/Contents/Resources/avatars"
 cp ui-mock/avatars/dispatcher.webp ui-mock/avatars/absent.webp "$TMP_APP/Contents/Resources/avatars/"
 cp ui-mock/mark.png "$TMP_APP/Contents/Resources/mark.png"
 if [ -n "$TRIAL_REVISION" ]; then
-  cp app/FreefallFixture/freefall-preview.py "$TMP_APP/Contents/Resources/freefall-preview.py"
+  cp "$SCRIPT_DIR/FreefallFixture/freefall-preview.py" "$TMP_APP/Contents/Resources/freefall-preview.py"
 fi
 if [ -f Assets/AppIcon-1024.png ]; then
   ICONSET="$TMP_ROOT/AppIcon.iconset"
