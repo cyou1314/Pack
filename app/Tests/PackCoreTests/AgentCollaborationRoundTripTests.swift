@@ -115,6 +115,9 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
                 ready.replace("port")
 
     with socket.socket() as listener:
+        # Adjacent XCTest cases use the same pinned trial port after full
+        # shutdown. Allow TIME_WAIT reuse, never a second listening socket.
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind(("127.0.0.1", 8794))
         app = hub.build_server().http_app(path="/mcp", transport="streamable-http")
         config = uvicorn.Config(app, log_level="warning", timeout_graceful_shutdown=2)
@@ -995,6 +998,141 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
             let text = try XCTUnwrap(template.prompt(role: step.role, source: input))
             return (step.key, AgentChatRequest(messages: [.init(role: .user, text: text)]))
         })
+    }
+
+    @MainActor
+    func testOfflineCustomerDigestFromChatToReviewedActivationAndWithdrawal() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard environment["GITHUB_ACTIONS"] == "true" || environment["PACK_TEST_COLLABORATION_E2E"] == "1" else {
+            throw XCTSkip("Requires the Hub Python dependencies and a free isolated loopback port.")
+        }
+        let id = "pack-offline-customer-" + UUID().uuidString
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(id, isDirectory: true)
+        let hubDirectory = directory.appendingPathComponent("Hub", isDirectory: true)
+        let trial = directory.appendingPathComponent("Trial", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer {
+            UserDefaults(suiteName: id)?.removePersistentDomain(forName: id)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        for folder in [hubDirectory, trial] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+        }
+        let hubSource = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("hub")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["python3", "-c", Self.hubFixture, hubSource.path]
+        process.currentDirectoryURL = hubDirectory
+        process.environment = ["PATH": environment["PATH"] ?? "/usr/bin:/bin", "HOME": hubDirectory.path,
+                               "PYTHONDONTWRITEBYTECODE": "1", "PACK_COLLABORATION_EXECUTOR_TRANSPORT": "1"]
+        try process.run()
+        defer {
+            if process.isRunning { process.terminate() }
+            process.waitUntilExit()
+        }
+        let endpoint = try await fixtureEndpoint(hubDirectory, process: process)
+        XCTAssertEqual(endpoint, PackTrialLaunch.hubURL)
+        let dispatcherToken = try String(contentsOf: hubDirectory.appendingPathComponent(".dispatcher_token"),
+                                         encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let dispatcher = HubClient(cfg: .init(hubUrl: endpoint, token: dispatcherToken, ownerToken: nil))
+        let registration = try await dispatcher.call(name: "member_register", args: ["name": "owner"])
+        let ownerToken = try XCTUnwrap(registration["token"] as? String)
+
+        let state = AppState()
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: id))
+        state.loadWorkspaceDrafts(from: PackPreferences(launch: .trial(.init(workspace: trial, id: id)), store: defaults))
+        XCTAssertTrue(state.installInitialClients(.init(hubUrl: endpoint, token: dispatcherToken, ownerToken: ownerToken)))
+        await state.refresh()
+        let target = try XCTUnwrap(state.agentReplyTarget())
+        let owner = try state.collaborationClient(for: target)
+        let initialMessages = state.messages.map(\.id)
+        let beforeTasks = try await dispatcher.call(name: "task_list", args: ["room": target.room])
+        let beforeTaskIDs = try XCTUnwrap(beforeTasks["tasks"] as? [[String: Any]]).compactMap { $0["id"] as? Int }
+        let (empty, scope) = try await owner.scopedRoomExtensions(roomID: target.roomID, requireReleaseChecks: true)
+        XCTAssertTrue(empty.isEmpty)
+
+        // The production in-room draft route; no model/profile/Keychain call.
+        let ordinary = "请保留普通群聊草稿"
+        state.draftMessage = ordinary
+        state.startLocalExtensionComposer()
+        let slot = try XCTUnwrap(state.extensionChatComposer)
+        state.editLocalExtensionText("帮我起草客户进度日报扩展", composerID: slot.id)
+        state.submitLocalExtensionDraft(composerID: slot.id)
+        let preview = try XCTUnwrap(state.extensionChatPreview)
+        XCTAssertTrue(state.isCurrentExtensionChatPreview(preview))
+        let sources = try XCTUnwrap(preview.planDemo)
+        XCTAssertEqual(sources.sources.map(\.connector), ["Notion", "Google Drive"])
+        XCTAssertTrue(sources.conflictingDates)
+        XCTAssertTrue(sources.deliverySample.contains("未发送到任何群聊"))
+        XCTAssertTrue(preview.rehearsal.disclosures.contains { $0.contains("另行确认模型与费用") })
+        XCTAssertEqual(state.workspaceHeader("offline-customer").drafts, [target.room: ordinary])
+
+        // The catalog's injected in-memory transport replaces all GitHub
+        // I/O. No connector credentials, provider or reminder are configured.
+        let fixtureCatalog = PrivateExtensionGitHubFixture()
+        let catalog = try await fixtureCatalog.connect()
+        let initialWrites = await fixtureCatalog.writes
+        XCTAssertEqual(initialWrites, 0)
+        let notInstalled = try await owner.roomExtensions(roomID: target.roomID)
+        XCTAssertTrue(notInstalled.isEmpty)
+        let first = try await catalog.savePrivate(preview.draft)
+        XCTAssertEqual(first.template.familyKey, preview.template.familyKey)
+        let separatelySaved = try await owner.roomExtensions(roomID: target.roomID)
+        XCTAssertTrue(separatelySaved.isEmpty, "Saving a version must not enable it")
+        state.closeLocalExtensionPreview(preview, clearText: true)
+        state.stopLocalExtensionComposer()
+        XCTAssertEqual(state.draftMessage, ordinary)
+
+        let permission = try AgentExtensionReleaseReview(scope: scope, family: first.template.familyKey,
+                                                         current: nil, version: first)
+        let proof = try await owner.prepareRoomExtension(permission)
+        let checks = Set(permission.acknowledgements.indices)
+        let withheld = try XCTUnwrap(checks.first)
+        XCTAssertThrowsError(try permission.approve(checked: checks.subtracting([withheld]), scope: scope,
+                                                     current: nil, version: first))
+        let stillNotInstalled = try await owner.roomExtensions(roomID: target.roomID)
+        XCTAssertTrue(stillNotInstalled.isEmpty, "Issuing a proof must not enable anything")
+        let ticket = try permission.approve(checked: checks, scope: scope, current: nil, version: first)
+        let active = try await owner.setRoomExtension(ticket, proof: proof)
+        XCTAssertEqual(active.activeReference, first.id)
+        XCTAssertEqual(active.releaseRevision, 1)
+
+        var revision = AgentExtensionDraft(from: first.template)
+        revision.name = "客户进度日报 · 核对版"
+        let second = try await catalog.savePrivate(revision)
+        let switchReview = try await reviewedRelease(owner: owner, scope: scope, current: active, version: second)
+        let updated = try await owner.setRoomExtension(switchReview.ticket, proof: switchReview.proof)
+        XCTAssertEqual(updated.activeReference, second.id)
+        XCTAssertEqual(updated.previousReference, first.id)
+        let reopened = try await catalog.version(reference: first.id)
+        let restore = try await reviewedRelease(owner: owner, scope: scope, current: updated,
+                                                version: reopened, restoring: true)
+        let restored = try await owner.setRoomExtension(restore.ticket, proof: restore.proof)
+        XCTAssertEqual(restored.activeReference, first.id)
+        XCTAssertEqual(restored.previousReference, second.id)
+        let stop = try await reviewedRelease(owner: owner, scope: scope, current: restored, version: nil)
+        let disabled = try await owner.setRoomExtension(stop.ticket, proof: stop.proof)
+        XCTAssertNil(disabled.activeReference)
+        XCTAssertEqual(disabled.previousReference, first.id)
+        XCTAssertEqual(disabled.releaseRevision, 4)
+
+        // Retraction changes the room pin, not the catalog or history.
+        let original = try await catalog.version(reference: first.id)
+        let newer = try await catalog.version(reference: second.id)
+        XCTAssertEqual(original, first)
+        XCTAssertEqual(newer, second)
+        let writes = await fixtureCatalog.writes
+        XCTAssertEqual(writes, 2)
+        await state.refresh()
+        XCTAssertEqual(state.messages.map(\.id), initialMessages)
+        let afterTasks = try await dispatcher.call(name: "task_list", args: ["room": target.room])
+        let afterTaskIDs = try XCTUnwrap(afterTasks["tasks"] as? [[String: Any]]).compactMap { $0["id"] as? Int }
+        XCTAssertEqual(afterTaskIDs, beforeTaskIDs, "Release management must create no provider or scheduler tasks")
+        print("PASS offline customer journey: chat draft, two synthetic sources, manual approval, pinned update, rollback and disable; no messages or tasks")
     }
 
     private func fixtureEndpoint(_ directory: URL, process: Process) async throws -> String {
