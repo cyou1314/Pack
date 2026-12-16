@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 
 enum HistoryCatalogPinIssue: LocalizedError {
-    case unavailable, damaged, incomplete, capacity
+    case unavailable, damaged, incomplete, capacity, localResultUnconfirmed
 
     var errorDescription: String? {
         switch self {
@@ -11,6 +11,7 @@ enum HistoryCatalogPinIssue: LocalizedError {
         case .damaged: return "本机目录记录未通过校验，保留原记录。只能看当前可见目录，历史完整性未知。"
         case .incomplete: return "本机曾见的云端记录缺少或不一致，历史完整性未知。请用原账号重新核对。"
         case .capacity: return "本机目录对照已达上限。本次未记住清单，旧记录保留，不会自动清理。"
+        case .localResultUnconfirmed: return "本机对照写入结果未确认。请重新只读核对，不要重建记录。"
         }
     }
 }
@@ -56,6 +57,7 @@ struct WorkspaceHistoryCatalogPin {
     enum Comparison: Equatable {
         case noReference
         case preserved(prior: Int, added: Int)
+        case remembered(count: Int)
     }
 
     /// A diagnostic is read-only unless the user explicitly remembers just
@@ -76,39 +78,71 @@ struct WorkspaceHistoryCatalogPin {
         }
         defer { close(directory) }
         try Self.requirePrivateDirectory(directory)
-        // Also covers a previous process which created the directory and exited
-        // before synchronizing its parent entry.
-        if recordVisible && fsync(root) != 0 { throw HistoryCatalogPinIssue.unavailable }
-
         let access = recordVisible ? O_RDWR | O_CREAT : O_RDONLY
         let lock = openat(directory, ".lock", access | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
-        guard lock >= 0 else { throw HistoryCatalogPinIssue.unavailable }
+        if lock < 0 {
+            // A process may have stopped between mkdir and creating its lock.
+            // Only a genuinely empty directory can be treated as no reference.
+            if !recordVisible && errno == ENOENT {
+                if try Self.matches(in: directory, limit: 1, where: { _ in true }) == 0 { return .noReference }
+            }
+            throw HistoryCatalogPinIssue.unavailable
+        }
         defer { close(lock) }
         _ = try Self.privateFile(lock, failure: .unavailable)
         let kind = recordVisible ? LOCK_EX : LOCK_SH
         guard flock(lock, kind | LOCK_NB) == 0 else { throw HistoryCatalogPinIssue.unavailable }
+        if recordVisible && fsync(root) != 0 { throw HistoryCatalogPinIssue.unavailable }
 
         let rows = graph.catalogDigests(using: rowKey)
         guard rows.count == graph.recordCount else { throw HistoryCatalogPinIssue.damaged }
         if let old = try read(in: directory) {
             guard old.isSubset(of: rows) else { throw HistoryCatalogPinIssue.incomplete }
-            if recordVisible && old != rows { try replace(rows, in: directory) }
             return .preserved(prior: old.count, added: rows.count - old.count)
         }
         guard recordVisible else { return .noReference }
-        let container = session.workspace.appendingPathComponent(Self.directory, isDirectory: true)
-        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: container.path)
-        else { throw HistoryCatalogPinIssue.unavailable }
-        guard entries.lazy.filter({ $0.hasSuffix(".pin") }).prefix(Self.maxPins).count < Self.maxPins
-        else { throw HistoryCatalogPinIssue.capacity }
-        try replace(rows, in: directory)
-        return .noReference
+        let occupied = try Self.matches(in: directory, limit: Self.maxPins) { name in
+            if name == ".lock" || name == ".pending" { return false }
+            guard name.utf8.count == 68, name.hasSuffix(".pin"), name.utf8.prefix(64).allSatisfy({
+                (48...57).contains($0) || (97...102).contains($0)
+            }) else { throw HistoryCatalogPinIssue.unavailable }
+            return true
+        }
+        guard occupied < Self.maxPins else { throw HistoryCatalogPinIssue.capacity }
+        try create(rows, in: directory)
+        return .remembered(count: rows.count)
     }
 
     private static func requirePrivateDirectory(_ fd: Int32) throws {
         var st = stat()
         guard fstat(fd, &st) == 0, st.st_uid == geteuid(), st.st_mode & 0o170000 == 0o040000,
               st.st_mode & 0o077 == 0 else { throw HistoryCatalogPinIssue.unavailable }
+    }
+
+    private static func matches(in directory: Int32, limit: Int,
+                                where include: (String) throws -> Bool) throws -> Int {
+        let duplicate = dup(directory)
+        guard duplicate >= 0 else { throw HistoryCatalogPinIssue.unavailable }
+        guard let entries = fdopendir(duplicate) else {
+            close(duplicate)
+            throw HistoryCatalogPinIssue.unavailable
+        }
+        defer { closedir(entries) }
+        var count = 0
+        while count < limit {
+            errno = 0
+            guard let item = readdir(entries) else {
+                if errno != 0 { throw HistoryCatalogPinIssue.unavailable }
+                break
+            }
+            let capacity = Int(item.pointee.d_namlen) + 1
+            let name = withUnsafePointer(to: &item.pointee.d_name) { tuple in
+                tuple.withMemoryRebound(to: CChar.self, capacity: capacity) { String(cString: $0) }
+            }
+            if name == "." || name == ".." { continue }
+            if try include(name) { count += 1 }
+        }
+        return count
     }
 
     private static func privateFile(_ fd: Int32, failure: HistoryCatalogPinIssue) throws -> Int {
@@ -141,7 +175,7 @@ struct WorkspaceHistoryCatalogPin {
         return rows
     }
 
-    private func replace(_ rows: Set<Data>, in directory: Int32) throws {
+    private func create(_ rows: Set<Data>, in directory: Int32) throws {
         var bytes = Self.format
         var count = UInt32(rows.count).bigEndian
         withUnsafeBytes(of: &count) { bytes.append(contentsOf: $0) }
@@ -171,7 +205,10 @@ struct WorkspaceHistoryCatalogPin {
             try output.synchronize()
             try output.close()
         } catch { throw HistoryCatalogPinIssue.unavailable }
-        guard renameat(directory, temporary, directory, slot) == 0, fsync(directory) == 0
+        // Exclusive same-directory rename is atomic and never replaces an
+        // existing receipt even if another writer ignored our advisory lock.
+        guard renameatx_np(directory, temporary, directory, slot, UInt32(RENAME_EXCL)) == 0
         else { throw HistoryCatalogPinIssue.unavailable }
+        guard fsync(directory) == 0 else { throw HistoryCatalogPinIssue.localResultUnconfirmed }
     }
 }

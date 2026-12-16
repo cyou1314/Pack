@@ -18,6 +18,7 @@ final class HistoryCoordinator: ObservableObject {
     @Published private(set) var catalogAuditStatus = ""
     @Published private(set) var canRememberVisibleCatalog = false
     @Published private(set) var auditingCatalog = false
+    @Published private(set) var catalogAuditHasUncertainty = false
     // A later list cannot prove an unacknowledged publication or its uploads
     // never happened. Keep the warning for this opened space.
     @Published private(set) var possibleUnconfirmedWrites = false
@@ -44,6 +45,7 @@ final class HistoryCoordinator: ObservableObject {
         catalogAuditStatus = ""
         canRememberVisibleCatalog = false
         auditingCatalog = false
+        catalogAuditHasUncertainty = false
         timer = nil
         operation = nil
         busy = false
@@ -273,6 +275,7 @@ final class HistoryCoordinator: ObservableObject {
         catalogReview = nil
         canRememberVisibleCatalog = false
         auditingCatalog = true
+        catalogAuditHasUncertainty = true
         catalogAuditStatus = "正在只读核对历史目录…"
         catalogAudit = Task {
             defer {
@@ -280,22 +283,22 @@ final class HistoryCoordinator: ObservableObject {
             }
             do {
                 let result = try await history.auditCatalog(in: session, recording: reviewed) {
-                    guard generation == epoch else { throw CancellationError() }
+                    guard generation == epoch, !busy, !automatic, review == nil
+                    else { throw CancellationError() }
                     try check(drive, session)
                 }
                 guard generation == epoch else { return }
-                if remember {
-                    catalogAuditStatus = "已记住本次可见的 \(result.graph.recordCount) 条记录，仅作以后本机对照。不能证明过去记录完整或内容可恢复。"
-                    return
-                }
                 switch result.observation {
                 case .noReference:
                     catalogAuditStatus = "本机没有可核实的旧对照。只能看到当前 \(result.graph.recordCount) 条记录，历史完整性未知。"
+                    catalogReview = result.graph
+                    canRememberVisibleCatalog = true
                 case .preserved(let prior, let added):
-                    catalogAuditStatus = "仍可看到本机曾记住的 \(prior) 条记录，另见 \(added) 条。没有检查版本内容是否可恢复。"
+                    catalogAuditHasUncertainty = false
+                    catalogAuditStatus = "仍可看到本机曾记住的 \(prior) 条记录，另见 \(added) 条。没有覆盖对照，也没有检查版本内容。"
+                case .remembered(let count):
+                    catalogAuditStatus = "已记住本次可见的 \(count) 条记录，仅作以后本机对照。不能证明过去记录完整或内容可恢复。"
                 }
-                catalogReview = result.graph
-                canRememberVisibleCatalog = true
             } catch {
                 guard generation == epoch else { return }
                 if let failure = error as? HistoryCatalogPinIssue {

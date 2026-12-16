@@ -268,9 +268,13 @@ struct WorkspaceHistory {
         space = root.id
         let scope = "pack-history-v2|\(drive.historySubject)|\(root.id)|\(root.name)"
         domain = scope
-        key = HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: secret),
-                                    salt: Data(scope.utf8), info: Data("pack-history".utf8), outputByteCount: 32)
+        key = Self.journalKey(secret, domain: scope)
         namespace = "pack-versions-" + Self.hexDigest(Data(root.id.utf8))
+    }
+
+    private static func journalKey(_ secret: Data, domain: String) -> SymmetricKey {
+        HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: secret),
+                              salt: Data(domain.utf8), info: Data("pack-history".utf8), outputByteCount: 32)
     }
 
     static func hexDigest(_ data: Data) -> String {
@@ -328,8 +332,20 @@ struct WorkspaceHistory {
         try validate()
         guard let clientID = drive.historyClientID else { throw HistoryCatalogPinIssue.unavailable }
         let listed = try await list()
+        try validate()
+        // A still-open window can hold yesterday's key. Confirm the same
+        // original root again under the active session before reading or
+        // remembering its local receipt. Never try an alternate key or root.
+        let currentSecret = try await drive.readHistory(space, limit: 32)
         try Task.checkCancellation()
         try validate()
+        let challenge = Data("pack-local-catalog-live-root-v1".utf8)
+        guard currentSecret.count == 32,
+              HMAC<SHA256>.isValidAuthenticationCode(
+                Data(HMAC<SHA256>.authenticationCode(for: challenge,
+                    using: Self.journalKey(currentSecret, domain: domain))),
+                authenticating: challenge, using: key)
+        else { throw HistoryCatalogPinIssue.damaged }
         if let reviewed, !listed.preservesCatalog(reviewed) || !reviewed.preservesCatalog(listed) {
             throw HistoryIssue.changed
         }

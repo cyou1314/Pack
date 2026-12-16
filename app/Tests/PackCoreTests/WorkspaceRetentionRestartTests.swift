@@ -144,7 +144,13 @@ final class WorkspaceRetentionRestartTests: XCTestCase {
         XCTAssertEqual(initial.observation, .noReference)
         XCTAssertFalse(fm.fileExists(atPath: session.workspace.appendingPathComponent(WorkspaceHistoryCatalogPin.directory).path),
                        "comparing without a pin creates no local record")
-        _ = try await nodeA.auditCatalog(in: session, recording: initial.graph, validate: {})
+        // Simulate a first writer stopped after mkdir but before the lock.
+        try fm.createDirectory(at: session.workspace.appendingPathComponent(WorkspaceHistoryCatalogPin.directory),
+                               withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let interrupted = try await nodeA.auditCatalog(in: session, validate: {})
+        XCTAssertEqual(interrupted.observation, .noReference)
+        let saved = try await nodeA.auditCatalog(in: session, recording: initial.graph, validate: {})
+        XCTAssertEqual(saved.observation, .remembered(count: 4))
         XCTAssertEqual(drive.appendAttempts, before, "remembering is not a Drive write")
         let evidence = Evidence(historyRoot: historyRoot, knownRows: try await drive.versions(in: namespace),
             duplicate: duplicate, base: base.id, nodeA: a.id, nodeB: b.id, bytes: try drive.fingerprints())
@@ -271,6 +277,17 @@ final class WorkspaceRetentionRestartTests: XCTestCase {
             XCTFail("old review cannot adopt a changed physical catalog")
         } catch HistoryIssue.changed {}
         XCTAssertEqual(try Data(contentsOf: pin), original)
+        // Even if a second window approved a valid superset, remembering a
+        // new observation cannot promote or replace the first receipt.
+        let extra = try XCTUnwrap(evidence.knownRows.first)
+        let copy = PackDrive.File(id: UUID().uuidString, name: extra.name,
+                                  appProperties: extra.appProperties, createdTime: extra.createdTime)
+        drive.listing = .previouslyObserved(evidence.knownRows + [copy])
+        let widened = try await history.auditCatalog(in: session, validate: {})
+        XCTAssertEqual(widened.observation, .preserved(prior: 4, added: 1))
+        let anotherWindow = try await history.auditCatalog(in: session, recording: widened.graph, validate: {})
+        XCTAssertEqual(anotherWindow.observation, .preserved(prior: 4, added: 1))
+        XCTAssertEqual(try Data(contentsOf: pin), original)
         drive.listing = .current
 
         // Same directory and physical root, changed client or subject. The
@@ -295,11 +312,11 @@ final class WorkspaceRetentionRestartTests: XCTestCase {
         do {
             _ = try await history.auditCatalog(in: session, recording: preserved.graph) {
                 identityChecks += 1
-                if identityChecks == 2 { throw CancellationError() }
+                if identityChecks == 3 { throw CancellationError() }
             }
-            XCTFail("late cancellation must prevent local confirmation")
+            XCTFail("late cancellation after the final original-root read must prevent local confirmation")
         } catch is CancellationError {}
-        XCTAssertEqual(identityChecks, 2)
+        XCTAssertEqual(identityChecks, 3)
 
         // Replacing the journal secret at the same identifier does not make
         // the stable local locator disappear or establish a blank baseline.
@@ -311,6 +328,13 @@ final class WorkspaceRetentionRestartTests: XCTestCase {
             _ = try await changed.auditCatalog(in: session, validate: {})
             XCTFail("same locator with different key must fail authentication")
         } catch HistoryCatalogPinIssue.damaged {}
+        drive.swappedRoot = evidence.historyRoot.id
+        do {
+            _ = try await history.auditCatalog(in: session, recording: preserved.graph, validate: {})
+            XCTFail("already-open window may not adopt a catalog after its original key changed")
+        } catch HistoryCatalogPinIssue.damaged {}
+        drive.swappedRoot = nil
+        XCTAssertEqual(try Data(contentsOf: pin), original)
 
         // Deliberately spoil only the private fixture's receipt. An explicit
         // remember must not overwrite a damaged record.
@@ -323,6 +347,16 @@ final class WorkspaceRetentionRestartTests: XCTestCase {
         } catch HistoryCatalogPinIssue.damaged {}
         XCTAssertEqual(try Data(contentsOf: pin), corrupt)
         try fm.removeItem(at: pin) // only our disposable local test receipt
+        let target = session.workspace.appendingPathComponent("ordinary-fixture")
+        try original.write(to: target)
+        try fm.createSymbolicLink(at: pin, withDestinationURL: target)
+        do {
+            _ = try await history.auditCatalog(in: session, recording: preserved.graph, validate: {})
+            XCTFail("cannot follow or replace a shortcut in a private receipt slot")
+        } catch HistoryCatalogPinIssue.unavailable {}
+        XCTAssertEqual(try Data(contentsOf: target), original)
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: pin.path), target.path)
+        try fm.removeItem(at: pin)
         let deleted = try await history.auditCatalog(in: session, validate: {})
         XCTAssertEqual(deleted.observation, .noReference)
         XCTAssertFalse(fm.fileExists(atPath: pin.path), "absence is not repaired implicitly or treated as complete")
@@ -330,6 +364,16 @@ final class WorkspaceRetentionRestartTests: XCTestCase {
         try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: pin.path)
         let restored = try await history.auditCatalog(in: session, validate: {})
         XCTAssertEqual(restored.observation, .preserved(prior: 4, added: 0))
+        let lock = open(local.appendingPathComponent(".lock").path, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+        guard lock >= 0 else { throw HistoryIssue.invalid }
+        defer { close(lock) }
+        XCTAssertEqual(flock(lock, LOCK_EX | LOCK_NB), 0)
+        do {
+            _ = try await history.auditCatalog(in: session, recording: preserved.graph, validate: {})
+            XCTFail("a second handle cannot publish while another writer holds the lock")
+        } catch HistoryCatalogPinIssue.unavailable {}
+        XCTAssertEqual(flock(lock, LOCK_UN), 0)
+        XCTAssertEqual(try Data(contentsOf: pin), original)
         XCTAssertEqual(otherClient.appendAttempts + anonymous.appendAttempts + changedRoot.appendAttempts, 0)
     }
 
