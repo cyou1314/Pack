@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import plistlib
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -37,19 +38,33 @@ def manifest(files):
     return "".join(f"{sha(data)}  {name}\n" for name, data in files.items()).encode()
 
 
+def build_version(*, platform=1, minos=14 << 16, tools=0):
+    return struct.pack("<6I", 0x32, 24, platform, minos, 26 << 16, tools)
+
+
+def thin_trial(cpu=0x0100000c, *, commands=None, count=None, command_bytes=None, subtype=0):
+    # Inert fixture with a complete thin header and load commands. This is
+    # not a runnable binary, a signature, or a statement of compatibility.
+    commands = [build_version()] if commands is None else commands
+    body = b"".join(commands)
+    return struct.pack("<8I", 0xfeedfacf, cpu, subtype, 2,
+                       len(commands) if count is None else count,
+                       len(body) if command_bytes is None else command_bytes, 0, 0) + body + b"trial fixture"
+
+
 def sample(*, source_commit=COMMIT, app_commit=None, hub_commit=None, tamper=False, omit=False,
-           bad_plist=False, cpu=0x100000c):
+           bad_plist=False, cpu=0x100000c, binary=None, minimum="14.0"):
     app_commit = app_commit or source_commit
     hub_commit = hub_commit or source_commit
     plist = {"CFBundleIdentifier": "com.cyou.pack.trial", "CFBundleExecutable": "PackApp",
-             "PackTrialRevision": app_commit, "LSMinimumSystemVersion": "14.0"}
-    header = bytes.fromhex("cffaedfe") + cpu.to_bytes(4, "little") + bytes.fromhex("0000000002000000")
+             "PackTrialRevision": app_commit, "LSMinimumSystemVersion": minimum}
+    binary = thin_trial(cpu) if binary is None else binary
     app = archive({"Pack.app/Contents/Info.plist": b"<plist>" if bad_plist else plistlib.dumps(plist),
-                   "Pack.app/Contents/MacOS/PackApp": header})
+                   "Pack.app/Contents/MacOS/PackApp": binary})
     files = {
         "Pack.app.zip": app,
         "SOURCE.txt": (f"Pack app commit: {source_commit}\nHub source commit: {source_commit}\n"
-                       "Actions run: 42 (attempt 2)\nArchitecture: arm64\nMinimum macOS: 14.0\n"
+                       f"Actions run: 42 (attempt 2)\nArchitecture: arm64\nMinimum macOS: {minimum}\n"
                        "Signature: ad-hoc development signature\n"
                        "Hub dependencies: bundled wheels for CPython 3.12 and Apple silicon\n").encode(),
         "ACCEPTANCE.md": b"fixture", "Start-Pack-Trial.command": b"exit 1",
@@ -71,7 +86,7 @@ def sample(*, source_commit=COMMIT, app_commit=None, hub_commit=None, tamper=Fal
 
 
 class TrialArtifactTest(unittest.TestCase):
-    def check(self, data, *, digest=None, commit=COMMIT, run=42, attempt=2, error=None):
+    def check(self, data, *, digest=None, commit=COMMIT, run=42, attempt=2, error=None, minimum="14.0"):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "downloaded trial.zip"
             path.write_bytes(data)
@@ -90,12 +105,42 @@ class TrialArtifactTest(unittest.TestCase):
                 receipt = json.loads(result.stdout)
                 self.assertEqual(receipt["artifact_sha256"], sha(data))
                 self.assertEqual(receipt["commit"], commit)
+                self.assertEqual(receipt["minimum_macos"], minimum)
                 self.assertEqual(len(receipt["files"]), 16 if commit == LEGACY else 17)
                 self.assertFalse(receipt["release_verified"])
                 self.assertFalse(receipt["signature_verified"])
 
     def test_valid_receipt(self):
         self.check(sample())
+
+    def test_macos_load_commands_agree_with_plist(self):
+        # Ignore unrelated well-framed commands and normalize version tuple
+        # arity, but keep SDK version separate from deployment minimum.
+        uuid = struct.pack("<2I16s", 0x1b, 24, b"\0" * 16)
+        self.check(sample(binary=thin_trial(commands=[uuid, build_version()]), minimum="14.0.0"), minimum="14.0.0")
+        self.check(sample(binary=thin_trial(commands=[build_version(minos=(14 << 16) | (2 << 8) | 1)]),
+                          minimum="14.2.1"), minimum="14.2.1")
+        legacy = struct.pack("<4I", 0x24, 16, 14 << 16, 26 << 16)
+        cases = {
+            "old header-only fixture": (thin_trial()[:16], "程序头不完整"),
+            "newer than advertised": (thin_trial(commands=[build_version(minos=15 << 16)]), "与 plist 不一致"),
+            "different platform": (thin_trial(commands=[build_version(platform=2)]), "macOS 声明"),
+            "duplicate version": (thin_trial(commands=[build_version(), build_version()]), "重复或损坏"),
+            "mixed version kinds": (thin_trial(commands=[legacy, build_version()]), "旧式或冲突"),
+            "missing version": (thin_trial(commands=[uuid]), "缺少完整"),
+            "wrong count": (thin_trial(commands=[build_version(), build_version()], count=1), "缺少完整"),
+            "large count": (thin_trial(count=1025), "数量或长度"),
+            "large table": (thin_trial(command_bytes=(1 << 20) + 8), "数量或长度"),
+            "truncated table": (thin_trial(command_bytes=128), "数量或长度"),
+            "unaligned entry": (thin_trial(commands=[struct.pack("<3I", 0x1b, 12, 0),
+                                                    struct.pack("<3I", 0x1b, 12, 0)]), "加载命令长度"),
+            "entry past table": (thin_trial(commands=[struct.pack("<2I", 0x1b, 64)]), "加载命令长度"),
+            "bad tools count": (thin_trial(commands=[build_version(tools=1)]), "工具表长度"),
+            "arm64e": (thin_trial(subtype=2), "arm64"),
+        }
+        for case, (binary, reason) in cases.items():
+            with self.subTest(case=case):
+                self.check(sample(binary=binary), error=reason)
 
     def test_known_old_kit_remains_valid_without_downgrading_new_pins(self):
         self.check(sample(source_commit=LEGACY, omit="presence"), commit=LEGACY)
