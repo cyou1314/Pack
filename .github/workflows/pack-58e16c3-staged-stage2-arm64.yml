@@ -1,0 +1,75 @@
+name: Pack 58e16c3 staged native Stage 2 evidence (not release)
+
+on:
+  push:
+    branches: ["evidence/pack-58e16c3-staged-stage2-arm64-once"]
+
+permissions:
+  contents: read
+
+jobs:
+  native-stage2:
+    name: One ARM64 build; novel Stage A, then Stage B contrasts
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && github.ref == 'refs/heads/evidence/pack-58e16c3-staged-stage2-arm64-once' && github.run_attempt == 1
+    runs-on: macos-latest
+    timeout-minutes: 22
+    defaults:
+      run:
+        shell: bash
+    env:
+      CANDIDATE: 58e16c38ce088d3c05594057c883dcd304c966dc
+    steps:
+      - name: Check out evidence and candidate ancestry
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Bind evidence and switch to the exact candidate
+        id: source
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$CANDIDATE"
+          test "$(git diff --name-status "$CANDIDATE" HEAD)" = "$(printf 'A\t%s\nA\t%s' '.github/probes/pack_58e16c3_staged_stage2_arm64.py' '.github/workflows/pack-58e16c3-staged-stage2-arm64.yml')"
+          proof="$RUNNER_TEMP/pack-58e16c3-stage2-proof"
+          mkdir -m 700 "$proof"
+          git show "HEAD:.github/probes/pack_58e16c3_staged_stage2_arm64.py" > "$proof/stage2.py"
+          cmp '.github/probes/pack_58e16c3_staged_stage2_arm64.py' "$proof/stage2.py"
+          git switch --detach "$CANDIDATE"
+          python3 -I -B "$proof/stage2.py" preflight
+      - name: Compile exact PackApp and its XCTest target once (no app launch)
+        id: build
+        timeout-minutes: 10
+        run: python3 -I -B "$RUNNER_TEMP/pack-58e16c3-stage2-proof/stage2.py" build
+      - name: Stage A — two original novel regressions
+        id: a
+        timeout-minutes: 3
+        run: python3 -I -B "$RUNNER_TEMP/pack-58e16c3-stage2-proof/stage2.py" A
+      - name: Stage B — three original contrasts, only if Stage A passed
+        id: b
+        if: ${{ steps.a.outcome == 'success' }}
+        timeout-minutes: 4
+        run: python3 -I -B "$RUNNER_TEMP/pack-58e16c3-stage2-proof/stage2.py" B
+      - name: Record stage outcomes, including a blocked Stage B
+        if: ${{ !cancelled() }}
+        env:
+          SOURCE_OUTCOME: ${{ steps.source.outcome }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          A_OUTCOME: ${{ steps.a.outcome }}
+          B_OUTCOME: ${{ steps.b.outcome }}
+        run: |
+          set -euo pipefail
+          {
+            printf 'Candidate=%s | evidence=%s\n' "$CANDIDATE" "$GITHUB_SHA"
+            printf 'Source=%s | build=%s | stage A=%s | stage B=%s\n' "$SOURCE_OUTCOME" "$BUILD_OUTCOME" "$A_OUTCOME" "$B_OUTCOME"
+            if [ "$A_OUTCOME" != success ]; then
+              printf '%s\n' 'Stage B BLOCKED: Stage A did not pass. No B tests executed.'
+            elif [ "$B_OUTCOME" = success ]; then
+              printf '%s\n' 'Five exact native synthetic cases passed in two stages. No package or device acceptance.'
+            else
+              printf '%s\n' 'Stage A passed; the Stage B contrasts are not all proven.'
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
