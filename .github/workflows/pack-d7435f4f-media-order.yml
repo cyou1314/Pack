@@ -1,0 +1,38 @@
+name: Pack d7435f4f owned XCTest media order probe
+on:
+  push:
+    branches: ["evidence/pack-d7435f4f-media-order-once"]
+permissions:
+  contents: read
+
+jobs:
+  media-order:
+    name: ARM64 scoped byte fence and MP4 with and without prior chat video
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && github.ref == 'refs/heads/evidence/pack-d7435f4f-media-order-once' && github.run_attempt == 1
+    runs-on: macos-latest
+    timeout-minutes: 17
+    steps:
+      - name: Read only the evidence revision and its product parent
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check original product and instrument only pinned test sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"
+          test "$(git show -s --format=%P HEAD)" = "d7435f4fdb4fe846f047ab9c42197fe23f3c83d0"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/probes/media_order.py' '.github/workflows/pack-d7435f4f-media-order.yml')"
+          printf 'Frozen product: %s\nInstrumented evidence owner: %s\n' "$(git rev-parse HEAD^)" "$GITHUB_SHA"
+          python3 -I -B .github/probes/media_order.py prepare
+          test "$(git diff --name-only)" = "$(printf 'app/Tests/PackCoreTests/%s.swift\n' ChatMediaTests WorkspaceMediaBackupControllerTests WorkspaceMediaMovieFixture)"
+      - name: Compile instrumented test bundle without changing app code
+        timeout-minutes: 9
+        run: swift build --package-path app --build-tests
+      - name: Compare two fresh direct XCTest processes with explicit stage and exit checks
+        timeout-minutes: 5
+        run: python3 -I -B .github/probes/media_order.py run
