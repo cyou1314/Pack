@@ -3,6 +3,7 @@ import AppKit
 import AVFoundation
 import XCTest
 @testable import PackApp
+@testable import PackCore
 
 final class ChatMediaTests: XCTestCase {
     private final class Wire: MediaWire {
@@ -453,6 +454,140 @@ final class ChatMediaTests: XCTestCase {
         XCTAssertEqual(wire.posts, 1)
         XCTAssertEqual(wire.downloads, 1)
         XCTAssertEqual(wire.queries, 7)
+    }
+
+    /// Links two already-tested features using one generated fixture. These URLs
+    /// stand in for the user's explicit file choices; no native panel is opened.
+    @MainActor
+    func testRecoveredChatMovieRequiresExplicitCopyBeforeWorkspaceBackup() async throws {
+        let fm = FileManager.default
+        func directory(_ parent: URL, _ name: String) throws -> URL {
+            let child = parent.appendingPathComponent(name, isDirectory: true)
+            try fm.createDirectory(at: child, withIntermediateDirectories: false,
+                                   attributes: [.posixPermissions: 0o700])
+            return child
+        }
+        let lab = try directory(fm.temporaryDirectory, "PackChatToMedia-" + UUID().uuidString)
+        addTeardownBlock { try FileManager.default.removeItem(at: lab) }
+        let chosenFolder = try directory(lab, "explicit-selection")
+        let destinationTrial = try directory(lab, "receiving-trial")
+        let output = try directory(lab, "explicit-export")
+        let cloud = try WorkspaceMediaBackupControllerTests.DriveFixture(lab.appendingPathComponent("appData"))
+
+        let wire = Wire()
+        let (state, sourceTrial) = try fixture(wire)
+        let syntheticBytes = try await makeVideo(in: sourceTrial.workspace)
+        wire.movie = syntheticBytes
+        state.draftMessage = "把这张图做成 5 秒视频"
+        state.submitComposer()
+        let conversation = try XCTUnwrap(state.chatMedia)
+        let draft = try XCTUnwrap(conversation.cards.first)
+        XCTAssertEqual(draft.status, .review)
+        XCTAssertEqual(draft.plan.kind, .video)
+        XCTAssertEqual(draft.room, 7)
+        XCTAssertEqual(wire.posts, 0)
+        await conversation.confirm(draft, room: 7, key: key)
+
+        let reopened = ChatMediaConversation(session: sourceTrial, wire: wire)
+        let pending = try XCTUnwrap(reopened.cards.first)
+        XCTAssertEqual(pending.id, draft.id)
+        XCTAssertEqual(pending.status, .polling)
+        let receipt = try XCTUnwrap(pending.receipt)
+        _ = await reopened.check(pending.id, room: 7, key: key)
+        let movie = try XCTUnwrap(reopened.cards.first)
+        XCTAssertEqual(movie.status, .completed)
+        XCTAssertEqual(movie.receipt, receipt)
+        let bytes = try reopened.store.bytes(movie)
+        let digest = mediaDigest(bytes)
+        XCTAssertTrue(bytes == syntheticBytes)
+        XCTAssertEqual(movie.output, digest)
+
+        let sourceID = UUID(), destinationID = UUID()
+        let source = WorkspaceMediaBackupController(files: cloud.client(), origin: sourceID,
+            root: sourceTrial.workspace.appendingPathComponent("Agents/LargeMediaBackup", isDirectory: true),
+            trial: sourceTrial.workspace)
+        XCTAssertThrowsError(try source.review([reopened.store.url(movie)]),
+                             "the private card's file is not an explicit backup choice")
+        let beforeSelection = try await source.list()
+        XCTAssertTrue(beforeSelection.isEmpty)
+        XCTAssertTrue(try source.pendingPlans().isEmpty)
+        XCTAssertEqual(cloud.allocations, 0)
+        XCTAssertEqual(cloud.posts, 0)
+
+        // The view reads verified bytes and writes with this same no-overwrite
+        // option after a user chooses a destination. This is not an NSSavePanel test.
+        let selected = chosenFolder.appendingPathComponent("Selected-chat-result.mp4")
+        try bytes.write(to: selected, options: .withoutOverwriting)
+        let chosen = try source.review([selected])
+        let plan = try await source.prepare(chosen)
+        let published = try await source.resume(plan)
+        XCTAssertEqual(published.workspace, sourceID)
+        let writes = cloud.creates, posts = cloud.posts, allocations = cloud.allocations
+        XCTAssertGreaterThan(writes, 0)
+        XCTAssertGreaterThan(posts, 0)
+
+        func receivingController(epoch: UUID) -> WorkspaceMediaBackupController {
+            WorkspaceMediaBackupController(files: cloud.client(), origin: destinationID,
+                root: destinationTrial.appendingPathComponent("Agents/LargeMediaBackup", isDirectory: true),
+                trial: destinationTrial, epoch: epoch)
+        }
+        let firstSession = receivingController(epoch: UUID())
+        let visible = try await firstSession.list()
+        XCTAssertEqual(visible, [published])
+        let oldPreview = try await firstSession.inspect(published)
+        let receiver = receivingController(epoch: UUID())
+        let priorReads = cloud.objectReads
+        do {
+            _ = try await receiver.recover(oldPreview, resumable: true)
+            XCTFail("a replaced review session must require a fresh confirmation")
+        } catch WorkspaceIssue.unavailable {}
+        XCTAssertEqual(cloud.objectReads, priorReads)
+
+        let approved = try await receiver.inspect(published)
+        XCTAssertEqual(approved.assets.count, 1)
+        let asset = try XCTUnwrap(approved.assets.first)
+        XCTAssertEqual(asset.kind, .mp4)
+        XCTAssertEqual(asset.sha256, digest)
+        XCTAssertEqual(asset.length, bytes.count)
+        XCTAssertEqual(asset.approvedSelection, plan)
+        XCTAssertEqual(asset.room, 0)
+        XCTAssertEqual(asset.message, 0)
+        let recovered = try await receiver.recover(approved, resumable: true)
+        let staged = try XCTUnwrap(recovered.stage.file(for: asset))
+        XCTAssertTrue(try fm.contentsOfDirectory(atPath: output.path).isEmpty)
+        let exported = try await receiver.saveCopy(asset, from: recovered, in: output)
+        for file in [selected, staged, exported] {
+            let copied = try Data(contentsOf: file)
+            XCTAssertTrue(copied == bytes)
+            XCTAssertEqual(mediaDigest(copied), digest)
+        }
+
+        // The app validator decodes the first frame and checks size/duration/no audio.
+        try await ChatMediaFile.validateMovie(exported, bytes: bytes, plan: movie.plan)
+        let frameReader = AVAssetImageGenerator(asset: ChatMediaFile.movie(exported))
+        frameReader.requestedTimeToleranceBefore = .zero
+        frameReader.requestedTimeToleranceAfter = .zero
+        let frame = try await frameReader.image(at: CMTime(value: 4, timescale: 1))
+        XCTAssertEqual(frame.image.width, 1280)
+        XCTAssertEqual(frame.image.height, 720)
+        XCTAssertEqual(frame.actualTime.seconds, 4, accuracy: 0.51)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: output.path), [exported.lastPathComponent])
+        XCTAssertEqual(cloud.creates, writes)
+        XCTAssertEqual(cloud.posts, posts)
+        XCTAssertEqual(cloud.allocations, allocations)
+
+        // The receiving trial's private chat store did not acquire the source card.
+        let destinationChat = ChatMediaConversation(
+            session: .init(workspace: destinationTrial, id: "receiving-fixture"), wire: Wire())
+        XCTAssertFalse(destinationChat.unavailable)
+        XCTAssertTrue(destinationChat.cards.isEmpty)
+        let original = ChatMediaConversation(session: sourceTrial, wire: wire)
+        XCTAssertEqual(original.cards, [movie])
+        XCTAssertTrue(try original.store.bytes(movie) == bytes)
+        XCTAssertEqual(wire.posts, 1)
+        XCTAssertEqual(wire.queries, 1)
+        XCTAssertEqual(wire.downloads, 1)
+        print("PASS chat-to-backup fixture: one synthetic MP4, explicit local copy, fresh recovery review, byte-exact export and decoded frames")
     }
 
     @MainActor

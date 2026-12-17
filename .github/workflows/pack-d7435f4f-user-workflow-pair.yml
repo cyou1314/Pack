@@ -1,0 +1,49 @@
+name: Pack d743 two synthetic user workflows
+
+on:
+  push:
+    branches: ["evidence/pack-d7435f4f-user-workflow-pair-once"]
+
+permissions:
+  contents: read
+
+jobs:
+  pair:
+    name: One ARM64 compile and two isolated named XCTest fixtures
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && github.ref == 'refs/heads/evidence/pack-d7435f4f-user-workflow-pair-once' && github.run_attempt == 1
+    runs-on: macos-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Read frozen product with exact four test-only blobs
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Set up fixture Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+          architecture: "arm64"
+      - name: Verify exact sources, private scope and unoccupied trial loopback
+        run: |
+          set -euo pipefail
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          test ! -e app/.build && test ! -L app/.build
+          test "$(git hash-object hub/requirements-ci.txt)" = "ab3d8150894a7b27b34b20492250a58378d3ff2a"
+          python -I -B .github/probes/user_workflow_pair.py preflight
+      - name: Set up pinned Hub CI dependencies
+        timeout-minutes: 4
+        run: python -m pip install --disable-pip-version-check -r hub/requirements-ci.txt
+      - name: Compile pristine product and fixture tests once without launching app
+        timeout-minutes: 10
+        run: swift build --package-path app --build-tests
+      - name: Execute serial synthetic media and independent local-Hub extension tests
+        timeout-minutes: 7
+        run: python -I -B .github/probes/user_workflow_pair.py run
+      - name: Record scoped evidence only
+        run: |
+          printf '### Pack synthetic workflow pair (not a release)\n\nBase product: d7435f4fdb4fe846f047ab9c42197fe23f3c83d0\n\nEvidence revision: %s\n\nOne ARM64 compile and two serial, individually verified XCTest fixtures. The media fixture uses named synthetic workspace/preferences in a disposable runner; no user data. The extension uses an isolated fixture Hub on numeric loopback and an in-memory catalog. No App launch, system picker, real provider/account, other CI, artifacts, or release acceptance.\n' \
+            "$GITHUB_WORKFLOW_SHA" >> "$GITHUB_STEP_SUMMARY"

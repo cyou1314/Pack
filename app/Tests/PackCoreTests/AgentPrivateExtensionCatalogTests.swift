@@ -10,8 +10,11 @@ actor PrivateExtensionGitHubFixture {
     private var isPrivate = true
     private var currentSHA: String?
     private var objects: [String: Data] = [:]
+    private var available = true
+    private(set) var requests = 0
     private(set) var writes = 0
 
+    func setAvailable(_ value: Bool) { available = value }
     func makePublic() { isPrivate = false }
 
     func connect() async throws -> AgentWorkflowCatalog {
@@ -21,6 +24,8 @@ actor PrivateExtensionGitHubFixture {
     }
 
     private func handle(_ request: URLRequest) throws -> Data {
+        requests += 1
+        guard available else { throw AgentWorkflowCatalogError.unavailable }
         let url = try XCTUnwrap(request.url)
         XCTAssertEqual(url.host, "api.github.com")
         XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer " + Self.token)

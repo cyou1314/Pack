@@ -11,7 +11,8 @@ import XCTest
 @MainActor
 final class WorkspaceMediaBackupControllerTests: XCTestCase {
     @MainActor
-    private final class DriveFixture {
+    // Test-target-only filesystem adapter shared by the chat-to-backup fixture.
+    final class DriveFixture {
         enum Fault: Error { case lostACK }
         let folder: URL
         var reserved = Set<String>()
