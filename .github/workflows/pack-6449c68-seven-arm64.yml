@@ -1,0 +1,105 @@
+name: Pack 6449c68 seven exact ARM64 cases (not release)
+
+on:
+  push:
+    branches: ["evidence/pack-6449c68-seven-arm64-once"]
+
+permissions:
+  contents: read
+
+jobs:
+  native-seven:
+    name: One ARM64 compile, five Stage 2 cases plus two isolated workflows
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && github.ref == 'refs/heads/evidence/pack-6449c68-seven-arm64-once' && github.run_attempt == 1
+    runs-on: macos-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    env:
+      CANDIDATE: 6449c684018670f37af826a3ce9eec8124f20bd8
+    steps:
+      - name: Check out evidence, integrated candidate and frozen baseline
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Bind evidence, verify candidate bytes, and switch to exact product
+        id: source
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$CANDIDATE"
+          test "$(git diff --name-status "$CANDIDATE" HEAD)" = "$(printf 'A\t%s\nA\t%s\nA\t%s' '.github/probes/pack_6449c68_stage2.py' '.github/probes/pack_6449c68_user_workflow_pair.py' '.github/workflows/pack-6449c68-seven-arm64.yml')"
+          proof="$RUNNER_TEMP/pack-6449c68-arm64-proof"
+          mkdir -m 700 "$proof"
+          git show "HEAD:.github/probes/pack_6449c68_stage2.py" > "$proof/stage2.py"
+          git show "HEAD:.github/probes/pack_6449c68_user_workflow_pair.py" > "$proof/pair.py"
+          cmp '.github/probes/pack_6449c68_stage2.py' "$proof/stage2.py"
+          cmp '.github/probes/pack_6449c68_user_workflow_pair.py' "$proof/pair.py"
+          git switch --detach "$CANDIDATE"
+          python3 -I -B "$proof/stage2.py" preflight
+          python3 -I -B "$proof/pair.py" preflight
+      - name: Compile exact PackApp and its XCTest target once (no app launch)
+        id: build
+        timeout-minutes: 10
+        run: python3 -I -B "$RUNNER_TEMP/pack-6449c68-arm64-proof/stage2.py" build
+      - name: Stage A — two original novel regressions
+        id: a
+        timeout-minutes: 3
+        run: python3 -I -B "$RUNNER_TEMP/pack-6449c68-arm64-proof/stage2.py" A
+      - name: Stage B — three original contrasts, only if Stage A passed
+        id: b
+        if: ${{ steps.a.outcome == 'success' }}
+        timeout-minutes: 4
+        run: python3 -I -B "$RUNNER_TEMP/pack-6449c68-arm64-proof/stage2.py" B
+      - name: Set up ARM64 fixture Python for the independent two-case group
+        id: py
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+          architecture: "arm64"
+      - name: Set up pinned Hub CI dependencies for the synthetic loopback fixture
+        id: hub
+        if: ${{ !cancelled() && steps.py.outcome == 'success' }}
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          test "$(git hash-object --no-filters -- hub/requirements-ci.txt)" = ab3d8150894a7b27b34b20492250a58378d3ff2a
+          python -m pip install --disable-pip-version-check -r hub/requirements-ci.txt
+      - name: Run the two original movie and extension fixtures from the same build
+        id: pair
+        if: ${{ !cancelled() && steps.hub.outcome == 'success' }}
+        timeout-minutes: 7
+        run: python -I -B "$RUNNER_TEMP/pack-6449c68-arm64-proof/pair.py" run
+      - name: Record scope and all stage outcomes
+        if: ${{ !cancelled() }}
+        env:
+          SOURCE_OUTCOME: ${{ steps.source.outcome }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          A_OUTCOME: ${{ steps.a.outcome }}
+          B_OUTCOME: ${{ steps.b.outcome }}
+          PY_OUTCOME: ${{ steps.py.outcome }}
+          HUB_OUTCOME: ${{ steps.hub.outcome }}
+          PAIR_OUTCOME: ${{ steps.pair.outcome }}
+        run: |
+          set -euo pipefail
+          {
+            printf 'Candidate=%s | evidence=%s\n' "$CANDIDATE" "$GITHUB_SHA"
+            printf 'Source=%s | build=%s | A=%s | B=%s | fixture Python=%s | Hub dependency setup=%s | movie/extension=%s\n' "$SOURCE_OUTCOME" "$BUILD_OUTCOME" "$A_OUTCOME" "$B_OUTCOME" "$PY_OUTCOME" "$HUB_OUTCOME" "$PAIR_OUTCOME"
+            if [ "$A_OUTCOME" != success ]; then
+              printf '%s\n' 'Stage B BLOCKED: Stage A did not pass. No B tests executed.'
+            fi
+            if [ "$A_OUTCOME" = success ] && [ "$B_OUTCOME" = success ] && [ "$PAIR_OUTCOME" = success ]; then
+              test "$(git rev-parse HEAD)" = "$CANDIDATE"
+              test -z "$(git status --porcelain=v1 --untracked-files=all)"
+              printf '%s\n' 'ALL SEVEN PROVEN: seven original named XCTest cases in separate processes from one exact build; synthetic only.'
+            else
+              printf '%s\n' 'At least one native scope is incomplete; use only the exact receipts printed.'
+            fi
+            printf '%s\n' 'No app launch, packaging, upload, real account, provider or personal-device acceptance.'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
