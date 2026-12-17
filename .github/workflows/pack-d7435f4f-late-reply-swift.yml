@@ -1,0 +1,99 @@
+name: Pack frozen d743 one native late-reply regression (not release)
+
+on:
+  push:
+    branches: ["evidence/pack-d7435f4f-late-reply-swift-once"]
+
+permissions:
+  contents: read
+
+jobs:
+  native-late-reply:
+    name: One ARM64 XCTest with a synthetic stopped backup
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && github.ref == 'refs/heads/evidence/pack-d7435f4f-late-reply-swift-once' && github.run_attempt == 1
+    runs-on: macos-latest
+    timeout-minutes: 14
+    steps:
+      - name: Checkout only the evidence revision and its two parents
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Check the sole test overlay and frozen product ancestry
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"
+          test "$(git show -s --format=%P HEAD)" = "5ad5ae461b6b3c89c9d9395cfd4fdd9fc7b364e7"
+          test "$(git show -s --format=%P HEAD^)" = "d7435f4fdb4fe846f047ab9c42197fe23f3c83d0"
+          test "$(git diff --name-only HEAD^^ HEAD^)" = "app/Tests/PackCoreTests/WorkspaceCoordinatorTests.swift"
+          test "$(git hash-object --no-filters app/Tests/PackCoreTests/WorkspaceCoordinatorTests.swift)" = "78bf5056db34b8ed8321b5a81f7e315788c3f708"
+          test "$(git diff --name-only HEAD^ HEAD)" = ".github/workflows/pack-d7435f4f-late-reply-swift.yml"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          printf 'Frozen app: %s\nTest only: %s\nEvidence recipe: %s\n' "$(git rev-parse HEAD^^)" "$(git rev-parse HEAD^)" "$GITHUB_SHA"
+      - name: Build in private runner storage and accept only the exact selected case
+        shell: bash
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          python3 -I -B - <<'PY'
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import sys
+          import tempfile
+
+          def require(condition, why):
+              if not condition:
+                  raise SystemExit(why)
+
+          def verify(log, method):
+              case = f"Test Case '-[PackCoreTests.WorkspaceCoordinatorTests {method}]' "
+              events = [line for line in log.splitlines() if line.startswith("Test Case ")]
+              require(len(events) == 2 and events[0] == case + "started."
+                      and re.fullmatch(re.escape(case) + r"passed \([0-9.]+ seconds?\)\.", events[1]),
+                      "Missing, extra, failed or skipped XCTest case")
+              lines = log.splitlines()
+              selected = [i for i, line in enumerate(lines)
+                          if line.startswith("Test Suite 'Selected tests' ")]
+              require(len(selected) == 2 and " started " in lines[selected[0]]
+                      and " passed " in lines[selected[1]] and selected[1] + 1 < len(lines)
+                      and re.fullmatch(r"\s*Executed 1 test, with 0 failures \(0 unexpected\) in .+",
+                                       lines[selected[1] + 1]), "Missing exact one-test suite summary")
+
+          require(sys.platform == "darwin" and os.uname().machine == "arm64", "ARM64 runner required")
+          os.umask(0o077)
+          method = "testStoppedBackupDoesNotPublishAfterLateBlockReceiptOrRestart"
+          with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"], prefix="pack-one-xctest-") as directory:
+              root = Path(directory).resolve(strict=True)
+              for name in ("home", "tmp", "cache", "config", "modules"):
+                  (root / name).mkdir()
+              env = {k: os.environ[k] for k in ("PATH", "DEVELOPER_DIR", "RUNNER_TRACKING_ID") if k in os.environ}
+              env.update(HOME=str(root / "home"), CFFIXED_USER_HOME=str(root / "home"),
+                         TMPDIR=str(root / "tmp"), XDG_CACHE_HOME=str(root / "cache"),
+                         XDG_CONFIG_HOME=str(root / "config"), CLANG_MODULE_CACHE_PATH=str(root / "modules"),
+                         LANG="en_US.UTF-8")
+              build = ["swift", "build", "--package-path", "app", "--scratch-path", str(root / "build")]
+              subprocess.run(build + ["--build-tests"], env=env, check=True, timeout=525)
+              bin_path = subprocess.check_output(build + ["--show-bin-path"], env=env, timeout=25, text=True).strip()
+              bundle = (Path(bin_path) / "PackAppPackageTests.xctest").resolve(strict=True)
+              host = Path(subprocess.check_output(["xcrun", "--find", "xctest"], env=env,
+                                                  timeout=15, text=True).strip())
+              require(bundle.is_dir() and bundle.is_relative_to(root / "build") and
+                      host.is_absolute() and host.name == "xctest" and host.is_file(), "Unexpected native test path")
+              selector = "PackCoreTests.WorkspaceCoordinatorTests/" + method
+              with tempfile.TemporaryFile(dir=root) as output:
+                  result = subprocess.run([str(host), "-XCTest", selector, str(bundle)], env=env,
+                                          stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                                          timeout=90)
+                  require(os.fstat(output.fileno()).st_size <= 64 * 1024, "XCTest output exceeds limit")
+                  output.seek(0)
+                  log = output.read().decode("utf-8", errors="replace")
+              print(log, end="", flush=True)
+              require(result.returncode == 0, "Direct XCTest exited unsuccessfully")
+              verify(log, method)
+          print("ARM64 LATE REPLY COMPLETE: exactly 1 passed, 0 skipped; isolated test bundle, no package", flush=True)
+          PY
