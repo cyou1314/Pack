@@ -1,0 +1,189 @@
+name: Pack d7435f4f scoped media and clean trial evidence
+
+on:
+  push:
+    branches: ["evidence/pack-d7435f4f-media-suite-trial-once"]
+
+permissions:
+  contents: read
+
+env:
+  PACK_PRODUCT_SHA: "d7435f4fdb4fe846f047ab9c42197fe23f3c83d0"
+
+jobs:
+  media-trial:
+    name: ARM64 isolated media suite then clean diagnostic trial (not full CI)
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && github.ref == 'refs/heads/evidence/pack-d7435f4f-media-suite-trial-once' && github.run_attempt == 1
+    timeout-minutes: 46
+    runs-on: macos-latest
+    defaults:
+      run:
+        shell: bash
+        working-directory: product
+    steps:
+      - name: Read diagnostic revision and its product parent
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: evidence
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Export the original app tree and add test-only trace marks to the throwaway copy
+        working-directory: evidence
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$PACK_PRODUCT_SHA"
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/probes/media_suite_trial.py' '.github/workflows/pack-d7435f4f-media-suite-trial.yml')"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          printf 'Diagnostic revision: %s\nProduct: %s\n' "$GITHUB_SHA" "$PACK_PRODUCT_SHA"
+          mkdir "$RUNNER_TEMP/pack-media-probe"
+          git archive "$PACK_PRODUCT_SHA" app | tar -xf - -C "$RUNNER_TEMP/pack-media-probe"
+          cd "$RUNNER_TEMP/pack-media-probe"
+          python3 -I -B "$GITHUB_WORKSPACE/evidence/.github/probes/media_suite_trial.py" prepare
+      - name: Compile only in the diagnostic scratch tree
+        working-directory: evidence
+        timeout-minutes: 10
+        run: |
+          cd "$RUNNER_TEMP/pack-media-probe"
+          swift build --package-path app --build-tests
+      - name: Require 11 of 11 media cases, hard restart ownership and all receipts
+        working-directory: evidence
+        timeout-minutes: 5
+        run: |
+          cd "$RUNNER_TEMP/pack-media-probe"
+          python3 -I -B "$GITHUB_WORKSPACE/evidence/.github/probes/media_suite_trial.py" run
+
+      - name: Read pristine frozen product in a separate checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.PACK_PRODUCT_SHA }}
+          path: product
+          persist-credentials: false
+      - name: Read fixed migration predecessor without retaining credentials
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: d28991fde0b223ec7cb78c97e5f1fa36a4d4e0b4
+          path: legacy
+          persist-credentials: false
+      - name: Require pristine product and no reused build directory
+        run: |
+          test "$(git rev-parse HEAD)" = "$PACK_PRODUCT_SHA"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          test ! -e app/.build
+          test ! -L app/.build
+          test "$(git hash-object .github/workflows/ci.yml)" = "18cc7b37eade9635a87dd9bd56dcdb7507c82ca8"
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Install Hub CI dependencies
+        run: python -m pip install --disable-pip-version-check -r hub/requirements-ci.txt
+      - name: Hub SQLite migration and query-plan smoke
+        run: python hub/test_db_query_indexes.py
+      - name: Engine payload lock regression
+        run: python installer/test_engine_lock.py
+      - name: App bundle output path safety
+        run: bash app/test-make-bundle.sh
+      - name: Compile uninstrumented targets for the packaged Swift checks
+        timeout-minutes: 10
+        run: swift build --package-path app --build-tests
+      - name: Package clean product, verify relocated trial, packaged-only tests and migration
+        timeout-minutes: 17
+        run: |
+          set -eo pipefail
+          test "$(git rev-parse HEAD)" = "$PACK_PRODUCT_SHA"
+          git diff --exit-code HEAD --
+          test "$(git hash-object .github/workflows/ci.yml)" = "18cc7b37eade9635a87dd9bd56dcdb7507c82ca8"
+          python -c 'import sys; sys.exit(0 if __debug__ and sys.version_info[:2] == (3,12) else 1)'
+          PROBE="$GITHUB_WORKSPACE/evidence/.github/probes/media_suite_trial.py"
+          LEGACY="$GITHUB_WORKSPACE/legacy"
+          STAGE="$(mktemp -d "${TMPDIR:-/tmp}/pack-app-ci.XXXXXX")"
+          trap 'rm -rf "$STAGE"' EXIT
+          OUT="$RUNNER_TEMP/pack-macos-first-try"
+          KIT="$STAGE/Pack-First-Run"
+          mkdir "$OUT" "$KIT" "$KIT/Hub" "$STAGE/relocated-kit"
+          APP="$STAGE/Pack.app"
+
+          test "$(git rev-parse HEAD)" = "$PACK_PRODUCT_SHA"
+          PACK_TRIAL_REVISION="$PACK_PRODUCT_SHA" bash app/make-bundle.sh "$APP"
+          cmp app/FreefallFixture/freefall-preview.py "$APP/Contents/Resources/freefall-preview.py"
+          RECEIPT="$(env -i "$(command -v python3)" -I -S -B "$APP/Contents/Resources/freefall-preview.py")"
+          test "$RECEIPT" = '{"mode":"synthetic-read-only","provider":"fake:demo","point":[80,48],"executed":false}'
+          ARCH="$(lipo -archs "$APP/Contents/MacOS/PackApp")"
+          test "$ARCH" = "arm64"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "$KIT/Pack.app.zip"
+
+          cp hub/{hub.py,collaboration_policy.py,collaboration_store.py,collaboration_task_adapter.py,room_team.py,workspace_snapshot.py,workspace_presence.py,mac-trial.py} "$KIT/Hub/"
+          printf '%s\n' "$PACK_PRODUCT_SHA" > "$KIT/Hub/SOURCE-REVISION"
+          python -m venv "$STAGE/hub-venv"
+          HUB_PYTHON="$STAGE/hub-venv/bin/python"
+          "$HUB_PYTHON" -I app/test-freefall-acceptance.py --require-bound --app-zip "$KIT/Pack.app.zip"
+          "$HUB_PYTHON" -m pip install --disable-pip-version-check -r hub/requirements-ci.txt
+          "$HUB_PYTHON" -m pip freeze --local > "$KIT/Hub/requirements-trial.lock"
+          test -s "$KIT/Hub/requirements-trial.lock"
+          WHEEL_DIR="$STAGE/wheelhouse"
+          mkdir "$WHEEL_DIR"
+          "$HUB_PYTHON" -m pip download --disable-pip-version-check --no-deps --only-binary=:all: \
+            --platform macosx_14_0_arm64 --implementation cp --python-version 3.12 \
+            --dest "$WHEEL_DIR" -r "$KIT/Hub/requirements-trial.lock"
+          "$HUB_PYTHON" -m zipfile -c "$KIT/Hub/wheelhouse.zip" "$WHEEL_DIR"/*.whl
+
+          {
+            printf 'Pack app commit: %s\nHub source commit: %s\n' "$PACK_PRODUCT_SHA" "$PACK_PRODUCT_SHA"
+            printf 'Evidence workflow commit: %s\n' "$GITHUB_WORKFLOW_SHA"
+            echo 'Diagnostic trial only: scoped instrumented media suite, not full Swift, Chromium, real accounts or a release.'
+            printf 'Actions run: %s (attempt %s)\nArchitecture: %s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$ARCH"
+            printf 'Minimum macOS: %s\n' "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$APP/Contents/Info.plist")"
+            echo 'Signature: ad-hoc development signature'
+            echo 'Hub dependencies: bundled wheels for CPython 3.12 and Apple silicon'
+          } > "$KIT/SOURCE.txt"
+          cp docs/PACK-MAC-FIRST-TRY.md "$KIT/ACCEPTANCE.md"
+          printf '\n\n' >> "$KIT/ACCEPTANCE.md"
+          cat docs/FREEFALL-SAMPLE-WINDOWS.md >> "$KIT/ACCEPTANCE.md"
+          printf '\n\n' >> "$KIT/ACCEPTANCE.md"
+          cat docs/FREEFALL-SINGLE-WINDOW-READ-BOUNDARY.md >> "$KIT/ACCEPTANCE.md"
+          printf '\n\n' >> "$KIT/ACCEPTANCE.md"
+          cat docs/PACK-COMBINED-ACCEPTANCE.md >> "$KIT/ACCEPTANCE.md"
+          install -m 755 app/Start-Pack-Trial.command "$KIT/Start-Pack-Trial.command"
+          cp app/{trial-launch.py,trial-upgrade.py} "$KIT/"
+          (cd "$KIT" && shasum -a 256 Pack.app.zip SOURCE.txt ACCEPTANCE.md Start-Pack-Trial.command trial-launch.py trial-upgrade.py Hub/* > SHA256SUMS)
+
+          ditto -c -k --sequesterRsrc --keepParent "$KIT" "$OUT/Pack-First-Run.zip"
+          (cd "$OUT" && shasum -a 256 Pack-First-Run.zip > SHA256SUMS)
+          ditto -x -k "$OUT/Pack-First-Run.zip" "$STAGE/relocated-kit"
+          VERIFIED="$STAGE/relocated-kit/Pack-First-Run"
+          (cd "$VERIFIED" && shasum -a 256 -c SHA256SUMS)
+          grep -Fxq "Pack app commit: $PACK_PRODUCT_SHA" "$VERIFIED/SOURCE.txt"
+          grep -Fxq "Hub source commit: $PACK_PRODUCT_SHA" "$VERIFIED/SOURCE.txt"
+          grep -Fxq "Evidence workflow commit: $GITHUB_WORKFLOW_SHA" "$VERIFIED/SOURCE.txt"
+          test "$(cat "$VERIFIED/Hub/SOURCE-REVISION")" = "$PACK_PRODUCT_SHA"
+          python -I -B "$PROBE" revision "$VERIFIED/Pack.app.zip"
+          test -x "$VERIFIED/Start-Pack-Trial.command"
+          "$VERIFIED/Start-Pack-Trial.command" --check
+          DOCTOR_OUTPUT="$("$VERIFIED/Start-Pack-Trial.command" --doctor)"
+          printf '%s\n' "$DOCTOR_OUTPUT"
+          grep -Fxq 'PACK_TRIAL_DOCTOR=READY' <<< "$DOCTOR_OUTPUT"
+          grep -Fxq 'DEPENDENCIES=INSTALL_ON_START' <<< "$DOCTOR_OUTPUT"
+          test ! -e "$VERIFIED/Pack-Trial"
+          test ! -e "$VERIFIED/.trial-runtime"
+          "$HUB_PYTHON" app/test-mac-trial.py "$VERIFIED"
+          "$HUB_PYTHON" app/test-mac-trial-zero-cost.py "$VERIFIED" 2>&1 | tee "$STAGE/packaged.log"
+          OLD_TRIAL_REVISION="d28991fde0b223ec7cb78c97e5f1fa36a4d4e0b4"
+          test "$(git -C "$LEGACY" rev-parse HEAD)" = "$OLD_TRIAL_REVISION"
+          mkdir "$STAGE/previous"
+          git -C "$LEGACY" archive "$OLD_TRIAL_REVISION" hub/{hub.py,collaboration_policy.py,collaboration_store.py,collaboration_task_adapter.py,mac-trial.py} | tar -xf - -C "$STAGE/previous"
+          printf '%s\n' "$OLD_TRIAL_REVISION" > "$STAGE/previous/hub/SOURCE-REVISION"
+          "$HUB_PYTHON" app/test-mac-trial-migration.py "$VERIFIED" "$STAGE/previous/hub" 2>&1 | tee -a "$STAGE/packaged.log"
+          python -I -B "$PROBE" packaged "$STAGE/packaged.log"
+          git diff --exit-code HEAD --
+          (cd "$OUT" && shasum -a 256 -c SHA256SUMS)
+
+      - name: Upload scoped diagnostic trial only
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pack-diagnostic-media-only-${{ runner.arch }}-${{ env.PACK_PRODUCT_SHA }}
+          path: ${{ runner.temp }}/pack-macos-first-try/
+          if-no-files-found: error
+          retention-days: 14
