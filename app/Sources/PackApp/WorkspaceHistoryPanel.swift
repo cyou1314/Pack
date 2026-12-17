@@ -372,7 +372,22 @@ final class HistoryCoordinator: ObservableObject {
             try checkSession()
             stage = .publishing
             status = "正在备份并核对云端结果…"
-            let saved = try await stream.backup(current, cursor: cursor, graph: before, verifyUnchanged: !scheduled)
+            let saved: HistoryCursor
+            do {
+                saved = try await stream.backup(current, cursor: cursor, graph: before, verifyUnchanged: !scheduled)
+            } catch is WorkspaceHistory.CapacityRefusedBeforeWrite {
+                guard generation == epoch else { return }
+                // This attempt is known not to have written a snapshot. Keep
+                // any older unknown result and the inspected catalog intact.
+                automatic = false
+                timer?.cancel()
+                timer = nil
+                health.stop()
+                status = possibleUnconfirmedWrites
+                    ? "同步空间已满，本次未上传快照；此前的上传结果仍需核对。旧版本保留。"
+                    : "同步空间已满，本次未上传快照。旧版本可查看，可另建空间继续备份。"
+                return
+            }
             let metadataOnly = scheduled && saved == cursor
             try checkSession()
             let after = try await stream.list()

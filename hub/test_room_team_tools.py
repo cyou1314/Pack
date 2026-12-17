@@ -8,10 +8,13 @@ import sqlite3
 import tempfile
 import time
 import uuid
+from contextlib import closing, contextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 import hub
 import room_team
+import workspace_snapshot
 from test_collaboration_tools import call, start_hub
 
 
@@ -63,6 +66,70 @@ def check_frozen_comparison():
         assert compare(prefix + "A", "🎥" + prefix) == "changed"
         assert compare(prefix + "A", prefix + "A") == "excerpt_only"
     print("PASS frozen review: exact text, changed title or result, UTF-8 truncation, invalid snapshots, no writes")
+
+
+def check_reviewed_workspace_import():
+    """A portable import preserves finished review data, not a live queue."""
+    @contextmanager
+    def fixture_db(path, extra_members=()):
+        path.mkdir(mode=0o700)
+        with patch.multiple(hub, BASE=str(path), DB_PATH=str(path / "pack.db"),
+                            ATTACH_DIR=str(path / "attachments")):
+            hub.init()
+            with closing(hub.db()) as db:
+                with db:
+                    db.executemany(
+                        "INSERT INTO members(name,role,token_hash,created_at) VALUES(?,'member',?,0)",
+                        [(name, f"fixture-only-{path.name}-{name}") for name in ("owner", *extra_members)],
+                    )
+                yield db
+
+    result = "Two checklist headings verified."
+    review_result = "Read the original checklist."
+    note = "Closed by the fixture owner."
+    review_rows = "SELECT reviewer_task_id,source_task_id,snapshot FROM room_team_review_inputs"
+
+    with tempfile.TemporaryDirectory(prefix="pack-reviewed-import-") as base:
+        source, destination = Path(base) / "source", Path(base) / "destination"
+        with fixture_db(source, ("reviewed-worker", "reviewed-checker")) as db:
+            members = [dict(row) for row in db.execute("SELECT id FROM members WHERE id > 2 ORDER BY id")]
+            with db:
+                room = room_team.create(db, "reviewed-work", members, now=1)
+                work, reviewer = room_team.insert_lanes(
+                    db, room_id=room, actor_id=2, title="Checklist", brief="Verify two headings",
+                    plan=[(members[0], result, []), (members[1], review_result, [])], now=1, review=True,
+                )
+                # Seed accepted historical rows; the room code freezes the actual source result.
+                db.execute("UPDATE tasks SET status='review',result=?,attempts=1 WHERE id=?", (result, work))
+                room_team.release_ready_reviews(db, work, now=2)
+                db.executemany("UPDATE tasks SET status='done',result=?,review_note=?,attempts=1 WHERE id=?",
+                               [(result, note, work), (review_result, note, reviewer)])
+            document = json.loads(workspace_snapshot.snapshot(source, hub))
+            original, = map(tuple, db.execute(review_rows))
+            assert original[:2] == (reviewer, work)
+            title = db.execute("SELECT title FROM tasks WHERE id=?", (work,)).fetchone()[0]
+            assert json.loads(original[2]) == dict(task_id=work, title=title, excerpt=result, truncated=False)
+            assert document["schema"] == 1 and not document["agents"] and not document["attachments"]
+            assert document["tables"]["room_team_review_inputs"] == [
+                dict(reviewer_task_id=reviewer, source_task_id=work, snapshot=original[2])
+            ]
+        with fixture_db(destination) as db:
+            with db:
+                workspace_snapshot.import_tables(db, document["tables"])
+            tasks = db.execute(
+                "SELECT id,status,result,review_note,claim_token,lease_expires FROM tasks ORDER BY id"
+            )
+            assert list(map(tuple, tasks)) == [
+                (work, "done", result, note, None, None),
+                (reviewer, "done", review_result, note, None, None),
+            ]
+            assert list(map(tuple, db.execute(review_rows))) == [original]
+            progress = room_team.progress(db, room, reviewer, now=3)["progress"]
+            assert progress["status"] == "done" and progress["dispatch"] == "result_recorded"
+            assert progress["review_total"] == progress["review_ready"] == 1
+            for table in ("runs", "room_team_operations", "room_team_api_slots", "collaboration_runs", "task_transfers"):
+                assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+    print("PASS portable workspace import: one frozen review, completed tasks and no live work")
 
 
 async def check_attachment_lifecycle(send):
@@ -483,6 +550,7 @@ async def scenario(port, dispatcher):
 
 if __name__ == "__main__":
     check_frozen_comparison()
+    check_reviewed_workspace_import()
     with tempfile.TemporaryDirectory(prefix="pack-room-teams-") as base:
         hub.BASE = base
         hub.DB_PATH = os.path.join(base, "pack.db")

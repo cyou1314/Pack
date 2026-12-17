@@ -1244,6 +1244,113 @@ final class AgentCollaborationRoundTripTests: XCTestCase {
         print("PASS extension clipboard: known template only; explicit scope check; changed room, instance, owner or closed preview do not write")
     }
 
+    func testLocalExtensionCanStopWithoutCatalogAndRestoreExactPin() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard environment["GITHUB_ACTIONS"] == "true" || environment["PACK_TEST_COLLABORATION_E2E"] == "1" else {
+            throw XCTSkip("Requires locally available Hub dependencies and an empty isolated loopback port.")
+        }
+        let home = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PackCatalogUnavailable-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: home) }
+        let hubSource = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("hub")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["python3", "-c", Self.hubFixture, hubSource.path]
+        process.currentDirectoryURL = home
+        process.environment = ["PATH": environment["PATH"] ?? "/usr/bin:/bin", "HOME": home.path,
+                               "PYTHONDONTWRITEBYTECODE": "1", "PACK_COLLABORATION_EXECUTOR_TRANSPORT": "1"]
+        try process.run()
+        defer {
+            if process.isRunning { process.terminate() }
+            process.waitUntilExit()
+        }
+
+        let endpoint = try await fixtureEndpoint(home, process: process)
+        XCTAssertEqual(endpoint, PackTrialLaunch.hubURL)
+        let dispatcherToken = try String(contentsOf: home.appendingPathComponent(".dispatcher_token"),
+                                         encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let dispatcher = HubClient(cfg: .init(hubUrl: endpoint, token: dispatcherToken, ownerToken: nil))
+        let registration = try await dispatcher.call(name: "member_register", args: ["name": "owner"])
+        let ownerToken = try XCTUnwrap(registration["token"] as? String)
+        let owner = HubClient(cfg: .init(hubUrl: endpoint, token: ownerToken, ownerToken: ownerToken))
+        let room = "pack-main"
+        let posted = try await owner.call(name: "room_post", args: ["room": room, "body": "Original synthetic room chat"])
+        let originalChat = try XCTUnwrap(posted["message_id"] as? Int)
+        let listing = try await owner.call(name: "room_list", args: [:])
+        let rooms = try XCTUnwrap(listing["rooms"] as? [[String: Any]])
+        let roomID = try XCTUnwrap(rooms.first { $0["name"] as? String == room }?["id"] as? Int)
+        let pendingTask = try await dispatcher.call(name: "task_create",
+            args: ["room": room, "title": "Original synthetic room task", "body": "Keep this fixture task unchanged"])
+        let originalTask = try XCTUnwrap(pendingTask["task_id"] as? Int)
+        func visibleIDs(_ client: HubClient, tool: String, rows: String) async throws -> [Int] {
+            let response = try await client.call(name: tool, args: ["room": room])
+            let values = try XCTUnwrap(response[rows] as? [[String: Any]])
+            return try values.map { try XCTUnwrap($0["id"] as? Int) }.sorted()
+        }
+        let chatBefore = try await visibleIDs(owner, tool: "room_read_new", rows: "messages")
+        let tasksBefore = try await visibleIDs(dispatcher, tool: "task_list", rows: "tasks")
+        XCTAssertTrue(chatBefore.contains(originalChat))
+        XCTAssertTrue(tasksBefore.contains(originalTask))
+
+        let fixture = PrivateExtensionGitHubFixture()
+        let catalog = try await fixture.connect()
+        let draft = try XCTUnwrap(AgentExtensionAuthoring.localDraft(brief: "客户进度日报"))
+        let saved = try await catalog.savePrivate(draft)
+        let exact = try await catalog.version(reference: saved.id)
+        let (initial, scope) = try await owner.scopedRoomExtensions(roomID: roomID, requireReleaseChecks: true)
+        XCTAssertTrue(initial.isEmpty)
+        let enable = try await reviewedRelease(owner: owner, scope: scope, current: nil, version: exact)
+        let active = try await owner.setRoomExtension(enable.ticket, proof: enable.proof)
+        XCTAssertEqual(active.activeReference, exact.id)
+        XCTAssertEqual(active.releaseRevision, 1)
+
+        await fixture.setAvailable(false)
+        do {
+            _ = try await catalog.version(reference: exact.id)
+            XCTFail("The in-memory catalog must really be unavailable")
+        } catch AgentWorkflowCatalogError.unavailable { }
+        let catalogRequestsBeforeStop = await fixture.requests
+        let stop = try await reviewedRelease(owner: owner, scope: scope, current: active, version: nil)
+        let disabled = try await owner.setRoomExtension(stop.ticket, proof: stop.proof)
+        let catalogRequestsAfterStop = await fixture.requests
+        XCTAssertEqual(catalogRequestsAfterStop, catalogRequestsBeforeStop)
+        XCTAssertNil(disabled.activeReference)
+        XCTAssertEqual(disabled.previousReference, exact.id)
+        XCTAssertEqual(disabled.releaseRevision, 2)
+
+        do {
+            _ = try await catalog.version(reference: exact.id)
+            XCTFail("The exact pin must be readable before recovery")
+        } catch AgentWorkflowCatalogError.unavailable { }
+        let stillDisabled = try await owner.roomExtensions(roomID: roomID)
+        XCTAssertEqual(stillDisabled, [disabled])
+
+        await fixture.setAvailable(true)
+        let recovered = try await catalog.version(reference: exact.id)
+        XCTAssertEqual(recovered, exact)
+        let restore = try await reviewedRelease(owner: owner, scope: scope, current: disabled,
+                                                version: recovered, restoring: true)
+        let restored = try await owner.setRoomExtension(restore.ticket, proof: restore.proof)
+        XCTAssertEqual(restored.activeReference, exact.id)
+        XCTAssertEqual(restored.previousReference, exact.id)
+        XCTAssertEqual(restored.releaseRevision, 3)
+        XCTAssertNil(restore.preview.candidate, "Restoring the same pin leaves no distinct recovery target")
+        let latest = try await owner.roomExtensions(roomID: roomID)
+        XCTAssertEqual(latest, [restored])
+
+        let chatAfter = try await visibleIDs(owner, tool: "room_read_new", rows: "messages")
+        let tasksAfter = try await visibleIDs(dispatcher, tool: "task_list", rows: "tasks")
+        let catalogWrites = await fixture.writes
+        XCTAssertEqual(chatAfter, chatBefore)
+        XCTAssertEqual(tasksAfter, tasksBefore)
+        XCTAssertEqual(catalogWrites, 1)
+        print("PASS isolated catalog outage: stop reads no catalog, restore recovers exact pin, original chat and tasks unchanged")
+    }
+
     private func fixtureEndpoint(_ directory: URL, process: Process) async throws -> String {
         for _ in 0..<150 {
             if let value = try? String(contentsOf: directory.appendingPathComponent("port"), encoding: .utf8),

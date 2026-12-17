@@ -239,6 +239,12 @@ struct HistoryGraph {
 }
 
 struct WorkspaceHistory {
+    /// Only the catalog write-cap guard below emits this proof. Neither a
+    /// transport error nor a failed post-publication listing can produce it.
+    struct CapacityRefusedBeforeWrite: Error {
+        fileprivate init() {}
+    }
+
     struct Part: Codable {
         let hash: String
         let file: String
@@ -401,7 +407,7 @@ struct WorkspaceHistory {
             _ = try await self.content(existing)
             return id
         }
-        guard graph.recordCount < HistoryGraph.writeLimit else { throw HistoryIssue.limit }
+        guard graph.recordCount < HistoryGraph.writeLimit else { throw CapacityRefusedBeforeWrite() }
         var pool = [String: Part]()
         if let base = reuse ?? ordered.first.flatMap({ graph.byID[$0] }) {
             let prior = try await manifest(base)
@@ -562,7 +568,13 @@ extension WorkspaceHistory {
             _ = try await content(existing)
             return tip
         }
-        return try await publish(review.content, parents: graph.tips, graph: graph, reuse: selected,
-                                 expectedTips: graph.tips)
+        do {
+            return try await publish(review.content, parents: graph.tips, graph: graph, reuse: selected,
+                                     expectedTips: graph.tips)
+        } catch is CapacityRefusedBeforeWrite {
+            // Keep the existing resolution contract; only backup orchestration
+            // consumes the pre-write proof to change its own status.
+            throw HistoryIssue.limit
+        }
     }
 }
