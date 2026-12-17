@@ -1,0 +1,65 @@
+name: Pack 26a7a38 exact-checkout ARM64 workflow pair
+
+on:
+  push:
+    branches: ["evidence/pack-26a7a38-arm64-user-workflow-pair-once"]
+
+permissions:
+  contents: read
+
+jobs:
+  pair:
+    name: One ARM64 compile and two isolated named XCTest fixtures
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && github.ref == 'refs/heads/evidence/pack-26a7a38-arm64-user-workflow-pair-once' && github.run_attempt == 1
+    runs-on: macos-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Read evidence wrapper and its two frozen ancestors
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Set up fixture Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+          architecture: "arm64"
+      - name: Bind evidence, switch to the exact candidate and verify the five files
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA 26a7a3812066a96835a07cea198be1fc1a324a22"
+          test "$(git diff --name-status 26a7a3812066a96835a07cea198be1fc1a324a22 HEAD)" = "$(printf 'A\t%s\nA\t%s' '.github/probes/arm64_exact_user_workflow_pair.py' '.github/workflows/pack-26a7a38-arm64-user-workflow-pair.yml')"
+          status="$(git status --porcelain=v1 --untracked-files=all)"
+          test -z "$status"
+          proof="$RUNNER_TEMP/pack-26a7a38-arm64-proof"
+          mkdir -m 700 "$proof"
+          git show "$GITHUB_SHA:.github/probes/arm64_exact_user_workflow_pair.py" > "$proof/pair.py"
+          cmp '.github/probes/arm64_exact_user_workflow_pair.py' "$proof/pair.py"
+          git switch --detach 26a7a3812066a96835a07cea198be1fc1a324a22
+          test ! -e app/.build
+          test ! -L app/.build
+          test "$(git hash-object --no-filters -- hub/requirements-ci.txt)" = "ab3d8150894a7b27b34b20492250a58378d3ff2a"
+          python -I -B "$proof/pair.py" preflight
+      - name: Set up pinned Hub CI dependencies
+        timeout-minutes: 4
+        run: python -m pip install --disable-pip-version-check -r hub/requirements-ci.txt
+      - name: Compile pristine product and fixture tests once without launching app
+        timeout-minutes: 10
+        run: swift build --package-path app --build-tests
+      - name: Execute serial synthetic media and independent local-Hub extension tests
+        timeout-minutes: 7
+        run: python -I -B "$RUNNER_TEMP/pack-26a7a38-arm64-proof/pair.py" run
+      - name: Record scoped evidence only
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = '26a7a3812066a96835a07cea198be1fc1a324a22'
+          status="$(git status --porcelain=v1 --untracked-files=all)"
+          test -z "$status"
+          printf '### Pack ARM64 synthetic workflow pair (not a release)\n\nFrozen product: d7435f4fdb4fe846f047ab9c42197fe23f3c83d0\n\nExact checkout: 26a7a3812066a96835a07cea198be1fc1a324a22\n\nEvidence workflow revision: %s\n\nOne ARM64 compile and the same two original, serial XCTest cases run as separate processes. Five test blobs matched by mode and bytes; the Hub Python file was verified only, not run. Original separately verified receipt: run 50029091743 / job 154221873947 / attempt 1. Named synthetic media workspace/preferences and an owned numeric-loopback Hub fixture. No App launch, system picker, Freefall execution, real provider/account, previous artifacts, packaging, upload, or release acceptance.\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
