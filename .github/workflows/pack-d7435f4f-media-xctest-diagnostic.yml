@@ -1,0 +1,226 @@
+name: Pack d7435f4f media XCTest diagnostic (not acceptance)
+
+on:
+  push:
+    branches: ["evidence/pack-d7435f4f-media-xctest-diagnostic-once"]
+
+permissions:
+  contents: read
+
+env:
+  PACK_PRODUCT_SHA: "d7435f4fdb4fe846f047ab9c42197fe23f3c83d0"
+
+jobs:
+  media-diagnostic:
+    name: Isolated and ordered media XCTest (diagnostic only)
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && github.ref == 'refs/heads/evidence/pack-d7435f4f-media-xctest-diagnostic-once' && github.run_attempt == 1
+    runs-on: macos-latest
+    timeout-minutes: 39
+    steps:
+      - name: Checkout frozen product
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.PACK_PRODUCT_SHA }}
+          persist-credentials: false
+      - name: Verify source and distinct workflow identities
+        shell: bash
+        run: |
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = "$PACK_PRODUCT_SHA"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"
+          test "$GITHUB_WORKFLOW_SHA" != "$PACK_PRODUCT_SHA"
+          test "$(git hash-object app/Tests/PackCoreTests/WorkspaceMediaBackupControllerTests.swift)" = "31e9c50307b7ebc2cbe34fe277457c79e36da377"
+          test "$(git hash-object app/Tests/PackCoreTests/WorkspaceLargeMediaArchiveTests.swift)" = "8b8d892a544dcc7a0255f879d45bb659f4e11fdf"
+          printf 'Diagnostic only; frozen product %s; workflow %s\n' "$PACK_PRODUCT_SHA" "$GITHUB_WORKFLOW_SHA"
+      - name: Set up standard Python for diagnosis
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Build existing Swift test target
+        timeout-minutes: 9
+        run: swift build --package-path app --build-tests
+      - name: Check discovery, then run isolated and same-process cases
+        timeout-minutes: 26
+        shell: bash
+        run: |
+          python3 -I -B - <<'PY'
+          import collections
+          import os
+          from pathlib import Path
+          import re
+          import signal
+          import subprocess
+          import tempfile
+          import time
+
+          MEDIA = (
+              "PackCoreTests.WorkspaceMediaBackupControllerTests/testApprovalScopeAndStagedBytesStayPinnedBeforeAnyUpload",
+              "PackCoreTests.WorkspaceMediaBackupControllerTests/testDamagedSubmittedPlanAndUnreadableRootAreNeverAnEmptyInventory",
+              "PackCoreTests.WorkspaceMediaBackupControllerTests/testDriveTraversalRejectsPartialListsButKeepsPhysicalCopies",
+              "PackCoreTests.WorkspaceMediaBackupControllerTests/testInterruptedMediaRecoveryOwnedStageAfterHardRestart",
+              "PackCoreTests.WorkspaceMediaBackupControllerTests/testMediaCommitWaitsForVisibleCatalogAndRechecksWithoutPosting",
+              "PackCoreTests.WorkspaceMediaBackupControllerTests/testPortraitMovieThroughPickerDriveStagingAndExport",
+              "PackCoreTests.WorkspaceMediaBackupControllerTests/testReopenedGrantRotatesDuringApprovedRetryWithoutChangingTheTrial",
+              "PackCoreTests.WorkspaceMediaBackupControllerTests/testReservedIDConflictMustNotOverwritePriorObject",
+              "PackCoreTests.WorkspaceMediaBackupControllerTests/testTwoWorkspaceSelected65MiBBackupResumeAndVerifiedRecovery",
+              "PackCoreTests.WorkspaceMediaBackupControllerTests/testUncertainRootDoesNotTurnIntoAResumableUploadWhenNothingArrived",
+              "PackCoreTests.WorkspaceMediaBackupControllerTests/testVerifiedPNGPickerAndCorruptRecoveredCopyRefusal",
+          )
+          ARCHIVE = (
+              "PackCoreTests.WorkspaceLargeMediaArchiveTests/testCorruptOrForeignV3CannotRestoreOrReplaceExistingStage",
+              "PackCoreTests.WorkspaceLargeMediaArchiveTests/testInvalidPublicationOrChangedSourceDoesNotPublish",
+              "PackCoreTests.WorkspaceLargeMediaArchiveTests/testLargeMedia65MiBResumesLostChunkAndManifestAcknowledgments",
+          )
+
+          HARD_RESTART = MEDIA[3]
+          if not HARD_RESTART.endswith("/testInterruptedMediaRecoveryOwnedStageAfterHardRestart"):
+              raise SystemExit("Wrong hard restart pin")
+          CASE = re.compile(
+              r"^Test Case '-\[([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+) (test\w+)\]' "
+              r"(started|passed|failed|skipped)\b.*$")
+          SUMMARY = re.compile(
+              r"^\s*Executed (\d+) tests?, with (?:(\d+) tests? skipped and )?(\d+) failures\b")
+          SUITE = re.compile(r"^Test Suite 'Selected tests' (started|passed|failed)\b")
+          BUDGET_BYTES = 512 * 1024
+
+
+          def bounded(args, seconds, env, scratch):
+              # SwiftPM may put XCTest in a different process group. We can interrupt
+              # only the SwiftPM process we started. GitHub owns runner-wide cleanup.
+              with tempfile.TemporaryFile(mode="w+b", dir=scratch) as output:
+                  process = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL,
+                                             stdout=output, stderr=subprocess.STDOUT,
+                                             start_new_session=True)
+                  deadline = time.monotonic() + seconds
+                  reason = None
+                  try:
+                      while process.poll() is None:
+                          if time.monotonic() >= deadline:
+                              reason = "timeout"
+                              break
+                          if os.fstat(output.fileno()).st_size > BUDGET_BYTES:
+                              reason = "output budget"
+                              break
+                          time.sleep(0.05)
+                  finally:
+                      if process.poll() is None:
+                          try:
+                              process.send_signal(signal.SIGINT)
+                          except ProcessLookupError:
+                              pass
+                          except OSError:
+                              reason = (reason or "interrupted") + "; SwiftPM interrupt not confirmed"
+                          # Give SwiftPM's cancellation handler a brief opportunity.
+                          # Do not enumerate or signal different/unverified processes.
+                          try:
+                              process.wait(timeout=1)
+                          except subprocess.TimeoutExpired:
+                              pass
+                          reason = reason or "interrupted"
+                  if os.fstat(output.fileno()).st_size > BUDGET_BYTES:
+                      reason = reason or "output budget"
+                  if reason:
+                      reason += "; fixture cleanup unconfirmed"
+                  output.seek(0)
+                  return process.returncode, reason, output.read(BUDGET_BYTES).decode("utf-8", "replace")
+
+          def verified_events(raw, wanted, emit=True):
+              started = []
+              passed = []
+              bad = False
+              suites = []
+              summaries = []
+              for raw_line in raw.splitlines():
+                  line = raw_line.rstrip()
+                  event = CASE.fullmatch(line)
+                  if event:
+                      name = "/".join(event.group(1, 2))
+                      outcome = event.group(3)
+                      if name not in wanted:
+                          bad = True
+                          continue
+                      if emit:
+                          # Preserve XCTest's actual case event; this regex restricts
+                          # output to source method identity, state and measured time.
+                          duration = re.search(r"\(\d+(?:\.\d+)? seconds?\)\.$", line)
+                          print(f"XCTest {outcome} {name}" +
+                                (f" {duration.group(0)}" if duration else ""), flush=True)
+                      if outcome == "started":
+                          started.append(name)
+                      elif outcome == "passed":
+                          passed.append(name)
+                      else:
+                          bad = True
+                  suite = SUITE.match(line)
+                  if suite:
+                      suites.append(suite.group(1))
+                  summary = SUMMARY.match(line)
+                  if summary:
+                      n, skips, failures = summary.groups()
+                      counts = (int(n), int(skips or 0), int(failures))
+                      summaries.append(counts)
+                      if counts[1:] != (0, 0):
+                          bad = True
+              expected = collections.Counter(wanted)
+              if collections.Counter(started) != expected or collections.Counter(passed) != expected:
+                  bad = True
+              if suites != ["started", "passed"] or (len(wanted), 0, 0) not in summaries:
+                  bad = True
+              if len(wanted) == len(ARCHIVE) + len(MEDIA) and set(started[:len(ARCHIVE)]) != set(ARCHIVE):
+                  bad = True
+              return not bad
+
+
+          def run_selected(wanted, seconds, env, scratch, label):
+              print(f"BEGIN {label} cases={len(wanted)} deadline={seconds}s", flush=True)
+              # SwiftPM constructs XCTest's host dynamically and sends the anchored
+              # selection to one XCTest in its default serial path. Do not --parallel.
+              pattern = "^(?:" + "|".join(re.escape(name) for name in wanted) + ")$"
+              code, reason, raw = bounded(["swift", "test", "--package-path", "app", "--skip-build",
+                                           "--enable-xctest", "--disable-swift-testing",
+                                           "--filter", pattern], seconds, env, scratch)
+              good = verified_events(raw, wanted)
+              if code != 0 or reason or not good:
+                  print(f"STOP {label}: exit={code}, {reason or 'exact XCTest evidence failed'}",
+                        flush=True)
+                  raise SystemExit(1)
+              print(f"COMPLETE {label}: {len(wanted)}/{len(wanted)} passed, 0 skipped",
+                    flush=True)
+
+
+          def main():
+              os.umask(0o077)
+              with tempfile.TemporaryDirectory(prefix="pack-media-diagnostic-",
+                                               dir=os.environ["RUNNER_TEMP"]) as private:
+                  scratch = Path(private)
+                  for channel in ("home", "tmp"):
+                      (scratch / channel).mkdir()
+                  # Account/proxy/token/XCTest configuration is not inherited. Retain
+                  # the hosted-runner process marker so a cancelled job can reap children.
+                  env = {k: os.environ[k] for k in
+                         ("PATH", "DEVELOPER_DIR", "RUNNER_TRACKING_ID") if k in os.environ}
+                  env.update(HOME=str(scratch / "home"), TMPDIR=str(scratch / "tmp"),
+                             LANG="en_US.UTF-8", LC_ALL="en_US.UTF-8")
+                  archive_prefix = "PackCoreTests.WorkspaceLargeMediaArchiveTests/"
+                  media_prefix = "PackCoreTests.WorkspaceMediaBackupControllerTests/"
+                  print("BEGIN built XCTest discovery", flush=True)
+                  code, reason, raw = bounded(["swift", "test", "list", "--package-path", "app",
+                                               "--skip-build", "--enable-xctest",
+                                               "--disable-swift-testing"], 60, env, scratch)
+                  relevant = [line for line in raw.splitlines() if line.startswith((archive_prefix, media_prefix))]
+                  if (code != 0 or reason or collections.Counter(relevant) !=
+                          collections.Counter(ARCHIVE + MEDIA)):
+                      raise SystemExit(f"XCTest discovery did not match the frozen 3+11 identities (exit={code})")
+                  print("COMPLETE discovery: 3 archive + 11 media test identities match", flush=True)
+                  for name in MEDIA:
+                      run_selected((name,), 120 if name == HARD_RESTART else 90,
+                                   env, scratch, name.rsplit("/", 1)[1])
+                  run_selected(ARCHIVE + MEDIA, 180, env, scratch, "archive-then-media")
+                  print("DIAGNOSTIC COMPLETE: 11 isolated and 14 ordered cases; no full suite or package",
+                        flush=True)
+
+
+          if __name__ == "__main__":
+              main()
+          PY
