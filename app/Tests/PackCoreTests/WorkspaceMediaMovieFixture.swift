@@ -1,11 +1,12 @@
 import AVFoundation
+import CoreGraphics
 import Foundation
 import XCTest
 
 /// No outside asset, model or account. Use the same AVAssetWriter strategy
 /// as the chat receipt test, with a 9:16 portrait fixture for workspace export.
 enum WorkspaceMediaMovieFixture {
-    private enum Issue: Error { case encoding, timeout }
+    private enum Issue: Error { case encoding, decoding, timeout }
 
     static func make(in folder: URL) async throws -> URL {
         let url = folder.appendingPathComponent("portrait.mp4")
@@ -67,7 +68,24 @@ enum WorkspaceMediaMovieFixture {
         reader.requestedTimeToleranceBefore = .zero
         reader.requestedTimeToleranceAfter = .zero
         for second in [0, 4] {
-            let frame = try await reader.image(at: CMTime(value: Int64(second), timescale: 1))
+            let time = CMTime(value: Int64(second), timescale: 1)
+            // Use the actual generator, but do not wait indefinitely for a
+            // synthetic fixture frame if AVFoundation never calls back.
+            let frame: (image: CGImage, actualTime: CMTime) = try await WorkspaceMediaFrameAwait.read(
+                timeout: .seconds(12),
+                start: { complete in
+                    reader.generateCGImageAsynchronously(for: time) { image, actualTime, issue in
+                        if let issue {
+                            complete(.failure(issue))
+                        } else if let image {
+                            complete(.success((image, actualTime)))
+                        } else {
+                            complete(.failure(Issue.decoding))
+                        }
+                    }
+                },
+                cancel: { reader.cancelAllCGImageGeneration() }
+            )
             XCTAssertEqual(frame.image.width, 360)
             XCTAssertEqual(frame.image.height, 640)
             XCTAssertEqual(frame.actualTime.seconds, Double(second), accuracy: 0.51)
