@@ -1,0 +1,262 @@
+name: Pack local review history ARM64 evidence
+
+# The isolated evidence branch is intentionally outside Pack CI's push scope.
+on:
+  push:
+    branches: [evidence/pack-trial-review-history-0684f90]
+
+permissions:
+  contents: read
+
+jobs:
+  history-fixtures:
+    if: >-
+      github.repository == 'cyou1314/Pack' &&
+      github.event_name == 'push' &&
+      github.event.created &&
+      github.ref == 'refs/heads/evidence/pack-trial-review-history-0684f90' &&
+      github.run_attempt == 1
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Check out the exact evidence workflow commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Verify once-only event, exact checkout, parents and source pins
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          export LC_ALL=C
+          fail() { printf 'PREFLIGHT_FAIL %s\n' "$1" >&2; exit 1; }
+          BASE=d7435f4fdb4fe846f047ab9c42197fe23f3c83d0
+          PRODUCT=0684f9069802c320c88f6431e3f43064c558253b
+          WORKFLOW=.github/workflows/pack-trial-review-history-arm64-evidence.yml
+          test "$GITHUB_EVENT_NAME" = push && test "$GITHUB_RUN_ATTEMPT" = 1 &&
+            test "$GITHUB_REF" = refs/heads/evidence/pack-trial-review-history-0684f90 ||
+            fail EVENT_GATE
+          HEAD="$(git rev-parse HEAD)" || fail EVIDENCE_CHECKOUT
+          test "$HEAD" = "$GITHUB_SHA" && test "$HEAD" = "$GITHUB_WORKFLOW_SHA" ||
+            fail EVIDENCE_CHECKOUT
+          test "$(git show -s --format=%P HEAD)" = "$PRODUCT" || fail EVIDENCE_PARENT
+          test "$(git show -s --format=%P "$PRODUCT")" = "$BASE" || fail PRODUCT_PARENT
+          test "$(git rev-parse "$PRODUCT^{tree}")" = 823c170c78f0a1d398020bad536cad9aad88e8ae ||
+            fail PRODUCT_TREE
+          CLEAN="$(git status --porcelain=v1 --untracked-files=all)" || fail WORKTREE_STATUS_QUERY
+          test -z "$CLEAN" || fail TRACKED_OR_UNTRACKED_CHANGES
+          test "$(git diff --no-renames --name-status "$PRODUCT" HEAD)" = "$(printf 'A\t%s' "$WORKFLOW")" ||
+            fail EVIDENCE_DIFF
+          EXPECTED="$(printf '%s\n' \
+            'app/Sources/PackApp/TrialTeamAudit.swift' \
+            'app/Sources/PackApp/TrialTeamAuditStore.swift' \
+            'app/Tests/PackCoreTests/TrialTeamAuditTests.swift' \
+            'docs/PACK-TRIAL-TEAM-AUDIT.md')"
+          test "$(git diff --no-renames --name-only "$BASE" "$PRODUCT")" = "$EXPECTED" ||
+            fail PRODUCT_DIFF
+          while read -r SHA PATHNAME; do
+            test "$(git rev-parse "$PRODUCT:$PATHNAME")" = "$SHA" &&
+              test "$(git hash-object --no-filters "$PATHNAME")" = "$SHA" ||
+              fail "SOURCE_PIN $PATHNAME"
+            printf 'SOURCE_PIN %s %s\n' "$SHA" "$PATHNAME"
+          done <<'PINS'
+          2910f898313680ad012b45a1a24cf7ea16e13f8c app/Package.swift
+          fd98fdf6056db0017f94c645fd1f856a0bf2be26 app/Sources/PackApp/TrialTeamAudit.swift
+          8b15f3ea85429145ea1176809631e19d77ed4b5a app/Sources/PackApp/TrialTeamAuditStore.swift
+          2615f4658f83323e3fe8db306d809544dc96630d app/Sources/PackApp/TrialTeamAuditView.swift
+          b21e5f09c27e0b8853aa7abea27b7a0f2a924b42 app/Tests/PackCoreTests/TrialTeamAuditTests.swift
+          c07a5779bb47cf77d18b3cbed044e742add212bd docs/PACK-TRIAL-TEAM-AUDIT.md
+          2030c4f3ff8f131a68dfdd855717d6c9a5b8580b hub/workspace_snapshot.py
+          PINS
+          printf 'VERIFIED_BASE %s\nVERIFIED_PRODUCT %s\nVERIFIED_WORKFLOW %s\n' "$BASE" "$PRODUCT" "$HEAD"
+          git diff --no-renames --name-status "$BASE" "$PRODUCT"
+          git diff --no-renames --name-status "$PRODUCT" HEAD
+      - name: Build once and verify three exact XCTest cases independently
+        shell: bash
+        run: |
+          python3 -I -B - <<'PY'
+          import os
+          import re
+          import signal
+          import subprocess
+          import sys
+          import tempfile
+          import time
+          from pathlib import Path
+
+          PRODUCT = "0684f9069802c320c88f6431e3f43064c558253b"
+          SUITE = "PackCoreTests.TrialTeamAuditTests"
+          CASES = (
+              "testConfirmedReceiptHistoryIsRedactedBoundedAndIdempotent",
+              "testRetainConfirmedReviewWhileStartingAnotherAndReopen",
+              "testRestartsNeverResubmitAndStaleWindowsCannotApproveOrErase",
+          )
+          EVENT = re.compile(r"^Test Case '-\[(PackCoreTests\.\w+) (test\w+)\]' (started|passed|failed|skipped)\b", re.ASCII)
+          SUITE_EVENT = re.compile(r"^Test Suite 'Selected tests' (started|passed|failed) at ")
+          ONE = re.compile(r"^\s*Executed 1 test, with 0 failures \(0 unexpected\) in ")
+          LOCATION = re.compile(r"(?:^|[/ ])(TrialTeamAudit(?:Store|Tests)?\.swift):([1-9][0-9]{0,4})(?=[: ])")
+
+          stage = "RUNNER_PREFLIGHT"
+
+          def stop(code):
+              raise SystemExit(stage + ": " + code)
+
+          def parse(text):
+              lines = text.splitlines()
+              events, phases = [], []
+              anchors = 0
+              for i, line in enumerate(lines):
+                  if "Test Case '-[" in line or line.startswith("Test Case "):
+                      anchors += 1
+                      match = EVENT.match(line)
+                      if not match:
+                          return None
+                      events.append((match[1] + "/" + match[2], match[3], i))
+                  elif "Test Suite 'Selected tests' " in line:
+                      anchors += 1
+                      match = SUITE_EVENT.match(line)
+                      if not match:
+                          return None
+                      phases.append((match[1], lines[i + 1] if i + 1 < len(lines) else "", i))
+              return anchors, events, phases
+
+          def exact(out, err, selector):
+              parts = (parse(out), parse(err))
+              if any(part is None for part in parts):
+                  return "INVALID_EVENT_ANCHOR"
+              stems = [(name, part) for name, part in zip(("stdout", "stderr"), parts) if part[0]]
+              if len(stems) != 1:
+                  return "MISSING_OR_AMBIGUOUS_EVENT_CHANNEL"
+              name, (_, events, phases) = stems[0]
+              if [event[:2] for event in events] != [(selector, "started"), (selector, "passed")]:
+                  return "WRONG_OR_NONPASS_CASE"
+              if [phase[0] for phase in phases] != ["started", "passed"] or not ONE.match(phases[-1][1]):
+                  return "WRONG_COUNT_OR_FAILURES"
+              if not phases[0][2] < events[0][2] < events[1][2] < phases[1][2]:
+                  return "CASE_OUTSIDE_SELECTED_SUITE"
+              return name
+
+          def run(args, env, directory, label, seconds, budget):
+              out = directory / (label + ".stdout")
+              err = directory / (label + ".stderr")
+              started = time.monotonic()
+              status = "EXIT"
+              try:
+                  with out.open("xb") as to_out, err.open("xb") as to_err:
+                      with subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL,
+                                            stdout=to_out, stderr=to_err, start_new_session=True) as owned:
+                          try:
+                              while owned.poll() is None:
+                                  if time.monotonic() - started >= seconds:
+                                      status = "TIMEOUT"
+                                      break
+                                  if sum(os.fstat(f.fileno()).st_size for f in (to_out, to_err)) > budget:
+                                      status = "OUTPUT_LIMIT"
+                                      break
+                                  time.sleep(0.1)
+                          finally:
+                              if owned.poll() is None:
+                                  try:
+                                      os.killpg(owned.pid, signal.SIGKILL)
+                                  except ProcessLookupError:
+                                      pass
+                                  try:
+                                      owned.wait(timeout=5)
+                                  except subprocess.TimeoutExpired:
+                                      stop(label + " OWNED_PROCESS_EXIT_UNCONFIRMED")
+                          code = owned.returncode
+              except OSError:
+                  return "LAUNCH_FAILED", -1, "", ""
+              if out.stat().st_size + err.stat().st_size > budget:
+                  return "OUTPUT_LIMIT", code, "", ""
+              return status, code, out.read_text(encoding="utf-8", errors="replace"), err.read_text(encoding="utf-8", errors="replace")
+
+          def diagnostic(label, result, verdict):
+              status, code, out, err = result
+              print(label, status, "exit", code, "gate", verdict, flush=True)
+              # Only checked-in filenames and line numbers, never raw logs or values.
+              for name, stream in (("stdout", out), ("stderr", err)):
+                  lines = sorted(set(LOCATION.findall(stream)))[:8]
+                  print(name, "known-lines", ",".join(a + ":" + b for a, b in lines) or "none", flush=True)
+
+          def main():
+              global stage
+              if sys.platform != "darwin" or os.uname().machine != "arm64" or os.environ.get("RUNNER_ARCH") != "ARM64":
+                  stop("NATIVE_ARM64_RUNNER_REQUIRED")
+              if Path(".git/HEAD").read_text(encoding="ascii").strip() != os.environ["GITHUB_WORKFLOW_SHA"]:
+                  stop("EVIDENCE_NOT_EXACT_DETACHED_CHECKOUT")
+              repo = Path.cwd()
+              os.umask(0o077)
+              print("PRODUCT", PRODUCT, "WORKFLOW", os.environ["GITHUB_WORKFLOW_SHA"],
+                    "SYNTHETIC_LOCAL_ONLY arm64", flush=True)
+              stage = "BUILD"
+              with tempfile.TemporaryDirectory(prefix="pack-audit-history-", dir=os.environ["RUNNER_TEMP"]) as private:
+                  root = Path(private).resolve()
+                  scratch = root / "build"
+                  scratch.mkdir()
+                  def isolated(folder):
+                      folder.mkdir()
+                      for path in ("home", "tmp"):
+                          (folder / path).mkdir()
+                      return {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                              "HOME": str(folder / "home"), "TMPDIR": str(folder / "tmp") + "/",
+                              "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8",
+                              "TERM": "dumb", "NO_COLOR": "1"}
+
+                  compile_dir = root / "compile"
+                  compile_env = isolated(compile_dir)
+                  result = run(["/usr/bin/swift", "build", "--package-path", str(repo / "app"),
+                                "--scratch-path", str(scratch), "--build-tests", "--jobs", "2"],
+                               compile_env, compile_dir, "BUILD", 540, 2 * 1024 * 1024)
+                  if result[:2] != ("EXIT", 0):
+                      diagnostic("BUILD", result, "NO_NATIVE_CASE_ATTEMPTED")
+                      stop("NATIVE_TEST_BUILD_NOT_VERIFIED")
+                  print("BUILD_COMPLETE", flush=True)
+                  stage = "XCTEST_HOST"
+                  lookup = run(["/usr/bin/xcrun", "--find", "xctest"], compile_env, compile_dir,
+                               "XCTEST_HOST", 15, 8192)
+                  if lookup[:2] != ("EXIT", 0):
+                      diagnostic("XCTEST_HOST", lookup, "NO_NATIVE_CASE_ATTEMPTED")
+                      stop("XCTEST_HOST_LOOKUP_FAILED")
+                  host = Path(lookup[2].strip()).resolve(strict=True)
+                  if host.name != "xctest" or not host.is_file() or not host.is_relative_to(Path("/Applications")):
+                      stop("XCTEST_HOST_NOT_FROM_RUNNER_XCODE")
+                  stage = "XCTEST_BUNDLE"
+                  bundles = {p.resolve(strict=True) for p in scratch.glob("*/debug/PackAppPackageTests.xctest")}
+                  if len(bundles) != 1:
+                      stop("EXPECTED_ONE_NEW_XCTEST_BUNDLE")
+                  bundle = next(iter(bundles))
+                  if not bundle.is_dir() or not bundle.is_relative_to(scratch):
+                      stop("XCTEST_BUNDLE_OUTSIDE_FRESH_BUILD")
+                  binary = bundle / "Contents/MacOS/PackAppPackageTests"
+                  if not binary.resolve(strict=True).is_relative_to(bundle):
+                      stop("XCTEST_BINARY_DIFFERENT_BUNDLE")
+                  with binary.open("rb") as header:
+                      if header.read(8) != bytes.fromhex("cffaedfe0c000001"):
+                          stop("XCTEST_BINARY_NOT_ARM64")
+
+                  passed = 0
+                  for case in CASES:
+                      selector = SUITE + "/" + case
+                      stage = "XCTEST " + selector
+                      case_dir = root / case
+                      result = run([str(host), "-XCTest", selector, str(bundle)], isolated(case_dir),
+                                   case_dir, "CASE", 60, 256 * 1024)
+                      verdict = exact(result[2], result[3], selector)
+                      if result[:2] == ("EXIT", 0) and verdict in ("stdout", "stderr"):
+                          print("PASS", selector, "1 test, 0 failures, 0 skipped", verdict, flush=True)
+                          passed += 1
+                      else:
+                          diagnostic(selector, result, verdict)
+                  stage = "NATIVE_GATE"
+                  if passed != len(CASES):
+                      stop("NATIVE_HISTORY_CASES_NOT_ALL_VERIFIED")
+                  print("NATIVE_HISTORY_EVIDENCE_COMPLETE", PRODUCT, passed, "cases", flush=True)
+
+          if __name__ == "__main__":
+              try:
+                  main()
+              except (OSError, ValueError, KeyError):
+                  stop("NATIVE_EVIDENCE_PREPARATION_OR_STORAGE_FAILED")
+          PY
