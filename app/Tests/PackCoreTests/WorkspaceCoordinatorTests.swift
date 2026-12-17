@@ -12,6 +12,7 @@ private final class CoordinatorDrive: HistoryTransport {
     var catalog = [PackDrive.File]()
     var listingError: Error?
     var loseAck = false
+    var afterBlockPersisted: (@MainActor () async -> Void)?
     var listings = 0
     var appends = 0
 
@@ -33,6 +34,7 @@ private final class CoordinatorDrive: HistoryTransport {
         var metadata = tags
         metadata["app"] = namespace
         catalog.append(.init(id: id, name: name, appProperties: metadata, createdTime: nil))
+        if tags["kind"] == "block-v2" { await afterBlockPersisted?() }
         if loseAck && tags["kind"] == "revision-v2" { throw URLError(.networkConnectionLost) }
         return id
     }
@@ -286,6 +288,78 @@ final class WorkspaceCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.status, "")
         XCTAssertNil(coordinator.cursor)
         XCTAssertTrue(drive.catalog.isEmpty)
+    }
+
+    @MainActor
+    func testStoppedBackupDoesNotPublishAfterLateBlockReceiptOrRestart() async throws {
+        let key = "pack-test-sync-restart-" + UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: key))
+        defer { store.removePersistentDomain(forName: key) }
+        let prefs = PackPreferences(launch: .regular, store: store)
+        let drive = CoordinatorDrive()
+        let journal = try await WorkspaceHistory(drive: drive, root: drive.root)
+        let coordinator = HistoryCoordinator(preferences: prefs)
+        let local = try snapshot("fixture pending write")
+
+        let entered = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        var release: CheckedContinuation<Void, Never>?
+        var touched = 0
+        drive.afterBlockPersisted = {
+            touched += 1
+            guard touched == 1 else { return } // A regression must not park a second write.
+            await withCheckedContinuation { continuation in
+                release = continuation
+                entered.continuation.yield(())
+            }
+        }
+        let operation = Task { @MainActor in
+            // If production never reaches the write, finish the stream so the
+            // test fails rather than waiting indefinitely for the missing mark.
+            defer { entered.continuation.finish() }
+            await coordinator.runBackup(journal, scheduled: false, validate: {}, snapshot: { local })
+        }
+        var progress = entered.stream.makeAsyncIterator()
+        guard await progress.next() != nil, let receipt = release else {
+            await operation.value
+            drive.afterBlockPersisted = nil
+            XCTFail("the first simulated cloud write did not park its reply")
+            return
+        }
+        XCTAssertEqual(coordinator.health.phase, .syncing)
+        XCTAssertEqual(drive.catalog.count, 1)
+        XCTAssertTrue(drive.catalog.first.flatMap { drive.data[$0.id] }.map { !$0.isEmpty } ?? false)
+
+        // Match the two parts of the production stop before letting the fake
+        // server return success. A committed block may remain an orphan, but
+        // a delayed response is not new permission to write or update state.
+        coordinator.stop()
+        operation.cancel()
+        release = nil
+        receipt.resume()
+        await operation.value
+        drive.afterBlockPersisted = nil
+
+        XCTAssertEqual(touched, 1)
+        XCTAssertEqual(drive.catalog.compactMap { $0.appProperties?["kind"] }, ["block-v2"])
+        XCTAssertEqual(coordinator.health.phase, .disabled)
+        XCTAssertFalse(coordinator.automatic)
+        XCTAssertNil(coordinator.cursor)
+
+        let reopened = HistoryCoordinator(preferences: prefs)
+        let entries = drive.catalog.map(\.id)
+        let data = drive.data
+        try await reopened.refreshListing(journal, validate: {})
+        XCTAssertEqual(reopened.graph?.versions.count, 0)
+        XCTAssertFalse(reopened.automatic)
+        XCTAssertNil(reopened.cursor)
+        let listings = drive.listings
+        await reopened.runBackup(journal, scheduled: true, validate: {}, snapshot: {
+            XCTFail("reconnection must not schedule a new local export")
+            return local
+        })
+        XCTAssertEqual(drive.listings, listings)
+        XCTAssertEqual(drive.catalog.map(\.id), entries)
+        XCTAssertEqual(drive.data, data)
     }
 
     @MainActor
