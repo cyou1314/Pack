@@ -177,6 +177,88 @@ final class TrialTeamAuditTests: XCTestCase {
         }
     }
 
+    func testConfirmedReceiptHistoryIsRedactedBoundedAndIdempotent() throws {
+        let privateInput = "Private sample line present only in the original"
+        let privateCandidate = "Private candidate line not retained in the receipt"
+        var first = try make(request(privateInput, privateCandidate))
+        try advance(&first)
+        var history = TrialTeamAuditHistory(trial: "trial-a", room: 7)
+        XCTAssertThrowsError(try history.retain(first))
+        try first.apply(.accept)
+        try history.retain(first)
+        try history.retain(first) // An archive write may complete before the active file changes.
+        XCTAssertEqual(history.entries.map(\.id), [first.id])
+        XCTAssertEqual(history.entries.first?.changedRows, [1])
+        XCTAssertEqual(history.entries.first?.spent, 4)
+        let encoded = try JSONEncoder().encode(history)
+        let doc = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        let rows = try XCTUnwrap(doc["entries"] as? [[String: Any]])
+        XCTAssertEqual(Set(try XCTUnwrap(rows.first).keys), ["id", "scenario", "rowCount", "changedRows", "spent", "limit"])
+        let json = String(decoding: encoded, as: UTF8.self)
+        XCTAssertFalse(json.contains(privateInput))
+        XCTAssertFalse(json.contains(privateCandidate))
+        var reopened = try JSONDecoder().decode(TrialTeamAuditHistory.self, from: encoded)
+        try reopened.validate(trial: "trial-a", room: 7)
+        XCTAssertEqual(reopened, history)
+        XCTAssertThrowsError(try reopened.validate(trial: "trial-a", room: 8))
+        for _ in 1..<TrialTeamAuditHistory.capacity {
+            var next = try make(request())
+            try advance(&next)
+            try next.apply(.accept)
+            try reopened.retain(next)
+        }
+        var extra = try make(request())
+        try advance(&extra)
+        try extra.apply(.accept)
+        let full = reopened
+        XCTAssertThrowsError(try reopened.retain(extra)) {
+            XCTAssertEqual($0 as? TrialTeamAuditHistory.Issue, .full)
+        }
+        XCTAssertEqual(reopened, full)
+        XCTAssertEqual(reopened.entries.first?.id, first.id)
+    }
+
+    func testRetainConfirmedReviewWhileStartingAnotherAndReopen() throws {
+        try withWorkspace { session in
+            let store = TrialTeamAuditStore(session: session, room: 7)
+            let original = request("A full private original line", "A full private candidate line")
+            var first = try store.begin(original)
+            let secondRequest = request("B original", "B candidate")
+            XCTAssertThrowsError(try store.beginAnother(secondRequest, after: first))
+            XCTAssertEqual(try store.load(), first)
+            XCTAssertEqual(try store.confirmedHistory(), [])
+            while first.canAdvance { first = try store.apply(.advance, to: first) }
+            first = try store.apply(.accept, to: first)
+            let activePath = session.workspace.appendingPathComponent("Agents/team-audit-v1-7.json")
+            let originalOnDisk = try Data(contentsOf: activePath)
+            let second = try store.beginAnother(secondRequest, after: first)
+            let reopened = TrialTeamAuditStore(session: session, room: 7)
+            XCTAssertEqual(try reopened.load(), second)
+            XCTAssertEqual(second.phase, .work)
+            XCTAssertEqual(second.request, secondRequest)
+            XCTAssertNotEqual(second.id, first.id)
+            let history = try reopened.confirmedHistory()
+            XCTAssertEqual(history.map(\.id), [first.id])
+            let other = TrialTeamAuditStore(session: session, room: 8)
+            XCTAssertEqual(try other.confirmedHistory(), [])
+
+            // Isolated storage fixture for the boundary between two commits:
+            // the archive is durable, but the active file still holds A.
+            try originalOnDisk.write(to: activePath, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: activePath.path)
+            XCTAssertEqual(try reopened.load(), first)
+            let retried = try reopened.beginAnother(secondRequest, after: first)
+            XCTAssertEqual(try reopened.load(), retried)
+            XCTAssertEqual(try reopened.confirmedHistory(), history)
+            XCTAssertThrowsError(try reopened.beginAnother(secondRequest, after: first))
+            XCTAssertEqual(try reopened.load(), retried)
+
+            try reopened.clearConfirmedHistory(history)
+            XCTAssertEqual(try store.confirmedHistory(), [])
+            XCTAssertEqual(try store.load(), retried)
+        }
+    }
+
     func testCorruptOrLinkedCheckpointIsNotAutomaticallyOverwritten() throws {
         try withWorkspace { session in
             let store = TrialTeamAuditStore(session: session, room: 7)

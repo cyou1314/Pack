@@ -266,3 +266,67 @@ struct TrialTeamAudit: Codable, Equatable {
         return result.joined(separator: "\n\n")
     }
 }
+
+/// Local-only, redacted receipts for already confirmed rehearsals.
+/// Deliberately retains no original text, diff text, prompts or report.
+struct TrialTeamAuditHistory: Codable, Equatable {
+    static let capacity = 4
+
+    enum Issue: Error, Equatable { case invalid, full }
+
+    struct Receipt: Codable, Equatable, Identifiable {
+        let id: UUID
+        let scenario: TrialTeamAudit.Scenario
+        let rowCount: Int
+        let changedRows: [Int] // One-based line numbers, not the lines themselves.
+        let spent: Int
+        let limit: Int
+
+        fileprivate init(_ run: TrialTeamAudit) {
+            id = run.id
+            scenario = run.request.scenario
+            rowCount = run.groups.flatMap(\.rows).count
+            changedRows = run.changes.map { $0 + 1 }
+            spent = run.spent
+            limit = run.limit
+        }
+
+        fileprivate var isValid: Bool {
+            (1...24).contains(rowCount) && changedRows.count <= rowCount
+                && changedRows == Array(Set(changedRows)).sorted()
+                && changedRows.allSatisfy { (1...rowCount).contains($0) }
+                && [6, 12, 20].contains(limit) && spent > 0 && spent <= limit
+        }
+    }
+
+    private let version: Int
+    private let trial: String
+    private let room: Int
+    private(set) var entries: [Receipt] = []
+
+    init(trial: String, room: Int) {
+        version = 1
+        self.trial = trial
+        self.room = room
+    }
+
+    func validate(trial: String, room: Int) throws {
+        guard version == 1, !trial.isEmpty, room > 0,
+              self.trial == trial, self.room == room,
+              entries.count <= Self.capacity, Set(entries.map(\.id)).count == entries.count,
+              entries.allSatisfy(\.isValid) else { throw Issue.invalid }
+    }
+
+    mutating func retain(_ run: TrialTeamAudit) throws {
+        guard run.phase == .accepted else { throw Issue.invalid }
+        try run.validate(trial: trial, room: room)
+        let receipt = Receipt(run)
+        guard receipt.isValid else { throw Issue.invalid }
+        if let saved = entries.first(where: { $0.id == receipt.id }) {
+            guard saved == receipt else { throw Issue.invalid }
+            return // Archive write can predate a completed active-file replacement.
+        }
+        guard entries.count < Self.capacity else { throw Issue.full }
+        entries.append(receipt)
+    }
+}

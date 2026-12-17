@@ -11,7 +11,9 @@ struct TrialTeamAuditStore {
     let room: Int
     private var directory: URL { session.workspace.appendingPathComponent("Agents", isDirectory: true) }
     private var name: String { "team-audit-v1-\(room).json" }
+    private var historyName: String { "team-audit-history-v1-\(room).json" }
     private static let limit = 262_144
+    private static let historyLimit = 16_384
 
     private struct Envelope: Codable {
         let bytes: Data
@@ -43,8 +45,9 @@ struct TrialTeamAuditStore {
         return try operation(fd)
     }
 
-    private func read(_ dir: Int32) throws -> TrialTeamAudit? {
-        let fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    private func readEnvelope<Value: Decodable>(_ type: Value.Type, file: String,
+                                                limit: Int, dir: Int32) throws -> Value? {
+        let fd = openat(dir, file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else {
             if errno == ENOENT { return nil }
             throw Problem.unavailable
@@ -54,14 +57,27 @@ struct TrialTeamAuditStore {
         var s = stat()
         guard fstat(fd, &s) == 0, s.st_uid == geteuid(), s.st_nlink == 1,
               s.st_mode & 0o170000 == 0o100000, s.st_mode & 0o077 == 0,
-              s.st_size > 0, s.st_size <= Self.limit,
-              let data = try handle.read(upToCount: Self.limit + 1), data.count == s.st_size
+              s.st_size > 0, s.st_size <= limit,
+              let data = try handle.read(upToCount: limit + 1), data.count == s.st_size
         else { throw Problem.invalid }
         let envelope = try JSONDecoder().decode(Envelope.self, from: data)
         guard Data(SHA256.hash(data: envelope.bytes)) == envelope.digest else { throw Problem.invalid }
-        let run = try JSONDecoder().decode(TrialTeamAudit.self, from: envelope.bytes)
+        return try JSONDecoder().decode(type, from: envelope.bytes)
+    }
+
+    private func read(_ dir: Int32) throws -> TrialTeamAudit? {
+        guard let run = try readEnvelope(TrialTeamAudit.self, file: name, limit: Self.limit, dir: dir)
+        else { return nil }
         try run.validate(trial: session.id, room: room)
         return run
+    }
+
+    private func readHistory(_ dir: Int32) throws -> TrialTeamAuditHistory {
+        let history = try readEnvelope(TrialTeamAuditHistory.self, file: historyName,
+                                      limit: Self.historyLimit, dir: dir)
+            ?? TrialTeamAuditHistory(trial: session.id, room: room)
+        try history.validate(trial: session.id, room: room)
+        return history
     }
 
     func load() throws -> TrialTeamAudit? {
@@ -70,10 +86,11 @@ struct TrialTeamAuditStore {
         return try locked(create: false) { try read($0) }
     }
 
-    private func write(_ run: TrialTeamAudit, dir: Int32) throws {
-        let bytes = try JSONEncoder().encode(run)
+    private func writeEnvelope<Value: Encodable>(_ value: Value, file: String,
+                                                 limit: Int, dir: Int32) throws {
+        let bytes = try JSONEncoder().encode(value)
         let data = try JSONEncoder().encode(Envelope(bytes: bytes, digest: Data(SHA256.hash(data: bytes))))
-        guard data.count <= Self.limit else { throw Problem.invalid }
+        guard data.count <= limit else { throw Problem.invalid }
         let temp = ".team-audit-\(UUID().uuidString).tmp"
         let fd = openat(dir, temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
         guard fd >= 0 else { throw Problem.unavailable }
@@ -82,7 +99,11 @@ struct TrialTeamAuditStore {
         try handle.write(contentsOf: data)
         try handle.synchronize()
         try handle.close()
-        guard renameat(dir, temp, dir, name) == 0, fsync(dir) == 0 else { throw Problem.unavailable }
+        guard renameat(dir, temp, dir, file) == 0, fsync(dir) == 0 else { throw Problem.unavailable }
+    }
+
+    private func write(_ run: TrialTeamAudit, dir: Int32) throws {
+        try writeEnvelope(run, file: name, limit: Self.limit, dir: dir)
     }
 
     func begin(_ request: TrialTeamAudit.Request) throws -> TrialTeamAudit {
@@ -91,6 +112,38 @@ struct TrialTeamAuditStore {
             guard try read(dir) == nil else { throw Problem.stale }
             try write(run, dir: dir)
             return run
+        }
+    }
+
+    /// Call only for an explicit retain-and-start action. Do not use as a fallback
+    /// for the existing Start or Clear controls. Unfinished work is never replaced.
+    func beginAnother(_ request: TrialTeamAudit.Request, after expected: TrialTeamAudit) throws -> TrialTeamAudit {
+        let next = try TrialTeamAudit(trial: session.id, room: room, request: request)
+        return try locked(create: false) { dir in
+            let previous = try current(expected, dir: dir)
+            var history = try readHistory(dir)
+            try history.retain(previous)
+            // Ensure the receipt is on disk before replacing the active review.
+            // Rewrite even if already present: a previous rename may have succeeded
+            // without a confirmed directory sync. Retaining the same UUID is idempotent.
+            try writeEnvelope(history, file: historyName, limit: Self.historyLimit, dir: dir)
+            try write(next, dir: dir)
+            return next
+        }
+    }
+
+    func confirmedHistory() throws -> [TrialTeamAuditHistory.Receipt] {
+        try privateFolder(session.workspace)
+        if !FileManager.default.fileExists(atPath: directory.path) { return [] }
+        return try locked(create: false) { try readHistory($0).entries }
+    }
+
+    /// Future explicit history deletion: never clears a current or unfinished review.
+    func clearConfirmedHistory(_ expected: [TrialTeamAuditHistory.Receipt]) throws {
+        guard !expected.isEmpty else { throw Problem.stale }
+        try locked(create: false) { dir in
+            guard try readHistory(dir).entries == expected else { throw Problem.stale }
+            guard unlinkat(dir, historyName, 0) == 0, fsync(dir) == 0 else { throw Problem.unavailable }
         }
     }
 
