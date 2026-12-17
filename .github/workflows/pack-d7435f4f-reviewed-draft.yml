@@ -1,0 +1,146 @@
+name: Pack d743 historical review and unsent draft restore
+
+on:
+  push:
+    branches: ["evidence/pack-d7435f4f-reviewed-draft-linux-once"]
+
+permissions:
+  contents: read
+
+jobs:
+  reviewed-draft:
+    name: Ubuntu isolated synthetic A-to-B trial Hub restore
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && github.ref == 'refs/heads/evidence/pack-d7435f4f-reviewed-draft-linux-once' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Read frozen product and evidence-only fixture
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Set up fixture Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Verify exact base, single parent and changed paths
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA d7435f4fdb4fe846f047ab9c42197fe23f3c83d0"
+          test "$(git diff --name-status d7435f4fdb4fe846f047ab9c42197fe23f3c83d0 HEAD)" = "$(printf 'A\t%s\nA\t%s' '.github/workflows/pack-d7435f4f-reviewed-draft.yml' 'app/test-mac-trial-reviewed-draft.py')"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          test "$(git hash-object hub/requirements-ci.txt)" = 'ab3d8150894a7b27b34b20492250a58378d3ff2a'
+          test "$(git hash-object app/test-mac-trial-reviewed-draft.py)" = 'eef91d7838a6fb3177beb3f39ff664196c2d655a'
+          printf 'CHECK product source: d7435f4fdb4fe846f047ab9c42197fe23f3c83d0\nCHECK evidence revision: %s\n' "$GITHUB_SHA"
+      - name: Provision the repository's pinned Hub CI dependency
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/pack-reviewed-draft-venv"
+          venv="$RUNNER_TEMP/pack-reviewed-draft-venv/bin/python"
+          "$venv" -m pip --isolated install --disable-pip-version-check --no-cache-dir -r hub/requirements-ci.txt
+          "$venv" -m pip --isolated check
+      - name: Compile fixture, verify copied source pins and Python dependency
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/pack-reviewed-draft-venv/bin/python" -I -B - <<'PY'
+          import hashlib
+          import importlib.metadata
+          from pathlib import Path
+          import runpy
+          import sys
+
+          path = Path("app/test-mac-trial-reviewed-draft.py")
+          compile(path.read_bytes(), str(path), "exec")
+          pins = runpy.run_path(str(path))["PINS"]
+          if sys.version_info[:2] != (3, 12) or importlib.metadata.version("fastmcp") != "4.1.8" or len(pins) != 9:
+              raise SystemExit("Preflight: pinned Python, FastMCP or source inventory mismatch")
+          for name, expected in pins.items():
+              data = Path(name).read_bytes()
+              if hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest() != expected:
+                  raise SystemExit("Preflight: source pin mismatch")
+              compile(data, name, "exec")
+          print("CHECK compile: exact fixture, launcher and eight Hub modules; Python 3.12; FastMCP 4.1.8")
+          PY
+      - name: Verify one isolated ordinary restore and reopen
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          umask 077
+          scratch="$(mktemp -d "$RUNNER_TEMP/pack-reviewed-draft-run.XXXXXX")"
+          trap 'rm -rf -- "$scratch"' EXIT
+          uid="$(id -u)"
+          gid="$(id -g)"
+          test "$uid" -ne 0
+          test "$(stat -c %a "$scratch")" = 700
+          # Root only enables loopback in a new network namespace. No repository
+          # code is run until privileges are dropped and the environment replaced.
+          status=0
+          sudo --non-interactive /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C \
+            /usr/bin/unshare --net /bin/bash -c '
+              set -euo pipefail
+              /usr/sbin/ip link set up dev lo
+              exec /usr/bin/setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs \
+                /usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$3" TMPDIR="$3" GITHUB_ACTIONS=true \
+                /usr/bin/timeout --kill-after=12s 180s "$4" -I -B -u "$5"
+            ' pack-reviewed-draft "$uid" "$gid" "$scratch" "$RUNNER_TEMP/pack-reviewed-draft-venv/bin/python" \
+            "$GITHUB_WORKSPACE/app/test-mac-trial-reviewed-draft.py" >"$scratch/stdout" 2>"$scratch/stderr" || status=$?
+          python -I -B - "$status" "$scratch" <<'PY'
+          from pathlib import Path
+          import sys
+
+          code, scratch = int(sys.argv[1]), Path(sys.argv[2])
+          expected = [
+              "CHECK runtime: isolated Linux loopback and unprivileged Python 3.12",
+              "CHECK source pin: exact d743 launcher and eight Hub modules",
+              "CHECK source A: ordinary completed work and review exported, one frozen input",
+              "CHECK blank destination B: independently initialized",
+              "CHECK destination restore: draft receipt unsent, immutable review, no live work",
+              "CHECK destination reopen: draft receipt unsent, immutable review, no live work",
+              "CHECK source A: original task, chat and review unchanged",
+              "PASS reviewed draft restore fixture: original completed work and frozen review, "
+              "unsent draft receipt, destination read-only progress without batch authorization, zero provider or new tasks",
+          ]
+          files = [scratch / "stdout", scratch / "stderr"]
+          if any(p.stat().st_size > 4096 for p in files):
+              raise SystemExit("FAIL receipt parser: fixture streams exceeded the diagnostic cap")
+          out, err = [p.read_text(encoding="utf-8", errors="replace").splitlines() for p in files]
+          # Emit only exact static markers; no traceback, raw child log or path.
+          prefix = 0
+          for actual, wanted in zip(out, expected[:-1]):
+              if actual != wanted:
+                  break
+              print(wanted)
+              prefix += 1
+          if code == 0 and out == expected and not err:
+              print(expected[-1])
+              sys.exit(0)
+          allowed = {"timeout", "io", "sqlite", "hub-runtime", "value", "api-or-unexpected"}
+          kinds = [k for k in allowed if f"PACK_REVIEWED_DRAFT_FAIL {k}" in err]
+          tools = {"member_register", "room_team_create", "room_team_launch_status", "room_team_launch_v1",
+                   "task_claim", "task_complete", "task_review", "task_team_context",
+                   "room_team_progress", "workspace_export", "task_list"}
+          kinds.extend(f"api:{name}" for name in tools if f"PACK_REVIEWED_DRAFT_FAIL api:{name}" in err)
+          if any(line.startswith("PACK_REVIEWED_DRAFT_FAIL invariant: ") for line in err):
+              kinds.append("fixture-invariant")
+          if code in (124, 137):
+              reason = "bounded-timeout"
+          elif len(kinds) == 1:
+              reason = kinds[0]
+          elif prefix == 0 and code:
+              reason = "runner-isolation-or-fixture-start"
+          else:
+              reason = "unexpected-receipt-or-exit"
+          raise SystemExit(f"FAIL reviewed draft: phase markers {prefix}/{len(expected)-1}; {reason}; exit={code}")
+          PY
+      - name: Record and scope this evidence
+        run: |
+          printf '### Synthetic historical review and unsent draft restore\n\nProduct: d7435f4fdb4fe846f047ab9c42197fe23f3c83d0\n\nEvidence revision: %s\n\nLinux Hub only. Two fresh private trial workspaces, one ordinary completed work/review pair, one stored frozen review relation, one ordinary unsent draft in a restore receipt, zero new active work on either restore or reopen. Test runs on isolated numeric loopback after standard Hub dependency setup; no desktop app, packages, UI, prior artifact, paid/model calls, external accounts, real files, or user device. This is not Mac acceptance or a release.\n' \
+            "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
