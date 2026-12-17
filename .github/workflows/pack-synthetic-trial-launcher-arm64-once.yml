@@ -1,0 +1,143 @@
+name: Pack private synthetic trial launcher proof (one attempt)
+
+on:
+  push:
+    branches: ["evidence/pack-synthetic-trial-launcher-arm64-once"]
+
+permissions:
+  contents: read
+
+env:
+  PACK_PROBE_BASE: "00bd1fdcba624ac670b2846e8a2ad3da4e5d86ce"
+  PACK_PRODUCT: "d7435f4fdb4fe846f047ab9c42197fe23f3c83d0"
+  PACK_CACHE: "5e85d3af29daeabdac37157d00d6de4859477fd3"
+  PACK_UNICODE: "0f174da0da14eec655bc61f26fb3b728efd1dfd9"
+
+jobs:
+  synthetic-launcher-arm64:
+    name: ARM64 synthetic launcher and private cache only
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && github.ref == 'refs/heads/evidence/pack-synthetic-trial-launcher-arm64-once' && github.run_attempt == 1
+    runs-on: macos-26
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Check out only this evidence workflow (online preparation)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: evidence
+          fetch-depth: 3
+          persist-credentials: false
+
+      - name: Reject wrong host, stale dispatch, and changed proof bytes
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS:$RUNNER_ENVIRONMENT:$(uname -s):$(uname -m)" = true:github-hosted:Darwin:arm64
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"
+          test -d evidence && test ! -L evidence
+          test "$(git -C evidence rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C evidence show -s --format=%P HEAD)" = "$PACK_PROBE_BASE"
+          test "$(git -C evidence show -s --format=%P "$PACK_PROBE_BASE")" = "$PACK_PRODUCT"
+          test "$(git -C evidence diff --name-only HEAD^ HEAD)" = ".github/workflows/pack-synthetic-trial-launcher-arm64-once.yml"
+          test -z "$(git -C evidence status --porcelain=v1 --untracked-files=all)"
+          test "$(git -C evidence hash-object .github/probes/trial_launcher_arm64_private.py)" = 274f670fb6584997242916cdcc6b8f14ddf0da4c
+          printf 'PREPARATION: checks cover the exact synthetic probe, not the Pack App or a release archive.\n'
+
+      - name: Check out frozen first-party product source (online preparation)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.PACK_PRODUCT }}
+          path: product
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Check out exact first-party cache repair (online preparation)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.PACK_CACHE }}
+          path: cache
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Check out exact first-party Unicode fixture (online preparation)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.PACK_UNICODE }}
+          path: unicode
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Provide only the fixed standard CPython (online preparation permitted)
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12.10"
+          architecture: arm64
+          check-latest: false
+
+      - name: Verify pristine first-party inputs and basic native tools
+        run: |
+          set -euo pipefail
+          for item in "product:$PACK_PRODUCT" "cache:$PACK_CACHE" "unicode:$PACK_UNICODE"; do
+            directory="${item%%:*}"
+            pinned="${item#*:}"
+            test -d "$directory" && test ! -L "$directory"
+            test "$(git -C "$directory" rev-parse HEAD)" = "$pinned"
+            test -z "$(git -C "$directory" status --porcelain=v1 --untracked-files=all)"
+            if git -C "$directory" config --local --get-regexp '^(credential\.|http\..*\.extraheader$)' >/dev/null; then
+              echo '::error::Unexpected persistent checkout credentials'
+              exit 1
+            else
+              test "$?" = 1
+            fi
+          done
+          test -x /usr/bin/sandbox-exec && test -x /usr/bin/clang && test -x /usr/bin/codesign && test -x /usr/bin/ditto
+          python3.12 -I -B -c 'import platform, sys; assert __debug__ and sys.platform == "darwin" and platform.machine() == "arm64" and sys.version_info[:3] == (3, 12, 10)'
+          printf 'PREPARATION COMPLETE: pinned first-party source and native tools; no claims about host network isolation.\n'
+
+      - name: Run a private synthetic fixture (no result kit)
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          umask 077
+          log_dir="$(mktemp -d "$RUNNER_TEMP/pack-synthetic-launcher-log.XXXXXX")"
+          trap 'rm -rf -- "$log_dir"' EXIT
+          py="$(command -v python3.12)"
+          confined='CONFINED: owned inside write passed, sibling witness denied'
+          printf 'PRIVATE PHASE: the probe checks write confinement and denies fixture-child outbound access and app launch. Host setup was separate.\n'
+          if ! env -i PATH=/usr/bin:/bin GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted RUNNER_TEMP="$RUNNER_TEMP" \
+            "$py" -I -B "$GITHUB_WORKSPACE/evidence/.github/probes/trial_launcher_arm64_private.py" \
+              "$GITHUB_WORKSPACE/product" "$GITHUB_WORKSPACE/cache" "$GITHUB_WORKSPACE/unicode" \
+              >"$log_dir/fixture.log" 2>&1; then
+            if /usr/bin/grep -Fxq -- "$confined" "$log_dir/fixture.log"; then
+              echo '::error::Fixture phase stopped after confinement; no native proof credited'
+            else
+              echo '::error::Confinement or earlier fixture gate failed; no native proof credited'
+            fi
+            exit 1
+          fi
+          receipt() {
+            local count
+            count="$(/usr/bin/grep -Fxc -- "$1" "$log_dir/fixture.log" || true)"
+            test "$count" = 1
+            printf '%s\n' "$1"
+          }
+          receipt "$confined"
+          receipt 'PASS local trial preflight: no workspace writes, shared scope unverified, no cross-device paid authority'
+          receipt 'PASS relocated trial entry: Unicode and space path from an unrelated working directory'
+          receipt 'CACHE RECEIPT: offline failure preserved original inode/aliases/stamp 1'
+          receipt 'CACHE RECEIPT: offline failure preserved original inode/aliases/stamp 2'
+          receipt 'CACHE COMPLETE: native Python 3.12, offline dummy wheel, no repeat install'
+          receipt 'PROBE COMPLETE: synthetic structure only; no Pack executable, release signing, accounts or output kit'
+
+      - name: Record scope, not a release or App test
+        run: |
+          set -euo pipefail
+          {
+            printf '### Synthetic launcher checks only (not a release)\n\n'
+            printf 'Frozen product source: %s\n\nCache repair: %s\n\nUnicode test source: %s\n\n' "$PACK_PRODUCT" "$PACK_CACHE" "$PACK_UNICODE"
+            printf 'Evidence workflow: %s · run %s attempt %s\n\n' "$GITHUB_WORKFLOW_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            printf 'Confirmed in the private fixture: command path preflight and real Python cache retry with a local dummy wheel. The synthetic stub is never launched; its temporary ad-hoc signature is fixture structure only. No artifact download or upload, user App, user accounts, system permission or Gatekeeper change. Checkout and Python setup may use the network; this is not proof the entire host was offline.\n'
+          } >> "$GITHUB_STEP_SUMMARY"
