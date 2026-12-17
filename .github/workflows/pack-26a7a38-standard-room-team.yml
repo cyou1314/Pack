@@ -1,0 +1,145 @@
+name: Pack 26a7a38 exact-checkout Room Team evidence
+
+on:
+  push:
+    branches: ["evidence/pack-26a7a38-standard-room-team-once"]
+
+permissions:
+  contents: read
+
+jobs:
+  standard-room-team:
+    name: Ubuntu standard Room Team suite in a private synthetic workspace
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && github.ref == 'refs/heads/evidence/pack-26a7a38-standard-room-team-once' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out exact evidence revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Set up standard suite Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Bind the evidence and switch to the exact tests-only checkout
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA 26a7a3812066a96835a07cea198be1fc1a324a22"
+          test "$(git rev-list --parents -n 1 26a7a3812066a96835a07cea198be1fc1a324a22)" = "26a7a3812066a96835a07cea198be1fc1a324a22 d7435f4fdb4fe846f047ab9c42197fe23f3c83d0"
+          test "$(git diff --name-status 26a7a3812066a96835a07cea198be1fc1a324a22 HEAD)" = "$(printf 'A\t%s' '.github/workflows/pack-26a7a38-standard-room-team.yml')"
+          expected="$(printf 'M\t%s\n' 'app/Tests/PackCoreTests/AgentCollaborationRoundTripTests.swift' 'app/Tests/PackCoreTests/AgentPrivateExtensionCatalogTests.swift' 'app/Tests/PackCoreTests/ChatMediaTests.swift' 'app/Tests/PackCoreTests/WorkspaceMediaBackupControllerTests.swift' 'hub/test_room_team_tools.py')"
+          test "$(git diff --name-status d7435f4fdb4fe846f047ab9c42197fe23f3c83d0 26a7a3812066a96835a07cea198be1fc1a324a22)" = "$expected"
+          status="$(git status --porcelain=v1 --untracked-files=all)"
+          test -z "$status"
+          git switch --detach 26a7a3812066a96835a07cea198be1fc1a324a22
+          test "$(git rev-parse HEAD)" = '26a7a3812066a96835a07cea198be1fc1a324a22'
+          test "$(git rev-parse 'HEAD^{tree}')" = 'c72f47e4ccfa3d79566c63a7f017c49487444696'
+          status="$(git status --porcelain=v1 --untracked-files=all)"
+          test -z "$status"
+          test ! -e '.github/workflows/pack-26a7a38-standard-room-team.yml'
+          test ! -L '.github/workflows/pack-26a7a38-standard-room-team.yml'
+          test ! -e 'app/test-mac-trial-reviewed-draft.py'
+          test ! -L 'app/test-mac-trial-reviewed-draft.py'
+          test "$(git hash-object hub/requirements-ci.txt)" = 'ab3d8150894a7b27b34b20492250a58378d3ff2a'
+          count=0
+          while read -r blob path; do
+            test "$(git ls-tree HEAD -- "$path")" = "$(printf '100644 blob %s\t%s' "$blob" "$path")"
+            test "$(git hash-object --no-filters -- "$path")" = "$blob"
+            printf 'CHECK checkout test blob: %s %s mode=100644\n' "$blob" "$path"
+            count=$((count + 1))
+          done <<'TEST_BLOBS'
+          bc69b3775ade3c8ce9b3604d52b55d4614b1df0f app/Tests/PackCoreTests/AgentCollaborationRoundTripTests.swift
+          6fa5f8225e15e55c36f92525e456001badf5b8bc app/Tests/PackCoreTests/AgentPrivateExtensionCatalogTests.swift
+          1bc322c8e24659f6150ebd1dd697b5ed06d847a7 app/Tests/PackCoreTests/ChatMediaTests.swift
+          fc05ec4cec94a02793594fb9371cc6b865c87e2c app/Tests/PackCoreTests/WorkspaceMediaBackupControllerTests.swift
+          41cabd72230b66895097ecc7b5f9b010042f8238 hub/test_room_team_tools.py
+          TEST_BLOBS
+          test "$count" -eq 5
+          printf 'CHECK frozen product: d7435f4fdb4fe846f047ab9c42197fe23f3c83d0\nCHECK exact checkout: 26a7a3812066a96835a07cea198be1fc1a324a22\nCHECK exact test blobs: %s\nCHECK evidence workflow revision: %s\n' "$count" "$GITHUB_SHA"
+      - name: Install standard pinned Hub dependency
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/pack-room-team-venv"
+          venv="$RUNNER_TEMP/pack-room-team-venv/bin/python"
+          "$venv" -m pip --isolated install --disable-pip-version-check --no-cache-dir -r hub/requirements-ci.txt
+          "$venv" -m pip --isolated check
+          "$venv" -I -B -c 'import sys; from importlib.metadata import version; assert sys.version_info[:2] == (3, 12) and version("fastmcp") == "4.1.8"; print("CHECK standard dependency: Python 3.12 and FastMCP 4.1.8")'
+      - name: Run the one existing room-team command
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          umask 077
+          scratch="$(mktemp -d "$RUNNER_TEMP/pack-room-team-suite.XXXXXX")"
+          trap 'rm -rf -- "$scratch"' EXIT
+          mkdir -m 700 "$scratch/home" "$scratch/tmp"
+          test "$(id -u)" -ne 0
+          status=0
+          # The standard suite starts its own numeric-loopback server and
+          # makes fresh SQLite paths. It does not use an App or an account.
+          # Keep the original Python script invocation (not -I; it imports
+          # siblings from hub/). Scrub inherited config/proxy/credentials.
+          env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+            NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
+            /usr/bin/timeout --kill-after=10s 150s "$RUNNER_TEMP/pack-room-team-venv/bin/python" \
+            hub/test_room_team_tools.py >"$scratch/stdout" 2>"$scratch/stderr" || status=$?
+          python -I -B - "$status" "$scratch" <<'PY'
+          from pathlib import Path
+          import sys
+
+          code, root = int(sys.argv[1]), Path(sys.argv[2])
+          expected = [
+              "PASS frozen review: exact text, changed title or result, UTF-8 truncation, invalid snapshots, no writes",
+              "PASS portable workspace import: one frozen review, completed tasks and no live work",
+              "PASS chat attachment lifecycle: deleted links hidden, independent live reference and bytes preserved",
+              "PASS scoped API primary, review, Muse to OpenAI to Gemini checkpoint transfer and dispatch fence",
+              "PASS stale Mac handoff API slots stopped before renewal, claim or repeated run_start",
+              "PASS handoff stop contract: legacy readonly, original guarded stop, replay yields no fresh upload proof",
+              "PASS Mac handoff blocks API primary, standby and review without creating tasks or slots",
+              "PASS Mac handoff preview, atomic stop, same-device recovery, replay and scoped task history",
+              "PASS selected room, multi-AI lanes, cross-provider quota handoff, scoped checkpoint, one child return and API roster",
+          ]
+          stdout, stderr = (root / "stdout"), (root / "stderr")
+          if any(p.stat().st_size > 2 * 1024 * 1024 for p in (stdout, stderr)):
+              raise SystemExit("FAIL standard Room Team: diagnostic streams exceed cap")
+          lines = stdout.read_text(encoding="utf-8", errors="replace").splitlines()
+          err = stderr.read_text(encoding="utf-8", errors="replace").splitlines()
+          markers = [line for line in lines if line.startswith("PASS ")]
+          prefix = 0
+          for actual, wanted in zip(markers, expected):
+              if actual != wanted:
+                  break
+              print(wanted)
+              prefix += 1
+          if code == 0 and markers == expected and lines.count("init ok") == 3:
+              print("ROOM_TEAM_STANDARD=PASS exact-receipts=9 fixture-databases=3")
+              sys.exit(0)
+          kind = "unexpected-receipt-or-exit"
+          if code in (124, 137):
+              kind = "timeout"
+          elif code:
+              patterns = ("AssertionError", "ModuleNotFoundError", "sqlite3.OperationalError",
+                          "sqlite3.IntegrityError", "RuntimeError", "OSError")
+              for line in reversed(err):
+                  head = line.split(":", 1)[0]
+                  if head in patterns:
+                      kind = head
+                      break
+          # Never show raw stderr, API failure envelopes, tokens or paths.
+          raise SystemExit(f"FAIL standard Room Team: {kind}; receipts={prefix}/9; exit={code}")
+          PY
+      - name: Record scope only (no artifact)
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = '26a7a3812066a96835a07cea198be1fc1a324a22'
+          status="$(git status --porcelain=v1 --untracked-files=all)"
+          test -z "$status"
+          printf '### Standard Ubuntu Room Team (synthetic)\n\nFrozen product: d7435f4fdb4fe846f047ab9c42197fe23f3c83d0\n\nExact tests-only checkout: 26a7a3812066a96835a07cea198be1fc1a324a22\n\nEvidence workflow revision: %s\n\nFive exact checkout blobs verified. Ran one standard Hub Room Team command with private temporary SQLite databases and its existing numeric-loopback listener. Require nine documented pass markers and exit zero. Four Swift test files were checked for byte identity only; no Swift compile or macOS execution. No native App, real account/provider, prior run, upload, package, or release.\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
