@@ -1,0 +1,202 @@
+name: Pack native frame wait only (evidence, not release)
+
+on:
+  push:
+    branches: ["evidence/pack-7c19156-native-frame-once"]
+
+permissions:
+  contents: read
+
+env:
+  PACK_PRODUCT_SHA: "d7435f4fdb4fe846f047ab9c42197fe23f3c83d0"
+  PACK_TEST_SHA: "7c19156616e189589c3c7c28689aa5c310256be4"
+
+jobs:
+  native-frame:
+    name: ARM64 frame helper and MP4 fixture only
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && github.ref == 'refs/heads/evidence/pack-7c19156-native-frame-once' && github.run_attempt == 1
+    runs-on: macos-latest
+    timeout-minutes: 17
+    steps:
+      - name: Checkout exact test revision with its product parent
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.PACK_TEST_SHA }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify ARM64 and separate product, test and workflow identities
+        shell: bash
+        run: |
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = "$PACK_TEST_SHA"
+          test "$(git rev-parse HEAD^)" = "$PACK_PRODUCT_SHA"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"
+          test "$GITHUB_WORKFLOW_SHA" != "$PACK_TEST_SHA"
+          test "$GITHUB_WORKFLOW_SHA" != "$PACK_PRODUCT_SHA"
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' 'app/Tests/PackCoreTests/WorkspaceMediaMovieFixture.swift' 'app/Tests/PackCoreTests/WorkspaceMediaMovieFixtureWaitTests.swift')"
+          test "$(git hash-object app/Tests/PackCoreTests/WorkspaceMediaMovieFixture.swift)" = "c4229680e4c75ec9657b83e898f1b954524c7407"
+          test "$(git hash-object app/Tests/PackCoreTests/WorkspaceMediaMovieFixtureWaitTests.swift)" = "26081df11595cf9f40b420565be1a3b8628ce756"
+          test "$(git hash-object app/Tests/PackCoreTests/WorkspaceMediaBackupControllerTests.swift)" = "31e9c50307b7ebc2cbe34fe277457c79e36da377"
+          printf 'Fixture evidence only: product %s; test source %s; workflow %s\n' "$PACK_PRODUCT_SHA" "$PACK_TEST_SHA" "$GITHUB_WORKFLOW_SHA"
+      - name: Set up standard Python for the bounded test runner
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Compile existing Swift test target
+        timeout-minutes: 9
+        run: swift build --package-path app --build-tests
+      - name: Run five helper cases and one real generated MP4 case
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          python3 -I -B - <<'PY'
+          import collections
+          import os
+          from pathlib import Path
+          import re
+          import signal
+          import subprocess
+          import tempfile
+          import time
+
+          HELPER = (
+              "PackCoreTests.WorkspaceMediaMovieFixtureWaitTests/testFrameWaitCancelsAnOutstandingRequest",
+              "PackCoreTests.WorkspaceMediaMovieFixtureWaitTests/testFrameWaitDoesNotStartAnAlreadyCancelledRequest",
+              "PackCoreTests.WorkspaceMediaMovieFixtureWaitTests/testFrameWaitPreservesNativeFailure",
+              "PackCoreTests.WorkspaceMediaMovieFixtureWaitTests/testFrameWaitReturnsOnlyFirstCompletion",
+              "PackCoreTests.WorkspaceMediaMovieFixtureWaitTests/testFrameWaitTimesOutAndDiscardsReentrantAndLateCompletion",
+          )
+          MP4 = ("PackCoreTests.WorkspaceMediaBackupControllerTests/testPortraitMovieThroughPickerDriveStagingAndExport",)
+
+          CASE = re.compile(
+              r"^Test Case '-\[([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+) (test\w+)\]' "
+              r"(started|passed|failed|skipped)\b.*$")
+          SUMMARY = re.compile(
+              r"^\s*Executed (\d+) tests?, with (?:(\d+) tests? skipped and )?(\d+) failures\b")
+          SUITE = re.compile(r"^Test Suite 'Selected tests' (started|passed|failed)\b")
+          MEDIA = re.compile(
+              r"^PASS synthetic MP4: 360x640 silent, decoded frames 0s \+ 4s, "
+              r"duration=(\d+(?:\.\d+)?)s, source=stage=copy bytes=([1-9]\d*) SHA256=([a-f0-9]{64})$")
+          BUDGET_BYTES = 512 * 1024
+
+
+          def bounded(args, seconds, env, scratch):
+              # SwiftPM may put XCTest in a different process group. We can interrupt
+              # only the SwiftPM process we started. GitHub owns runner-wide cleanup.
+              with tempfile.TemporaryFile(mode="w+b", dir=scratch) as output:
+                  process = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL,
+                                             stdout=output, stderr=subprocess.STDOUT,
+                                             start_new_session=True)
+                  deadline = time.monotonic() + seconds
+                  reason = None
+                  try:
+                      while process.poll() is None:
+                          if time.monotonic() >= deadline:
+                              reason = "timeout"
+                              break
+                          if os.fstat(output.fileno()).st_size > BUDGET_BYTES:
+                              reason = "output budget"
+                              break
+                          time.sleep(0.05)
+                  finally:
+                      if process.poll() is None:
+                          try:
+                              process.send_signal(signal.SIGINT)
+                          except ProcessLookupError:
+                              pass
+                          except OSError:
+                              reason = (reason or "interrupted") + "; SwiftPM interrupt not confirmed"
+                          # Give SwiftPM's cancellation handler a brief opportunity.
+                          # Do not enumerate or signal different/unverified processes.
+                          try:
+                              process.wait(timeout=1)
+                          except subprocess.TimeoutExpired:
+                              pass
+                          reason = reason or "interrupted"
+                  if os.fstat(output.fileno()).st_size > BUDGET_BYTES:
+                      reason = reason or "output budget"
+                  if reason:
+                      reason += "; fixture cleanup unconfirmed"
+                  output.seek(0)
+                  return process.returncode, reason, output.read(BUDGET_BYTES).decode("utf-8", "replace")
+
+
+          def verify(raw, wanted, require_mp4):
+              events = collections.Counter()
+              summaries = []
+              selected = []
+              receipts = []
+              bad = False
+              for line in raw.splitlines():
+                  case = CASE.fullmatch(line)
+                  if case:
+                      name = "/".join(case.group(1, 2))
+                      event = case.group(3)
+                      bad |= name not in wanted or event not in ("started", "passed")
+                      events[name, event] += 1
+                      if name in wanted:
+                          duration = re.search(r"\(\d+(?:\.\d+)? seconds?\)\.$", line)
+                          print(f"XCTest {event} {name}" +
+                                (f" {duration.group(0)}" if duration else ""), flush=True)
+                  summary = SUMMARY.match(line)
+                  if summary:
+                      n, skips, failures = summary.groups()
+                      counts = (int(n), int(skips or 0), int(failures))
+                      bad |= counts[1:] != (0, 0)
+                      summaries.append(counts)
+                  suite = SUITE.match(line)
+                  if suite:
+                      selected.append(suite.group(1))
+                  receipt = MEDIA.fullmatch(line)
+                  if receipt:
+                      receipts.append(receipt)
+              expected = collections.Counter((name, event) for name in wanted
+                                            for event in ("started", "passed"))
+              bad |= events != expected or selected != ["started", "passed"]
+              bad |= (len(wanted), 0, 0) not in summaries
+              if require_mp4:
+                  bad |= len(receipts) != 1 or not 4.95 <= float(receipts[0].group(1)) <= 5.05
+              else:
+                  bad |= bool(receipts)
+              if not bad and require_mp4:
+                  print(receipts[0].group(0), flush=True)
+              return not bad
+
+
+          def main():
+              os.umask(0o077)
+              with tempfile.TemporaryDirectory(prefix="pack-frame-native-evidence-",
+                                               dir=os.environ["RUNNER_TEMP"]) as private:
+                  scratch = Path(private)
+                  for name in ("home", "tmp"):
+                      (scratch / name).mkdir()
+                  # Preserve SwiftPM / the current Xcode selection, and the runner's
+                  # ownership marker. Leave out account, auth, proxy and XCTest configs.
+                  env = {k: os.environ[k] for k in
+                         ("PATH", "DEVELOPER_DIR", "RUNNER_TRACKING_ID") if k in os.environ}
+                  env.update(HOME=str(scratch / "home"), TMPDIR=str(scratch / "tmp"),
+                             LANG="en_US.UTF-8", LC_ALL="en_US.UTF-8")
+                  # A helper failure or timeout stops the workflow before real decoding.
+                  for label, wanted, seconds, mp4 in (
+                      ("five frame-wait boundary cases", HELPER, 90, False),
+                      ("one generated MP4 through the real native decoder", MP4, 120, True),
+                  ):
+                      print(f"BEGIN {label}; SwiftPM process budget {seconds}s", flush=True)
+                      pattern = "^(?:" + "|".join(re.escape(name) for name in wanted) + ")$"
+                      command = ["swift", "test", "--package-path", "app", "--skip-build",
+                                 "--enable-xctest", "--disable-swift-testing", "--filter", pattern]
+                      code, reason, raw = bounded(command, seconds, env, scratch)
+                      verified = verify(raw, wanted, mp4)
+                      if code != 0 or reason or not verified:
+                          print(f"STOP {label}; exit={code}, {reason or 'exact XCTest evidence missing'}",
+                                flush=True)
+                          raise SystemExit(1)
+                      print(f"COMPLETE {label}: {len(wanted)}/{len(wanted)}, 0 skipped", flush=True)
+                  print("NARROW NATIVE EVIDENCE COMPLETE; no full suite, packaging, launch or release",
+                        flush=True)
+
+
+          if __name__ == "__main__":
+              main()
+          PY
