@@ -1,0 +1,124 @@
+name: Pack d743 residual XCTest and Chromium only
+
+on:
+  push:
+    branches: ["evidence/pack-d7435f4f-residual-native-only-once"]
+
+permissions:
+  contents: read
+
+env:
+  PACK_PRODUCT_SHA: "d7435f4fdb4fe846f047ab9c42197fe23f3c83d0"
+
+jobs:
+  coverage:
+    name: Exact d743 residual XCTest and same-checkout Chromium
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && github.ref == 'refs/heads/evidence/pack-d7435f4f-residual-native-only-once' && github.run_attempt == 1
+    runs-on: macos-latest
+    timeout-minutes: 42
+    defaults:
+      run:
+        working-directory: product
+        shell: bash
+    steps:
+      - name: Read only the audited evidence revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: evidence
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact evidence / product parent and audit paths
+        working-directory: evidence
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$PACK_PRODUCT_SHA"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/probes/native_coverage.py' '.github/probes/native_coverage_manifest.json' '.github/workflows/pack-d7435f4f-split-native-cover.yml')"
+      - name: Read pristine exact product, without any probe changes
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.PACK_PRODUCT_SHA }}
+          path: product
+          persist-credentials: false
+      - name: Confirm pinned product and absent test cache
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$PACK_PRODUCT_SHA"
+          test "$(git hash-object .github/workflows/ci.yml)" = "18cc7b37eade9635a87dd9bd56dcdb7507c82ca8"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          test ! -e app/.build
+          test ! -L app/.build
+          printf 'Product: %s\nEvidence: %s\n' "$PACK_PRODUCT_SHA" "$GITHUB_WORKFLOW_SHA"
+      - name: Prepare Python for original synthetic Hub fixtures
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+          architecture: "arm64"
+      - name: Install Hub CI dependencies
+        timeout-minutes: 4
+        run: python -m pip install --disable-pip-version-check -r hub/requirements-ci.txt
+      - name: Set up Node for Chromium isolation
+        id: browser-node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: Pinned Chromium isolation smoke
+        id: browser-smoke
+        timeout-minutes: 15
+        shell: bash
+        working-directory: product/runtime/browser-driver
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = "$PACK_PRODUCT_SHA"
+          test "$(git hash-object package.json)" = "c585869ac58d79f48dcdc0fee0708b5964d8eb76"
+          test "$(git hash-object chromium.smoke.mjs)" = "4c90818dfcb23844f6e463f89670e47355640b2f"
+          npm install --ignore-scripts --no-audit --no-fund --no-package-lock
+          test "$(node -p 'require("./node_modules/playwright-core/package.json").version')" = '1.65.1'
+          node node_modules/playwright-core/cli.js install chromium
+          PROOF="$(mktemp "$RUNNER_TEMP/pack-browser-tap.XXXXXX")"
+          trap 'rm -f "$PROOF"' EXIT
+          node --test --test-reporter=tap chromium.smoke.mjs | tee "$PROOF"
+          grep -Fxq 'TAP version 13' "$PROOF"
+          grep -Fxq 'ok 1 - Chromium isolated persistent session on a loopback fixture' "$PROOF"
+          for row in 'tests 1' 'pass 1' 'fail 0' 'cancelled 0' 'skipped 0' 'todo 0'; do
+            grep -Fxq "# $row" "$PROOF"
+          done
+          printf 'product_revision=%s\nworkflow_revision=%s\n' "$PACK_PRODUCT_SHA" "$GITHUB_WORKFLOW_SHA" >> "$GITHUB_OUTPUT"
+          printf 'Chromium isolation verified on pinned product %s by evidence workflow %s (1 passed, no skips).\n' "$PACK_PRODUCT_SHA" "$GITHUB_WORKFLOW_SHA"
+
+      - name: Require same-checkout Chromium proof before residual Swift
+        shell: bash
+        env:
+          BROWSER_OUTCOME: ${{ steps.browser-smoke.outcome }}
+          BROWSER_PRODUCT: ${{ steps.browser-smoke.outputs.product_revision }}
+          BROWSER_WORKFLOW: ${{ steps.browser-smoke.outputs.workflow_revision }}
+        run: |
+          test "$BROWSER_OUTCOME" = success
+          test "$BROWSER_PRODUCT" = "$PACK_PRODUCT_SHA"
+          test "$BROWSER_WORKFLOW" = "$GITHUB_WORKFLOW_SHA"
+          test "$(git rev-parse HEAD)" = "$PACK_PRODUCT_SHA"
+          git diff --exit-code HEAD --
+
+      - name: Compile pristine Swift tests without executing them
+        timeout-minutes: 10
+        run: swift build --package-path app --build-tests
+      - name: Check exact discovery and finish 111 original cases as three bounded shards
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$PACK_PRODUCT_SHA"
+          git diff --exit-code HEAD --
+          python -I -B "$GITHUB_WORKSPACE/evidence/.github/probes/native_coverage.py" exact
+          git diff --exit-code HEAD --
+
+      - name: Confirm scope of split evidence
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$PACK_PRODUCT_SHA"
+          git diff --exit-code HEAD --
+          printf '### Pack residual cloud evidence (not a release)\n\nFrozen product: %s\n\nEvidence: %s\n\n395 original XCTest selectors discovered. This job executed only the 111 remaining original cases in three bounded processes and ran Chromium on this exact checkout. It did not verify the earlier 281 cases, the three packaged-only cases, any prior artifact, one-process Swift, personal Mac acceptance, or a release.\n' \
+             "$PACK_PRODUCT_SHA" "$GITHUB_WORKFLOW_SHA" >> "$GITHUB_STEP_SUMMARY"
