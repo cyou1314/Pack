@@ -14,19 +14,61 @@ FRAMEWORK="$FIXTURE/fixture Framework/bin/python3.12"
 mkdir -p "$KIT" "$TOOLS" "$OVERRIDE" "${BREW%/*}" "${FRAMEWORK%/*}" "$FIXTURE/relative"
 ln -s "$(builtin type -P dirname)" "$TOOLS/dirname"
 
-# Rewrite only this disposable copy so missing/fallback cases cannot touch a host
-# installation, even when the machine running this test does have Python 3.12.
-STARTER="$(<"$ROOT/Start-Pack-Trial.command")"
-SYSTEM_BREW='"/opt/homebrew/bin/python3.12"'
-SYSTEM_FRAMEWORK='"/Library/Frameworks/Python.framework/Versions/3.12/bin/python3.12"'
-[[ "$STARTER" == *"$SYSTEM_BREW"* && "$STARTER" == *"$SYSTEM_FRAMEWORK"* ]]
-printf -v BREW_QUOTED '%q' "$BREW"
-printf -v FRAMEWORK_QUOTED '%q' "$FRAMEWORK"
-STARTER="${STARTER//"$SYSTEM_BREW"/"$BREW_QUOTED"}"
-STARTER="${STARTER//"$SYSTEM_FRAMEWORK"/"$FRAMEWORK_QUOTED"}"
-[[ "$STARTER" != *"$SYSTEM_BREW"* && "$STARTER" != *"$SYSTEM_FRAMEWORK"* ]]
+# Rewrite only this disposable copy. Build literal paths with POSIX awk, not
+# Bash %q or Bash pattern substitution, whose escaping differs on macOS Bash 3.2.
 ENTRY="$KIT/Start-Pack-Trial.command"
-printf '%s\n' "$STARTER" > "$ENTRY"
+if ! LC_ALL=C PACK_FIXTURE_ROOT="$FIXTURE" PACK_FIXTURE_BREW="$BREW" PACK_FIXTURE_FRAMEWORK="$FRAMEWORK" \
+    /usr/bin/awk '
+function literal(text,    found, result) {
+    result = sq
+    while ((found = index(text, sq)) != 0) {
+        result = result substr(text, 1, found - 1) sq dq sq dq sq
+        text = substr(text, found + 1)
+    }
+    return result text sq
+}
+function replace_at(line, token, replacement,    where) {
+    where = index(line, token)
+    return substr(line, 1, where - 1) replacement substr(line, where + length(token))
+}
+BEGIN {
+    sq = sprintf("%c", 39)
+    dq = sprintf("%c", 34)
+    fixture = ENVIRON["PACK_FIXTURE_ROOT"]
+    brew = ENVIRON["PACK_FIXTURE_BREW"]
+    framework = ENVIRON["PACK_FIXTURE_FRAMEWORK"]
+    host_brew = "/opt/homebrew/bin/python3.12"
+    host_framework = "/Library/Frameworks/Python.framework/Versions/3.12/bin/python3.12"
+    token_brew = dq host_brew dq
+    token_framework = dq host_framework dq
+    if (fixture !~ /^\/.+/ || length(fixture) > 1024 || fixture ~ /[\r\n]/ ||
+        brew != fixture "/fixture Homebrew/bin/python3.12" ||
+        framework != fixture "/fixture Framework/bin/python3.12") {
+        unsafe = 1
+        exit 1
+    }
+}
+{
+    line = $0
+    if (index(line, token_brew)) {
+        found_brew++
+        line = replace_at(line, token_brew, literal(brew))
+    }
+    if (index(line, token_framework)) {
+        found_framework++
+        line = replace_at(line, token_framework, literal(framework))
+    }
+    if (index(line, host_brew) || index(line, host_framework))
+        unsafe = 1
+    print line
+}
+END {
+    if (unsafe || found_brew != 1 || found_framework != 1)
+        exit 1
+}' "$ROOT/Start-Pack-Trial.command" > "$ENTRY"; then
+  echo 'Fixture launch path substitution failed; do not enter the launcher.' >&2
+  exit 1
+fi
 chmod 700 "$ENTRY"
 printf 'This is a test marker, never executed.\n' > "$KIT/trial-launch.py"
 
