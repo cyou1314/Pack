@@ -1,0 +1,72 @@
+name: Pack b997415 focused Darwin fallback fixture A-B (one attempt)
+
+on:
+  push:
+    branches: ["evidence/pack-b997415-darwin-fallback-ab-once"]
+
+permissions:
+  contents: read
+
+env:
+  PACK_PRODUCT: "b997415d2226357d5e4992091a053bd555b45292"
+  PACK_TREE: "8745354589cad9554c24a892c138240bf3c7b9da"
+  OBSERVER: ".github/probes/pack_b997415_darwin_fallback_ab.py"
+  WORKFLOW: ".github/workflows/pack-b997415-darwin-fallback-ab-once.yml"
+
+jobs:
+  darwin-shim-ab:
+    name: Darwin Bash fixture path rewrite A-B only (no Pack App)
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && !github.event.forced && github.ref == 'refs/heads/evidence/pack-b997415-darwin-fallback-ab-once' && github.run_attempt == 1
+    runs-on: macos-26
+    timeout-minutes: 6
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require known hosted Darwin and cached Python
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_ACTIONS:$RUNNER_ENVIRONMENT:$(uname -s):$(uname -m)" != true:github-hosted:Darwin:arm64 ||
+                "${RUNNER_TOOL_CACHE:-}" != /* ]]; then
+            echo '::error::INFRASTRUCTURE BLOCKED: standard hosted Darwin ARM64 and tool cache required.'
+            exit 1
+          fi
+          root="$RUNNER_TOOL_CACHE/Python/3.12.10"
+          py="$root/arm64/bin/python3.12"
+          if [[ ! -f "$root/arm64.complete" || ! -x "$py" ]] ||
+             ! /usr/bin/env -i PATH=/usr/bin:/bin "$py" -I -S -B -c \
+               'import os,sys; assert sys.platform == "darwin" and os.uname().machine == "arm64" and sys.implementation.name == "cpython" and sys.version_info[:3] == (3, 12, 10)' >/dev/null 2>&1; then
+            echo '::error::INFRASTRUCTURE BLOCKED: cached native CPython not available; no install attempted.'
+            exit 1
+          fi
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: evidence
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.PACK_PRODUCT }}
+          path: product
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify pinned source and run only the two disposable shim recipes
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"
+          test "$(git -C evidence rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C evidence show -s --format=%P HEAD)" = "$PACK_PRODUCT"
+          test "$(git -C evidence diff --name-only HEAD^ HEAD)" = "$(printf '%s\n%s' "$OBSERVER" "$WORKFLOW")"
+          test "$(git -C evidence hash-object "$OBSERVER")" = ae675e3855fcbcaf9824559286a567f13c31f53b
+          test "$(git -C product rev-parse HEAD)" = "$PACK_PRODUCT"
+          test "$(git -C product rev-parse 'HEAD^{tree}')" = "$PACK_TREE"
+          test -z "$(git -C product status --porcelain=v1 --untracked-files=all)"
+          test "$(git -C product ls-tree HEAD -- app/Start-Pack-Trial.command)" = \
+            "$(printf '100755 blob %s\t%s' b53ede549c494d99a9498d44bcb3cf70484004c2 app/Start-Pack-Trial.command)"
+          test "$(git -C product ls-tree HEAD -- app/test-trial-python-discovery.sh)" = \
+            "$(printf '100644 blob %s\t%s' 964c85d69d9e87a2ea2a78bdf78c96411012451a app/test-trial-python-discovery.sh)"
+          py="$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3.12"
+          /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=en_US.UTF-8 RUNNER_TEMP="$RUNNER_TEMP" \
+            "$py" -I -S -B "evidence/$OBSERVER" product/app/Start-Pack-Trial.command product/app/test-trial-python-discovery.sh
