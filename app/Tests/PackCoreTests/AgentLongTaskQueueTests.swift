@@ -685,4 +685,59 @@ final class AgentLongTaskQueueTests: XCTestCase {
         XCTAssertEqual(later.count, 2)
         XCTAssertFalse(later.contains { $0.contains("SYNTHETIC-ITEM-01") })
     }
+
+    func testOfflineReopenRetainsCompleteResponseAndUnsettledLocalEstimate() async throws {
+        struct FixtureLedger: Encodable {
+            let schemaVersion = 1
+            let reservations: [AgentCostReservation]
+        }
+        let fixture = try await self.fixture()
+        let workspace = try fixture.workspace()
+        await workspace.queue.restore()
+        let readsBefore = await fixture.secrets.readCount
+        let review = try await fixture.review(workspace.queue)
+        let id = try await workspace.queue.approve(review)
+        let step = try XCTUnwrap(review.job.steps.first)
+        let price = review.job.pricing
+        let localEstimate = try AgentCostCalculator.actualCost(
+            inputTokens: 9, outputTokens: 8, pricing: price)
+        XCTAssertGreaterThan(step.reservedMicrosUSD, localEstimate)
+        let row = AgentCostReservation(executionID: step.id, scopeID: id,
+            profileID: fixture.profile.id, reservedMicrosUSD: step.reservedMicrosUSD,
+            pricingVersion: price.pricingVersion, scopeLimitMicrosUSD: review.job.budgetMicrosUSD,
+            state: .reserved, actualMicrosUSD: nil, updatedAt: fixture.clock.now(), isLongTask: true)
+        // Seed the existing local ledger. Never call reserve or enable transport.
+        let ledgerFile = fixture.root.appendingPathComponent("agent-cost-ledger.json")
+        let ledgerData = try JSONEncoder().encode(FixtureLedger(reservations: [row]))
+        try ledgerData.write(to: ledgerFile, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: ledgerFile.path)
+        _ = try await workspace.journal.prepare(executionID: step.id, profileID: fixture.profile.id,
+            providerID: step.approval.providerID, modelID: step.approval.modelID,
+            requestFingerprint: step.approval.fingerprint, budgetScopeID: id)
+        try await workspace.journal.markDispatching(step.id)
+        try await workspace.journal.markCompleted(step.id, response: .init(providerID: step.approval.providerID,
+            modelID: step.approval.modelID, text: "Saved before settlement", inputTokens: 9, outputTokens: 8,
+            requestID: "synthetic-local-receipt", reportedModelID: price.modelID))
+        // The journal write completed, but the local ledger write did not.
+        for _ in 0..<2 {
+            let reopened = try fixture.workspace().queue
+            await reopened.restore()
+            let state = try await snapshot(reopened)
+            let result = try await reopened.result(jobID: id, stepID: step.id)
+            let rows = await reopened.costs(jobID: id)
+            let delivery = try await reopened.delivery(id)
+            let first = try XCTUnwrap(delivery.items.first)
+            XCTAssertEqual(state.completed, 1)
+            XCTAssertEqual(result.text, "Saved before settlement")
+            XCTAssertEqual(result.reportedModelID, price.modelID)
+            XCTAssertEqual(rows, [row]) // Characterize current conservative behavior.
+            XCTAssertEqual(first.evidence, .saved)
+            XCTAssertEqual(first.heldMicrosUSD, step.reservedMicrosUSD)
+            XCTAssertEqual(try Data(contentsOf: ledgerFile), ledgerData)
+        }
+        let calls = await fixture.provider.calls
+        let readsAfter = await fixture.secrets.readCount
+        XCTAssertTrue(calls.isEmpty)
+        XCTAssertEqual(readsBefore, readsAfter)
+    }
 }
