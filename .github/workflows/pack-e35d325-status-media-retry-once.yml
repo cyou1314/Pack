@@ -1,0 +1,102 @@
+name: Pack e35d325 status and media evidence (one attempt)
+
+on:
+  push:
+    branches: ["evidence/pack-e35d325-status-media-retry-once"]
+
+permissions:
+  contents: read
+
+env:
+  PACK_PRODUCT: "e35d32585d7420ad5dd3bb351934b94308e7b4bb"
+  PACK_TREE: "f07e27039eb021b40a85679d90a931a8085d990d"
+  PROBE_PATH: ".github/probes/pack_e35d325_status_media.py"
+  WORKFLOW_PATH: ".github/workflows/pack-e35d325-status-media-retry-once.yml"
+
+jobs:
+  offline-task-arm64:
+    name: Exact e35d325 status and media synthetic XCTest only
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && !github.event.forced && github.ref == 'refs/heads/evidence/pack-e35d325-status-media-retry-once' && github.run_attempt == 1
+    runs-on: macos-26
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require one native hosted runner
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS:$RUNNER_ENVIRONMENT:$(uname -s):$(uname -m)" = true:github-hosted:Darwin:arm64
+          test "$GITHUB_RUN_ATTEMPT:$GITHUB_SHA" = "1:$GITHUB_WORKFLOW_SHA"
+          test -x /usr/bin/sandbox-exec && test -x /usr/bin/swift && test -x /usr/bin/xcrun
+
+      - name: Check out evidence code only
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: evidence
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Check out exact product without an old build
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.PACK_PRODUCT }}
+          path: product
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Bind exact candidate, original sources and trusted evidence
+        run: |
+          set -euo pipefail
+          for item in "evidence:$GITHUB_SHA" "product:$PACK_PRODUCT"; do
+            dir="${item%%:*}"
+            pin="${item#*:}"
+            test -d "$dir" && test ! -L "$dir"
+            test "$(git -C "$dir" rev-parse HEAD)" = "$pin"
+            test -z "$(git -C "$dir" status --porcelain=v1 --untracked-files=all)"
+            if git -C "$dir" config --local --get-regexp '^(credential\.|http\..*\.extraheader$)' >/dev/null; then
+              echo '::error::SOURCE GATE: persistent Git credentials are not allowed'
+              exit 1
+            else
+              test "$?" = 1
+            fi
+          done
+          test "$(git -C evidence show -s --format=%P HEAD)" = "$PACK_PRODUCT"
+          test "$(git -C evidence diff --name-only HEAD^ HEAD)" = "$(printf '%s\n%s' "$PROBE_PATH" "$WORKFLOW_PATH")"
+          test "$(git -C evidence hash-object "$PROBE_PATH")" = 1407ccbe27925ef3fcc0111add52842b64303175
+          test "$(git -C product rev-parse 'HEAD^{tree}')" = "$PACK_TREE"
+          test ! -e product/app/.build && test ! -L product/app/.build
+          test "$(git -C product hash-object app/Package.swift)" = 2910f898313680ad012b45a1a24cf7ea16e13f8c
+          test "$(git -C product hash-object app/Sources/PackCore/AgentLongTaskPresentation.swift)" = 8cb6e325536485bb4245b51a154e7af3e830fbce
+          test "$(git -C product hash-object app/Tests/PackCoreTests/AgentLongTaskPresentationTests.swift)" = 401d092668cc5c7ee4b78a4a561f4fcbbbcbf354
+          test "$(git -C product hash-object app/Sources/PackApp/ChatMediaConversation.swift)" = 5bf65f4e2c2ab61b553c5818b1c6d7f3ef699c5d
+          test "$(git -C product hash-object app/Tests/PackCoreTests/ChatMediaTests.swift)" = 2fb2b92489ca5f8d309f53d4fdba5dd3f48205df
+
+      - name: Compile once and run only the three named cases under the execution fence
+        timeout-minutes: 17
+        run: |
+          set -euo pipefail
+          umask 077
+          py="$(command -v python3)"
+          case "$py" in /*) ;; *) exit 1;; esac
+          test -f "$py" && test -x "$py"
+          SCOPE="$(mktemp -d "$RUNNER_TEMP/pack-e35d325-offline.XXXXXX")"
+          cleanup() {
+            local original=$?
+            trap - EXIT
+            if /bin/rm -rf -- "$SCOPE" >/dev/null 2>&1; then
+              printf 'CLEANUP PASS: removed only the disposable evidence directory.\n'
+            else
+              echo '::error::CLEANUP FAILED: runner evidence directory removal not confirmed.'
+              if [[ "$original" == 0 ]]; then original=1; fi
+            fi
+            exit "$original"
+          }
+          trap cleanup EXIT
+          runner_env=(/usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin
+            GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted RUNNER_TEMP="$RUNNER_TEMP")
+          if [[ -n "${DEVELOPER_DIR:-}" ]]; then runner_env+=(DEVELOPER_DIR="$DEVELOPER_DIR"); fi
+          if [[ -n "${RUNNER_TRACKING_ID:-}" ]]; then runner_env+=(RUNNER_TRACKING_ID="$RUNNER_TRACKING_ID"); fi
+          "${runner_env[@]}" "$py" -I -B "$GITHUB_WORKSPACE/evidence/$PROBE_PATH" "$GITHUB_WORKSPACE/product" "$SCOPE"
+          printf '%s\n' 'Scope: three named synthetic status and media test only. No App launch, window interaction, Freefall, provider, external engine, packaging, upload or full suite.'
+
