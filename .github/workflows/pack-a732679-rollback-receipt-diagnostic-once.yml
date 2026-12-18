@@ -1,0 +1,108 @@
+name: Pack a732679 synthetic rollback receipt evidence (one attempt)
+on:
+  push:
+    branches: ["evidence/pack-a732679-rollback-receipt-diagnostic-once"]
+permissions:
+  contents: read
+env:
+  PACK_PRODUCT: "a7326795a42ea847a5060902fbab53f5ae31b6a9"
+  PACK_TREE: "ac558e833d67539e63e1772d6d3f22f2a6239362"
+jobs:
+  rollback-receipt:
+    name: Exact a732679 synthetic Hub rollback receipt fixture
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && !github.event.forced && github.ref == 'refs/heads/evidence/pack-a732679-rollback-receipt-diagnostic-once' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require the one standard Linux runner
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS:$RUNNER_ENVIRONMENT:$(uname -s):$(uname -m)" = true:github-hosted:Linux:x86_64
+          test "$GITHUB_RUN_ATTEMPT:$GITHUB_SHA" = "1:$GITHUB_WORKFLOW_SHA"
+
+      - name: Check out exact product without cached results
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.PACK_PRODUCT }}
+          path: product
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Confirm exact Hub fixture and CI dependency input
+        working-directory: product
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$PACK_PRODUCT"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$PACK_TREE"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          if git config --local --get-regexp '^(credential\.|http\..*\.extraheader$)' >/dev/null; then
+            echo '::error::SOURCE GATE: persistent Git credentials are not allowed'
+            exit 1
+          else
+            test "$?" = 1
+          fi
+          test "$(git hash-object hub/test_collaboration_tools.py)" = d460eaca287d96ee8d8c9135cab7941d7bb0da41
+          test "$(git hash-object hub/requirements-ci.txt)" = ab3d8150894a7b27b34b20492250a58378d3ff2a
+          test "$(git hash-object hub/test_extension_rollback_missing_receipt.py)" = 83a322f8895d05875788045726e9cf6c905a215d
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12.10"
+          architecture: x64
+          check-latest: false
+
+      - name: Install only existing CI dependencies, then run the synthetic Hub without external networking
+        working-directory: product
+        run: |
+          set -euo pipefail
+          umask 077
+          py="$(command -v python3.12)"
+          test -x "$py" && [[ "$py" == /* ]]
+          test "$(id -u)" != 0 && test -x /usr/sbin/ip && test -x /usr/bin/unshare && test -x /usr/bin/setpriv
+          stage="$(mktemp -d "$RUNNER_TEMP/pack-combined-hub.XXXXXX")"
+          trap 'rm -rf -- "$stage"' EXIT
+          mkdir -m 700 "$stage/home" "$stage/xdg" "$stage/tmp"
+          clean=(/usr/bin/env -i HOME="$stage/home" TMPDIR="$stage/tmp" XDG_CONFIG_HOME="$stage/xdg"
+                 PATH="$(dirname "$py"):/usr/bin:/bin" LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1)
+          if ! "${clean[@]}" "$py" -I -B -c 'import sys; assert sys.implementation.name == "cpython" and sys.version_info[:3] == (3,12,10)' >"$stage/python.log" 2>&1 ||
+             ! "${clean[@]}" "$py" -I -B -m venv "$stage/venv" >"$stage/venv.log" 2>&1; then
+            echo '::error::Expected CPython 3.12.10 or isolated environment is unavailable.'
+            exit 1
+          fi
+          test -x "$stage/venv/bin/python"
+          # This is the only fixture stage needing PyPI, using the unchanged repository input.
+          if ! "${clean[@]}" PIP_CONFIG_FILE=/dev/null "$stage/venv/bin/python" -I -B -m pip install --isolated --no-input --no-cache-dir --disable-pip-version-check --index-url https://pypi.org/simple -r hub/requirements-ci.txt >"$stage/install.log" 2>&1 ||
+             ! "${clean[@]}" "$stage/venv/bin/python" -I -B -c 'import importlib.metadata as m; assert m.version("fastmcp") == "4.1.8"' >"$stage/deps.log" 2>&1; then
+            echo '::error::Hub CI dependency setup failed; raw logs withheld.'
+            exit 1
+          fi
+          isolated() {
+            /usr/bin/sudo -n /usr/bin/unshare --net -- /bin/bash --noprofile --norc -e -c '
+              /usr/sbin/ip link set dev lo up
+              uid="$1"; gid="$2"; shift 2
+              exec /usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs \
+                --bounding-set=-all --inh-caps=-all --ambient-caps=-all -- "$@"
+            ' isolation "$(id -u)" "$(id -g)" "${clean[@]}" "$@"
+          }
+          if ! isolated "$stage/venv/bin/python" -I -S -B -c 'import os,socket; assert os.getuid()!=0 and {name for _,name in socket.if_nameindex()}=={"lo"}; s=socket.socket(); s.bind(("127.0.0.1",0)); s.close()' >"$stage/fence.log" 2>&1; then
+            echo '::error::Loopback-only unprivileged runtime could not be proven; no fixture ran.'
+            exit 1
+          fi
+          printf '%s\n' 'FENCE PASS: isolated namespace with one loopback interface and non-root UID.'
+          if ! isolated PACK_RUN_LOCAL_ROLLBACK_RECEIPT_FIXTURE=1 /usr/bin/timeout --kill-after=5s 40s "$stage/venv/bin/python" -B hub/test_extension_rollback_missing_receipt.py >"$stage/result.log" 2>&1; then
+            matched="$(grep -xE 'DIAGNOSTIC (IMPORT_OR_ENTRY|REGISTER|ROOM_CREATE|SEED_REVIEW|SEED_SET|ROLLBACK_REVIEW|ROLLBACK_CALL|DURABLE_WITNESS|READBACK|OLD_REVIEW|INIT|BUILD|MIDDLEWARE|LISTEN|CLEANUP|ROLLBACK_NO_MATCH|ROLLBACK_NO_WITNESS|ROLLBACK_ERROR_SHAPE|ROLLBACK_UNEXPECTED_SUCCESS) (AssertionError|AttributeError|ImportError|OSError|RuntimeError|TimeoutError|TypeError|ValueError|KeyError|Other)' "$stage/result.log" || true)"
+            if [[ "$(printf '%s\n' "$matched" | wc -l)" -eq 1 && -n "$matched" ]]; then
+              printf '%s\n' "$matched"
+            else
+              echo 'DIAGNOSTIC BEFORE_FIXED_STAGE_OR_TIMEOUT Other'
+            fi
+            echo '::error::Synthetic receipt diagnostic stopped; raw logs withheld.'
+            exit 1
+          fi
+          receipt='PASS synthetic Hub rollback: commit witnessed before receipt omission; fresh readback and old review rejection'
+          test "$(grep -Fxc -- "$receipt" "$stage/result.log")" = 1
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          printf '%s\n' "$receipt"
