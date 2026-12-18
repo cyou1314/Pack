@@ -4,6 +4,13 @@ import SwiftUI
 import AVKit
 import PackCore
 
+/// Local navigation only: this is a nearby transcript anchor, not the
+/// authored generation prompt (which may never have been posted to the room).
+struct CompletedChatMediaOrigin: Equatable {
+    let roomID: Int
+    let visibleAnchorMessageID: Int?
+}
+
 @MainActor
 final class ChatMediaConversation: ObservableObject {
     @Published private(set) var cards: [MediaCard] = []
@@ -31,6 +38,17 @@ final class ChatMediaConversation: ObservableObject {
         guard let owner, owner.chatMedia === self, let target = owner.agentReplyTarget() else { return false }
         return target.roomID == room && target.hubURL == PackTrialLaunch.hubURL
             && store.session == PackTrialLaunch.current.session
+    }
+
+    /// Resolve only through the room's current visible transcript. A missing
+    /// or unloaded anchor falls back to the room, never to another message.
+    func completedOrigin(for id: UUID, in room: Int,
+                         visibleMessageIDs: Set<Int>) -> CompletedChatMediaOrigin? {
+        guard room > 0, !unavailable, authorized(room: room),
+              let card = cards.first(where: { $0.id == id && $0.room == room && $0.trial == store.session.id }),
+              card.status == .completed else { return nil }
+        let anchor: Int? = card.anchor.flatMap { $0 > 0 && visibleMessageIDs.contains($0) ? $0 : nil }
+        return CompletedChatMediaOrigin(roomID: room, visibleAnchorMessageID: anchor)
     }
 
     private func reload() {
