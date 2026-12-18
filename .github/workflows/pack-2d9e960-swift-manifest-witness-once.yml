@@ -1,0 +1,188 @@
+name: Pack 2d9e960 SwiftPM manifest witness
+on:
+  push:
+    branches: ["evidence/pack-2d9e960-swift-manifest-witness-once"]
+permissions:
+  contents: read
+env:
+  PACK_PRODUCT: "2d9e960f0d592400aec59b39c5233192a7c6a5d0"
+  PACK_TREE: "a2559b81dd110db0f936b1e15d69e8f67eab6d46"
+  WORKFLOW_PATH: ".github/workflows/pack-2d9e960-swift-manifest-witness-once.yml"
+jobs:
+  manifest:
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && !github.event.forced && github.ref == 'refs/heads/evidence/pack-2d9e960-swift-manifest-witness-once' && github.run_attempt == 1
+    runs-on: macos-26
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check out exact tested cleanup utility
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: b1e54ca435da2fa3c2d8e82637332608231ee585
+          path: trusted
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            .github/probes/pack_6449c68_owned_cleanup.py
+          sparse-checkout-cone-mode: false
+
+      - name: Bind exact evidence, checkout and test sources
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS:$RUNNER_ENVIRONMENT:$(uname -s):$(uname -m)" = true:github-hosted:Darwin:arm64
+          test "$GITHUB_RUN_ATTEMPT:$GITHUB_SHA" = "1:$GITHUB_WORKFLOW_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$PACK_PRODUCT"
+          test "$(git diff --name-status HEAD^ HEAD)" = "$(printf 'A\t%s' "$WORKFLOW_PATH")"
+          git switch --detach "$PACK_PRODUCT"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$PACK_TREE"
+          test -z "$(git status --porcelain=v1 --untracked-files=all -- . ':(exclude)trusted')"
+          test ! -e app/.build && test ! -L app/.build
+          test "$(git hash-object app/Package.swift)" = 2910f898313680ad012b45a1a24cf7ea16e13f8c
+          test "$(git hash-object app/Tests/PackCoreTests/AgentExtensionHubReceiptIntegrationTests.swift)" = 19444f86a62420a4f8a6f5707e033dcb7b77dc27
+          test "$(git hash-object hub/test_swift_extension_rollback_coordinator.py)" = 77349b6c82e6fc196ed7e2fbce3c507464e8ba83
+      - name: Compare two manifest-only arms; no build or test
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          umask 077
+          py="$(command -v python3)"
+          [[ "$py" == /* ]] && test -x "$py"
+          test "$(git -C trusted rev-parse HEAD)" = b1e54ca435da2fa3c2d8e82637332608231ee585
+          tool="$GITHUB_WORKSPACE/trusted/.github/probes/pack_6449c68_owned_cleanup.py"
+          test "$(git hash-object "$tool")" = 90f98dcd5a1c9afee984303961121971938d1f68
+          base="$(cd -P "$RUNNER_TEMP" && pwd -P)"
+          stage="$(mktemp -d "$base/pack-6449-disposable.XXXXXX")"
+          safe_cleanup() {
+            /usr/bin/env -i PATH=/usr/bin:/bin "$py" -I -S -B "$tool" "$@"
+          }
+          identity="$(safe_cleanup pin stage "$base" "$stage" 2>/dev/null)"
+          [[ "$identity" =~ ^[0-9]+:[1-9][0-9]*$ ]]
+          baseline=''
+          baseline_identity=''
+          clean_all() {
+            local original=$? final=0
+            trap - EXIT
+            clean_one() {
+              local target="$1" key="$2" output
+              if [[ -n "$target" && -n "$key" ]] &&
+                   output="$(safe_cleanup remove stage "$base" "$target" "$key" 2>&1)" &&
+                   [[ ! -e "$target" && ! -L "$target" ]]; then
+                echo 'CLEANUP PASS: owned arm removed.'
+              else
+                local marker=''
+                if [[ -n "${output:-}" ]]; then
+                  marker="$(grep -oE '^OWNED CLEANUP BLOCKED: operation=[a-z-]+ (reason=(CROSS_DEVICE|FOREIGN_OWNER|IMMUTABLE_APPEND_OR_NOUNLINK|UNEXPECTED_FLAGS|IDENTITY_CHANGED|ENTRY_LIMIT|DEPTH_LIMIT|ROOT_STILL_PRESENT|ROOT_IDENTITY_CHANGED|ROOT_MODE_NOT_PRIVATE|ROOT_NOT_DIRECTORY|UNEXPECTED|UNSUPPORTED_ENTRY_TYPE)|errno=(EACCES|EPERM|ENOENT|ENOTEMPTY|EBUSY|EROFS)) ' <<<"$output" | head -n 1 || true)"
+                fi
+                if [[ -n "$marker" ]]; then printf '%s\n' "$marker"; else echo '::error::CLEANUP_UNCLASSIFIED'; fi
+                final=1
+              fi
+            }
+            if [[ -n "$baseline" ]]; then clean_one "$baseline" "$baseline_identity"; fi
+            clean_one "$stage" "$identity"
+            if [[ "$original" != 0 ]]; then exit "$original"; fi
+            exit "$final"
+          }
+          trap clean_all EXIT
+          baseline="$(mktemp -d "$base/pack-6449-disposable.XXXXXX")"
+          baseline_identity="$(safe_cleanup pin stage "$base" "$baseline" 2>/dev/null)"
+          [[ "$baseline_identity" =~ ^[0-9]+:[1-9][0-9]*$ ]]
+          for arm in "$baseline" "$stage"; do
+            mkdir -m 700 "$arm/source"
+            git cat-file blob "$PACK_PRODUCT:app/Package.swift" >"$arm/source/Package.swift"
+            test "$(git hash-object "$arm/source/Package.swift")" = 2910f898313680ad012b45a1a24cf7ea16e13f8c
+          done
+          mkdir -m 700 "$stage/home" "$stage/tmp"
+          cat >"$stage/build.sb" <<'PROFILE'
+          (version 1)
+          (allow default)
+          (deny network-outbound)
+          (deny process-exec (literal "/usr/bin/open"))
+          (deny process-exec (regex #"/PackApp$"))
+          (deny process-exec (regex #"/xctest$"))
+          PROFILE
+          /bin/cp /usr/bin/true "$stage/xctest"
+          clean=(/usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin
+                 HOME="$stage/home" CFFIXED_USER_HOME="$stage/home" TMPDIR="$stage/tmp"
+                 XDG_CACHE_HOME="$stage" CLANG_MODULE_CACHE_PATH="$stage/modules" LANG=en_US.UTF-8)
+          if [[ -n "${DEVELOPER_DIR:-}" ]]; then clean+=(DEVELOPER_DIR="$DEVELOPER_DIR"); fi
+          if ! "${clean[@]}" "$py" -I -S -B - "$stage" >"$stage/fence.log" 2>&1 <<'PYTHON'
+          import errno, pathlib, socket, subprocess, sys
+          stage = pathlib.Path(sys.argv[1])
+          inert = str(stage / "xctest")
+          fence = ["/usr/bin/sandbox-exec", "-f", str(stage / "build.sb")]
+          subprocess.run([inert], check=True, timeout=5)
+          subprocess.run(fence + ["/usr/bin/true"], check=True, timeout=5)
+          denied_exec = """
+          import errno, os, sys
+          try: os.posix_spawn(sys.argv[1], [sys.argv[1]], {})
+          except OSError as error: assert error.errno in (errno.EACCES, errno.EPERM)
+          else: raise AssertionError("exec denial absent")
+          """
+          subprocess.run(fence + [sys.executable, "-I", "-S", "-B", "-c", denied_exec, inert],
+                         check=True, timeout=6)
+          with socket.socket() as listener:
+              listener.bind(("127.0.0.1", 0))
+              listener.listen(2)
+              port = listener.getsockname()[1]
+              with socket.create_connection(("127.0.0.1", port), timeout=3):
+                  pass
+              listener.accept()[0].close()
+              denied_connect = """
+          import errno, socket, sys
+          try:
+              with socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=3): pass
+          except OSError as error: assert error.errno in (errno.EACCES, errno.EPERM)
+          else: raise AssertionError("outbound denial absent")
+          """
+              subprocess.run(fence + [sys.executable, "-I", "-S", "-B", "-c", denied_connect, str(port)],
+                             check=True, timeout=6)
+          PYTHON
+          then
+            echo '::error::COMPILE_FENCE_WITNESS_FAILED'
+            exit 1
+          fi
+          echo 'FENCE PASS: outbound denied; inert xctest-named executable denied.'
+          check_manifest() {
+            "${clean[@]}" "$py" -I -S -B -c '
+          import json, sys
+          d = json.load(open(sys.argv[1], encoding="utf-8"))
+          assert d["name"] == "PackApp"
+          assert {t["name"] for t in d["targets"]} == {"PackMCPHTTPS","PackCore","PackApp","PackCoreTests"}
+          assert not d["dependencies"]
+          ' "$1" >/dev/null 2>&1
+          }
+          mkdir -m 700 "$baseline/home" "$baseline/tmp"
+          baseline_env=(/usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin
+             HOME="$baseline/home" CFFIXED_USER_HOME="$baseline/home" TMPDIR="$baseline/tmp"
+             XDG_CACHE_HOME="$baseline" CLANG_MODULE_CACHE_PATH="$baseline/modules" LANG=en_US.UTF-8)
+          if [[ -n "${DEVELOPER_DIR:-}" ]]; then baseline_env+=(DEVELOPER_DIR="$DEVELOPER_DIR"); fi
+          if ! "${baseline_env[@]}" /usr/bin/swift package --package-path "$baseline/source" --scratch-path "$baseline/scratch" dump-package >"$baseline/result.json" 2>"$baseline/stderr" ||
+             ! check_manifest "$baseline/result.json"; then
+            if grep -Eq '^.*[/]Package[.]swift:[0-9]+:[0-9]+: error:' "$baseline/stderr"; then
+              echo '::error::BASELINE_MANIFEST_SOURCE_FAILURE'
+            else
+              echo '::error::BASELINE_UNCLASSIFIED'
+            fi
+            exit 1
+          fi
+          echo 'BASELINE PASS: ordinary SwiftPM returned the pinned manifest.'
+          if "${clean[@]}" /usr/bin/sandbox-exec -f "$stage/build.sb" /usr/bin/swift package --package-path "$stage/source" --scratch-path "$stage/scratch" dump-package >"$stage/result.json" 2>"$stage/stderr" &&
+             check_manifest "$stage/result.json"; then
+            echo 'OUTER PASS: pinned manifest resolves with both sandboxes.'
+          elif grep -Fxq 'sandbox_apply: Operation not permitted' "$stage/stderr"; then
+            echo '::error::OUTER_NESTED_SANDBOX_DENIED'
+            exit 1
+          elif grep -Eq '^.*[/]Package[.]swift:[0-9]+:[0-9]+: error:' "$stage/stderr"; then
+            echo '::error::OUTER_MANIFEST_SOURCE_FAILURE'
+            exit 1
+          else
+            echo '::error::OUTER_UNCLASSIFIED'
+            exit 1
+          fi
