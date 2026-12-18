@@ -341,6 +341,28 @@ final class ChatMediaTests: XCTestCase {
     }
 
     @MainActor
+    func testCompletedMediaOriginUsesOnlyTheCurrentRoomAndVisibleTranscript() async throws {
+        let wire = Wire()
+        let (state, session) = try fixture(wire)
+        let media = try XCTUnwrap(state.chatMedia)
+        let plan = try XCTUnwrap(MediaPlan.parse("生成一张图片", references: 0))
+        let id = try media.prepare(plan: plan, room: 7, anchor: 10, attachment: nil)
+        XCTAssertNil(media.completedOrigin(for: id, in: 7, visibleMessageIDs: [10]))
+        let draft = try XCTUnwrap(media.cards.first)
+        await media.confirm(draft, room: 7, key: key)
+        let reopened = ChatMediaConversation(session: session, wire: wire)
+        XCTAssertEqual(reopened.completedOrigin(for: id, in: 7, visibleMessageIDs: [10]),
+                       CompletedChatMediaOrigin(roomID: 7, visibleAnchorMessageID: 10))
+        XCTAssertEqual(reopened.completedOrigin(for: id, in: 7, visibleMessageIDs: [11]),
+                       CompletedChatMediaOrigin(roomID: 7, visibleAnchorMessageID: nil))
+        XCTAssertNil(reopened.completedOrigin(for: id, in: 42, visibleMessageIDs: [10]))
+        XCTAssertNil(reopened.completedOrigin(for: UUID(), in: 7, visibleMessageIDs: [10]))
+        XCTAssertEqual(wire.posts, 1)
+        XCTAssertEqual(wire.queries, 0)
+        XCTAssertEqual(wire.downloads, 0)
+    }
+
+    @MainActor
     func testLostResponseCannotResubmitAfterRestart() async throws {
         let wire = Wire()
         wire.fail = true

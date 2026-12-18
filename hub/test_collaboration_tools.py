@@ -395,6 +395,38 @@ def main():
             assert len(run["steps"]) == 1
             task_id = run["steps"][0]["task_id"]
 
+            # Same existing dispatcher-only read surface; not transfer authority.
+            initial = await call(port, dispatcher_token, "task_transfers_list", {"task_id": task_id})
+            assert initial["transfers"] == []
+            assert initial["relay"] == {"limit": hub.TRANSFER_CAP, "used": 0,
+                                        "remaining": hub.TRANSFER_CAP}
+            denied_trace = await call(port, agent["token"], "task_transfers_list", {"task_id": task_id})
+            assert "error" in denied_trace
+            # Frozen synthetic audit rows, including an expired attempt that
+            # still consumes one hop under the existing transfer rules.
+            states = [("collab-agent", "collab-peer", "accepted"),
+                      ("collab-peer", "collab-agent", "accepted"),
+                      ("collab-agent", "collab-peer", "expired")]
+            assert len(states) == hub.TRANSFER_CAP
+            with closing(sqlite3.connect(hub.DB_PATH)) as db:
+                try:
+                    db.executemany(
+                        """INSERT INTO task_transfers
+                           (task_id, from_member, to_member, actor, created_at, status)
+                           VALUES (?,?,?,?,?,?)""",
+                        [(task_id, src, dst, src, index, status)
+                         for index, (src, dst, status) in enumerate(states, 1)])
+                    db.commit()
+                    trace = await call(port, dispatcher_token, "task_transfers_list", {"task_id": task_id})
+                    assert trace["relay"] == {"limit": hub.TRANSFER_CAP, "used": len(states), "remaining": 0}
+                    assert [(x["from_member"], x["to_member"], x["status"])
+                            for x in trace["transfers"]] == states
+                    assert await call(port, dispatcher_token, "task_transfers_list", {"task_id": task_id}) == trace
+                finally:
+                    db.execute("DELETE FROM task_transfers WHERE task_id=?", (task_id,))
+                    db.commit()
+            print("PASS handoff relay projection: dispatcher only, ordered, expired hops counted, repeated read unchanged")
+
             replay = await call(
                 port, owner["token"], "collaboration_run_create", args)
             assert replay["run"]["id"] == run["id"], replay
