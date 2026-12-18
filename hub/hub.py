@@ -5814,7 +5814,10 @@ def build_server():
                FROM task_transfers WHERE task_id=? ORDER BY id ASC""",
             (task_id,)).fetchall()
         conn.close()
-        return {"task_id": task_id, "transfers": [dict(x) for x in rows]}
+        used = len(rows)
+        return {"task_id": task_id, "transfers": [dict(x) for x in rows],
+                "relay": {"limit": TRANSFER_CAP, "used": used,
+                          "remaining": max(0, TRANSFER_CAP - used)}}
 
     @mcp.tool
     def task_audit(task_id: int) -> dict:
