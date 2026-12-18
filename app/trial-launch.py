@@ -141,16 +141,60 @@ def extract_wheels(archive, directory):
         raise ValueError("依赖归档无法读取。请重新下载试用包。") from error
 
 
+def inspect_venv_bin(venv):
+    """Distinguish missing executables from an old venv's dangling links."""
+    bin_dir = venv / "bin"
+    try:
+        info = bin_dir.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise ValueError("试用 Python 程序目录不安全。")
+    dangling = False
+    for name in {"python", "python3", "python3.12", Path(sys._base_executable or sys.executable).name}:
+        alias = bin_dir / name
+        try:
+            info = alias.lstat()
+        except FileNotFoundError:
+            continue
+        if info.st_uid != os.getuid():
+            raise ValueError("试用 Python 解释器不属于当前用户。")
+        if stat.S_ISLNK(info.st_mode):
+            try:
+                info = alias.stat()
+            except FileNotFoundError:
+                dangling = True
+                continue
+        if not stat.S_ISREG(info.st_mode) or not os.access(alias, os.X_OK):
+            raise ValueError("试用 Python 解释器不是可执行文件。")
+    return dangling
+
+
 def hub_python(runtime, requirements):
+    # The production caller holds the trial runtime lock during recovery.
+    private_directory(runtime)
     venv = runtime / "venv"
     private_directory(venv)
     python = venv / "bin/python"
     # A completion receipt belongs to this venv, not to a previous incarnation.
     stamp = venv / ".pack-requirements-sha256"
     expected = dependency_receipt(requirements)
-    if stamp.is_symlink():
-        raise ValueError("试用依赖标记的路径不安全。")
+    try:
+        info = stamp.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise ValueError("试用依赖标记的路径不安全。")
+    dangling = inspect_venv_bin(venv)
     rebuild = not python.exists()
+    if rebuild and dangling:
+        # CPython's venv command leaves existing symlinks in place. Keep the
+        # original directory and receipt, then create at the real final path.
+        retained = Path(tempfile.mkdtemp(prefix="retained-venv-", dir=runtime))
+        venv.rename(retained / "venv")
+        venv.mkdir(mode=0o700)
+        print("已在本机保留含断开链接的旧 Python 缓存，正在新建缓存。", flush=True)
     if rebuild or not stamp.is_file() or stamp.read_text(encoding="utf-8").strip() != expected:
         # Invalidate before either operation: interrupted venv creation or pip
         # must never leave an apparently successful receipt behind.
