@@ -63,7 +63,9 @@ def recovery_checks(root, launcher, hub_script):
         calls.append(action)
         if action == "venv":
             (runtime / "venv/bin").mkdir(exist_ok=True)
-            (runtime / "venv/bin/python").touch()
+            interpreter = runtime / "venv/bin/python"
+            interpreter.touch()
+            interpreter.chmod(0o700)
         elif action == "pip":
             assert "--no-index" in args and env["PIP_CONFIG_FILE"] == os.devnull
             wheel_dir = args[args.index("--find-links") + 1]
@@ -90,6 +92,67 @@ def recovery_checks(root, launcher, hub_script):
         prepare(runtime, req)
         prepare(runtime, req)
         assert calls == ["venv", "pip", "venv", "pip", "pip"]
+
+        # Old base Python moved: its link entry survived but can no longer run.
+        python.unlink()
+        lost = runtime / "unavailable previous Python"
+        python.symlink_to(lost)
+        (python.parent / "python3.12").symlink_to(lost)
+        broken_receipt = stamp.read_bytes()
+        fail = True
+        try:
+            prepare(runtime, req)
+        except RuntimeError as error:
+            assert str(error) == "simulated pip failure"
+        else:
+            raise AssertionError("repair did not attempt an offline install")
+        retained, = runtime.glob("retained-venv-*")
+        previous = retained / "venv"
+        assert stat.S_IMODE(retained.stat().st_mode) == 0o700
+        assert (previous / "bin/python").readlink() == lost
+        assert (previous / "bin/python3.12").readlink() == lost
+        assert (previous / stamp.name).read_bytes() == broken_receipt
+        assert not os.path.lexists(stamp)
+        fail = False
+        assert prepare(runtime, req) == python and prepare(runtime, req) == python
+        assert calls == ["venv", "pip", "venv", "pip", "pip", "venv", "pip", "pip"]
+        assert list(runtime.glob("retained-venv-*")) == [retained]
+        assert (previous / stamp.name).read_bytes() == broken_receipt
+        assert old_stamp.is_file()
+        print("PASS stale Python cache: retain old links and receipt, retry offline, no second rebuild")
+
+        # Never repair through a bin symlink or a symlinked receipt.
+        foreign = root / "not the cache"
+        foreign.mkdir(mode=0o700)
+        marker = foreign / "keep"
+        marker.write_bytes(b"unchanged")
+        unsafe = root / "unsafe Python cache"
+        (unsafe / "venv").mkdir(parents=True, mode=0o700)
+        unsafe.chmod(0o700)
+        bin_link = unsafe / "venv/bin"
+        bin_link.symlink_to(foreign, target_is_directory=True)
+        try:
+            prepare(unsafe, req)
+        except ValueError as error:
+            assert "程序目录不安全" in str(error)
+        else:
+            raise AssertionError("repair followed a foreign bin symlink")
+        assert bin_link.is_symlink()
+        unsafe_stamp_root = root / "unsafe Python receipt"
+        (unsafe_stamp_root / "venv").mkdir(parents=True, mode=0o700)
+        unsafe_stamp_root.chmod(0o700)
+        stamp_link = unsafe_stamp_root / "venv" / stamp.name
+        stamp_link.symlink_to(marker)
+        try:
+            prepare(unsafe_stamp_root, req)
+        except ValueError as error:
+            assert "试用依赖标记的路径不安全" in str(error)
+        else:
+            raise AssertionError("repair followed a foreign receipt symlink")
+        assert stamp_link.is_symlink() and marker.read_bytes() == b"unchanged"
+        assert not list(unsafe.glob("retained-venv-*"))
+        assert not list(unsafe_stamp_root.glob("retained-venv-*"))
+        assert calls == ["venv", "pip", "venv", "pip", "pip", "venv", "pip", "pip"]
 
     script = runpy.run_path(str(hub_script))
     resolve = script["resolve_workspace"]

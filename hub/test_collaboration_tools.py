@@ -108,17 +108,69 @@ def start_release_replacement(base, port):
     server.run(transport="http", host="127.0.0.1", port=port, path="/mcp")
 
 
-async def verify_scoped_releases(port, token, room_id):
+async def verify_scoped_releases(port, token, room_id, dispatcher_token):
     family = uuid.uuid4().hex
     first, second, third = [f"{family}:{i}@" + c * 40 for i, c in enumerate("abc", 1)]
     write_name = "collaboration_extension_set_v2"
+    key = (room_id, family)
 
     async def set_release(args, endpoint=port):
         return await call(endpoint, token, write_name, args)
 
+    # Keep the same family active with different pins in another room. Seed it
+    # through the same review path, before observing the target-room writes.
+    other = await call(port, dispatcher_token, "room_create", {"name": "other-release-" + family[:12]})
+    other_room = other.get("room_id")
+    assert isinstance(other_room, int) and other_room != room_id
+    for version in (third, second):
+        sentinel = await set_release(await extension_review(port, token, other_room, family, version))
+        assert sentinel.get("active_ref") == version
+    assert sentinel["previous_ref"] == third and sentinel["release_revision"] == 2
+
+    def snapshot():
+        # Read only the private synthetic fixture, never dump row contents.
+        # Treat SQLite bookkeeping (sqlite_*), not app tables, as out of scope.
+        with closing(sqlite3.connect(hub.DB_PATH)) as conn:
+            conn.execute("BEGIN")
+            names = [name for (name,) in conn.execute(
+                "SELECT name FROM sqlite_schema WHERE type='table'") if not name.startswith("sqlite_")]
+            state = {}
+            for name in names:
+                quoted = '"' + name.replace('"', '""') + '"'
+                suffix = " ORDER BY id" if name == "audit" else ""
+                rows = list(conn.execute(f"SELECT * FROM {quoted}{suffix}"))
+                state[name] = rows if name == "audit" else sorted(rows, key=repr)
+        return state
+
+    async def checked_set(args, endpoint=port):
+        before = snapshot()
+        result = await set_release(args, endpoint)
+        assert "error" not in result, result
+        after = snapshot()
+        assert before.keys() == after.keys()
+        for name in before:
+            if name in ("collaboration_room_extensions", "collaboration_extension_release_revisions"):
+                unaffected = lambda rows: [row for row in rows if row[:2] != key]
+                assert unaffected(before[name]) == unaffected(after[name]), name
+                changed = [row for row in after[name] if row[:2] == key]
+                if name == "collaboration_room_extensions":
+                    expected = (*key, args["workflow_ref"] or None,
+                                args["expected_ref"] or args["expected_previous_ref"] or None)
+                else:
+                    expected = (*key, args["expected_revision"] + 1)
+                assert changed == [expected], name
+            elif name == "audit":
+                assert len(after[name]) == len(before[name]) + 1 and after[name][:-1] == before[name]
+                _, _, actor, action, detail, task_id = after[name][-1]
+                assert (actor, action, detail, task_id) == (
+                    "owner", "collaboration_extension_set", f"room_id={room_id} family_id={family}", None)
+            else:
+                assert before[name] == after[name], name
+        return result
+
     async def change(target):
         review = await extension_review(port, token, room_id, family, target)
-        result = await set_release(review)
+        result = await checked_set(review)
         assert result["active_ref"] == (target or None), result
         assert result["release_revision"] == review["expected_revision"] + 1, result
         return result
@@ -134,7 +186,7 @@ async def verify_scoped_releases(port, token, room_id):
         assert "error" in await set_release({**first_review, **override})
         assert await extension_listing(port, token, room_id) == initial
 
-    enabled = await set_release(first_review)
+    enabled = await checked_set(first_review)
     assert enabled["release_revision"] == 1 and enabled["active_ref"] == first
     assert "error" in await set_release(first_review)
     await change(second)
@@ -201,7 +253,7 @@ async def verify_scoped_releases(port, token, room_id):
         assert await extension_listing(replacement_port, token, room_id) == before
         assert "error" in await set_release(same_scope, endpoint=replacement_port)
         fresh = await extension_review(replacement_port, token, room_id, family, "")
-        disabled = await set_release(fresh, endpoint=replacement_port)
+        disabled = await checked_set(fresh, endpoint=replacement_port)
         assert disabled["active_ref"] is None and disabled["previous_ref"] == third
         assert disabled["release_revision"] == fresh["expected_revision"] + 1
     finally:
@@ -211,6 +263,7 @@ async def verify_scoped_releases(port, token, room_id):
             process.kill()
             process.join(timeout=5)
     print("PASS extension release process replacement: same durable scope and revision cannot reuse proof")
+    print("PASS extension release isolation: confirmed pin changes only target release, revision and one audit row")
 
 
 async def verify_scoped_form_publish(port, token, room_id):
@@ -448,7 +501,7 @@ def main():
             capability = await call(execution_port, owner["token"], "collaboration_executor_status", {})
             assert capability.get("available") is True, capability
             assert capability["owner_id"] == run["owner_id"], capability
-            await verify_scoped_releases(execution_port, owner["token"], lookup["room_id"])
+            await verify_scoped_releases(execution_port, owner["token"], lookup["room_id"], dispatcher_token)
             await verify_scoped_form_publish(execution_port, owner["token"], lookup["room_id"])
             assert "error" in await call(execution_port, agent["token"], "collaboration_executor_status", {})
             assert "error" in await call(execution_port, dispatcher_token, "collaboration_executor_status", {})

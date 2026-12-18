@@ -568,13 +568,7 @@ extension WorkspaceHistory {
             _ = try await content(existing)
             return tip
         }
-        do {
-            return try await publish(review.content, parents: graph.tips, graph: graph, reuse: selected,
-                                     expectedTips: graph.tips)
-        } catch is CapacityRefusedBeforeWrite {
-            // Keep the existing resolution contract; only backup orchestration
-            // consumes the pre-write proof to change its own status.
-            throw HistoryIssue.limit
-        }
+        return try await publish(review.content, parents: graph.tips, graph: graph, reuse: selected,
+                                 expectedTips: graph.tips)
     }
 }

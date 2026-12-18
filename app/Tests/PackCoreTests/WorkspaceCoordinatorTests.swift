@@ -177,6 +177,106 @@ final class WorkspaceCoordinatorTests: XCTestCase {
     }
 
     @MainActor
+    func testResolveKnownCapacityRaceDoesNotInventAnUnconfirmedUpload() async throws {
+        @MainActor func exercise(previousUncertainty: Bool) async throws {
+            let key = "pack-test-resolve-cap-" + UUID().uuidString
+            let store = try XCTUnwrap(UserDefaults(suiteName: key))
+            defer { store.removePersistentDomain(forName: key) }
+            let coordinator = HistoryCoordinator(preferences: PackPreferences(launch: .regular, store: store))
+            let drive = CoordinatorDrive()
+            let journal = try await WorkspaceHistory(drive: drive, root: drive.root)
+            let original = try snapshot("original")
+            let baseline = try await journal.backup(original, cursor: nil, graph: journal.list())
+            let current = try snapshot("local")
+            let cursor = try await journal.backup(current, cursor: baseline, graph: journal.list())
+            coordinator.save(cursor, journal)
+
+            if previousUncertainty {
+                drive.loseAck = true
+                let other = try snapshot("earlier lost acknowledgment")
+                await coordinator.runBackup(journal, scheduled: false, validate: {}, snapshot: { other })
+                drive.loseAck = false
+                XCTAssertTrue(coordinator.possibleUnconfirmedWrites)
+                try await coordinator.recheckListing(journal, validate: {})
+            }
+
+            let exemplar = try XCTUnwrap(drive.catalog.first { $0.name == cursor.id })
+            let bytes = try XCTUnwrap(drive.data[exemplar.id])
+            func copy(_ index: Int) {
+                let id = "resolve-cap-copy-\(index)"
+                drive.catalog.append(.init(id: id, name: exemplar.name, appProperties: exemplar.appProperties,
+                                           createdTime: nil))
+                drive.data[id] = bytes
+            }
+            let revisions = drive.catalog.filter { $0.appProperties?["kind"] == "revision-v2" }.count
+            for index in revisions..<(HistoryGraph.writeLimit - 1) { copy(index) }
+            let previewGraph = try await journal.list()
+            XCTAssertEqual(previewGraph.recordCount, HistoryGraph.writeLimit - 1)
+            let preview = try await journal.review(baseline.id, graph: previewGraph, local: current, cursor: cursor)
+            XCTAssertTrue(preview.protected)
+
+            copy(HistoryGraph.writeLimit - 1)
+            let latest = try await journal.list()
+            XCTAssertEqual(latest.tips, previewGraph.tips)
+            XCTAssertTrue(latest.preservesCatalog(previewGraph))
+            let appends = drive.appends
+            let originalIDs = drive.catalog.map(\.id)
+            let originalData = drive.data
+            try await coordinator.resolveReviewedVersion(preview, stream: journal, latest: latest,
+                                                         current: current, validate: {})
+            XCTAssertEqual(drive.appends, appends)
+            XCTAssertEqual(drive.catalog.map(\.id), originalIDs)
+            XCTAssertEqual(drive.data, originalData)
+            XCTAssertEqual(coordinator.cursor, cursor)
+            XCTAssertFalse(coordinator.requiresCheck)
+            XCTAssertEqual(coordinator.possibleUnconfirmedWrites, previousUncertainty)
+            XCTAssertTrue(coordinator.status.contains("本次未写入云端"))
+            XCTAssertEqual(coordinator.status.contains("此前的上传结果仍需核对"), previousUncertainty)
+            let kept = try XCTUnwrap(coordinator.graph)
+            XCTAssertEqual(kept.recordCount, HistoryGraph.writeLimit)
+            XCTAssertEqual(kept.tips, previewGraph.tips)
+            let recovered = try await journal.content(XCTUnwrap(kept.byID[baseline.id]))
+            XCTAssertEqual(recovered.header.drafts, original.header.drafts)
+        }
+        try await exercise(previousUncertainty: false)
+        try await exercise(previousUncertainty: true)
+    }
+
+    @MainActor
+    func testResolveLostManifestAcknowledgmentStillRequiresReadOnlyRecheck() async throws {
+        let key = "pack-test-resolve-ack-" + UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: key))
+        defer { store.removePersistentDomain(forName: key) }
+        let coordinator = HistoryCoordinator(preferences: PackPreferences(launch: .regular, store: store))
+        let drive = CoordinatorDrive()
+        let journal = try await WorkspaceHistory(drive: drive, root: drive.root)
+        let baseline = try await journal.backup(snapshot("original"), cursor: nil, graph: journal.list())
+        let current = try snapshot("local")
+        let cursor = try await journal.backup(current, cursor: baseline, graph: journal.list())
+        coordinator.save(cursor, journal)
+        let latest = try await journal.list()
+        let preview = try await journal.review(baseline.id, graph: latest, local: current, cursor: cursor)
+        let appends = drive.appends
+        drive.loseAck = true
+        do {
+            try await coordinator.resolveReviewedVersion(preview, stream: journal, latest: latest,
+                                                         current: current, validate: {})
+            XCTFail("an actual manifest acknowledgment loss must not be described as zero writes")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .networkConnectionLost)
+        }
+        XCTAssertEqual(drive.appends, appends + 1, "rollback can reuse the selected revision's blocks")
+        XCTAssertEqual(coordinator.cursor, cursor)
+        XCTAssertTrue(coordinator.requiresCheck)
+        XCTAssertTrue(coordinator.possibleUnconfirmedWrites)
+        drive.loseAck = false
+        try await coordinator.recheckListing(journal, validate: {})
+        XCTAssertEqual(drive.appends, appends + 1)
+        XCTAssertFalse(coordinator.requiresCheck)
+        XCTAssertTrue(coordinator.possibleUnconfirmedWrites)
+    }
+
+    @MainActor
     func testRetentionReadRecheckPinsBothBranchesAndPhysicalCopies() async throws {
         let key = "pack-test-retention-" + UUID().uuidString
         let store = try XCTUnwrap(UserDefaults(suiteName: key))
