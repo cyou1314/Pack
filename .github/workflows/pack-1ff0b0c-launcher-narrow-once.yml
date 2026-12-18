@@ -1,0 +1,208 @@
+name: Pack 1ff0 narrow launcher evidence (one attempt)
+
+on:
+  push:
+    branches: ["evidence/pack-1ff0b0c-launcher-narrow-once"]
+
+permissions:
+  contents: read
+
+env:
+  PACK_PRODUCT: "1ff0b0ce3cab63ad214d9e0c6cfc034f91f503e4"
+  PACK_TREE: "e756390a161918d79b99c95cfb73a4321c0b71b0"
+  PACK_UNICODE: "0f174da0da14eec655bc61f26fb3b728efd1dfd9"
+  PACK_PROBE_FILE: ".github/probes/pack_1ff0b0c_native_launcher_diagnostic.py"
+  PACK_WORKFLOW_FILE: ".github/workflows/pack-1ff0b0c-launcher-narrow-once.yml"
+
+jobs:
+  shell-shim:
+    name: ${{ matrix.label }} launcher stub regression only (no App)
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && !github.event.forced && github.ref == 'refs/heads/evidence/pack-1ff0b0c-launcher-narrow-once' && github.run_attempt == 1
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, kernel: Linux, architecture: x86_64, locale: C.UTF-8, label: Linux }
+          - { os: macos-26, kernel: Darwin, architecture: arm64, locale: en_US.UTF-8, label: Apple ARM64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Bind only the exact test change and run its original fixture assertions
+        env:
+          EXPECTED_KERNEL: ${{ matrix.kernel }}
+          EXPECTED_ARCH: ${{ matrix.architecture }}
+          FIXTURE_LOCALE: ${{ matrix.locale }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$GITHUB_ACTIONS:$RUNNER_ENVIRONMENT:$(uname -s):$(uname -m)" = "true:github-hosted:$EXPECTED_KERNEL:$EXPECTED_ARCH"
+          test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$PACK_PRODUCT"
+          test "$(git diff --name-only "$PACK_PRODUCT" HEAD)" = "$(printf '%s\n%s' "$PACK_PROBE_FILE" "$PACK_WORKFLOW_FILE")"
+          test "$(git hash-object "$PACK_PROBE_FILE")" = 16aeea6c715647998dc5d3b85dd4f55ccfc196ad
+          git switch --detach "$PACK_PRODUCT"
+          test "$(git rev-parse HEAD)" = "$PACK_PRODUCT"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$PACK_TREE"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          test "$(git ls-tree HEAD -- app/Start-Pack-Trial.command)" = \
+            "$(printf '100755 blob %s\t%s' b53ede549c494d99a9498d44bcb3cf70484004c2 app/Start-Pack-Trial.command)"
+          test "$(git hash-object app/Start-Pack-Trial.command)" = b53ede549c494d99a9498d44bcb3cf70484004c2
+          test "$(git ls-tree HEAD -- app/test-trial-python-discovery.sh)" = \
+            "$(printf '100644 blob %s\t%s' 09d1296a14ce070ccb771d763df5cb400c0555d1 app/test-trial-python-discovery.sh)"
+          test "$(git hash-object app/test-trial-python-discovery.sh)" = 09d1296a14ce070ccb771d763df5cb400c0555d1
+          if git config --local --get-regexp '^(credential\.|http\..*\.extraheader$)' >/dev/null; then
+            echo '::error::INPUT BLOCKED: unexpected checkout credentials.'
+            exit 1
+          else
+            test "$?" = 1
+          fi
+          version="$(/usr/bin/env -i PATH=/usr/bin:/bin /bin/bash -c 'printf "%s.%s" "${BASH_VERSINFO[0]}" "${BASH_VERSINFO[1]}"')"
+          [[ "$version" =~ ^[0-9]+[.][0-9]+$ ]]
+          if [[ "$EXPECTED_KERNEL" == Darwin && "$version" != 3.2 ]]; then
+            echo '::error::INFRASTRUCTURE BLOCKED: the expected stock macOS Bash 3.2 is unavailable.'
+            exit 1
+          fi
+          printf 'EXACT TEST INPUT READY: bash=%s candidate=%s.\n' "$version" "$PACK_PRODUCT"
+          /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL="$FIXTURE_LOCALE" TMPDIR="$RUNNER_TEMP" \
+            /bin/bash app/test-trial-python-discovery.sh
+          printf 'SCOPE: test-only literal fallback paths and synthetic interpreter reports; no app, real interpreter installs, accounts, packaging, upload or new release.\n'
+
+  native:
+    name: Darwin ARM64 launcher diagnostics and private cache repair (no App)
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && !github.event.forced && github.ref == 'refs/heads/evidence/pack-1ff0b0c-launcher-narrow-once' && github.run_attempt == 1
+    runs-on: macos-26
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require the already present standard ARM64 Python
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_ACTIONS:$RUNNER_ENVIRONMENT:$(uname -s):$(uname -m)" != true:github-hosted:Darwin:arm64 ]]; then
+            echo '::error::INFRASTRUCTURE BLOCKED: hosted Darwin ARM64 required.'
+            exit 1
+          fi
+          if [[ "${RUNNER_TOOL_CACHE:-}" != /* ]]; then
+            echo '::error::INFRASTRUCTURE BLOCKED: tool cache unavailable.'
+            exit 1
+          fi
+          root="$RUNNER_TOOL_CACHE/Python/3.12.10"
+          py="$root/arm64/bin/python3.12"
+          if [[ ! -f "$root/arm64.complete" || ! -f "$py" || ! -x "$py" ]] ||
+             ! /usr/bin/env -i PATH=/usr/bin:/bin "$py" -I -S -B -c 'import os,sys; assert sys.platform == "darwin" and os.uname().machine == "arm64" and sys.implementation.name == "cpython" and sys.version_info[:3] == (3, 12, 10)' >/dev/null 2>&1; then
+            echo '::error::INFRASTRUCTURE BLOCKED: preinstalled native CPython 3.12.10 unavailable; no install attempted.'
+            exit 1
+          fi
+          if [[ ! -x /usr/bin/sandbox-exec || ! -x /usr/bin/clang || ! -x /usr/bin/codesign || ! -x /usr/bin/ditto ]]; then
+            echo '::error::INFRASTRUCTURE BLOCKED: fixture tool unavailable.'
+            exit 1
+          fi
+          printf 'HOST READY: cached Apple silicon CPython 3.12.10; no installer or PATH replacement.\n'
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: evidence
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.PACK_PRODUCT }}
+          path: product
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.PACK_UNICODE }}
+          path: unicode
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Bind exact candidate and existing Unicode fixture
+        run: |
+          set -euo pipefail
+          test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"
+          test "$(git -C evidence rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C evidence show -s --format=%P HEAD)" = "$PACK_PRODUCT"
+          test "$(git -C evidence diff --name-only HEAD^ HEAD)" = "$(printf '%s\n%s' "$PACK_PROBE_FILE" "$PACK_WORKFLOW_FILE")"
+          test "$(git -C evidence hash-object "$PACK_PROBE_FILE")" = 16aeea6c715647998dc5d3b85dd4f55ccfc196ad
+          test "$(git -C product rev-parse HEAD)" = "$PACK_PRODUCT"
+          test "$(git -C product rev-parse 'HEAD^{tree}')" = "$PACK_TREE"
+          test -z "$(git -C product status --porcelain=v1 --untracked-files=all)"
+          test "$(git -C product ls-tree HEAD -- app/Start-Pack-Trial.command)" = \
+            "$(printf '100755 blob %s\t%s' b53ede549c494d99a9498d44bcb3cf70484004c2 app/Start-Pack-Trial.command)"
+          test "$(git -C product ls-tree HEAD -- app/test-trial-python-discovery.sh)" = \
+            "$(printf '100644 blob %s\t%s' 09d1296a14ce070ccb771d763df5cb400c0555d1 app/test-trial-python-discovery.sh)"
+          test "$(git -C product hash-object app/Start-Pack-Trial.command)" = b53ede549c494d99a9498d44bcb3cf70484004c2
+          test "$(git -C product hash-object app/test-trial-python-discovery.sh)" = 09d1296a14ce070ccb771d763df5cb400c0555d1
+          test "$(git -C product ls-tree HEAD -- app/test-mac-trial.py)" = \
+            "$(printf '100644 blob %s\t%s' 2eaa9c49126cfd9f925f577ceb9085f4d46f00eb app/test-mac-trial.py)"
+          test "$(git -C product hash-object app/test-mac-trial.py)" = 2eaa9c49126cfd9f925f577ceb9085f4d46f00eb
+          test "$(git -C product ls-tree HEAD -- app/trial-launch.py)" = \
+            "$(printf '100644 blob %s\t%s' 373489aad75ee40567801a2c1e9f18c54fce0870 app/trial-launch.py)"
+          test "$(git -C product hash-object app/trial-launch.py)" = 373489aad75ee40567801a2c1e9f18c54fce0870
+          test "$(git -C product hash-object app/trial-upgrade.py)" = d0aefc602f2aed00c6205a1ccd1905f33c314421
+          test "$(git -C product hash-object hub/mac-trial.py)" = f3ee4922d8f308173cd766492e4396dc658b4673
+          test "$(git -C unicode rev-parse HEAD)" = "$PACK_UNICODE"
+          test "$(git -C unicode hash-object app/test-mac-trial.py)" = 97866085ac93fe084608fa9de58a88638dcbaede
+          for directory in evidence product unicode; do
+            if git -C "$directory" config --local --get-regexp '^(credential\.|http\..*\.extraheader$)' >/dev/null; then
+              echo '::error::INPUT BLOCKED: unexpected checkout credentials.'
+              exit 1
+            else
+              test "$?" = 1
+            fi
+          done
+          printf 'INPUTS READY: exact candidate launcher and pinned read-only diagnostic sources.\n'
+      - name: Exercise native diagnostics and one offline synthetic cache
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          umask 077
+          py="$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3.12"
+          log_dir="$(mktemp -d "$RUNNER_TEMP/pack-native-discovery-log.XXXXXX")"
+          close_log() {
+            local original=$?
+            trap - EXIT
+            if ! /bin/rm -f -- "$log_dir/fixture.log" 2>/dev/null ||
+               ! /bin/rmdir -- "$log_dir" 2>/dev/null; then
+              echo '::error::DIAGNOSTIC LOG CLEANUP FAILED.'
+              if [[ "$original" == 0 ]]; then original=1; fi
+            fi
+            exit "$original"
+          }
+          trap close_log EXIT
+          confined='CONFINED: owned inside write passed, sibling witness denied'
+          if ! /usr/bin/env -i PATH=/usr/bin:/bin GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted RUNNER_TEMP="$RUNNER_TEMP" \
+            "$py" -I -B "$GITHUB_WORKSPACE/evidence/$PACK_PROBE_FILE" \
+            "$GITHUB_WORKSPACE/product" "$GITHUB_WORKSPACE/product" "$GITHUB_WORKSPACE/unicode" \
+            >"$log_dir/fixture.log" 2>&1; then
+            if /usr/bin/grep -Fxq -- "$confined" "$log_dir/fixture.log"; then
+              echo '::error::FIXTURE FAILED after confinement; neither native diagnostic is credited.'
+            else
+              echo '::error::FIXTURE BLOCKED at or before confinement; neither native diagnostic is credited.'
+            fi
+            exit 1
+          fi
+          receipts=(
+            "$confined"
+            'PASS local trial preflight: no workspace writes, shared scope unverified, no cross-device paid authority'
+            'PASS relocated trial entry: Unicode and space path from an unrelated working directory'
+            'NATIVE DISCOVERY CHECK: exact wrapper used private ARM64 Python 3.12 for probe and --check'
+            'NATIVE DISCOVERY DOCTOR: same ARM64 Python 3.12; local read-only preflight, no dependencies installed'
+            'NATIVE CACHE PASS: offline fixture wheel, dangling aliases retained, failed receipt absent, retry and reuse verified'
+            'DISCOVERY COMPLETE: synthetic structure only; no Pack executable, accounts or output kit'
+          )
+          for receipt in "${receipts[@]}"; do
+            if [[ "$(/usr/bin/grep -Fxc -- "$receipt" "$log_dir/fixture.log" || true)" != 1 ]]; then
+              echo '::error::FIXTURE FAILED: required unique receipts not all present.'
+              exit 1
+            fi
+          done
+          printf '%s\n' "${receipts[@]}"
