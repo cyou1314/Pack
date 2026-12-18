@@ -1,0 +1,100 @@
+name: Pack 8e3a11e Freefall manual handoff sink ARM64 evidence (one attempt)
+
+on:
+  push:
+    branches: ["evidence/pack-8e3a11e-freefall-handoff-sink-arm64-once"]
+
+permissions:
+  contents: read
+
+env:
+  PACK_PRODUCT: "8e3a11e37b6455d511242fa31420cde5ce786117"
+  PACK_TREE: "763f44d8c8a5c02733c756711ee50b28eb44ce97"
+  PROBE_PATH: ".github/probes/pack_8e3a11e_freefall_handoff_sink.py"
+  WORKFLOW_PATH: ".github/workflows/pack-8e3a11e-freefall-handoff-sink-arm64.yml"
+
+jobs:
+  freefall-handoff-sink-arm64:
+    name: Exact 8e3a11e seven Freefall manual handoff sink XCTest only
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && !github.event.forced && github.ref == 'refs/heads/evidence/pack-8e3a11e-freefall-handoff-sink-arm64-once' && github.run_attempt == 1
+    runs-on: macos-26
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require one native hosted runner
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS:$RUNNER_ENVIRONMENT:$(uname -s):$(uname -m)" = true:github-hosted:Darwin:arm64
+          test "$GITHUB_RUN_ATTEMPT:$GITHUB_SHA" = "1:$GITHUB_WORKFLOW_SHA"
+          test -x /usr/bin/sandbox-exec && test -x /usr/bin/swift && test -x /usr/bin/xcrun
+
+      - name: Check out evidence code only
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: evidence
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Check out exact product without an old build
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.PACK_PRODUCT }}
+          path: product
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Bind exact candidate, original sources and trusted evidence
+        run: |
+          set -euo pipefail
+          for item in "evidence:$GITHUB_SHA" "product:$PACK_PRODUCT"; do
+            dir="${item%%:*}"
+            pin="${item#*:}"
+            test -d "$dir" && test ! -L "$dir"
+            test "$(git -C "$dir" rev-parse HEAD)" = "$pin"
+            test -z "$(git -C "$dir" status --porcelain=v1 --untracked-files=all)"
+            if git -C "$dir" config --local --get-regexp '^(credential\.|http\..*\.extraheader$)' >/dev/null; then
+              echo '::error::SOURCE GATE: persistent Git credentials are not allowed'
+              exit 1
+            else
+              test "$?" = 1
+            fi
+          done
+          test "$(git -C evidence show -s --format=%P HEAD)" = "$PACK_PRODUCT"
+          test "$(git -C evidence diff --name-only HEAD^ HEAD)" = "$(printf '%s\n%s' "$PROBE_PATH" "$WORKFLOW_PATH")"
+          test "$(git -C evidence hash-object "$PROBE_PATH")" = 28cba2f4d0642f3282b8e4c495df84600c594c0b
+          test "$(git -C product rev-parse 'HEAD^{tree}')" = "$PACK_TREE"
+          test ! -e product/app/.build && test ! -L product/app/.build
+          test "$(git -C product hash-object app/Package.swift)" = 2910f898313680ad012b45a1a24cf7ea16e13f8c
+          test "$(git -C product hash-object app/Sources/PackApp/FreefallManualHandoff.swift)" = ebf9f2513d27c19b589f67853041a7e53f64aaf8
+          test "$(git -C product hash-object app/Sources/PackApp/FreefallManualHandoffView.swift)" = 2fba927a54cc4989190c4ffc5b557a8ad0469cb3
+          test "$(git -C product hash-object app/Tests/PackCoreTests/FreefallManualHandoffTests.swift)" = ba1ec400020758b53ee525cc57c6e0c5e25fde52
+
+      - name: Compile once and run only the seven named sink cases under the execution fence
+        timeout-minutes: 17
+        run: |
+          set -euo pipefail
+          umask 077
+          py="$(command -v python3)"
+          case "$py" in /*) ;; *) exit 1;; esac
+          test -f "$py" && test -x "$py"
+          SCOPE="$(mktemp -d "$RUNNER_TEMP/pack-8e3a11e-handoff.XXXXXX")"
+          cleanup() {
+            local original=$?
+            trap - EXIT
+            if /bin/rm -rf -- "$SCOPE" >/dev/null 2>&1; then
+              printf 'CLEANUP PASS: removed only the disposable evidence directory.\n'
+            else
+              echo '::error::CLEANUP FAILED: runner evidence directory removal not confirmed.'
+              if [[ "$original" == 0 ]]; then original=1; fi
+            fi
+            exit "$original"
+          }
+          trap cleanup EXIT
+          runner_env=(/usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin
+            GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted RUNNER_TEMP="$RUNNER_TEMP")
+          if [[ -n "${DEVELOPER_DIR:-}" ]]; then runner_env+=(DEVELOPER_DIR="$DEVELOPER_DIR"); fi
+          if [[ -n "${RUNNER_TRACKING_ID:-}" ]]; then runner_env+=(RUNNER_TRACKING_ID="$RUNNER_TRACKING_ID"); fi
+          "${runner_env[@]}" "$py" -I -B "$GITHUB_WORKSPACE/evidence/$PROBE_PATH" "$GITHUB_WORKSPACE/product" "$SCOPE"
+          printf '%s\n' 'Scope: seven named in-memory handoff sink tests only. No App launch, window or system clipboard interaction, Freefall, provider, external engine, packaging, upload or full suite.'
