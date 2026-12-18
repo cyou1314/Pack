@@ -96,4 +96,27 @@ final class FreefallManualHandoffTests: XCTestCase {
         XCTAssertEqual(sink.writes.count, 1)
         XCTAssertEqual(draft.feedback, .none)
     }
+
+    func testOversizedReplacementMustBeCorrectedAndExplicitlyCopied() {
+        var draft = FreefallManualHandoff()
+        let sink = Sink()
+        let first = "先前明确复制的指令"
+        let corrected = "缩短后的新指令"
+        draft.acceptEditorText(first)
+        XCTAssertTrue(draft.copyAll(to: sink.write))
+
+        draft.acceptEditorText(String(repeating: "长", count: FreefallManualHandoff.maximumBytes))
+        XCTAssertEqual(draft.feedback, .inputTooLong)
+        XCTAssertEqual(draft.text, first)
+        XCTAssertFalse(draft.copyAll(to: sink.write))
+        XCTAssertEqual(sink.writes, [Array(first.utf8)])
+
+        draft.acceptEditorText(corrected)
+        XCTAssertEqual(draft.feedback, .none)
+        XCTAssertTrue(draft.canCopy)
+        XCTAssertEqual(sink.writes, [Array(first.utf8)])
+        XCTAssertTrue(draft.copyAll(to: sink.write))
+        XCTAssertEqual(draft.feedback, .copied)
+        XCTAssertEqual(sink.writes, [Array(first.utf8), Array(corrected.utf8)])
+    }
 }

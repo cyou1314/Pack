@@ -53,13 +53,13 @@ struct FreefallManualHandoffView: View {
         case .none:
             EmptyView()
         case .inputTooLong:
-            Text("这次输入太长，没有替换本栏。缩短后重新粘贴，或先清空本栏；尚未复制。")
+            Text("这次输入太长，未替换本栏，也没有复制新内容。之前复制的内容可能仍在剪贴板。请先不要粘贴到 Freefall，缩短指令并重新复制。")
                 .foregroundStyle(.red)
         case .copied:
             Text("整段已复制，尚未运行或发送。关闭只清空本栏，不会擦除系统剪贴板。")
                 .foregroundStyle(.secondary)
         case .clipboardWriteFailed:
-            Text("没能确认复制成功。请先不要粘贴，重新点一次复制。")
+            Text("没能确认复制成功，也无法确认剪贴板里是什么。请先不要粘贴到 Freefall，重新点一次复制。")
                 .foregroundStyle(.red)
         }
     }
