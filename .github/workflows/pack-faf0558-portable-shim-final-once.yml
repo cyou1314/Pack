@@ -1,0 +1,76 @@
+name: Pack faf0558 portable launcher shim regression (one attempt)
+
+on:
+  push:
+    branches: ["evidence/pack-faf0558-portable-shim-final-once"]
+
+permissions:
+  contents: read
+
+env:
+  PACK_TEST: "faf05588c4789aa789aec9fefe287618c3486ea3"
+  PACK_TREE: "cebae6971a4e02af1e98701668ae79f1c87dee01"
+  PACK_PARENT: "b997415d2226357d5e4992091a053bd555b45292"
+  PACK_WORKFLOW: ".github/workflows/pack-faf0558-portable-shim-final-once.yml"
+
+jobs:
+  shell-shim:
+    name: ${{ matrix.label }} launcher stub regression only (no App)
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && !github.event.forced && github.ref == 'refs/heads/evidence/pack-faf0558-portable-shim-final-once' && github.run_attempt == 1
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, kernel: Linux, architecture: x86_64, locale: C.UTF-8, label: Linux }
+          - { os: macos-26, kernel: Darwin, architecture: arm64, locale: en_US.UTF-8, label: Apple ARM64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Bind only the exact test change and run its original fixture assertions
+        env:
+          EXPECTED_KERNEL: ${{ matrix.kernel }}
+          EXPECTED_ARCH: ${{ matrix.architecture }}
+          FIXTURE_LOCALE: ${{ matrix.locale }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$GITHUB_ACTIONS:$RUNNER_ENVIRONMENT:$(uname -s):$(uname -m)" = "true:github-hosted:$EXPECTED_KERNEL:$EXPECTED_ARCH"
+          test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$PACK_TEST"
+          test "$(git show -s --format=%P "$PACK_TEST")" = "$PACK_PARENT"
+          test "$(git diff --name-only "$PACK_TEST" HEAD)" = "$PACK_WORKFLOW"
+          test "$(git diff --name-only "$PACK_PARENT" "$PACK_TEST")" = app/test-trial-python-discovery.sh
+          git switch --detach "$PACK_TEST"
+          test "$(git rev-parse HEAD)" = "$PACK_TEST"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$PACK_TREE"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          test "$(git ls-tree HEAD -- app/Start-Pack-Trial.command)" = \
+            "$(printf '100755 blob %s\t%s' b53ede549c494d99a9498d44bcb3cf70484004c2 app/Start-Pack-Trial.command)"
+          test "$(git hash-object app/Start-Pack-Trial.command)" = b53ede549c494d99a9498d44bcb3cf70484004c2
+          test "$(git ls-tree HEAD -- app/test-trial-python-discovery.sh)" = \
+            "$(printf '100644 blob %s\t%s' 09d1296a14ce070ccb771d763df5cb400c0555d1 app/test-trial-python-discovery.sh)"
+          test "$(git hash-object app/test-trial-python-discovery.sh)" = 09d1296a14ce070ccb771d763df5cb400c0555d1
+          if git config --local --get-regexp '^(credential\.|http\..*\.extraheader$)' >/dev/null; then
+            echo '::error::INPUT BLOCKED: unexpected checkout credentials.'
+            exit 1
+          else
+            test "$?" = 1
+          fi
+          version="$(/usr/bin/env -i PATH=/usr/bin:/bin /bin/bash -c 'printf "%s.%s" "${BASH_VERSINFO[0]}" "${BASH_VERSINFO[1]}"')"
+          [[ "$version" =~ ^[0-9]+[.][0-9]+$ ]]
+          if [[ "$EXPECTED_KERNEL" == Darwin && "$version" != 3.2 ]]; then
+            echo '::error::INFRASTRUCTURE BLOCKED: the expected stock macOS Bash 3.2 is unavailable.'
+            exit 1
+          fi
+          printf 'EXACT TEST INPUT READY: bash=%s candidate=%s.\n' "$version" "$PACK_TEST"
+          /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL="$FIXTURE_LOCALE" TMPDIR="$RUNNER_TEMP" \
+            /bin/bash app/test-trial-python-discovery.sh
+          printf 'SCOPE: test-only literal fallback paths and synthetic interpreter reports; no app, real interpreter installs, accounts, packaging, upload or new release.\n'
