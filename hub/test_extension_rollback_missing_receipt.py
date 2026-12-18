@@ -67,9 +67,9 @@ async def exercise(port, dispatcher, middleware):
     if not member.get("token"):
         raise AssertionError("temporary owner registration failed")
     token = member["token"]
-    at("POST")
-    posted = await call(port, token, "room_post", {"room": "pack-main", "body": "synthetic"})
-    room = posted.get("room_id")
+    at("ROOM_CREATE")
+    created = await call(port, dispatcher, "room_create", {"name": "rollback-receipt-fixture"})
+    room = created.get("room_id")
     if not isinstance(room, int):
         raise AssertionError("temporary room setup failed")
     family = uuid.uuid4().hex
