@@ -21,14 +21,16 @@ final class AgentExtensionHubReceiptIntegrationTests: XCTestCase {
         guard let path = env["PACK_SWIFT_ROLLBACK_BOOTSTRAP"], path.hasPrefix("/") else {
             throw FixtureFailure.invalidBootstrap
         }
-        let attrs = try FileManager.default.attributesOfItem(atPath: path)
-        guard attrs[.type] as? FileAttributeType == .typeRegular,
-              (attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600,
-              (attrs[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
-              ((attrs[.size] as? NSNumber)?.intValue ?? 4096) < 4096 else {
-            throw FixtureFailure.invalidBootstrap
-        }
-        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { throw FixtureFailure.invalidBootstrap }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              (info.st_mode & 0o777) == 0o600, info.st_uid == getuid(),
+              info.st_nlink == 1, (1..<4096).contains(info.st_size),
+              let data = try handle.read(upToCount: 4096),
+              data.count == Int(info.st_size) else { throw FixtureFailure.invalidBootstrap }
         // Do not attach decoder errors or unredacted HTTP details to XCTest logs.
         guard let input = try? JSONDecoder().decode(Bootstrap.self, from: data),
               (1024...65535).contains(input.port), input.room > 0,
