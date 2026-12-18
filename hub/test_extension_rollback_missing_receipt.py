@@ -28,6 +28,14 @@ def persisted(db_path, room, family):
         return pair, rev, count
 
 
+stage = "IMPORT_OR_ENTRY"
+
+
+def at(label):
+    global stage
+    stage = label
+
+
 class OmitOneReceipt(Middleware):
     def __init__(self, db):
         self.db = db
@@ -54,10 +62,12 @@ class OmitOneReceipt(Middleware):
 
 
 async def exercise(port, dispatcher, middleware):
+    at("REGISTER")
     member = await call(port, dispatcher, "member_register", {"name": "owner"})
     if not member.get("token"):
         raise AssertionError("temporary owner registration failed")
     token = member["token"]
+    at("POST")
     posted = await call(port, token, "room_post", {"room": "pack-main", "body": "synthetic"})
     room = posted.get("room_id")
     if not isinstance(room, int):
@@ -65,24 +75,35 @@ async def exercise(port, dispatcher, middleware):
     family = uuid.uuid4().hex
     prior, active = (family + ":1@" + c * 40 for c in ("a", "b"))
     for pin in (prior, active):
+        at("SEED_REVIEW")
         review = await extension_review(port, token, room, family, pin)
+        at("SEED_SET")
         reply = await call(port, token, "collaboration_extension_set_v2", review)
         assert reply.get("active_ref") == pin
+    at("ROLLBACK_REVIEW")
     rollback = await extension_review(port, token, room, family, prior)
     middleware.args = rollback
     before = persisted(middleware.db, room, family)
+    at("ROLLBACK_CALL")
     result = await call(port, token, "collaboration_extension_set_v2", rollback)
-    assert "synthetic rollback success receipt omitted" in result.get("error", "")
+    if "synthetic rollback success receipt omitted" not in result.get("error", ""):
+        at("ROLLBACK_NO_MATCH" if middleware.matching_calls == 0 else
+           "ROLLBACK_NO_WITNESS" if middleware.witness is None else
+           "ROLLBACK_ERROR_SHAPE" if "error" in result else "ROLLBACK_UNEXPECTED_SUCCESS")
+        raise AssertionError("unexpected synthetic rollback receipt result")
+    at("DURABLE_WITNESS")
     assert middleware.matching_calls == 1
     assert middleware.witness == ((prior, active), (rollback["expected_revision"] + 1,), before[2] + 1)
     # call() opens and closes a fresh StreamableHttpTransport on each call.
     # This is transport readback, not a Swift/App lifecycle test.
+    at("READBACK")
     readback = await extension_listing(port, token, room)
     row = next(x for x in readback["extensions"] if x["family_id"] == family)
     assert (row["active_ref"], row["previous_ref"], row["release_revision"]) == (
         prior, active, rollback["expected_revision"] + 1)
     assert middleware.matching_calls == 1
     assert persisted(middleware.db, room, family) == middleware.witness
+    at("OLD_REVIEW")
     rejected = await call(port, token, "collaboration_extension_set_v2", rollback)
     assert "error" in rejected and "synthetic rollback success receipt omitted" not in rejected["error"]
     assert persisted(middleware.db, room, family) == middleware.witness
@@ -98,26 +119,34 @@ def main():
         hub.BASE = root
         hub.DB_PATH = os.path.join(root, "pack.db")
         hub.ATTACH_DIR = os.path.join(root, "attachments")
+        at("INIT")
         hub.init()
         with open(os.path.join(root, ".dispatcher_token"), encoding="utf-8") as file:
             dispatcher = file.read().strip()
         with patch.dict(os.environ, {"PACK_COLLABORATION_EXECUTOR_TRANSPORT": "1"}):
+            at("BUILD")
             server = hub.build_server()
         middleware = OmitOneReceipt(hub.DB_PATH)
+        at("MIDDLEWARE")
         server.add_middleware(middleware)
         port = free_port()
         threading.Thread(target=server.run, kwargs={
             "transport": "http", "host": "127.0.0.1", "port": port, "path": "/mcp",
         }, daemon=True).start()
+        at("LISTEN")
         if not wait_port(port, timeout=5):
             raise AssertionError("temporary localhost Hub did not become ready")
         asyncio.run(asyncio.wait_for(exercise(port, dispatcher, middleware), timeout=25))
+    at("CLEANUP")
     print("PASS synthetic Hub rollback: commit witnessed before receipt omission; fresh readback and old review rejection")
 
 
 if __name__ == "__main__":
     try:
         main()
-    except Exception:
-        # The public receipt must never expose fixtures, auth responses or paths.
-        raise SystemExit("FAIL synthetic local rollback fixture") from None
+    except Exception as error:
+        fixed_classes = (AssertionError, AttributeError, ImportError, OSError, RuntimeError,
+                         TimeoutError, TypeError, ValueError, KeyError)
+        code = next((cls.__name__ for cls in fixed_classes if isinstance(error, cls)), "Other")
+        print(f"DIAGNOSTIC {stage} {code}", flush=True)
+        raise SystemExit(1) from None
