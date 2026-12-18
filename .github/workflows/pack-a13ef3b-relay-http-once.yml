@@ -1,0 +1,105 @@
+name: Pack handoff relay full Hub validation (one attempt)
+on:
+  push:
+    branches: ["evidence/pack-a13ef3b-relay-http-once"]
+permissions:
+  contents: read
+env:
+  PACK_PRODUCT: "9d5c8fe4501e94d687d9cea17ea6a604ab526daa"
+  PACK_TREE: "72547632f8497e0079d4539af41e90e160f7fafc"
+jobs:
+  combined-hub-linux:
+    name: Exact handoff relay full synthetic loopback Hub fixture
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && !github.event.forced && github.ref == 'refs/heads/evidence/pack-a13ef3b-relay-http-once' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require the one standard Linux runner
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS:$RUNNER_ENVIRONMENT:$(uname -s):$(uname -m)" = true:github-hosted:Linux:x86_64
+          test "$GITHUB_RUN_ATTEMPT:$GITHUB_SHA" = "1:$GITHUB_WORKFLOW_SHA"
+
+      - name: Check out exact product without cached results
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.PACK_PRODUCT }}
+          path: product
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Confirm exact Hub, Bash fixture and CI dependency input
+        working-directory: product
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$PACK_PRODUCT"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$PACK_TREE"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          if git config --local --get-regexp '^(credential\.|http\..*\.extraheader$)' >/dev/null; then
+            echo '::error::SOURCE GATE: persistent Git credentials are not allowed'
+            exit 1
+          else
+            test "$?" = 1
+          fi
+          test "$(git hash-object hub/test_collaboration_tools.py)" = ce4951ac4f54edb7f118d5fb1ee430052cbb3bb0
+          test "$(git hash-object hub/requirements-ci.txt)" = ab3d8150894a7b27b34b20492250a58378d3ff2a
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12.10"
+          architecture: x64
+          check-latest: false
+
+      - name: Install only existing CI dependencies, then run complete Hub fixture without external networking
+        working-directory: product
+        run: |
+          set -euo pipefail
+          umask 077
+          py="$(command -v python3.12)"
+          test -x "$py" && [[ "$py" == /* ]]
+          test "$(id -u)" != 0 && test -x /usr/sbin/ip && test -x /usr/bin/unshare && test -x /usr/bin/setpriv
+          stage="$(mktemp -d "$RUNNER_TEMP/pack-combined-hub.XXXXXX")"
+          trap 'rm -rf -- "$stage"' EXIT
+          mkdir -m 700 "$stage/home" "$stage/xdg" "$stage/tmp"
+          clean=(/usr/bin/env -i HOME="$stage/home" TMPDIR="$stage/tmp" XDG_CONFIG_HOME="$stage/xdg"
+                 PATH="$(dirname "$py"):/usr/bin:/bin" LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1)
+          if ! "${clean[@]}" "$py" -I -B -c 'import sys; assert sys.implementation.name == "cpython" and sys.version_info[:3] == (3,12,10)' >"$stage/python.log" 2>&1 ||
+             ! "${clean[@]}" "$py" -I -B -m venv "$stage/venv" >"$stage/venv.log" 2>&1; then
+            echo '::error::Expected CPython 3.12.10 or isolated environment is unavailable.'
+            exit 1
+          fi
+          test -x "$stage/venv/bin/python"
+          # This is the only fixture stage needing PyPI, using the unchanged repository input.
+          if ! "${clean[@]}" PIP_CONFIG_FILE=/dev/null "$stage/venv/bin/python" -I -B -m pip install --isolated --no-input --no-cache-dir --disable-pip-version-check --index-url https://pypi.org/simple -r hub/requirements-ci.txt >"$stage/install.log" 2>&1 ||
+             ! "${clean[@]}" "$stage/venv/bin/python" -I -B -c 'import importlib.metadata as m; assert m.version("fastmcp") == "4.1.8"' >"$stage/deps.log" 2>&1; then
+            echo '::error::Hub CI dependency setup failed; raw logs withheld.'
+            exit 1
+          fi
+          isolated() {
+            /usr/bin/sudo -n /usr/bin/unshare --net -- /bin/bash --noprofile --norc -e -c '
+              /usr/sbin/ip link set dev lo up
+              uid="$1"; gid="$2"; shift 2
+              exec /usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs \
+                --bounding-set=-all --inh-caps=-all --ambient-caps=-all -- "$@"
+            ' isolation "$(id -u)" "$(id -g)" "${clean[@]}" "$@"
+          }
+          if ! isolated "$stage/venv/bin/python" -I -S -B -c 'import os,socket; assert os.getuid()!=0 and {name for _,name in socket.if_nameindex()}=={"lo"}; s=socket.socket(); s.bind(("127.0.0.1",0)); s.close()' >"$stage/fence.log" 2>&1; then
+            echo '::error::Loopback-only unprivileged runtime could not be proven; no fixture ran.'
+            exit 1
+          fi
+          printf '%s\n' 'FENCE PASS: isolated namespace with one loopback interface and non-root UID.'
+          # Run the real full Hub HTTP fixture as the runner user, with loopback only.
+          if ! isolated "$stage/venv/bin/python" -B hub/test_collaboration_tools.py >"$stage/result.log" 2>&1; then
+            echo '::error::Full Hub fixture failed; raw logs withheld.'
+            exit 1
+          fi
+          hub_receipt='PASS extension release isolation: confirmed pin changes only target release, revision and one audit row'
+          test "$(grep -Fxc -- "$hub_receipt" "$stage/result.log")" = 1
+          relay_receipt='PASS handoff relay projection: dispatcher only, ordered, expired hops counted, repeated read unchanged'
+          test "$(grep -Fxc -- "$relay_receipt" "$stage/result.log")" = 1
+          printf '%s\n' "$hub_receipt" "$relay_receipt"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          printf '%s\n' 'INTEGRATED HUB PASS: full synthetic loopback Hub script, exit 0; no App, upload or real accounts.'
