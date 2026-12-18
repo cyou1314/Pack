@@ -455,6 +455,46 @@ final class HistoryCoordinator: ObservableObject {
         let operation: UUID
     }
 
+    // Called only after fresh identity, catalog, review, and composer checks.
+    // The transport can prove only its dedicated capacity refusal was pre-write.
+    func resolveReviewedVersion(_ preview: HistoryReview, stream: WorkspaceHistory, latest: HistoryGraph,
+                                current: HistoryContent, validate: @MainActor () throws -> Void) async throws {
+        let id: String
+        let after: HistoryGraph
+        let epoch = generation
+        graph = latest
+        do {
+            id = try await stream.resolve(preview, graph: latest, current: current, cursor: cursor)
+            after = try await stream.list()
+            try validate()
+            try validateListing(after, retaining: latest)
+            guard after.byID[id] != nil else { throw HistoryIssue.changed }
+        } catch is WorkspaceHistory.CapacityRefusedBeforeWrite {
+            guard generation == epoch else { return }
+            try validate()
+            automatic = false
+            timer?.cancel()
+            timer = nil
+            health.stop()
+            status = possibleUnconfirmedWrites
+                ? "同步空间已满，本次未写入云端；此前的上传结果仍需核对。旧版本保留。"
+                : "同步空间已满，本次未写入云端。旧版本仍可下载查看。"
+            return
+        } catch {
+            if generation == epoch {
+                possibleUnconfirmedWrites = true
+                catalogNeedsCheck = true
+            }
+            throw error
+        }
+        graph = after
+        if try preview.content.baseline() == preview.local {
+            save(HistoryCursor(id: id, baseline: preview.local), stream)
+        }
+        status = after.tips == [id] ? "已设为云端最新。未替换本机，可核对后接收。"
+            : "出现并发改动，已保存为独立分支。请再次核对。"
+    }
+
     func apply(_ confirmation: Confirmation, drive: PackDrive, state: AppState, session: PackTrialLaunch.Session) {
         guard !requiresCheck, let preview = review, preview.operation == confirmation.operation else { return }
         let action = confirmation.action
@@ -493,29 +533,8 @@ final class HistoryCoordinator: ObservableObject {
                   state.lastSeenByRoom == current.header.seen else { throw HistoryIssue.changed }
             switch action {
             case .resolve:
-                let id: String
-                let after: HistoryGraph
-                let epoch = generation
-                do {
-                    graph = latest
-                    id = try await history.resolve(preview, graph: latest, current: current, cursor: cursor)
-                    after = try await history.list()
-                    try check(drive, session)
-                    try validateListing(after, retaining: latest)
-                    guard after.byID[id] != nil else { throw HistoryIssue.changed }
-                } catch {
-                    if generation == epoch {
-                        possibleUnconfirmedWrites = true
-                        catalogNeedsCheck = true
-                    }
-                    throw error
-                }
-                graph = after
-                if try preview.content.baseline() == preview.local {
-                    save(HistoryCursor(id: id, baseline: preview.local), history)
-                }
-                status = after.tips == [id] ? "已设为云端最新。未替换本机，可核对后接收。"
-                    : "出现并发改动，已保存为独立分支。请再次核对。"
+                try await resolveReviewedVersion(preview, stream: history, latest: latest, current: current,
+                                                 validate: { try self.check(drive, session) })
             case .drafts:
                 guard preview.draftOnly, preview.protected, !WorkspaceRecovery.hasPendingWork(state),
                       state.draftMessage == (current.header.drafts[state.currentRoom] ?? "")
