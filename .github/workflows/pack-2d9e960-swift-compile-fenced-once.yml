@@ -1,0 +1,144 @@
+name: Pack 2d9e960 compile-only Swift evidence
+on:
+  push:
+    branches: ["evidence/pack-2d9e960-swift-compile-fenced-once"]
+permissions:
+  contents: read
+env:
+  PACK_PRODUCT: "2d9e960f0d592400aec59b39c5233192a7c6a5d0"
+  PACK_TREE: "a2559b81dd110db0f936b1e15d69e8f67eab6d46"
+  WORKFLOW_PATH: ".github/workflows/pack-2d9e960-swift-compile-fenced-once.yml"
+jobs:
+  compile:
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && !github.event.forced && github.ref == 'refs/heads/evidence/pack-2d9e960-swift-compile-fenced-once' && github.run_attempt == 1
+    runs-on: macos-26
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check out exact tested cleanup utility
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: b1e54ca435da2fa3c2d8e82637332608231ee585
+          path: trusted
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            .github/probes/pack_6449c68_owned_cleanup.py
+          sparse-checkout-cone-mode: false
+
+      - name: Bind exact evidence, checkout and test sources
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS:$RUNNER_ENVIRONMENT:$(uname -s):$(uname -m)" = true:github-hosted:Darwin:arm64
+          test "$GITHUB_RUN_ATTEMPT:$GITHUB_SHA" = "1:$GITHUB_WORKFLOW_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$PACK_PRODUCT"
+          test "$(git diff --name-status HEAD^ HEAD)" = "$(printf 'A\t%s' "$WORKFLOW_PATH")"
+          git switch --detach "$PACK_PRODUCT"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$PACK_TREE"
+          test -z "$(git status --porcelain=v1 --untracked-files=all -- . ':(exclude)trusted')"
+          test ! -e app/.build && test ! -L app/.build
+          test "$(git hash-object app/Package.swift)" = 2910f898313680ad012b45a1a24cf7ea16e13f8c
+          test "$(git hash-object app/Tests/PackCoreTests/AgentExtensionHubReceiptIntegrationTests.swift)" = 19444f86a62420a4f8a6f5707e033dcb7b77dc27
+          test "$(git hash-object hub/test_swift_extension_rollback_coordinator.py)" = 77349b6c82e6fc196ed7e2fbce3c507464e8ba83
+      - name: Compile only (never launch a test, Hub or application)
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          umask 077
+          py="$(command -v python3)"
+          [[ "$py" == /* ]] && test -x "$py"
+          test "$(git -C trusted rev-parse HEAD)" = b1e54ca435da2fa3c2d8e82637332608231ee585
+          tool="$GITHUB_WORKSPACE/trusted/.github/probes/pack_6449c68_owned_cleanup.py"
+          test "$(git hash-object "$tool")" = 90f98dcd5a1c9afee984303961121971938d1f68
+          base="$(cd -P "$RUNNER_TEMP" && pwd -P)"
+          stage="$(mktemp -d "$base/pack-6449-disposable.XXXXXX")"
+          safe_cleanup() {
+            /usr/bin/env -i PATH=/usr/bin:/bin "$py" -I -S -B "$tool" "$@"
+          }
+          identity="$(safe_cleanup pin stage "$base" "$stage" 2>/dev/null)"
+          [[ "$identity" =~ ^[0-9]+:[1-9][0-9]*$ ]]
+          cleanup() {
+            local original=$?
+            trap - EXIT
+            if ! safe_cleanup remove stage "$base" "$stage" "$identity" >/dev/null 2>&1 ||
+                [[ -e "$stage" || -L "$stage" ]]; then
+              echo '::error::CLEANUP_FAILED'
+              return 1
+            fi
+            return "$original"
+          }
+          trap 'cleanup; exit $?' EXIT
+          mkdir -m 700 "$stage/home" "$stage/tmp"
+          cat >"$stage/build.sb" <<'PROFILE'
+          (version 1)
+          (allow default)
+          (deny network-outbound)
+          (deny process-exec (literal "/usr/bin/open"))
+          (deny process-exec (regex #"/PackApp$"))
+          (deny process-exec (regex #"/xctest$"))
+          PROFILE
+          /bin/cp /usr/bin/true "$stage/xctest"
+          clean=(/usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin
+                 HOME="$stage/home" CFFIXED_USER_HOME="$stage/home" TMPDIR="$stage/tmp"
+                 XDG_CACHE_HOME="$stage" CLANG_MODULE_CACHE_PATH="$stage/modules" LANG=en_US.UTF-8)
+          if [[ -n "${DEVELOPER_DIR:-}" ]]; then clean+=(DEVELOPER_DIR="$DEVELOPER_DIR"); fi
+          if ! "${clean[@]}" "$py" -I -S -B - "$stage" >"$stage/fence.log" 2>&1 <<'PYTHON'
+          import errno, pathlib, socket, subprocess, sys
+          stage = pathlib.Path(sys.argv[1])
+          inert = str(stage / "xctest")
+          fence = ["/usr/bin/sandbox-exec", "-f", str(stage / "build.sb")]
+          subprocess.run([inert], check=True, timeout=5)
+          subprocess.run(fence + ["/usr/bin/true"], check=True, timeout=5)
+          denied_exec = """
+          import errno, os, sys
+          try: os.posix_spawn(sys.argv[1], [sys.argv[1]], {})
+          except OSError as error: assert error.errno in (errno.EACCES, errno.EPERM)
+          else: raise AssertionError("exec denial absent")
+          """
+          subprocess.run(fence + [sys.executable, "-I", "-S", "-B", "-c", denied_exec, inert],
+                         check=True, timeout=6)
+          with socket.socket() as listener:
+              listener.bind(("127.0.0.1", 0))
+              listener.listen(2)
+              port = listener.getsockname()[1]
+              with socket.create_connection(("127.0.0.1", port), timeout=3):
+                  pass
+              listener.accept()[0].close()
+              denied_connect = """
+          import errno, socket, sys
+          try:
+              with socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=3): pass
+          except OSError as error: assert error.errno in (errno.EACCES, errno.EPERM)
+          else: raise AssertionError("outbound denial absent")
+          """
+              subprocess.run(fence + [sys.executable, "-I", "-S", "-B", "-c", denied_connect, str(port)],
+                             check=True, timeout=6)
+          PYTHON
+          then
+            echo '::error::COMPILE_FENCE_WITNESS_FAILED'
+            exit 1
+          fi
+          echo 'FENCE PASS: outbound denied; inert xctest-named executable denied.'
+          if ! "${clean[@]}" /usr/bin/sandbox-exec -f "$stage/build.sb" /usr/bin/swift build --package-path app --scratch-path "$stage/build" --build-tests >"$stage/compile.log" 2>&1; then
+            if grep -Eiq 'sandbox_apply|sandbox-exec:|operation not permitted|invalid manifest' "$stage/compile.log"; then
+              echo '::error::COMPILE_MANIFEST_OR_SANDBOX_FAILURE'
+            elif grep -Eq 'AgentExtensionHubReceiptIntegrationTests[.]swift:[0-9]+:[0-9]+: error:' "$stage/compile.log"; then
+              echo '::error::COMPILE_TARGET_SWIFT_SOURCE_FAILURE'
+            elif grep -Eq '[.]swift:[0-9]+:[0-9]+: error:' "$stage/compile.log"; then
+              echo '::error::COMPILE_OTHER_SWIFT_SOURCE_FAILURE'
+            else
+              echo '::error::COMPILE_UNCLASSIFIED_FAILURE'
+            fi
+            exit 1
+          fi
+          test -z "$(git status --porcelain=v1 --untracked-files=all -- . ':(exclude)trusted')"
+          trap - EXIT
+          cleanup
+          printf '%s\n' 'PASS Swift compile-only: exact 2d9e960 test bundle built; no fixture executed.'
