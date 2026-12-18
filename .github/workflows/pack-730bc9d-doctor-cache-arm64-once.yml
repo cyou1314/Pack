@@ -1,0 +1,173 @@
+name: Pack 730bc9d read-only doctor cache (one attempt)
+
+on:
+  push:
+    branches: ["evidence/pack-730bc9d-doctor-cache-arm64-once"]
+
+permissions:
+  contents: read
+
+env:
+  PACK_PRODUCT: "730bc9d66b2980d5368625b1a2103c8e2e05c43a"
+  PACK_TREE: "a2f04fd953e9d892bd4243141ef8e8c4aa45a092"
+  PACK_WORKFLOW_FILE: ".github/workflows/pack-730bc9d-doctor-cache-arm64-once.yml"
+
+jobs:
+  doctor-cache:
+    name: Darwin ARM64 read-only doctor cache fixture (no App)
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && !github.event.forced && github.ref == 'refs/heads/evidence/pack-730bc9d-doctor-cache-arm64-once' && github.run_attempt == 1
+    runs-on: macos-26
+    timeout-minutes: 8
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require hosted native Python already present
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_ACTIONS:$RUNNER_ENVIRONMENT:$(uname -s):$(uname -m)" != true:github-hosted:Darwin:arm64 ||
+                "${RUNNER_TOOL_CACHE:-}" != /* || "${RUNNER_TEMP:-}" != /* || ! -x /usr/bin/sandbox-exec ]]; then
+            echo '::error::INFRASTRUCTURE BLOCKED: hosted Darwin ARM64, cache and sandbox required.'
+            exit 1
+          fi
+          py_root="$RUNNER_TOOL_CACHE/Python/3.12.10"
+          py="$py_root/arm64/bin/python3.12"
+          if [[ ! -f "$py_root/arm64.complete" || ! -f "$py" || ! -x "$py" ]] ||
+             ! /usr/bin/env -i PATH=/usr/bin:/bin "$py" -I -S -B -c 'import os,sys; assert os.getuid() == os.geteuid() != 0 and sys.platform == "darwin" and os.uname().machine == "arm64" and sys.implementation.name == "cpython" and sys.version_info[:3] == (3, 12, 10)' >/dev/null 2>&1; then
+            echo '::error::INFRASTRUCTURE BLOCKED: ordinary-user native CPython 3.12.10 unavailable; no install attempted.'
+            exit 1
+          fi
+          echo 'HOST READY: native cached CPython 3.12.10 as ordinary user.'
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: evidence
+          fetch-depth: 2
+          persist-credentials: false
+          sparse-checkout: |
+            .github/workflows/pack-730bc9d-doctor-cache-arm64-once.yml
+            app/trial-launch.py
+            app/test-trial-doctor-cache.py
+          sparse-checkout-cone-mode: false
+
+      - name: Bind exactly two candidate files and run the private POSIX fixture
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$GITHUB_WORKSPACE/evidence"
+          test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$PACK_PRODUCT"
+          test "$(git rev-parse "$PACK_PRODUCT^{tree}")" = "$PACK_TREE"
+          test "$(git diff --name-status "$PACK_PRODUCT" HEAD)" = "$(printf 'A\t%s' "$PACK_WORKFLOW_FILE")"
+          if git config --local --get-regexp '^(credential\.|http\..*\.extraheader$)' >/dev/null; then
+            echo '::error::INPUT BLOCKED: unexpected checkout credentials.'
+            exit 1
+          else
+            test "$?" = 1
+          fi
+
+          stage="$(mktemp -d "$RUNNER_TEMP/pack-doctor-cache-native.XXXXXX")"
+          cleanup() {
+            local original=$?
+            trap - EXIT
+            if ! /bin/rm -f -- "$stage/test.log" "$stage/seatbelt.sb" \
+                 "$stage/inputs/trial-launch.py" "$stage/inputs/test-trial-doctor-cache.py" \
+                 "$stage/inputs/write-fence-probe" 2>/dev/null ||
+               ! /bin/rmdir -- "$stage/fixtures" "$stage/inputs" "$stage" 2>/dev/null; then
+              echo '::error::FIXTURE CLEANUP FAILED: receipt not credited.'
+              if [[ "$original" == 0 ]]; then original=1; fi
+            fi
+            return "$original"
+          }
+          trap 'cleanup; exit $?' EXIT
+          /bin/mkdir -m 700 "$stage/inputs" "$stage/fixtures"
+          resolved="$(cd -P "$stage" && pwd -P)"
+          test -n "$resolved"
+          stage="$resolved"
+          py="$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3.12"
+          extract() {
+            local file="$1" pin="$2"
+            test "$(git ls-tree "$PACK_PRODUCT" -- "app/$file")" = "$(printf '100644 blob %s\tapp/%s' "$pin" "$file")"
+            git cat-file blob "$PACK_PRODUCT:app/$file" > "$stage/inputs/$file"
+            test "$(git hash-object "$stage/inputs/$file")" = "$pin"
+          }
+          extract 'trial-launch.py' '183ec5df01e1fce614082ee28f0814031896b018'
+          extract 'test-trial-doctor-cache.py' 'a1af22c3916edfa83680e5f0b18f9aebc636f1b1'
+          echo 'INPUTS READY: exact frozen candidate launcher and POSIX fixture; no build or dependencies.'
+
+          /bin/cat > "$stage/seatbelt.sb" <<'SEATBELT'
+          (version 1)
+          (allow default)
+          (deny file-write* (require-all (require-not (subpath (param "PRIVATE"))) (require-not (literal "/dev/null"))))
+          (deny network-outbound)
+          (deny process-exec (literal "/usr/bin/open"))
+          (deny process-exec (regex #"/Pack[.]app/Contents/MacOS/PackApp$"))
+          (deny process-exec (regex #"/Freefall[.]app/Contents/MacOS/"))
+          SEATBELT
+
+          if ! (
+            cd "$stage/fixtures"
+            /usr/bin/env -i PATH=/usr/bin:/bin HOME="$stage/fixtures" TMPDIR="$stage/fixtures" \
+              /usr/bin/sandbox-exec -D "PRIVATE=$stage/fixtures" -f "$stage/seatbelt.sb" \
+              "$py" -I -S -B - "$stage/inputs" > "$stage/test.log" 2>&1 <<'PYTHON'
+          import os
+          from pathlib import Path
+          import runpy
+          import socket
+          import sys
+          import tempfile
+
+          inputs = Path(sys.argv[1]).resolve(strict=True)
+          work = Path.cwd().resolve(strict=True)
+          assert work != inputs and Path(tempfile.gettempdir()).resolve(strict=True) == work
+          witness = inputs / "write-fence-probe"
+          try:
+              witness.write_bytes(b"permission witness")
+          except PermissionError:
+              pass
+          else:
+              raise AssertionError("write confinement was not active")
+
+          denied = work / "unreadable-receipt-preflight"
+          denied.write_bytes(b"mode witness")
+          try:
+              denied.chmod(0)
+              assert not os.access(denied, os.R_OK), "ordinary-user unreadable case would be skipped"
+              try:
+                  denied.read_bytes()
+              except PermissionError:
+                  pass
+              else:
+                  raise AssertionError("unreadable case would not reach PermissionError")
+          finally:
+              denied.unlink()
+
+          def forbid_external_operations(event, args):
+              if event.startswith("socket.") or event in {
+                  "os.exec", "os.fork", "os.forkpty", "os.posix_spawn", "os.spawn", "os.system", "subprocess.Popen"
+              }:
+                  raise PermissionError("POSIX fixture must not open sockets or start processes")
+
+          sys.addaudithook(forbid_external_operations)
+          try:
+              socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+          except PermissionError:
+              pass
+          else:
+              raise AssertionError("Python socket fence was not active")
+          print("CONFINED: writes limited to owned fixture; unreadable mode enforced; no sockets or subprocesses.")
+          runpy.run_path(str(inputs / "test-trial-doctor-cache.py"), run_name="__main__")
+          PYTHON
+          ); then
+            echo '::error::FIXTURE BLOCKED OR FAILED: no native doctor-cache receipt.'
+            exit 1
+          fi
+          expected="$(printf '%s\n%s' \
+            'CONFINED: writes limited to owned fixture; unreadable mode enforced; no sockets or subprocesses.' \
+            'PASS read-only doctor cache: pristine, ready, rebuild and blocked receipts; fixture bytes and links unchanged')"
+          test "$(/bin/cat "$stage/test.log")" = "$expected"
+          trap - EXIT
+          cleanup
+          printf '%s\n' "$expected"
