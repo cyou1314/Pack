@@ -1,0 +1,71 @@
+name: Pack owned temporary cleanup semantics only
+on:
+  push:
+    branches: ["evidence/pack-owned-cleanup-semantics-once"]
+permissions:
+  contents: read
+jobs:
+  cleanup:
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && !github.event.forced && github.ref == 'refs/heads/evidence/pack-owned-cleanup-semantics-once' && github.run_attempt == 1
+    runs-on: macos-26
+    timeout-minutes: 5
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: b1e54ca435da2fa3c2d8e82637332608231ee585
+          path: trusted
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            .github/probes/pack_6449c68_owned_cleanup.py
+          sparse-checkout-cone-mode: false
+      - name: Check only the disposable owned directory cleanup
+        run: |
+          set -euo pipefail
+          umask 077
+          fail() { printf '%s\n' '::error::Owned temporary cleanup fixture did not complete; no raw output recorded.'; }
+          trap fail ERR
+          test "$GITHUB_ACTIONS:$RUNNER_ENVIRONMENT:$(uname -s):$(uname -m)" = true:github-hosted:Darwin:arm64
+          test "$GITHUB_SHA:$GITHUB_RUN_ATTEMPT" = "$GITHUB_WORKFLOW_SHA:1"
+          test "$(id -u)" != 0
+          trusted="$GITHUB_WORKSPACE/trusted"
+          probe="$trusted/.github/probes/pack_6449c68_owned_cleanup.py"
+          test "$(git -C "$trusted" rev-parse HEAD)" = b1e54ca435da2fa3c2d8e82637332608231ee585
+          test "$(git hash-object "$probe")" = 90f98dcd5a1c9afee984303961121971938d1f68
+          case "$RUNNER_TOOL_CACHE:$RUNNER_TEMP" in /*:/*) ;; *) exit 1;; esac
+          py="$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3.12"
+          test -x "$py"
+          outer="$(mktemp -d "$RUNNER_TEMP/pack-cleanup-fixture.XXXXXX")"
+          outer="$(cd -P "$outer" && pwd -P)"
+          stage="$(mktemp -d "$outer/pack-6449-disposable.XXXXXX")"
+          runprobe() {
+            /usr/bin/env -i PATH=/usr/bin:/bin HOME="$outer" TMPDIR="$outer" "$py" -I -S -B "$probe" "$@"
+          }
+          identity="$(runprobe pin stage "$outer" "$stage" 2>"$outer/raw")"
+          [[ "$identity" =~ ^[0-9]+:[1-9][0-9]*$ ]]
+          printf '%s\n' 'sibling sentinel' > "$outer/sibling"
+          printf '%s\n' 'normal file' > "$stage/normal"
+          /bin/mkdir -m 700 "$stage/owned"
+          printf '%s\n' 'nested file' > "$stage/owned/nested"
+          /bin/chmod 500 "$stage/owned"
+          /bin/ln -s "$outer/sibling" "$stage/link"
+          if runprobe remove stage "$outer" "$stage" "0$identity" >"$outer/raw" 2>&1; then
+            fail
+            exit 1
+          fi
+          /usr/bin/grep -Fqx 'OWNED CLEANUP BLOCKED: operation=CHECK_ROOT reason=ROOT_IDENTITY_CHANGED examined=0 files_removed=0 dirs_removed=0 symlinks_removed=0 owner_mode_repairs=0.' "$outer/raw"
+          test "$(/usr/bin/stat -f '%Lp' "$stage/owned")" = 500
+          test "$(/bin/cat "$stage/normal")" = 'normal file'
+          test "$(/bin/cat "$stage/owned/nested")" = 'nested file'
+          test -L "$stage/link"
+          runprobe remove stage "$outer" "$stage" "$identity" >"$outer/raw" 2>&1
+          /usr/bin/grep -Fqx 'OWNED CLEANUP PASS: stage; examined=4 files_removed=2 dirs_removed=2 symlinks_removed=1 owner_mode_repairs=1.' "$outer/raw"
+          test ! -e "$stage" && test ! -L "$stage"
+          test "$(/bin/cat "$outer/sibling")" = 'sibling sentinel'
+          test "$(/usr/bin/stat -f '%Lp' "$outer/sibling")" = 600
+          /bin/rm -f -- "$outer/raw" "$outer/sibling"
+          /bin/rmdir -- "$outer"
+          printf '%s\n' 'PASS owned temporary cleanup: wrong identity refused; only intended tree removed; sibling unchanged.'
