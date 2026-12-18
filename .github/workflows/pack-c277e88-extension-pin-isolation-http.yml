@@ -1,0 +1,85 @@
+name: Pack extension pin isolation HTTP diagnostic (one attempt)
+
+on:
+  push:
+    branches: ["evidence/pack-c277e88-extension-pin-isolation-http-once"]
+
+permissions:
+  contents: read
+
+env:
+  FIXTURE_COMMIT: c277e883daa57147eacaeed75eea977bf09c0f2d
+  DIAGNOSTIC_PATH: .github/workflows/pack-c277e88-extension-pin-isolation-http.yml
+
+jobs:
+  extension-pin-isolation:
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && !github.event.forced && github.ref == 'refs/heads/evidence/pack-c277e88-extension-pin-isolation-http-once' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Confirm hosted diagnostic and exact fixture source
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS:$RUNNER_ENVIRONMENT:$(uname -s):$(uname -m)" = true:github-hosted:Linux:x86_64
+          test "$GITHUB_RUN_ATTEMPT:$GITHUB_SHA" = "1:$GITHUB_WORKFLOW_SHA"
+          test "$(git rev-parse 'HEAD^')" = "$FIXTURE_COMMIT"
+          test "$(git show -s --format=%P HEAD)" = "$FIXTURE_COMMIT"
+          test "$(git diff --name-only HEAD^ HEAD)" = "$DIAGNOSTIC_PATH"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          test "$(git hash-object hub/test_collaboration_tools.py)" = d460eaca287d96ee8d8c9135cab7941d7bb0da41
+          test "$(git hash-object hub/requirements-ci.txt)" = ab3d8150894a7b27b34b20492250a58378d3ff2a
+          printf '%s\n' 'SOURCE PASS: exact extension fixture and CI dependency pin.'
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12.10"
+          architecture: x64
+          check-latest: false
+
+      - name: Run the full isolated FastMCP loopback regression
+        run: |
+          set -euo pipefail
+          umask 077
+          py="$(command -v python3.12)"
+          test -x "$py" && [[ "$py" == /* ]]
+          stage="$(mktemp -d "$RUNNER_TEMP/pack-extension-http.XXXXXX")"
+          trap 'rm -rf -- "$stage"' EXIT
+          mkdir -m 700 "$stage/home" "$stage/xdg" "$stage/tmp"
+          clean=(/usr/bin/env -i HOME="$stage/home" TMPDIR="$stage/tmp" XDG_CONFIG_HOME="$stage/xdg"
+                 PATH="$(dirname "$py"):/usr/bin:/bin" LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1)
+          if ! "${clean[@]}" "$py" -I -B -c 'import sys; assert sys.implementation.name == "cpython" and sys.version_info[:3] == (3,12,10)' >"$stage/python.log" 2>&1; then
+            printf '%s\n' '::error::Expected CPython 3.12.10 is unavailable.'
+            exit 1
+          fi
+          # Same dependency input as standard Hub CI; do not inherit pip settings or account credentials.
+          if ! "${clean[@]}" PIP_CONFIG_FILE=/dev/null "$py" -I -B -m pip install --isolated --no-input --no-cache-dir --disable-pip-version-check --index-url https://pypi.org/simple -r hub/requirements-ci.txt >"$stage/install.log" 2>&1; then
+            printf '%s\n' '::error::Hub CI dependencies could not be installed; raw logs withheld.'
+            exit 1
+          fi
+          if ! "${clean[@]}" "$py" -I -B -c 'import importlib.metadata as m; assert m.version("fastmcp") == "4.1.8"' >"$stage/deps.log" 2>&1; then
+            printf '%s\n' '::error::FastMCP version did not match the repository CI pin.'
+            exit 1
+          fi
+          # Keep the existing script, imports and child-process behavior unchanged.
+          if "${clean[@]}" "$py" -B hub/test_collaboration_tools.py >"$stage/result.log" 2>&1; then
+            :
+          else
+            code=$?
+            printf '::error::Full Hub fixture exited %s; raw logs withheld.\n' "$code"
+            exit "$code"
+          fi
+          expected='PASS extension release isolation: confirmed pin changes only target release, revision and one audit row'
+          if [[ "$(grep -Fxc -- "$expected" "$stage/result.log")" != 1 ]]; then
+            printf '%s\n' '::error::Missing or duplicated extension isolation receipt.'
+            exit 1
+          fi
+          printf '%s\n' "$expected"
+          printf '%s\n' 'FIXTURE EXIT=0: synthetic loopback Hub only; no App, external account, or extension run.'
