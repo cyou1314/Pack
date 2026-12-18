@@ -1,0 +1,298 @@
+name: Pack 6449 disposable presence launch diagnostic v4 (one attempt)
+
+on:
+  push:
+    branches: ["evidence/pack-6449c68-disposable-packaging-v4-once"]
+
+permissions:
+  contents: read
+
+env:
+  PACK_PRODUCT: "6449c684018670f37af826a3ce9eec8124f20bd8"
+  PACK_TREE: "7a2f7f316fd150a7b5345397b9f3edc13f01fd93"
+  PACK_LEGACY: "d28991fde0b223ec7cb78c97e5f1fa36a4d4e0b4"
+  PROOF_PATH: ".github/probes/pack_6449c68_disposable_trial.py"
+  FLOW_PATH: ".github/workflows/pack-6449c68-disposable-packaging.yml"
+
+jobs:
+  disposable-packaging:
+    name: ARM64 disposable trial validation only (no artifact)
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && !github.event.forced && github.ref == 'refs/heads/evidence/pack-6449c68-disposable-packaging-v4-once' && github.run_attempt == 1
+    runs-on: macos-26
+    timeout-minutes: 31
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require the one standard hosted ARM64 attempt
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS:$RUNNER_ENVIRONMENT:$(uname -s):$(uname -m)" = true:github-hosted:Darwin:arm64
+          test "$GITHUB_RUN_ATTEMPT:$GITHUB_SHA" = "1:$GITHUB_WORKFLOW_SHA"
+          test -x /usr/bin/sandbox-exec && test -x /usr/bin/ditto && test -x /usr/bin/lipo
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: evidence
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.PACK_PRODUCT }}
+          path: product
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.PACK_LEGACY }}
+          path: legacy
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Establish exact source and clean checkouts
+        run: |
+          set -euo pipefail
+          for item in "evidence:$GITHUB_SHA" "product:$PACK_PRODUCT" "legacy:$PACK_LEGACY"; do
+            directory="${item%%:*}"
+            pin="${item#*:}"
+            test -d "$directory" && test ! -L "$directory"
+            test "$(git -C "$directory" rev-parse HEAD)" = "$pin"
+            test -z "$(git -C "$directory" status --porcelain=v1 --untracked-files=all)"
+            if git -C "$directory" config --local --get-regexp '^(credential\.|http\..*\.extraheader$)' >/dev/null; then
+              echo '::error::SOURCE GATE: unexpected persistent checkout credentials'
+              exit 1
+            else
+              test "$?" = 1
+            fi
+          done
+          test "$(git -C evidence show -s --format=%P HEAD)" = "$PACK_PRODUCT"
+          test "$(git -C evidence diff --name-only HEAD^ HEAD)" = "$(printf '%s\n%s' "$PROOF_PATH" "$FLOW_PATH")"
+          test "$(git -C product rev-parse 'HEAD^{tree}')" = "$PACK_TREE"
+          test ! -e product/app/.build && test ! -L product/app/.build
+          test "$(git -C product hash-object .github/workflows/ci.yml)" = 18cc7b37eade9635a87dd9bd56dcdb7507c82ca8
+          test "$(git -C product hash-object app/Package.swift)" = 2910f898313680ad012b45a1a24cf7ea16e13f8c
+          test "$(git -C product hash-object app/make-bundle.sh)" = 5814b33582bc0b1f1950cd10f9e26069f9a864c7
+          test "$(git -C product hash-object app/Start-Pack-Trial.command)" = afb57c4bd520b3f851e736f0145fd066510941dc
+          test "$(git -C product hash-object app/trial-launch.py)" = bb715bc1fbe5e4b7ac4b45e033c35cb38162cfa9
+          test "$(git -C product hash-object app/test-mac-trial.py)" = dadd02ba73c17b875a4f8d7840e19daf22837873
+          test "$(git -C product hash-object app/test-mac-trial-zero-cost.py)" = 823341486f4ad600a90b7caa420f46032355461c
+          test "$(git -C product hash-object app/test-mac-trial-migration.py)" = 08cc3dd1d8391dbfe4bdceb31bbffe35ffdfaff4
+          test "$(git -C product hash-object installer/verify_trial_artifact.py)" = 19b0522cd78757554c5afb1b6dd56ecc550a82f6
+          test "$(git -C product hash-object hub/requirements-ci.txt)" = ab3d8150894a7b27b34b20492250a58378d3ff2a
+          test "$(git -C product hash-object app/FreefallFixture/freefall-preview.py)" = b853b81e24bf75affa7020df66b7121ea8600d4c
+          test "$(git -C evidence hash-object "$PROOF_PATH")" = 8fee162d9641767c25fd02287c73f34235c1e7c9
+          printf 'SOURCE READY: pinned product, tree, receipt checker and synthetic migration fixture; no reused build.\n'
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12.10"
+          architecture: arm64
+          check-latest: false
+
+      - name: Produce, verify, exercise and discard the exact disposable kit
+        timeout-minutes: 26
+        working-directory: product
+        run: |
+          set -euo pipefail
+          umask 077
+          py="$(command -v python3.12)"
+          case "$py" in /*) ;; *) exit 1;; esac
+          version="$(/usr/bin/env -i "$py" -I -S -B -c 'import os,sys; assert __debug__ and sys.platform == "darwin" and os.uname().machine == "arm64" and sys.implementation.name == "cpython"; print(".".join(map(str,sys.version_info[:3])))' 2>/dev/null)"
+          test "$version" = 3.12.10
+          STAGE="$(mktemp -d "$RUNNER_TEMP/pack-6449-disposable.XXXXXX")"
+          trap '/bin/rm -rf -- "$STAGE" >/dev/null 2>&1' EXIT
+          mkdir -m 700 "$STAGE"/{home,tmp,cache,config,modules,logs,outer,relocated,previous,wheels}
+          PRODUCT="$PWD"
+          LEGACY="$GITHUB_WORKSPACE/legacy"
+          PROBE="$GITHUB_WORKSPACE/evidence/$PROOF_PATH"
+          APP="$STAGE/Pack.app"
+          KIT="$STAGE/Pack-First-Run"
+          OUTPUT="$STAGE/outer"
+          VERIFIED="$STAGE/relocated/Pack-First-Run"
+          HUB_PYTHON="$STAGE/hub-venv/bin/python"
+          mkdir "$KIT" "$KIT/Hub"
+          quiet() {
+            local step="$1"
+            shift
+            if ! "$@" >"$STAGE/logs/$step" 2>&1; then
+              printf '::error::Disposable validation stopped at %s (raw logs not exported).\n' "$step"
+              exit 1
+            fi
+          }
+          CLEAN=(/usr/bin/env -i HOME="$STAGE/home" CFFIXED_USER_HOME="$STAGE/home" TMPDIR="$STAGE/tmp"
+            XDG_CACHE_HOME="$STAGE/cache" XDG_CONFIG_HOME="$STAGE/config" CLANG_MODULE_CACHE_PATH="$STAGE/modules"
+            PATH="$(dirname "$py"):/usr/bin:/bin:/usr/sbin:/sbin" LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
+            PIP_CONFIG_FILE=/dev/null PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_INPUT=1)
+          if [[ -n "${DEVELOPER_DIR:-}" ]]; then CLEAN+=(DEVELOPER_DIR="$DEVELOPER_DIR"); fi
+          if [[ -n "${RUNNER_TRACKING_ID:-}" ]]; then CLEAN+=(RUNNER_TRACKING_ID="$RUNNER_TRACKING_ID"); fi
+          compile_only() {
+            local step="$1" result symptom
+            shift
+            if "$@" >"$STAGE/logs/$step" 2>&1; then
+              printf 'COMPILE STEP PASSED: %s\n' "$step"
+              return
+            else
+              result=$?
+            fi
+            symptom="$("${CLEAN[@]}" "$py" -I -B "$PROBE" build-class "$STAGE/logs/$step" 2>/dev/null)" || symptom=UNCLASSIFIED
+            case "$symptom" in
+              SYSTEM_RESOURCE|TOOLCHAIN_SETUP|SANDBOX_MESSAGE|MANIFEST_DIAGNOSTIC|LINKER_DIAGNOSTIC|COMPILER_SIGNAL|SWIFT_SOURCE_DIAGNOSTIC|PERMISSION_MESSAGE|UNCLASSIFIED) ;;
+              *) symptom=UNCLASSIFIED ;;
+            esac
+            printf '::error::COMPILE STEP FAILED: %s exit=%s symptom=%s; no archive verified; raw logs withheld.\n' "$step" "$result" "$symptom"
+            exit 1
+          }
+          cat >"$STAGE/no-app.sb" <<'SB'
+          (version 1)
+          (allow default)
+          (deny process-exec (literal "/usr/bin/open"))
+          (deny process-exec (regex #"/PackApp$"))
+          (deny process-exec (regex #"/Freefall[.]app/Contents/MacOS/"))
+          (deny process-exec (regex #"/pack-do-not-execute-witness$"))
+          SB
+          FENCED=("${CLEAN[@]}" /usr/bin/sandbox-exec -f "$STAGE/no-app.sb")
+          printf '#!/bin/sh\nprintf "unexpected execution\\n"\n' >"$STAGE/pack-do-not-execute-witness"
+          chmod 700 "$STAGE/pack-do-not-execute-witness"
+          quiet guard-positive "${CLEAN[@]}" "$STAGE/pack-do-not-execute-witness"
+          quiet guard-sandbox-positive "${FENCED[@]}" /usr/bin/true
+          quiet guard-denial "${FENCED[@]}" "$py" -I -S -B -c '
+          import errno, os, sys
+          try:
+              os.posix_spawn(sys.argv[1], [sys.argv[1]], {})
+          except OSError as error:
+              assert error.errno in (errno.EPERM, errno.EACCES)
+          else:
+              raise SystemExit("forbidden witness spawned")
+          ' "$STAGE/pack-do-not-execute-witness"
+          printf 'EXEC GUARD READY: allowed commands passed and forbidden harmless executable had explicit spawn denial.\n'
+
+          quiet python-venv "${CLEAN[@]}" "$py" -m venv "$STAGE/hub-venv"
+          quiet packaging-pypi "${CLEAN[@]}" "$HUB_PYTHON" -m pip install --disable-pip-version-check --no-cache-dir \
+            --index-url https://pypi.org/simple --only-binary=:all: -r hub/requirements-ci.txt
+          quiet package-lock "${CLEAN[@]}" "$HUB_PYTHON" -m pip freeze --local
+          cp "$STAGE/logs/package-lock" "$KIT/Hub/requirements-trial.lock"
+          test -s "$KIT/Hub/requirements-trial.lock"
+          quiet target-wheels "${CLEAN[@]}" "$HUB_PYTHON" -m pip download --disable-pip-version-check --no-deps \
+            --no-cache-dir --only-binary=:all: --index-url https://pypi.org/simple --platform macosx_14_0_arm64 \
+            --implementation cp --python-version 3.12 --dest "$STAGE/wheels" -r "$KIT/Hub/requirements-trial.lock"
+          quiet wheel-archive "${CLEAN[@]}" "$HUB_PYTHON" -m zipfile -c "$KIT/Hub/wheelhouse.zip" "$STAGE/wheels/"*.whl
+
+          # The exact candidate manifest contains only local targets and no package/plugin hooks.
+          # Match the previously observed normal compile path; the scratch path is this clean
+          # checkout's empty default so make-bundle and the shipped --skip-build tests share it.
+          # make-bundle performs a second incremental swift build, then copies/signs only.
+          compile_only swift-build "${CLEAN[@]}" /usr/bin/swift build --package-path app --scratch-path "$PRODUCT/app/.build" --build-tests
+          compile_only app-build "${CLEAN[@]}" /usr/bin/env PACK_TRIAL_REVISION="$PACK_PRODUCT" bash app/make-bundle.sh "$APP"
+          quiet adhoc-verification "${FENCED[@]}" /usr/bin/codesign --verify --deep --strict "$APP"
+          # Keep the exact bundled resource, but compare bytes only; do not run or import it.
+          cmp -s app/FreefallFixture/freefall-preview.py "$APP/Contents/Resources/freefall-preview.py"
+          quiet architecture /usr/bin/lipo -archs "$APP/Contents/MacOS/PackApp"
+          test "$(cat "$STAGE/logs/architecture")" = arm64
+          quiet minimum /usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$APP/Contents/Info.plist"
+          test "$(cat "$STAGE/logs/minimum")" = 14.0
+          quiet app-archive /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$APP" "$KIT/Pack.app.zip"
+
+          cp hub/{hub.py,collaboration_policy.py,collaboration_store.py,collaboration_task_adapter.py,room_team.py,workspace_snapshot.py,workspace_presence.py,mac-trial.py} "$KIT/Hub/"
+          printf '%s\n' "$PACK_PRODUCT" > "$KIT/Hub/SOURCE-REVISION"
+          {
+            printf 'Pack app commit: %s\nHub source commit: %s\n' "$PACK_PRODUCT" "$PACK_PRODUCT"
+            printf 'Actions run: %s (attempt %s)\nArchitecture: arm64\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            printf '%s\n' 'Minimum macOS: 14.0' 'Signature: ad-hoc development signature'
+            printf '%s\n' 'Hub dependencies: bundled wheels for CPython 3.12 and Apple silicon'
+          } > "$KIT/SOURCE.txt"
+          {
+            printf '# Disposable packaging validation only\n\nProduct commit: %s\nEvidence workflow commit: %s\n\n' "$PACK_PRODUCT" "$GITHUB_WORKFLOW_SHA"
+            printf '%s\n\n' 'Not for distribution. No real App, user account, device, Finder, Freefall, external Engine or release validation.'
+            cat docs/PACK-MAC-FIRST-TRY.md
+            printf '\n\n'
+            cat docs/FREEFALL-SAMPLE-WINDOWS.md
+            printf '\n\n'
+            cat docs/FREEFALL-SINGLE-WINDOW-READ-BOUNDARY.md
+            printf '\n\n'
+            cat docs/PACK-COMBINED-ACCEPTANCE.md
+          } > "$KIT/ACCEPTANCE.md"
+          install -m 755 app/Start-Pack-Trial.command "$KIT/Start-Pack-Trial.command"
+          cp app/{trial-launch.py,trial-upgrade.py} "$KIT/"
+          (cd "$KIT" && shasum -a 256 Pack.app.zip SOURCE.txt ACCEPTANCE.md Start-Pack-Trial.command trial-launch.py trial-upgrade.py Hub/* > SHA256SUMS)
+          quiet trial-zip /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$KIT" "$OUTPUT/Pack-First-Run.zip"
+          (cd "$OUTPUT" && shasum -a 256 Pack-First-Run.zip > SHA256SUMS)
+          quiet local-outer-zip "${CLEAN[@]}" "$py" -I -B -m zipfile -c "$STAGE/local-original.zip" "$OUTPUT/Pack-First-Run.zip" "$OUTPUT/SHA256SUMS"
+          quiet relocate /usr/bin/ditto -x -k "$OUTPUT/Pack-First-Run.zip" "$STAGE/relocated"
+          test -x "$VERIFIED/Start-Pack-Trial.command"
+          digest="$(shasum -a 256 "$STAGE/local-original.zip" | awk '{print $1}')"
+          quiet static-before "${CLEAN[@]}" "$py" -I -B "$PROBE" archive "$PRODUCT" "$STAGE/local-original.zip" "$VERIFIED" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$digest"
+          printf 'ARCHIVE READY: rebuilt and sealed exact product source and ARM64 trial bytes; temporary only.\n'
+
+          quiet command-check "${FENCED[@]}" "$VERIFIED/Start-Pack-Trial.command" --check
+          quiet command-doctor "${FENCED[@]}" "$VERIFIED/Start-Pack-Trial.command" --doctor
+          quiet preflight-receipt "${CLEAN[@]}" "$py" -I -B "$PROBE" preflight "$STAGE/logs/command-check" "$STAGE/logs/command-doctor" "$VERIFIED"
+          quiet native-trial "${FENCED[@]}" "$HUB_PYTHON" -I -B app/test-mac-trial.py "$VERIFIED"
+          # Run the unmodified, blob-pinned test under the same execution fence.
+          # Observing its fixed local phases does not weaken assertions or use a new fixture.
+          if "${FENCED[@]}" "$HUB_PYTHON" -I -B "$PROBE" zero-observe \
+              "$PRODUCT/app/test-mac-trial-zero-cost.py" "$VERIFIED" "$STAGE/zero-checkpoint" >"$STAGE/logs/zero-cost" 2>&1; then
+            notice="$("${CLEAN[@]}" "$py" -I -B "$PROBE" zero-status "$STAGE/zero-checkpoint" 2>/dev/null)" || notice=UNAVAILABLE
+            if [[ "$notice" != "FINISHED OK" ]]; then
+              echo '::error::ZERO COST: final diagnostic guard missing; no packaged trial credit.'
+              exit 1
+            fi
+            printf 'ZERO COST SCRIPT EXITED: expected final checkpoint reached; packaged receipts not yet credited.\n'
+          else
+            result=$?
+            notice="$("${CLEAN[@]}" "$py" -I -B "$PROBE" zero-status "$STAGE/zero-checkpoint" 2>/dev/null)" || notice='UNAVAILABLE STOP_WITHOUT_EXCEPTION_RECORD'
+            if [[ ! "$notice" =~ ^[A-Z0-9_]+[[:space:]][A-Z0-9_]+$ || "$notice" == "FINISHED OK" ]]; then
+              notice='UNAVAILABLE STOP_WITHOUT_EXCEPTION_RECORD'
+            fi
+            read -r checkpoint symptom <<< "$notice"
+            printf '::error::ZERO COST FAILED: fenced exit=%s last_entered=%s symptom=%s; raw logs withheld; migration not reached.\n' \
+              "$result" "$checkpoint" "$symptom"
+            details="$("${CLEAN[@]}" "$py" -I -B "$PROBE" presence-details "$STAGE/zero-checkpoint" "$STAGE/logs/zero-cost" 2>/dev/null)" \
+              || details='UNKNOWN 0 0 0 0 NOT_REACHED NO_CONTROL'
+            if [[ "$details" =~ ^(UNKNOWN|-?[0-9]{1,3})[[:space:]][0-9]{1,6}[[:space:]][0-9]{1,6}[[:space:]][0-9]{1,6}[[:space:]][0-9]{1,6}[[:space:]][A-Z_]{1,32}[[:space:]](NO_CONTROL|DIRECT_CONTROL)$ && "$details" != *$'\n'* ]]; then
+              read -r child started passed failed skipped signal control <<< "$details"
+              printf 'PRESENCE ORIGINAL: swift_exit=%s started=%s passed=%s failed=%s skipped=%s classification=%s\n' \
+                "$child" "$started" "$passed" "$failed" "$skipped" "$signal"
+              if [[ "$control:$checkpoint:$signal:$started:$passed:$failed:$skipped" == DIRECT_CONTROL:PRESENCE_XCTEST:EXPLICIT_SANDBOX_APPLY_DENIAL:0:0:0:0 ]]; then
+                # Discovery only, no XCTest or App outside the unchanged execution fence.
+                if "${CLEAN[@]}" /usr/bin/xcrun --find xctest >"$STAGE/logs/xctest-host" 2>&1; then
+                  host="$(cat "$STAGE/logs/xctest-host")"
+                  if "${FENCED[@]}" "$HUB_PYTHON" -I -B "$PROBE" presence-control \
+                      "$PRODUCT/app/test-mac-trial-zero-cost.py" "$VERIFIED" "$STAGE/zero-checkpoint" "$STAGE/logs/zero-cost" \
+                      "$host" "$PRODUCT/app/.build" >"$STAGE/logs/presence-control" 2>&1 \
+                      && [[ "$(/usr/bin/grep -Fxc DIRECT_PRESENCE_CONTROL_PASS "$STAGE/logs/presence-control" || true)" == 1 ]]; then
+                    printf 'PRESENCE DIRECT CONTROL PASS: one selected case and original witnesses in a fresh fixture; original gate remains failed.\n'
+                  else
+                    printf 'PRESENCE DIRECT CONTROL NOT CREDITED: no verified test-and-witness receipt; original gate remains failed.\n'
+                  fi
+                else
+                  printf 'PRESENCE DIRECT CONTROL NOT RUN: Xcode XCTest host discovery failed; original gate remains failed.\n'
+                fi
+              fi
+            else
+              printf 'PRESENCE ORIGINAL: unavailable sanitized tool receipt; no direct control.\n'
+            fi
+            # Diagnostic contrast never substitutes for the original SwiftPM gate.
+            exit 1
+          fi
+          if ! (git -C "$LEGACY" archive "$PACK_LEGACY" hub/{hub.py,collaboration_policy.py,collaboration_store.py,collaboration_task_adapter.py,mac-trial.py} |
+                tar -xf - -C "$STAGE/previous") >"$STAGE/logs/legacy-archive" 2>&1; then
+            echo '::error::Disposable validation stopped at legacy-archive (raw logs not exported).'
+            exit 1
+          fi
+          printf '%s\n' "$PACK_LEGACY" > "$STAGE/previous/hub/SOURCE-REVISION"
+          quiet migration "${FENCED[@]}" "$HUB_PYTHON" -I -B app/test-mac-trial-migration.py "$VERIFIED" "$STAGE/previous/hub"
+          quiet packaged-receipts "${CLEAN[@]}" "$py" -I -B "$PROBE" packaged "$STAGE/logs/native-trial" "$STAGE/logs/zero-cost" "$STAGE/logs/migration"
+          test "$(git rev-parse HEAD)" = "$PACK_PRODUCT"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          quiet static-after "${CLEAN[@]}" "$py" -I -B "$PROBE" archive "$PRODUCT" "$STAGE/local-original.zip" "$VERIFIED" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$digest"
+          cmp -s "$STAGE/logs/static-before" "$STAGE/logs/static-after"
+          for record in static-after preflight-receipt packaged-receipts; do
+            test "$(wc -l < "$STAGE/logs/$record" | tr -d ' ')" = 1
+            cat "$STAGE/logs/$record"
+          done
+          {
+            printf '### Pack disposable packaging validation, not a release\n\n'
+            printf 'Product %s · tree %s · workflow %s · public run %s attempt %s\n\n' \
+              "$PACK_PRODUCT" "$PACK_TREE" "$GITHUB_WORKFLOW_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            printf 'Normal compile-only SwiftPM for the pinned local manifest; app and diagnostic tests retain the explicit execution fence. Only sanitized digests and receipts; no kit retained or uploaded. No real App, Freefall, external Engine, user Mac or account. Not full CI, Finder, Developer ID, notarization or release acceptance.\n'
+          } >> "$GITHUB_STEP_SUMMARY"
