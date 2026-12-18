@@ -425,6 +425,7 @@ def main():
                 finally:
                     db.execute("DELETE FROM task_transfers WHERE task_id=?", (task_id,))
                     db.commit()
+            print("PASS handoff relay projection: dispatcher only, ordered, expired hops counted, repeated read unchanged")
 
             replay = await call(
                 port, owner["token"], "collaboration_run_create", args)
