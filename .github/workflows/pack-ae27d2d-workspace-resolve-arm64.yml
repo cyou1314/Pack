@@ -1,0 +1,100 @@
+name: Pack ae27d2d workspace resolution ARM64 evidence (one attempt)
+
+on:
+  push:
+    branches: ["evidence/pack-ae27d2d-workspace-resolve-arm64-once"]
+
+permissions:
+  contents: read
+
+env:
+  PACK_PRODUCT: "ae27d2db24213dafb256179503ed7b0e2f8023eb"
+  PACK_TREE: "3a9603bed5cac295abf65f55cb4562b89a4b0c0a"
+  PROBE_PATH: ".github/probes/pack_ae27d2d_workspace_resolve.py"
+  WORKFLOW_PATH: ".github/workflows/pack-ae27d2d-workspace-resolve-arm64.yml"
+
+jobs:
+  workspace-resolve-arm64:
+    name: Exact ae27d2d two workspace-resolution synthetic XCTest only
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && !github.event.forced && github.ref == 'refs/heads/evidence/pack-ae27d2d-workspace-resolve-arm64-once' && github.run_attempt == 1
+    runs-on: macos-26
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require one native hosted runner
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS:$RUNNER_ENVIRONMENT:$(uname -s):$(uname -m)" = true:github-hosted:Darwin:arm64
+          test "$GITHUB_RUN_ATTEMPT:$GITHUB_SHA" = "1:$GITHUB_WORKFLOW_SHA"
+          test -x /usr/bin/sandbox-exec && test -x /usr/bin/swift && test -x /usr/bin/xcrun
+
+      - name: Check out evidence code only
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: evidence
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Check out exact product without an old build
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.PACK_PRODUCT }}
+          path: product
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Bind exact candidate, original sources and trusted evidence
+        run: |
+          set -euo pipefail
+          for item in "evidence:$GITHUB_SHA" "product:$PACK_PRODUCT"; do
+            dir="${item%%:*}"
+            pin="${item#*:}"
+            test -d "$dir" && test ! -L "$dir"
+            test "$(git -C "$dir" rev-parse HEAD)" = "$pin"
+            test -z "$(git -C "$dir" status --porcelain=v1 --untracked-files=all)"
+            if git -C "$dir" config --local --get-regexp '^(credential\.|http\..*\.extraheader$)' >/dev/null; then
+              echo '::error::SOURCE GATE: persistent Git credentials are not allowed'
+              exit 1
+            else
+              test "$?" = 1
+            fi
+          done
+          test "$(git -C evidence show -s --format=%P HEAD)" = "$PACK_PRODUCT"
+          test "$(git -C evidence diff --name-only HEAD^ HEAD)" = "$(printf '%s\n%s' "$PROBE_PATH" "$WORKFLOW_PATH")"
+          test "$(git -C evidence hash-object "$PROBE_PATH")" = e3f9fbd3d4bcd45c91fb138abdfed07f39596df2
+          test "$(git -C product rev-parse 'HEAD^{tree}')" = "$PACK_TREE"
+          test ! -e product/app/.build && test ! -L product/app/.build
+          test "$(git -C product hash-object app/Package.swift)" = 2910f898313680ad012b45a1a24cf7ea16e13f8c
+          test "$(git -C product hash-object app/Sources/PackApp/WorkspaceHistory.swift)" = 9d6a36c0934c22062c656e81af9ca70ec4f6cb5e
+          test "$(git -C product hash-object app/Sources/PackApp/WorkspaceHistoryPanel.swift)" = b1722f65ef9e457255b41a2720895e1f30402546
+          test "$(git -C product hash-object app/Tests/PackCoreTests/WorkspaceCoordinatorTests.swift)" = 188e30dbb3084e872b85cf125450b930e9cccd86
+
+      - name: Compile once and run only the two named cases under the execution fence
+        timeout-minutes: 17
+        run: |
+          set -euo pipefail
+          umask 077
+          py="$(command -v python3)"
+          case "$py" in /*) ;; *) exit 1;; esac
+          test -f "$py" && test -x "$py"
+          SCOPE="$(mktemp -d "$RUNNER_TEMP/pack-ae27d2d-resolve.XXXXXX")"
+          cleanup() {
+            local original=$?
+            trap - EXIT
+            if /bin/rm -rf -- "$SCOPE" >/dev/null 2>&1; then
+              printf 'CLEANUP PASS: removed only the disposable evidence directory.\n'
+            else
+              echo '::error::CLEANUP FAILED: runner evidence directory removal not confirmed.'
+              if [[ "$original" == 0 ]]; then original=1; fi
+            fi
+            exit "$original"
+          }
+          trap cleanup EXIT
+          runner_env=(/usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin
+            GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted RUNNER_TEMP="$RUNNER_TEMP")
+          if [[ -n "${DEVELOPER_DIR:-}" ]]; then runner_env+=(DEVELOPER_DIR="$DEVELOPER_DIR"); fi
+          if [[ -n "${RUNNER_TRACKING_ID:-}" ]]; then runner_env+=(RUNNER_TRACKING_ID="$RUNNER_TRACKING_ID"); fi
+          "${runner_env[@]}" "$py" -I -B "$GITHUB_WORKSPACE/evidence/$PROBE_PATH" "$GITHUB_WORKSPACE/product" "$SCOPE"
+          printf '%s\n' 'Scope: two named workspace-resolution tests only. No App launch, window interaction, Freefall, provider, external engine, packaging, upload or full suite.'
