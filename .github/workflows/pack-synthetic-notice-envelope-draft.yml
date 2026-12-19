@@ -1,0 +1,28 @@
+name: Draft synthetic Pack notice envelope
+on:
+  push:
+    branches: ['draft/pack-synthetic-notice-envelope-0110']
+permissions:
+  contents: read
+jobs:
+  synthetic-notices:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Test only generated harmless fixtures in an isolated network namespace
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD^ | grep -Fx 0110cdce186495bf8d141f1d40155e7058cb8abe
+          python="$(command -v python3)"
+          sudo -n unshare --net -- "$python" -I -B -c '
+          import pathlib, runpy, sys
+          assert set(p.name for p in pathlib.Path("/sys/class/net").iterdir()) == {"lo"}
+          assert pathlib.Path("/sys/class/net/lo/operstate").read_text().strip() == "down"
+          print("PASS synthetic execution network namespace: only loopback, down", flush=True)
+          runpy.run_path(sys.argv.pop(1), run_name="__main__")
+          ' "installer/test_synthetic_notice_envelope.py"
