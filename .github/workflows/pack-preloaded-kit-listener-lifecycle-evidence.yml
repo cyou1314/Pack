@@ -1,0 +1,164 @@
+name: Pack warm Hub listener lifecycle for exact preloaded kit
+on:
+  push:
+    branches: ["evidence/pack-preloaded-kit-listener-lifecycle-once"]
+    paths:
+      - installer/build_trial_candidate.py
+      - installer/Start-Pack-Candidate.command.in
+      - installer/test_build_trial_candidate.py
+      - .github/workflows/pack-preloaded-kit-listener-lifecycle-evidence.yml
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  assembly:
+    if: github.run_attempt == 1 && github.repository == 'cyou1314/Pack' && github.ref == 'refs/heads/evidence/pack-preloaded-kit-listener-lifecycle-once'
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            installer
+            app/trial-launch.py
+          sparse-checkout-cone-mode: false
+      - name: Test inert inputs and record arguments with a shell stub
+        run: |
+          set -euo pipefail
+          [[ "$(/usr/bin/uname -m)" == arm64 ]]
+          py="$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3.12"
+          [[ -x "$py" ]]
+          echo "BUILD_PY=$py" >> "$GITHUB_ENV"
+          "$py" -I -B installer/test_build_trial_candidate.py Inputs
+      - name: Fetch exact original trial artifact for this job only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          work="$(/usr/bin/mktemp -d "$RUNNER_TEMP/pack-assembly.XXXXXXXX")"
+          gh api -X GET repos/cyou1314/Pack/actions/artifacts/17214277869/zip > "$work/input.zip"
+          echo "PACK_ORIGINAL_ARTIFACT=$work/input.zip" >> "$GITHUB_ENV"
+          echo "PACK_STATIC_CANDIDATE=$work/已搬迁 Pack 试用" >> "$GITHUB_ENV"
+      - name: Assemble in scratch space and statically inspect after relocation
+        run: |
+          set -euo pipefail
+          stage="$(/usr/bin/dirname "$PACK_ORIGINAL_ARTIFACT")/含 空格"
+          /bin/mkdir "$stage"
+          "$BUILD_PY" -I -B installer/build_trial_candidate.py "$PACK_ORIGINAL_ARTIFACT" "$stage/Pack 内测"
+          /bin/mv "$stage/Pack 内测" "$PACK_STATIC_CANDIDATE"
+          /bin/rmdir "$stage"
+          "$BUILD_PY" -I -B installer/test_build_trial_candidate.py CandidateInspection
+      - name: Exercise the actual candidate entry under a clean shell without network
+        run: |
+          set -euo pipefail
+          stage="$(/usr/bin/dirname "$PACK_ORIGINAL_ARTIFACT")"
+          /bin/mkdir -m 700 "$stage/empty-home" "$stage/temp"
+          clean=(/usr/bin/env -i "HOME=$stage/empty-home" "TMPDIR=$stage/temp" PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_CTYPE=UTF-8)
+          offline=(/usr/bin/sandbox-exec -p '(version 1) (allow default) (deny network*)')
+          entry="$PACK_STATIC_CANDIDATE/Start-Pack-Trial.command"
+          [[ -x "$entry" ]]
+          "${clean[@]}" "${offline[@]}" "$entry" --check > "$stage/valid.out" 2>&1
+          /usr/bin/grep -F '试用包校验通过。' "$stage/valid.out"
+          [[ ! -e "$PACK_STATIC_CANDIDATE/.trial-runtime" && ! -e "$PACK_STATIC_CANDIDATE/Pack-Trial" ]]
+          echo 'EXACT_CANDIDATE_ENTRY_PASS: real relocated candidate command verified real app bundle and preloaded dependencies'
+          /usr/bin/ditto "$PACK_STATIC_CANDIDATE" "$stage/tampered"
+          changed="$stage/tampered/trial-launch.py"
+          /bin/chmod u+w "$changed"
+          printf '\n# fixture-only alteration\n' >> "$changed"
+          if "${clean[@]}" "${offline[@]}" "$stage/tampered/Start-Pack-Trial.command" --check > "$stage/tampered.out" 2>&1; then
+            echo 'INVALID_CANDIDATE_UNEXPECTEDLY_ACCEPTED'; exit 1
+          fi
+          /usr/bin/grep -F '随包运行时或启动文件校验失败' "$stage/tampered.out"
+          [[ ! -e "$stage/tampered/.trial-runtime" && ! -e "$stage/tampered/Pack-Trial" ]]
+          echo 'EXACT_CANDIDATE_TAMPER_REFUSED: changed launcher rejected before workspace or venv creation'
+          echo 'SCOPE: real --check entry only; no Hub or App startup, Finder, signing, or upload.'
+
+      - name: Start and stop the real packaged Hub twice with outbound denied
+        run: |
+          set -euo pipefail
+          w="$(/usr/bin/dirname "$PACK_ORIGINAL_ARTIFACT")"
+          kit="$PACK_STATIC_CANDIDATE"
+          /bin/mkdir -m 700 "$w/fence-home" "$w/fence-tmp" "$w/synthetic-warm"
+          env -i HOME="$w/fence-home" TMPDIR="$w/fence-tmp" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+            "$BUILD_PY" -I -B - "$kit" "$w" <<'PY'
+          import socket, subprocess, sys
+          from pathlib import Path
+          kit, work = (Path(x).resolve(strict=True) for x in sys.argv[1:])
+          fenced = ["/usr/bin/sandbox-exec", "-p", "(version 1) (allow default) (deny network-outbound)"]
+          py = str(kit / "PythonRuntime/bin/python3.12")
+          with socket.socket() as canary:
+              canary.bind(("127.0.0.1", 0))
+              canary.listen(1)
+              subprocess.run([*fenced, py, "-I", "-B", "-c", """
+          import errno, socket, sys
+          with socket.socket() as outgoing:
+              try:
+                  outgoing.connect(("127.0.0.1", int(sys.argv[1])))
+              except OSError as e:
+                  if e.errno not in (errno.EPERM, errno.EACCES):
+                      raise
+              else:
+                  raise SystemExit("FENCE_OUTBOUND_CANARY_UNEXPECTEDLY_CONNECTED")
+          with socket.socket() as listener:
+              listener.bind(("127.0.0.1", 0))
+              listener.listen(1)
+          print("FENCE_PASS: owned outbound denied; loopback bind/listen allowed")
+          """, str(canary.getsockname()[1])], check=True)
+          code = """
+          import json, os, runpy, sqlite3, subprocess, sys
+          from contextlib import closing
+          from pathlib import Path
+          kit, work = (Path(x).resolve(strict=True) for x in sys.argv[1:])
+          workspace = work / "synthetic-warm"
+          os.umask(0o077)
+          sys.path.insert(0, str(kit / "Hub"))
+          trial = runpy.run_path(str(kit / "Hub/mac-trial.py"))
+          launch = runpy.run_path(str(kit / "trial-launch.py"))
+          actual = launch["preloaded_hub_python"](kit)
+          revision = (kit / "Hub/SOURCE-REVISION").read_text().strip()
+          trial["initialize_hub"](workspace)
+          token = (workspace / ".dispatcher_token").read_text().strip()
+          for key, content in {
+              "MARKER": revision,
+              "INSTANCE_ID": "c1" * 16,
+              "LAYOUT": "1",
+              "CONFIG": json.dumps({"hubUrl": trial["URL"], "token": token})
+          }.items():
+              trial["write_new"](workspace / trial[key], content + "\\n")
+          del token
+          def listeners():
+              query = subprocess.run(["/usr/sbin/lsof", "-nP", "-iTCP:8794", "-sTCP:LISTEN", "-Fpn"],
+                                     text=True, capture_output=True)
+              if query.returncode not in (0, 1):
+                  raise RuntimeError("Cannot audit the Hub listener")
+              return query.stdout.splitlines()
+          if listeners():
+              raise SystemExit("UNOWNED_8794_IN_USE")
+          pids = set()
+          for phase in (1, 2):
+              try:
+                  with launch["running_hub"](actual, kit / "Hub", workspace, work / f"hub-{phase}.log"):
+                      bound = listeners()
+                      found = [x[1:] for x in bound if x.startswith("p")]
+                      assert [x for x in bound if x.startswith("n")] == ["n127.0.0.1:8794"]
+                      assert len(found) == 1 and found[0] not in pids
+                      cmd = subprocess.check_output(["/bin/ps", "-ww", "-p", found[0], "-o", "command="], text=True)
+                      assert str(actual) in cmd and str(workspace) in cmd
+                      pids.add(found[0])
+                      print("PACKAGED_HUB_LISTENED", phase, flush=True)
+              except (AssertionError, RuntimeError, OSError) as e:
+                  print("PACKAGED_HUB_FIXTURE_STOP", phase, type(e).__name__, flush=True)
+                  raise
+              assert not listeners()
+              with closing(sqlite3.connect((workspace / "pack.db").as_uri() + "?mode=ro", uri=True)) as db:
+                  assert db.execute("PRAGMA quick_check").fetchone() == ("ok",)
+              assert trial["validate_workspace"](workspace, revision) == "c1" * 16
+              print("PACKAGED_HUB_STOPPED", phase, flush=True)
+          print("PACKAGED_HUB_LIFECYCLE_PASS: two real child processes, fixed loopback only, normal launcher teardown")
+          """
+          subprocess.run([*fenced, py, "-I", "-B", "-c", code, str(kit), str(work)], check=True)
+          PY
+          echo 'SCOPE: pre-seeded synthetic warm Hub only; no HTTP client, clean Finder provisioning, App, accounts, or artifact upload.'
