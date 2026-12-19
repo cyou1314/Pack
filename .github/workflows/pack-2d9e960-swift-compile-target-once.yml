@@ -1,0 +1,41 @@
+name: Pack Swift rollback test target compile witness
+on:
+  push:
+    branches: [evidence/pack-2d9e960-swift-compile-target-once]
+permissions:
+  contents: read
+jobs:
+  compile:
+    if: github.run_attempt == 1
+    runs-on: macos-26
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Check the exact compile inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD^)" = 2d9e960f0d592400aec59b39c5233192a7c6a5d0
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/pack-2d9e960-swift-compile-target-once.yml
+          test "$(git rev-parse HEAD:app/Package.swift)" = 2910f898313680ad012b45a1a24cf7ea16e13f8c
+          test "$(git rev-parse HEAD:app/Tests/PackCoreTests/AgentExtensionHubReceiptIntegrationTests.swift)" = 19444f86a62420a4f8a6f5707e033dcb7b77dc27
+          test "$(git rev-parse HEAD:hub/test_swift_extension_rollback_coordinator.py)" = 77349b6c82e6fc196ed7e2fbce3c507464e8ba83
+      - name: Compile the Swift test target only; do not run it
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$(/usr/bin/mktemp -d "$RUNNER_TEMP/pack-compile.XXXXXXXX")"
+          /bin/mkdir -m 700 "$stage/home" "$stage/tmp" "$stage/build"
+          if ! /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$stage/home" CFFIXED_USER_HOME="$stage/home" TMPDIR="$stage/tmp" LC_ALL=C \
+             /usr/bin/swift build --package-path "$GITHUB_WORKSPACE/app" --scratch-path "$stage/build" --target PackCoreTests >"$stage/result.log" 2>&1; then
+            # Report source location only, not raw log data or machine paths.
+            /usr/bin/sed -nE 's#^.*/app/((Sources|Tests)/[^:]+\.swift:[0-9]+:[0-9]+): error:.*$#SWIFT SOURCE ERROR \1#p' "$stage/result.log" | /usr/bin/head -25 || true
+            echo '::error::TEST_TARGET_COMPILE_FAILED'
+            exit 1
+          fi
+          witness="$(/usr/bin/find "$stage/build" -type f -name 'AgentExtensionHubReceiptIntegrationTests.swift.o' -print -quit)"
+          test -s "$witness"
+          echo 'PASS: exact Swift rollback test object compiled; no XCTest or Hub execution.'
