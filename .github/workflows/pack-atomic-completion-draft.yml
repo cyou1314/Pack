@@ -1,0 +1,62 @@
+name: Draft Pack atomic media completion
+on:
+  push:
+    branches: ['draft/pack-media-atomic-completion-0110']
+permissions:
+  contents: read
+jobs:
+  atomic-repair:
+    runs-on: macos-26
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Build test targets
+        run: |
+          set -eu
+          git rev-parse HEAD^ | grep -Fx 0110cdce186495bf8d141f1d40155e7058cb8abe
+          swift build --build-tests --package-path app
+      - name: Verify strict network deny and verify scoped repair and prior reserve protections
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="$(swift build --show-bin-path --package-path app)"
+          bundle="$bin/PackAppPackageTests.xctest"
+          test -d "$bundle"
+          python - "$bundle" <<'PY' | tee "$RUNNER_TEMP/pack-marker-repair.log"
+          import errno, os, socket, subprocess, sys
+          # This witness targets only an owned, nonaccepting listener. The
+          # sandboxed witness must prove the exact route is denied first.
+          with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+              listener.bind(("127.0.0.1", 0))
+              listener.listen(1)
+              profile = "(version 1)(allow default)(deny network*)"
+              sandbox = ["/usr/bin/sandbox-exec", "-p", profile]
+              witness = """import errno, socket, sys
+          with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+              s.settimeout(2)
+              try:
+                  s.connect(("127.0.0.1", int(sys.argv[1])))
+              except OSError as e:
+                  if e.errno not in {errno.EACCES, errno.EPERM}:
+                      raise
+              else:
+                  raise SystemExit("FAIL loopback network access unexpectedly permitted")
+          print("PASS sandbox denied TCP to owned witness")
+          """
+              subprocess.run(sandbox + [sys.executable, "-c", witness, str(listener.getsockname()[1])],
+                             check=True, timeout=10)
+          env = os.environ.copy()
+          for method in ("testCompletionMarkerRepairOnlyAfterScopedReadback",
+                         "testMediaCommitWaitsForVisibleCatalogAndRechecksWithoutPosting",
+                         "testUncertainRootDoesNotTurnIntoAResumableUploadWhenNothingArrived"):
+              subprocess.run(sandbox + ["/usr/bin/xcrun", "xctest", "-XCTest",
+                             "PackCoreTests.WorkspaceMediaBackupControllerTests/" + method,
+                             sys.argv[1]], check=True, timeout=140, env=env)
+          PY
+          grep -Fx "PASS scoped completion marker repair: blocked until read-back, unsafe states held, four unchanged objects, zero repeat uploads" "$RUNNER_TEMP/pack-marker-repair.log"

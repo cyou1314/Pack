@@ -240,6 +240,181 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         print("PASS Drive pagination: incomplete search, duplicate ID, cursor cycles and empty-page budget held; separate physical records retained")
     }
 
+
+    func testCompletionMarkerRepairOnlyAfterScopedReadback() async throws {
+        let fm = FileManager.default
+        let root = try directory(fm.temporaryDirectory, UUID().uuidString)
+        addTeardownBlock { try fm.removeItem(at: root) }
+        let trial = try directory(root, "source")
+        let stash = trial.appendingPathComponent("media", isDirectory: true)
+        let cloud = try DriveFixture(root.appendingPathComponent("appData"))
+        let space = UUID()
+        let input = root.appendingPathComponent("opaque.mp4")
+        try Data(repeating: 42, count: 160).write(to: input, options: .withoutOverwriting)
+        func reopen(subject: String = "fixture-account") -> WorkspaceMediaBackupController {
+            WorkspaceMediaBackupController(files: cloud.client(subject: subject), origin: space,
+                root: stash, trial: trial, checkContent: { _, _ in })
+        }
+        let controller = reopen()
+        let id = try await controller.prepare(controller.review([input]))
+        let backup = try await controller.resumeAndList(id)
+        XCTAssertEqual(backup.visible, [backup.item])
+        XCTAssertEqual(cloud.posts, 4)
+        XCTAssertEqual(cloud.allocations, 1)
+        let folder = stash.appendingPathComponent(id.uuidString, isDirectory: true)
+        let complete = folder.appendingPathComponent("completed")
+        let stop = folder.appendingPathComponent("catalog-attempt")
+        XCTAssertEqual(try Data(contentsOf: complete), Data("confirmed".utf8))
+        XCTAssertEqual(try Data(contentsOf: stop), Data("v1".utf8))
+        XCTAssertNil(controller.pendingWork().warning)
+
+        func remoteSnapshot() throws -> [String: String] {
+            let contents = try fm.contentsOfDirectory(at: cloud.folder, includingPropertiesForKeys: nil)
+            return try Dictionary(uniqueKeysWithValues: contents.map {
+                let bytes = try Data(contentsOf: $0)
+                return ($0.lastPathComponent, SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined())
+            })
+        }
+        let objects = try remoteSnapshot()
+        XCTAssertEqual(objects.count, 4)
+        // Deterministic fixture state representing a prefix left by a short
+        // write to the *owned* marker. No ENOSPC or remote failure is injected.
+        do {
+            let handle = try FileHandle(forWritingTo: complete)
+            defer { try? handle.close() }
+            try handle.truncate(atOffset: 4)
+            try handle.synchronize()
+        }
+        XCTAssertEqual(try Data(contentsOf: complete), Data("conf".utf8))
+
+        let restarted = reopen()
+        func assertHeld(_ controller: WorkspaceMediaBackupController, offersVerify: Bool) throws {
+            let work = controller.pendingWork()
+            XCTAssertTrue(work.uncertain)
+            XCTAssertFalse(work.allowsNewPlan)
+            XCTAssertNotNil(work.warning)
+            XCTAssertEqual(work.actions.map(\.id), offersVerify ? [id] : [])
+            XCTAssertEqual(work.verificationCount, offersVerify ? 1 : 0)
+            XCTAssertEqual(work.resumableCount, 0)
+            XCTAssertThrowsError(try controller.pendingPlans()) {
+                guard case WorkspaceIssue.unavailable = $0 else { return XCTFail("Unexpected pending failure") }
+            }
+        }
+        func rejectBeforeReads(_ controller: WorkspaceMediaBackupController) async throws {
+            let before = cloud.objectReads
+            do {
+                _ = try await controller.resumeAndList(id)
+                XCTFail("Invalid marker or scope must fail closed")
+            } catch WorkspaceIssue.invalid {}
+            XCTAssertEqual(cloud.objectReads, before)
+        }
+        func replaceMarker(with data: Data) throws {
+            try fm.removeItem(at: complete)
+            XCTAssertTrue(fm.createFile(atPath: complete.path, contents: data,
+                                        attributes: [.posixPermissions: 0o600]))
+        }
+        try assertHeld(restarted, offersVerify: true)
+        do {
+            _ = try await restarted.prepare(restarted.review([input]))
+            XCTFail("Truncated marker must block new plans pending read-back")
+        } catch WorkspaceIssue.unavailable {}
+        let listed = try await restarted.list()
+        XCTAssertEqual(listed, [backup.item])
+        try assertHeld(reopen(subject: "different-fixture-subject"), offersVerify: false)
+        try await rejectBeforeReads(reopen(subject: "different-fixture-subject"))
+
+        try replaceMarker(with: Data("junk".utf8))
+        try assertHeld(restarted, offersVerify: false)
+        try await rejectBeforeReads(restarted)
+        try fm.removeItem(at: complete)
+        let linkTarget = root.appendingPathComponent("not-a-marker")
+        XCTAssertTrue(fm.createFile(atPath: linkTarget.path, contents: Data("conf".utf8),
+                                    attributes: [.posixPermissions: 0o600]))
+        try fm.createSymbolicLink(at: complete, withDestinationURL: linkTarget)
+        try assertHeld(restarted, offersVerify: false)
+        try await rejectBeforeReads(restarted)
+        try fm.removeItem(at: complete)
+        try fm.linkItem(at: linkTarget, to: complete)
+        try assertHeld(restarted, offersVerify: false)
+        try await rejectBeforeReads(restarted)
+        XCTAssertEqual(try Data(contentsOf: linkTarget), Data("conf".utf8))
+        try replaceMarker(with: Data("conf".utf8))
+
+        try fm.removeItem(at: stop)
+        try assertHeld(restarted, offersVerify: false)
+        try await rejectBeforeReads(restarted)
+        XCTAssertTrue(fm.createFile(atPath: stop.path, contents: Data("v1".utf8),
+                                    attributes: [.posixPermissions: 0o600]))
+        do {
+            let fd = open(folder.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            guard fd >= 0 else { throw WorkspaceIssue.invalid }
+            defer { close(fd) }
+            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw WorkspaceIssue.occupied }
+            let before = cloud.objectReads
+            do {
+                _ = try await restarted.resumeAndList(id)
+                XCTFail("A second plan writer must not read or repair the marker")
+            } catch WorkspaceIssue.occupied {}
+            XCTAssertEqual(cloud.objectReads, before)
+        }
+
+        // Keep both inodes present to prohibit inode reuse in this witness.
+        let displaced = root.appendingPathComponent("prior-marker")
+        cloud.beforeNextObjectRead = {
+            try fm.moveItem(at: complete, to: displaced)
+            XCTAssertTrue(fm.createFile(atPath: complete.path, contents: Data("conf".utf8),
+                                        attributes: [.posixPermissions: 0o600]))
+        }
+        do {
+            _ = try await restarted.resumeAndList(id)
+            XCTFail("A later identity change, even with identical bytes, invalidates read-back")
+        } catch WorkspaceIssue.invalid {}
+        XCTAssertEqual(try Data(contentsOf: complete), Data("conf".utf8))
+        try assertHeld(restarted, offersVerify: true)
+
+        // Remote objects missing after approval still cannot cause any POST or repair.
+        let away = root.appendingPathComponent("held-catalog")
+        let catalog = cloud.folder.appendingPathComponent(backup.item.id)
+        try fm.moveItem(at: catalog, to: away)
+        do {
+            _ = try await restarted.resumeAndList(id)
+            XCTFail("Missing catalog must remain held")
+        } catch WorkspaceIssue.unavailable {}
+        try fm.moveItem(at: away, to: catalog)
+        XCTAssertEqual(try Data(contentsOf: complete), Data("conf".utf8))
+        try assertHeld(restarted, offersVerify: true)
+
+        let reads = cloud.objectReads
+        let recheck = try await restarted.resumeAndList(id, verifyOnly: true)
+        XCTAssertGreaterThan(cloud.objectReads, reads)
+        XCTAssertEqual(recheck.item, backup.item)
+        XCTAssertEqual(recheck.visible, [backup.item])
+        XCTAssertEqual(try Data(contentsOf: complete), Data("confirmed".utf8))
+        XCTAssertEqual(try Data(contentsOf: stop), Data("v1".utf8))
+        XCTAssertTrue(reopen().pendingWork().allowsNewPlan)
+        XCTAssertTrue(reopen().pendingWork().actions.isEmpty)
+        let guardFile = folder.appendingPathComponent("completion-commit")
+        XCTAssertFalse(fm.fileExists(atPath: guardFile.path))
+
+        // Synthetic interrupted commit state after terminal rename but before
+        // durable completion: valid terminal bytes are not enough to unblock.
+        // This seeds on-disk evidence; it is not a real failed fsync injection.
+        XCTAssertTrue(fm.createFile(atPath: guardFile.path, contents: Data(),
+                                    attributes: [.posixPermissions: 0o600]))
+        try assertHeld(reopen(), offersVerify: true)
+        let again = try await reopen().resumeAndList(id)
+        XCTAssertEqual(again.item, backup.item)
+        XCTAssertFalse(fm.fileExists(atPath: guardFile.path))
+        XCTAssertTrue(reopen().pendingWork().allowsNewPlan)
+        XCTAssertEqual(try Data(contentsOf: complete), Data("confirmed".utf8))
+        XCTAssertEqual(try Data(contentsOf: stop), Data("v1".utf8))
+        XCTAssertEqual(cloud.posts, 4)
+        XCTAssertEqual(cloud.creates, 4)
+        XCTAssertEqual(cloud.allocations, 1)
+        XCTAssertEqual(try remoteSnapshot(), objects)
+        print("PASS scoped completion marker repair: blocked until read-back, unsafe states held, four unchanged objects, zero repeat uploads")
+    }
+
     func testMediaCommitWaitsForVisibleCatalogAndRechecksWithoutPosting() async throws {
         let fm = FileManager.default
         let root = try directory(fm.temporaryDirectory, UUID().uuidString)
