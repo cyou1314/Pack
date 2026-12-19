@@ -1,0 +1,57 @@
+name: Pack relocated ARM64 preloaded diagnostic only
+on:
+  push:
+    branches: ["draft/pack-doctor-recheck-df3ee83"]
+    paths:
+      - .github/scripts/pack_doctor_recheck.py
+      - .github/workflows/pack-actual-doctor-draft.yml
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  assembly:
+    if: github.run_attempt == 1 && github.repository == 'cyou1314/Pack' && github.ref == 'refs/heads/draft/pack-doctor-recheck-df3ee83'
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            installer
+            app/trial-launch.py
+            .github/scripts/pack_listener_audit.py
+            .github/scripts/pack_doctor_recheck.py
+          sparse-checkout-cone-mode: false
+      - name: Select native build interpreter
+        run: |
+          set -euo pipefail
+          [[ "$(/usr/bin/uname -m)" == arm64 ]]
+          py="$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3.12"
+          [[ -x "$py" ]]
+          echo "BUILD_PY=$py" >> "$GITHUB_ENV"
+      - name: Fetch exact original trial artifact for this job only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          work="$(/usr/bin/mktemp -d "$RUNNER_TEMP/pack-assembly.XXXXXXXX")"
+          gh api -X GET repos/cyou1314/Pack/actions/artifacts/17214277869/zip > "$work/input.zip"
+          echo "PACK_ORIGINAL_ARTIFACT=$work/input.zip" >> "$GITHUB_ENV"
+          echo "PACK_STATIC_CANDIDATE=$work/已搬迁 Pack 试用" >> "$GITHUB_ENV"
+      - name: Assemble in scratch space and statically inspect after relocation
+        run: |
+          set -euo pipefail
+          stage="$(/usr/bin/dirname "$PACK_ORIGINAL_ARTIFACT")/含 空格"
+          /bin/mkdir "$stage"
+          "$BUILD_PY" -I -B installer/build_trial_candidate.py "$PACK_ORIGINAL_ARTIFACT" "$stage/Pack 内测"
+          /bin/mv "$stage/Pack 内测" "$PACK_STATIC_CANDIDATE"
+          /bin/rmdir "$stage"
+          "$BUILD_PY" -I -B installer/test_build_trial_candidate.py CandidateInspection
+      - name: Verify relocated .command --doctor with outbound denied and no trial launch
+        run: |
+          set -euo pipefail
+          /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_CTYPE=UTF-8 \
+            "$BUILD_PY" -I -B .github/scripts/pack_doctor_recheck.py "$PACK_STATIC_CANDIDATE"
