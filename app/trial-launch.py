@@ -251,7 +251,55 @@ def stop_launch(_signal, _frame):
     raise KeyboardInterrupt
 
 
-def doctor(root, scratch):
+def preloaded_hub_python(root):
+    """Use the enclosing candidate's build-time runtime; never repair or fall back."""
+    from importlib.metadata import distributions
+    import sysconfig
+
+    runtime = root / "PythonRuntime"
+    expected = runtime / "bin/python3.12"
+    if (runtime.is_symlink() or not runtime.is_dir()
+            or sys.version_info[:3] != (3, 12, 16)
+            or sys.platform != "darwin" or platform.machine() != "arm64"):
+        raise ValueError("随包 Python 运行时缺失或不匹配，请重新获取候选包。")
+    real = expected.resolve(strict=True)
+    if (not real.is_relative_to(runtime)
+            or Path(sys.executable).resolve(strict=True) != real
+            or Path(sys._base_executable).resolve(strict=True) != real
+            or Path(sys.base_prefix).resolve(strict=True) != runtime
+            or Path(sys.prefix).resolve(strict=True) != runtime):
+        raise ValueError("随包 Python 的解释器或工作路径不匹配。")
+    library = runtime / "lib/python3.12/site-packages"
+    if Path(sysconfig.get_path("purelib")).resolve(strict=True) != library:
+        raise ValueError("随包 Python 的依赖路径不匹配。")
+
+    def canonical(name):
+        return re.sub(r"[-_.]+", "-", name).lower()
+
+    versions = {}
+    for dist in distributions(path=[str(library)]):
+        name = dist.metadata.get("Name")
+        if not name:
+            raise ValueError("随包 Python 的依赖清单无效。")
+        key = canonical(name)
+        if key in versions:
+            raise ValueError("随包 Python 的依赖版本有歧义。")
+        versions[key] = dist.version
+    required = set()
+    for line in (root / "Hub/requirements-trial.lock").read_text(encoding="utf-8").splitlines():
+        entry = line.strip()
+        if not entry or entry.startswith(("#", "--hash=")):
+            continue
+        pin = re.fullmatch(r"([A-Za-z0-9_.-]+)==([^\s;#\\]+)(?:\s+(?:--hash=sha256:[a-f0-9]{64}\s*)*\\?)?", entry)
+        if not pin or versions.get(canonical(pin[1])) != pin[2]:
+            raise ValueError("随包 Python 的预装依赖不匹配，请重新获取候选包。")
+        required.add(canonical(pin[1]))
+    if not {"fastmcp", "pydantic-core", "uvicorn"} <= required:
+        raise ValueError("随包 Python 的预装依赖清单不完整。")
+    return real
+
+
+def doctor(root, scratch, *, preloaded=False):
     """Check the local prerequisites without preparing or opening the trial."""
     unpack_verified(root, scratch)
     print("候选包文件、开发签名及系统版本的结构校验通过；这一步不代表可启动。")
@@ -294,25 +342,29 @@ def doctor(root, scratch):
             probe.bind(("127.0.0.1", 8794))
         except OSError as error:
             raise ValueError("测试端口 8794 不可用。先确认占用它的服务，再重试；诊断不会关闭任何服务。") from error
-    venv = runtime / "venv"
-    stamp = venv / ".pack-requirements-sha256"
-    python = venv / "bin/python"
-    try:
-        check_private_writable_dir(venv, "试用 Python 缓存异常或不可写。")
-        validate_dependency_stamp(stamp)
-        dangling = inspect_venv_bin(venv)
-        ready = (python.is_file() and stamp.is_file()
-                 and stamp.read_text(encoding="utf-8").strip() == dependency_receipt(root / "Hub/requirements-trial.lock"))
-        rebuild_on_start = dangling and not python.exists()
-    except (OSError, ValueError) as error:
-        print("DEPENDENCIES=BLOCKED", file=sys.stderr)
-        raise ValueError("试用 Python 缓存不安全、不兼容或不可读。请保留旧目录，并在新目录中重新解压试用包。") from error
-    print("DEPENDENCIES=READY" if ready else "DEPENDENCIES=INSTALL_ON_START")
-    if rebuild_on_start:
-        print("PYTHON_CACHE=REBUILD_ON_START")
-        print("旧 Python 解释器链接已失效。正常启动时会保留旧缓存，再从试用包新建缓存；诊断不会修改它。")
-    elif not ready:
-        print("正常启动时从试用包安装固定依赖。")
+    if preloaded:
+        preloaded_hub_python(root)
+        print("DEPENDENCIES=PRELOADED")
+    else:
+        venv = runtime / "venv"
+        stamp = venv / ".pack-requirements-sha256"
+        python = venv / "bin/python"
+        try:
+            check_private_writable_dir(venv, "试用 Python 缓存异常或不可写。")
+            validate_dependency_stamp(stamp)
+            dangling = inspect_venv_bin(venv)
+            ready = (python.is_file() and stamp.is_file()
+                     and stamp.read_text(encoding="utf-8").strip() == dependency_receipt(root / "Hub/requirements-trial.lock"))
+            rebuild_on_start = dangling and not python.exists()
+        except (OSError, ValueError) as error:
+            print("DEPENDENCIES=BLOCKED", file=sys.stderr)
+            raise ValueError("试用 Python 缓存不安全、不兼容或不可读。请保留旧目录，并在新目录中重新解压试用包。") from error
+        print("DEPENDENCIES=READY" if ready else "DEPENDENCIES=INSTALL_ON_START")
+        if rebuild_on_start:
+            print("PYTHON_CACHE=REBUILD_ON_START")
+            print("旧 Python 解释器链接已失效。正常启动时会保留旧缓存，再从试用包新建缓存；诊断不会修改它。")
+        elif not ready:
+            print("正常启动时从试用包安装固定依赖。")
     # READY is deliberately local. This diagnostic does not prove a remote
     # coordinator, sign-in, provider reachability, or payment authority.
     print("READINESS_SCOPE=THIS_LOCAL_TRIAL_ONLY")
@@ -352,7 +404,10 @@ def main():
     mode.add_argument("--doctor", action="store_true", help="check readiness without starting or initializing the trial")
     mode.add_argument("--upgrade-from", metavar="PACK_TRIAL", help="prepare and adopt the selected previous trial workspace")
     mode.add_argument("--rollback-upgrade", action="store_true", help="return to the previous workspace before launching this version")
+    parser.add_argument("--preloaded-runtime", action="store_true", help="use verified candidate build-time Python and wheels")
     args = parser.parse_args()
+    if args.preloaded_runtime and (args.upgrade_from or args.rollback_upgrade):
+        parser.error("候选预装运行时不支持试用工作区迁移。")
     root = Path(__file__).resolve().parent
     os.umask(0o077)
     try:
@@ -360,8 +415,9 @@ def main():
             raise ValueError("请用 Python 3.12 启动此试用包。")
         with tempfile.TemporaryDirectory(prefix="pack-trial-verify-") as directory:
             if args.doctor:
-                return doctor(root, Path(directory))
+                return doctor(root, Path(directory), preloaded=args.preloaded_runtime)
             verified = unpack_verified(root, Path(directory))
+            bundled = preloaded_hub_python(root) if args.preloaded_runtime else None
             if args.check:
                 print("试用包校验通过。")
                 return 0
@@ -396,7 +452,7 @@ def main():
                         return 0
                     if link:
                         upgrade["check_switched"](workspace, revision, link, hub)
-                    python = hub_python(runtime, root / "Hub/requirements-trial.lock")
+                    python = bundled if bundled is not None else hub_python(runtime, root / "Hub/requirements-trial.lock")
                     app = runtime_app(verified, runtime)
                     link = upgrade["mark_starting"](workspace, runtime, revision, link, hub)
                     launch(python, root / "Hub", workspace, app, runtime,
