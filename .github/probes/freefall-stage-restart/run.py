@@ -2,6 +2,8 @@
 import os
 from pathlib import Path
 import re
+import select
+import socket
 import stat
 import subprocess
 import sys
@@ -61,6 +63,67 @@ def snapshot(apps_fd, stage_fd):
             "STAGE_STILL_AT_ORIGINAL_PATH")
     return (identity(os.fstat(apps_fd)), identity(os.fstat(stage_fd)), identity(st), data)
 
+WITNESS = """
+import errno, socket, subprocess, sys
+from pathlib import Path
+try:
+    if sys.argv[1] == "socket":
+        with socket.create_connection(("127.0.0.1", int(sys.argv[2])), timeout=1) as client:
+            client.sendall(b"pack-owned-witness")
+    elif sys.argv[1] == "write":
+        Path(sys.argv[2]).write_bytes(b"plain write control")
+    elif sys.argv[1] == "execute":
+        subprocess.run([sys.argv[2]], check=True, timeout=1)
+    else:
+        raise SystemExit(91)
+except PermissionError as exc:
+    raise SystemExit(51 if exc.errno in (errno.EPERM, errno.EACCES) else 91)
+except (OSError, subprocess.SubprocessError):
+    raise SystemExit(91)
+"""
+
+def runtime_witness(root, home, tmp, profile, outside):
+    """Obtain paired denial evidence before any XCTest process starts."""
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "CFFIXED_USER_HOME": str(home),
+           "TMPDIR": str(tmp), "LANG": "en_US.UTF-8"}
+    prefix = ["/usr/bin/sandbox-exec", "-D", f"ROOT={root}", "-f", str(profile)]
+    def check(label, param, arm, expected):
+        args = arm + [sys.executable, "-I", "-S", "-B", "-c", WITNESS, label, str(param)]
+        r = subprocess.run(args, cwd=root, env=env, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+                           close_fds=True)
+        require(r.returncode == expected, f"RUNTIME_FENCE_{label}_{expected}")
+    inside = tmp / "inside-write-control"
+    check("write", inside, prefix, 0)
+    require(inside.read_bytes() == b"plain write control", "INSIDE_WRITE_CONTROL")
+    writable = outside / "write-control"
+    check("write", writable, [], 0)
+    require(writable.read_bytes() == b"plain write control", "WRITE_CONTROL")
+    writable.write_bytes(b"must remain")
+    check("write", writable, prefix, 51)
+    require(writable.read_bytes() == b"must remain", "WRITE_FENCE")
+    executable = outside / "PackApp"
+    executable.write_bytes(b"#!/bin/sh\nexit 0\n")
+    executable.chmod(0o700)
+    check("execute", executable, [], 0)
+    check("execute", executable, prefix, 51)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        check("socket", port, [], 0)
+        listener.settimeout(1)
+        conn, peer = listener.accept()
+        with conn:
+            conn.settimeout(1)
+            with conn.makefile("rb") as stream:
+                require(peer[0] == "127.0.0.1" and stream.read(32) == b"pack-owned-witness",
+                        "OWNED_SOCKET_CONTROL")
+        check("socket", port, prefix, 51)
+        require(not select.select([listener], [], [], 0.15)[0], "SOCKET_FENCE")
+    require(profile.read_bytes() == PROFILE.encode("ascii"), "IMMUTABLE_PROFILE")
+    print("PASS runtime fence: owned socket, outside write and inert executable explicitly denied", flush=True)
+
 def run_case(xctest, bundle, root, home, tmp, profile, phase):
     env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "CFFIXED_USER_HOME": str(home),
            "TMPDIR": str(tmp), "LANG": "en_US.UTF-8", "PACK_TEST_FREEFALL_STAGE_RESTART": "1",
@@ -87,7 +150,8 @@ def main():
             and bundle.is_relative_to(container) and bundle.name == "PackAppPackageTests.xctest"
             and bundle.is_dir(), "PINNED_TEST_INPUTS")
     os.umask(0o077)
-    with tempfile.TemporaryDirectory(prefix="pack-freefall-restart-", dir=container) as temp:
+    with tempfile.TemporaryDirectory(prefix="pack-freefall-restart-", dir=container) as temp, \
+            tempfile.TemporaryDirectory(prefix="pack-freefall-fence-", dir=container) as fence:
         root = Path(temp).resolve(strict=True)
         home, scratch = root / "fake-home", root / "tmp"
         for path in (home, scratch):
@@ -103,8 +167,11 @@ def main():
             for phase in ("seed", "inspect"):
                 write_once(root_fd, phase + ".boot",
                            f"v1 {phase} {rs.st_dev} {rs.st_ino} {hs.st_dev} {hs.st_ino}\n".encode("ascii"))
-            write_once(root_fd, "witness.sb", PROFILE.encode("ascii"))
-            profile = root / "witness.sb"
+            outside = Path(fence).resolve(strict=True)
+            fence_fd = hold(outside)
+            write_once(fence_fd, "witness.sb", PROFILE.encode("ascii"))
+            profile = outside / "witness.sb"
+            runtime_witness(root, home, scratch, profile, outside)
             run_case(xctest, bundle, root, home, scratch, profile, "seed")
             require(os.listdir(home_fd) == ["Applications"], "SEED_HOME_ENTRIES")
             apps_fd = hold("Applications", home_fd)
@@ -115,11 +182,20 @@ def main():
             require(os.listdir(stage_fd) == [], "EMPTY_STAGE")
             write_once(stage_fd, "sentinel.txt", SENTINEL)
             before = snapshot(apps_fd, stage_fd)
+            witness_fd = os.open("sentinel.txt", FILE, dir_fd=stage_fd)
+            fds.append(witness_fd)
+            require(identity(os.fstat(witness_fd)) == before[2], "HELD_SENTINEL_MATCHES")
+            require(profile.read_bytes() == PROFILE.encode("ascii"), "IMMUTABLE_PROFILE")
             run_case(xctest, bundle, root, home, scratch, profile, "inspect")
             require(identity(os.fstat(apps_fd)) == identity(os.stat("Applications", dir_fd=home_fd,
                                                                     follow_symlinks=False)),
                     "APPLICATIONS_STILL_AT_ORIGINAL_PATH")
-            require(os.listdir(home_fd) == ["Applications"] and snapshot(apps_fd, stage_fd) == before, "PRESERVED_STAGE")
+            require(identity(os.fstat(home_fd)) == identity(os.stat("fake-home", dir_fd=root_fd,
+                                                                    follow_symlinks=False))
+                    and identity(os.lstat(root)) == identity(os.fstat(root_fd)), "HELD_ROOT_AND_HOME_MATCH")
+            require(os.listdir(home_fd) == ["Applications"] and snapshot(apps_fd, stage_fd) == before
+                    and identity(os.fstat(witness_fd)) == before[2]
+                    and profile.read_bytes() == PROFILE.encode("ascii"), "PRESERVED_STAGE")
         finally:
             for fd in reversed(fds):
                 os.close(fd)
