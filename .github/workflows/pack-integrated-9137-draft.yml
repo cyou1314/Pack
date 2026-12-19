@@ -1,0 +1,212 @@
+name: Pack 9137cea8 integrated candidate acceptance
+on:
+  push:
+    branches: ["draft/pack-integrated-9137cea8"]
+    paths:
+      - .github/scripts/pack_integrated_candidate.py
+      - .github/workflows/pack-integrated-9137-draft.yml
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  integrated-arm64:
+    if: github.repository == 'cyou1314/Pack' && github.ref == 'refs/heads/draft/pack-integrated-9137cea8'
+    runs-on: macos-26
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            installer
+            app/trial-launch.py
+            .github/scripts
+          sparse-checkout-cone-mode: false
+      - name: Configuration and original trial input
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$(/usr/bin/uname -m)" == arm64 ]]
+          [[ "$(git hash-object .github/scripts/pack_candidate_zip.py)" == cbf6ba585348043686944c24d3b45645e3c39619 ]]
+          [[ "$(git hash-object .github/scripts/pack_doctor_recheck.py)" == 3c088347174b6138d2b7ffd2f7e3e885f3e3ee07 ]]
+          py="$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3.12"
+          [[ -x "$py" ]]
+          work="$(/usr/bin/mktemp -d "$RUNNER_TEMP/pack-local.XXXXXXXX")"
+          gh api -X GET repos/cyou1314/Pack/actions/artifacts/17214277869/zip > "$work/trial.zip"
+          echo "BUILD_PY=$py" >> "$GITHUB_ENV"
+          echo "WORK=$work" >> "$GITHUB_ENV"
+      - name: Stage and verify pinned local inputs before isolation
+        run: |
+          set -euo pipefail
+          "$BUILD_PY" -I -B - "$WORK" <<'PY'
+          from pathlib import Path
+          import hashlib, sys
+          from urllib.request import urlopen
+          base = Path(sys.argv[1])
+          url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16%2B20261215-aarch64-apple-darwin-install_only.tar.gz"
+          with urlopen(url, timeout=60) as source:
+              assert source.url.startswith("https://")
+              data = source.read(33554433)
+          assert len(data) <= 33554432 and hashlib.sha256(data).hexdigest() == "8f49cf65aeaf5f9e412ba809c8fd298bdd062e51995dcbe68fc566d70495ead4"
+          assert hashlib.sha256((base / "trial.zip").read_bytes()).hexdigest() == "a9b0debff5ea79889e519ce4322eec98bc092198ca2d1775e6535a15cf49e055"
+          (base / "CPython 预备.tar.gz").write_bytes(data)
+          PY
+          /bin/chmod 400 "$WORK/trial.zip" "$WORK/CPython 预备.tar.gz"
+          /bin/mkdir -m 700 "$WORK/home" "$WORK/temp"
+      - name: Build offline and verify the exact 9137cea8 tree
+        run: |
+          set -euo pipefail
+          /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_CTYPE=UTF-8 \
+            HOME="$WORK/home" TMPDIR="$WORK/temp" \
+            "$BUILD_PY" -I -B .github/scripts/pack_integrated_candidate.py assemble "$WORK"
+      - name: Round-trip the real ZIP and check the relocated entry
+        run: |
+          set -euo pipefail
+          /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_CTYPE=UTF-8 \
+            HOME="$WORK/home" TMPDIR="$WORK/temp" \
+            "$BUILD_PY" -I -B .github/scripts/pack_integrated_candidate.py zip "$WORK"
+      - name: Run all six doctor cases on the relocated package
+        run: |
+          set -euo pipefail
+          /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_CTYPE=UTF-8 \
+            HOME="$WORK/home" TMPDIR="$WORK/temp" \
+            "$BUILD_PY" -I -B .github/scripts/pack_integrated_candidate.py doctor "$WORK"
+      - name: Start and stop the real packaged Hub twice with outbound denied
+        run: |
+          set -euo pipefail
+          w="$WORK"
+          kit="$WORK/另一个 目录/已搬迁 Pack 试用"
+          /bin/mkdir -m 700 "$w/fence-home" "$w/fence-tmp" "$w/synthetic-warm"
+          env -i HOME="$w/fence-home" TMPDIR="$w/fence-tmp" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+            "$BUILD_PY" -I -B - "$kit" "$w" "$PWD/.github/scripts/pack_listener_audit.py" <<'PY'
+          import socket, subprocess, sys
+          from pathlib import Path
+          kit, work, audit_file = (Path(x).resolve(strict=True) for x in sys.argv[1:])
+          fenced = ["/usr/bin/sandbox-exec", "-p", "(version 1) (allow default) (deny network-outbound)"]
+          py = str(kit / "PythonRuntime/bin/python3.12")
+          with socket.socket() as canary:
+              canary.bind(("127.0.0.1", 0))
+              canary.listen(1)
+              subprocess.run([*fenced, py, "-I", "-B", "-c", """
+          import errno, socket, sys
+          with socket.socket() as outgoing:
+              try:
+                  outgoing.connect(("127.0.0.1", int(sys.argv[1])))
+              except OSError as e:
+                  if e.errno not in (errno.EPERM, errno.EACCES):
+                      raise
+              else:
+                  raise SystemExit("FENCE_OUTBOUND_CANARY_UNEXPECTEDLY_CONNECTED")
+          with socket.socket() as listener:
+              listener.bind(("127.0.0.1", 0))
+              listener.listen(1)
+          print("FENCE_PASS: owned outbound denied; loopback bind/listen allowed")
+          """, str(canary.getsockname()[1])], check=True)
+          code = """
+          import contextlib, inspect, json, os, runpy, sqlite3, subprocess, sys
+          from contextlib import closing
+          from pathlib import Path
+          kit, work, audit_file = (Path(x).resolve(strict=True) for x in sys.argv[1:])
+          helper = runpy.run_path(str(audit_file))
+          audit, AuditError = helper["audit"], helper["AuditError"]
+          workspace = work / "synthetic-warm"
+          os.umask(0o077)
+          sys.path.insert(0, str(kit / "Hub"))
+          trial = runpy.run_path(str(kit / "Hub/mac-trial.py"))
+          launch = runpy.run_path(str(kit / "trial-launch.py"))
+          actual = launch["preloaded_hub_python"](kit)
+          revision = (kit / "Hub/SOURCE-REVISION").read_text().strip()
+          trial["initialize_hub"](workspace)
+          token = (workspace / ".dispatcher_token").read_text().strip()
+          for key, content in {
+              "MARKER": revision,
+              "INSTANCE_ID": "c1" * 16,
+              "LAYOUT": "1",
+              "CONFIG": json.dumps({"hubUrl": trial["URL"], "token": token})
+          }.items():
+              trial["write_new"](workspace / trial[key], content + "\\n")
+          del token
+          from types import SimpleNamespace
+          audit("before")
+          db_path = workspace / "pack.db"
+          initial = db_path.stat()
+          assert actual == kit / "PythonRuntime/bin/python3.12"
+          assert Path(sys.executable).resolve(strict=True) == actual
+          expected_argv = [actual, "-B", "-E", "-s", kit / "Hub/mac-trial.py", workspace]
+          pids, started, legacy_calls = set(), [], []
+          def observe_popen(argv, **kwargs):
+              if argv != expected_argv:
+                  raise AuditError("WRONG_BUNDLED_COMMAND")
+              child = subprocess.Popen(argv, **kwargs)
+              started.append(child)
+              return child
+          def legacy_probe(*args, **kwargs):
+              legacy_calls.append(True)
+              raise AuditError("UNEXPECTED_WRAPPER_POPEN")
+
+          # The old probe wrote to the @contextmanager wrapper's namespace.
+          # Compare both lookup sites in the same fenced processes. Only the
+          # generator's observer may forward the exact command to real Popen.
+          wrapped = launch["running_hub"]
+          original = inspect.unwrap(wrapped)
+          wrapper_globals, generator_globals = wrapped.__globals__, original.__globals__
+          assert wrapper_globals is vars(contextlib) and wrapper_globals is not generator_globals
+          assert Path(original.__code__.co_filename).resolve(strict=True) == kit / "trial-launch.py"
+          assert generator_globals["subprocess"] is subprocess
+          assert "subprocess" not in wrapper_globals
+          print("OBSERVER_NAMESPACES wrapper=contextlib generator=trial-launch distinct=1", flush=True)
+          wrapper_globals["subprocess"] = SimpleNamespace(Popen=legacy_probe)
+          generator_globals["subprocess"] = SimpleNamespace(Popen=observe_popen, STDOUT=subprocess.STDOUT)
+          try:
+              for phase in (1, 2):
+                  with wrapped(actual, kit / "Hub", workspace, work / f"hub-{phase}.log"):
+                      print("POPEN_COUNTS", phase, "wrapper", len(legacy_calls),
+                            "generator", len(started), flush=True)
+                      if legacy_calls or len(started) != phase:
+                          raise AuditError("CHILD_CAPTURE_COUNT")
+                      child = started[-1]
+                      if child.args != expected_argv or child.poll() is not None:
+                          raise AuditError("CHILD_COMMAND_OR_LIVENESS")
+                      if child.pid in pids:
+                          raise AuditError("REUSED_CHILD_PID")
+                      audit(f"live-{phase}", child.pid)
+                      if child.poll() is not None:
+                          raise AuditError("CHILD_EXITED_DURING_AUDIT")
+                      pids.add(child.pid)
+                      print("PACKAGED_HUB_LISTENED", phase, "exact_bundled_command=1", flush=True)
+                  if child.poll() is None:
+                      raise AuditError("CHILD_STILL_RUNNING")
+                  audit(f"stopped-{phase}")
+                  assert not db_path.is_symlink()
+                  assert os.path.samestat(initial, db_path.stat())
+                  with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
+                      assert db.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+                      assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+                  assert trial["validate_workspace"](workspace, revision) == "c1" * 16
+                  print("PACKAGED_HUB_STOPPED", phase, "same_db=1 integrity=ok instance=stable", flush=True)
+          except Exception as error:
+              reason = str(error) if isinstance(error, AuditError) else type(error).__name__
+              import traceback
+              location = traceback.extract_tb(error.__traceback__)[-1]
+              print("PACKAGED_HUB_FIXTURE_STOP", reason, location.name, location.lineno, flush=True)
+              raise SystemExit(1) from None
+          finally:
+              generator_globals["subprocess"] = subprocess
+              del wrapper_globals["subprocess"]
+          print("PACKAGED_HUB_LIFECYCLE_PASS: two real child processes, fixed loopback only, normal launcher teardown")
+          """
+          result = subprocess.run([*fenced, py, "-I", "-B", "-c", code, str(kit), str(work), str(audit_file)])
+          if result.returncode != 0:
+              raise SystemExit("FENCED_HUB_TEST_FAILED")
+          PY
+          echo 'SCOPE: pre-seeded synthetic warm Hub only; no HTTP client, clean Finder provisioning, App, accounts, or artifact upload.'
+      - name: Bind the archive and final tree to the same acceptance job
+        run: |
+          set -euo pipefail
+          /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_CTYPE=UTF-8 \
+            HOME="$WORK/home" TMPDIR="$WORK/temp" \
+            "$BUILD_PY" -I -B .github/scripts/pack_integrated_candidate.py receipt "$WORK"
+          echo 'INTEGRATED_9137_PASS exact_tree=1 zip=1 check=1 doctor_cases=6 warm_hub_cycles=2 upload=0'
