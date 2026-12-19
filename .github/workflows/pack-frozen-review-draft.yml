@@ -1,0 +1,26 @@
+name: Draft Pack frozen review restart
+on:
+  push:
+    branches: ['draft/pack-stage3-frozen-review-restart-0110']
+permissions:
+  contents: read
+jobs:
+  restart:
+    runs-on: macos-26
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --disable-pip-version-check -r hub/requirements-ci.txt
+      - name: Verify exact source and isolated round trip
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git show -s --format=%P HEAD || true)" = "0110cdce186495bf8d141f1d40155e7058cb8abe"
+          swift test --package-path app --filter RoomTeamWorkflowRoundTripTests.testLiveHubDraftCheckpointsHandoffAndImmutableReview | tee "$RUNNER_TEMP/pack-review-restart.log"
+          grep -Fx 'PASS frozen review restart: child return and frozen inputs retained; lookup preserved exact dispatch IDs' "$RUNNER_TEMP/pack-review-restart.log"

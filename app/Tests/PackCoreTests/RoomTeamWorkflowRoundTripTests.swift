@@ -454,6 +454,39 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         XCTAssertNil(frozen.reviewWarning)
         XCTAssertEqual(frozen.batch?.map(\.frozenText), [.sameText, .sameText, .sameText, nil])
 
+        // The existing restart covers a pending handoff, before any child
+        // returned. Restart again now, after the reviewer froze their input
+        // but before any revision or final review. Use fresh client objects.
+        let beforeFrozenRestart = try await currentOwner.roomWorkerCall("task_list", ["room": roomName])
+        let beforeTaskIDs = try XCTUnwrap(beforeFrozenRestart["tasks"] as? [[String: Any]])
+            .compactMap { $0["id"] as? Int }.sorted()
+        stop(restarted)
+        let frozenHub = try start(root)
+        defer { stop(frozenHub) }
+        url = try await endpoint(root, process: frozenHub)
+        let reopenedOwner = try client("owner")
+        let reopenedReviewer = try client("checker")
+        let frozenAfterRestart = try await RoomTeamProgress.read(reopenedOwner, room: roomID,
+                                                                  task: reviewID, proof: batchProof)
+        XCTAssertEqual(frozenAfterRestart, frozen)
+        let childAfterRestart = try await RoomTeamProgress.read(reopenedOwner, room: roomID,
+                                                                 task: scriptID, proof: batchProof)
+        XCTAssertEqual(childAfterRestart.progress?.child, .returned)
+        let frozenContext = try await context(reopenedReviewer, reviewID, reviewerToken)
+        let exactInputs = try XCTUnwrap(frozenContext["review_inputs"] as? [[String: Any]])
+        XCTAssertEqual(exactInputs.compactMap { $0["task_id"] as? Int }, Array(ids.prefix(3)))
+        XCTAssertEqual(exactInputs.compactMap { $0["excerpt"] as? String }, expectedExcerpts)
+        let restartProof = try XCTUnwrap(RoomTeamDispatchRecovery(session: localSession)
+            .proof(roomID: roomID, taskID: scriptID))
+        XCTAssertEqual(restartProof, batchProof)
+        let originalBatch = try await RoomTeamDispatchRecovery.lookup(client: reopenedOwner, roomID: roomID,
+            operationID: dispatch.operation, pin: launchMarker)
+        XCTAssertEqual(originalBatch.taskIDs, ids)
+        let afterFrozenRestart = try await reopenedOwner.roomWorkerCall("task_list", ["room": roomName])
+        let afterTaskIDs = try XCTUnwrap(afterFrozenRestart["tasks"] as? [[String: Any]])
+            .compactMap { $0["id"] as? Int }.sorted()
+        XCTAssertEqual(afterTaskIDs, beforeTaskIDs, "Restart and lookup must not allocate or duplicate a dispatch")
+
         // Do not rewrite the earlier review evidence if an earlier task is
         // sent back and delivers a newer result after this review has started.
         let newDispatcher = try client("dispatcher")
@@ -463,10 +496,10 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         _ = try await newDispatcher.roomWorkerCall("task_clear_backoff", ["task_id": scriptID])
         let revisionToken = try await claim(replacement, scriptID)
         _ = try await complete(replacement, scriptID, revisionToken, "Later revision (not current review input)")
-        let stillFrozen = try await context(reviewer, reviewID, reviewerToken)
+        let stillFrozen = try await context(reopenedReviewer, reviewID, reviewerToken)
         let preserved = try XCTUnwrap(stillFrozen["review_inputs"] as? [[String: Any]])
         XCTAssertEqual(preserved.compactMap { $0["excerpt"] as? String }, expectedExcerpts)
-        let delivery = try await complete(reviewer, reviewID, reviewerToken, "独立复核：三份证据已核，等待本人验收。")
+        let delivery = try await complete(reopenedReviewer, reviewID, reviewerToken, "独立复核：三份证据已核，等待本人验收。")
         XCTAssertEqual(delivery["status"] as? String, "review")
         try await rejected("requires role dispatcher") {
             try await reviewer.roomWorkerCall("task_review", ["task_id": reviewID, "approve": true])
@@ -497,6 +530,7 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
             let detail = try XCTUnwrap(row["progress"] as? [String: Any])
             XCTAssertEqual(Set(detail.keys), Set(visible.keys).subtracting(["assignee"]))
         }
+        print("PASS frozen review restart: child return and frozen inputs retained; lookup preserved exact dispatch IDs")
         print("PASS frozen review: prior reviewer accepted, revised item flagged without result text or new dispatch")
         let beforePossible = try await relaunchedLocal.reserve(client: currentOwner, roomID: roomID, operationID: UUID()) { true }
         let unresolved = try relaunchedLocal.markAttempt(beforePossible)
@@ -517,7 +551,7 @@ final class RoomTeamWorkflowRoundTripTests: XCTestCase {
         }
 
         // Same 127.0.0.1 URL and recycled account/room IDs; different Hub DB.
-        stop(restarted)
+        stop(frozenHub)
         let otherRoot = root.appendingPathComponent("OtherHub", isDirectory: true)
         try FileManager.default.createDirectory(at: otherRoot, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
