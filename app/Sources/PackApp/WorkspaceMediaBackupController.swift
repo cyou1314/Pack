@@ -45,7 +45,7 @@ final class WorkspaceMediaBackupController {
         let mapping: [String: String]
     }
 
-    private struct Pending: Codable {
+    private struct Pending: Codable, Equatable {
         let rootID: String
         let keyID: String
         let subject: String
@@ -267,18 +267,20 @@ final class WorkspaceMediaBackupController {
             if id == own { continue }
             do {
                 try Self.privateDirectory(item, create: false)
-                let done = item.appendingPathComponent("completed")
-                if try Self.exists(done) {
-                    guard try Self.readLocal(done, limit: 9) == Data("confirmed".utf8)
-                    else { throw WorkspaceIssue.invalid }
-                    continue
+                let completion = try Self.inspectCompletion(in: item)
+                if completion.finished { continue }
+                if completion.needsRepair {
+                    // Expose narrowly recognized plans only for full read-back.
+                    // Do not let other backups through before durable repair.
+                    work.uncertain = true
                 }
                 guard opened < 500 else { work.limited = true; break }
                 opened += 1
                 let record = try decodePending(id)
                 guard record.subject == files.subject, record.clientID == files.clientID,
                       record.catalog.workspace == origin else { continue }
-                work.actions.append(PendingAction(id: id, verifyOnly: Self.possiblySubmitted(item)))
+                work.actions.append(PendingAction(id: id,
+                    verifyOnly: completion.needsRepair || Self.possiblySubmitted(item)))
             } catch {
                 // Other valid plans can still be inspected. Never expose a
                 // damaged record's ID or count it as resumable.
@@ -323,7 +325,7 @@ final class WorkspaceMediaBackupController {
     // A local stop sign, never evidence of a successful write. Absence of
     // remote objects after this point cannot authorize another submission.
     private nonisolated static func possiblySubmitted(_ folder: URL) -> Bool {
-        for name in ["catalog-attempt", "completed"] {
+        for name in ["catalog-attempt", "completed", "completion-commit"] {
             var info = stat()
             if lstat(folder.appendingPathComponent(name).path, &info) == 0 || errno != ENOENT { return true }
         }
@@ -379,8 +381,19 @@ final class WorkspaceMediaBackupController {
         try Task.checkCancellation()
         try Self.requireNoRestoreRequest(in: trial)
         let folder = root.appendingPathComponent(id.uuidString, isDirectory: true)
+        let trialDirectory = try Self.openPlanDirectory(trial)
+        defer { close(trialDirectory) }
+        let mediaDirectory = try Self.openPlanDirectory(root)
+        defer { close(mediaDirectory) }
+        let descriptor = try Self.openPlanDirectory(folder)
+        defer { close(descriptor) }
+        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else { throw WorkspaceIssue.occupied }
+        try Self.requirePlanDirectory(folder, descriptor)
+        guard let pendingFile = try Self.completionFile("pending", at: descriptor, limit: Self.recordMax)
+        else { throw WorkspaceIssue.invalid }
         let pending = try readPending(id)
-        let readOnly = verifyOnly || Self.possiblySubmitted(folder)
+        let original = try Self.inspectCompletion(at: descriptor)
+        let readOnly = verifyOnly || original.needsRepair || Self.possiblySubmitted(folder)
         if !readOnly { try requireNewPlan(pending.plan) }
         let secret = try Self.readLocal(folder.appendingPathComponent("key"), limit: 32)
         guard secret.count == 32 else { throw WorkspaceIssue.invalid }
@@ -446,10 +459,12 @@ final class WorkspaceMediaBackupController {
         try Task.checkCancellation()
         try (files as? WorkspaceMediaDriveFiles)?.requireCurrentSession()
         try Self.requireNoRestoreRequest(in: trial)
-        let complete = folder.appendingPathComponent("completed")
-        if !FileManager.default.fileExists(atPath: complete.path) {
-            try Self.writePrivate(Data("confirmed".utf8), at: complete)
-        }
+        try Self.requirePlanDirectory(trial, trialDirectory)
+        try Self.requirePlanDirectory(root, mediaDirectory)
+        try Self.requirePlanDirectory(folder, descriptor)
+        guard try Self.completionFile("pending", at: descriptor, limit: Self.recordMax) == pendingFile,
+              try readPending(id) == pending else { throw WorkspaceIssue.invalid }
+        try Self.commitCompletion(in: folder, descriptor, original: original)
         return (item, visible)
     }
 
@@ -714,6 +729,148 @@ final class WorkspaceMediaBackupController {
         let result = try handle.read(upToCount: limit + 1) ?? Data()
         guard result.count <= limit else { throw WorkspaceIssue.size }
         return result
+    }
+
+    private struct CompletionFile: Equatable {
+        let data: Data
+        let device: Int32
+        let inode: UInt64
+        let modifiedSeconds: Int
+        let modifiedNanoseconds: Int
+        let changedSeconds: Int
+        let changedNanoseconds: Int
+    }
+
+    private struct CompletionState: Equatable {
+        let marker: CompletionFile?
+        let intent: CompletionFile?
+        // A valid attempt is necessary to classify a legacy partial marker
+        // or an outstanding completion commit. It is not a remote receipt.
+        let attempt: CompletionFile?
+        var finished: Bool { marker?.data == Data("confirmed".utf8) && intent == nil }
+        var needsRepair: Bool { intent != nil || (marker != nil && !finished) }
+    }
+
+    private nonisolated static func openPlanDirectory(_ folder: URL) throws -> Int32 {
+        let fd = open(folder.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard fd >= 0 else { throw WorkspaceIssue.invalid }
+        do { try requirePlanDirectory(folder, fd) }
+        catch { close(fd); throw error }
+        return fd
+    }
+
+    private nonisolated static func requirePlanDirectory(_ folder: URL, _ fd: Int32) throws {
+        var pinned = stat(), current = stat()
+        guard fstat(fd, &pinned) == 0, lstat(folder.path, &current) == 0,
+              current.st_dev == pinned.st_dev, current.st_ino == pinned.st_ino,
+              current.st_uid == geteuid(), current.st_mode & 0o170000 == 0o040000,
+              current.st_mode & 0o077 == 0 else { throw WorkspaceIssue.invalid }
+    }
+
+    private nonisolated static func completionFile(_ name: String, at directory: Int32,
+                                                   limit: Int, synchronize: Bool = false) throws -> CompletionFile? {
+        let fd = openat(directory, name, (synchronize ? O_RDWR : O_RDONLY) | O_NOFOLLOW | O_NONBLOCK)
+        if fd < 0 {
+            guard errno == ENOENT else { throw WorkspaceIssue.invalid }
+            return nil
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var start = stat(), after = stat()
+        guard fstat(fd, &start) == 0, start.st_uid == geteuid(), start.st_nlink == 1,
+              start.st_mode & 0o170000 == 0o100000, start.st_mode & 0o077 == 0,
+              start.st_size <= limit else { throw WorkspaceIssue.invalid }
+        if synchronize, fsync(fd) != 0 { throw WorkspaceIssue.invalid }
+        let data = try handle.read(upToCount: limit + 1) ?? Data()
+        guard data.count <= limit, data.count == start.st_size, fstat(fd, &after) == 0,
+              after.st_nlink == start.st_nlink, after.st_uid == start.st_uid, after.st_mode == start.st_mode,
+              after.st_size == start.st_size,
+              after.st_mtimespec.tv_sec == start.st_mtimespec.tv_sec,
+              after.st_mtimespec.tv_nsec == start.st_mtimespec.tv_nsec,
+              after.st_ctimespec.tv_sec == start.st_ctimespec.tv_sec,
+              after.st_ctimespec.tv_nsec == start.st_ctimespec.tv_nsec else { throw WorkspaceIssue.invalid }
+        return CompletionFile(data: data, device: start.st_dev, inode: start.st_ino,
+            modifiedSeconds: start.st_mtimespec.tv_sec, modifiedNanoseconds: start.st_mtimespec.tv_nsec,
+            changedSeconds: start.st_ctimespec.tv_sec, changedNanoseconds: start.st_ctimespec.tv_nsec)
+    }
+
+    private nonisolated static func inspectCompletion(in folder: URL) throws -> CompletionState {
+        let fd = try openPlanDirectory(folder)
+        defer { close(fd) }
+        return try inspectCompletion(at: fd)
+    }
+
+    private nonisolated static func inspectCompletion(at fd: Int32) throws -> CompletionState {
+        let expected = Data("confirmed".utf8)
+        let marker = try completionFile("completed", at: fd, limit: expected.count)
+        let intent = try completionFile("completion-commit", at: fd, limit: 0)
+        guard marker.map({ expected.starts(with: $0.data) }) != false else { throw WorkspaceIssue.invalid }
+        if intent != nil || (marker != nil && marker?.data != expected) {
+            guard let attempt = try completionFile("catalog-attempt", at: fd, limit: 2),
+                  attempt.data == Data("v1".utf8) else { throw WorkspaceIssue.invalid }
+            return CompletionState(marker: marker, intent: intent, attempt: attempt)
+        }
+        return CompletionState(marker: marker, intent: nil, attempt: nil)
+    }
+
+    private nonisolated static func writeCompletionFile(_ data: Data, _ name: String,
+                                                        at fd: Int32, removeOnFailure: Bool = false) throws {
+        let file = openat(fd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard file >= 0 else { throw WorkspaceIssue.occupied }
+        let output = FileHandle(fileDescriptor: file, closeOnDealloc: true)
+        defer { try? output.close() }
+        do {
+            try output.write(contentsOf: data)
+            try output.synchronize()
+        } catch {
+            if removeOnFailure { _ = unlinkat(fd, name, 0) }
+            throw error
+        }
+    }
+
+    // Caller holds the plan-directory writer lock through full remote proof.
+    // Where the terminal name is absent, RENAME_EXCL never clobbers it. A
+    // legacy name may only be replaced after exact identity and prefix checks.
+    // The lock serializes Pack writers; it is not a CAS against arbitrary
+    // same-user modifications of a private directory.
+    // Preserve the durable commit guard if the terminal rename or sync fails.
+    private nonisolated static func commitCompletion(in folder: URL, _ fd: Int32,
+                                                       original: CompletionState) throws {
+        try requirePlanDirectory(folder, fd)
+        guard try inspectCompletion(at: fd) == original else { throw WorkspaceIssue.invalid }
+        if original.finished { return }
+        let attempt = try completionFile("catalog-attempt", at: fd, limit: 2)
+        guard attempt?.data == Data("v1".utf8),
+              original.attempt == nil || original.attempt == attempt else { throw WorkspaceIssue.invalid }
+        if original.intent == nil {
+            // Empty is the entire valid guard, even if interrupted at open.
+            // Never reach the terminal rename before its parent sync succeeds.
+            try writeCompletionFile(Data(), "completion-commit", at: fd)
+        }
+        guard let intent = try completionFile("completion-commit", at: fd, limit: 0, synchronize: true),
+              original.intent == nil || original.intent == intent,
+              fsync(fd) == 0 else { throw WorkspaceIssue.invalid }
+        let expected = Data("confirmed".utf8)
+        if original.marker?.data != expected {
+            let temporary = ".completion-\(UUID().uuidString).tmp"
+            try writeCompletionFile(expected, temporary, at: fd, removeOnFailure: true)
+            defer { _ = unlinkat(fd, temporary, 0) }
+            try requirePlanDirectory(folder, fd)
+            guard try completionFile("completed", at: fd, limit: expected.count) == original.marker,
+                  try completionFile("completion-commit", at: fd, limit: 0) == intent,
+                  try completionFile("catalog-attempt", at: fd, limit: 2) == attempt else {
+                throw WorkspaceIssue.invalid
+            }
+            let status = original.marker == nil
+                ? renameatx_np(fd, temporary, fd, "completed", UInt32(RENAME_EXCL))
+                : renameat(fd, temporary, fd, "completed")
+            guard status == 0 else { throw WorkspaceIssue.occupied }
+        }
+        guard fsync(fd) == 0 else { throw WorkspaceIssue.invalid }
+        try requirePlanDirectory(folder, fd)
+        guard try completionFile("completed", at: fd, limit: expected.count)?.data == expected,
+              try completionFile("completion-commit", at: fd, limit: 0) == intent,
+              unlinkat(fd, "completion-commit", 0) == 0, fsync(fd) == 0 else { throw WorkspaceIssue.invalid }
     }
 
     private nonisolated static func writePrivate(_ data: Data, at url: URL) throws {
