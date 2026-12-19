@@ -21,6 +21,9 @@ TAG = "v4.1.8"
 COMMIT = "7c4cd488dc4d3e80bb53c613c3aecd66dc7a37d4"
 TREE = "d0b7b6bee701946aa2fe56b069f8d30665ab7c51"
 COUNT = 2162
+LICENSE_SHA = "43070e2d4e532684de521b885f385d0841030efa2b1a20bafb76133a5e1379c1"
+PROJECT_SHA = "7453c5e2f9917b54644d820d8f31863ff6521ad20e4aa4ff2cd692928d147c41"
+OUTPUT = "supplements/fastmcp-slim-4.1.8/LICENSE"
 PROJECT = "fastmcp_slim/pyproject.toml"
 BLOBS = {"LICENSE": "f49a4e16e68b128803cc2dcea614603632b04eac",
          PROJECT: "f5a06ae5cfbfb19b89a3144f0d7c62c8b155c00c"}
@@ -55,6 +58,36 @@ def git_blob(data):
     return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
 
 
+def supplement(wheels):
+    """Bind a pinned source copy only to the exact, otherwise unmodified input."""
+    candidates = [item for item in wheels if item["name"] == "fastmcp-slim"]
+    require(len(candidates) == 1, "expected exactly one fastmcp-slim wheel")
+    item = candidates[0]
+    require(item["version"] == "4.1.8" and item["wheel"] == WHEEL and item["sha256"] == WHEEL_SHA,
+            "fastmcp-slim wheel mismatch")
+    require(item["labels"] == {"License-Expression": "Apache-2.0"}
+            and item["files"] == [] and item["declared_files"] == []
+            and item["unverified"] == ["no_notice_text"], "unexpected embedded evidence")
+    require(COPY.is_file() and not COPY.is_symlink(), "missing pinned upstream copy")
+    raw = COPY.read_bytes()
+    require(sha(raw) == LICENSE_SHA and git_blob(raw) == BLOBS["LICENSE"],
+            "pinned license mismatch")
+    # Separate output even when identical bytes happen to exist in another wheel.
+    record = {
+        "origin": "upstream_source", "embedded_in_wheel": False,
+        "wheel": WHEEL, "wheel_sha256": WHEEL_SHA, "index": PYPI,
+        "repository": REPO, "tag": TAG, "commit": COMMIT, "tree": TREE,
+        "tree_entries": COUNT, "tree_scan": "recursive_untruncated",
+        "notice_paths_found": [], "notice_scope": "paths containing notice, case-insensitive",
+        "project": {"path": PROJECT, "sha256": PROJECT_SHA, "license": "Apache-2.0"},
+        "source": REPO + "/blob/" + COMMIT + "/LICENSE",
+        "git_blob": BLOBS["LICENSE"], "sha256": LICENSE_SHA, "bytes": len(raw),
+        "path": OUTPUT, "build_provenance_verified": False,
+        "review": "Source association only. No wheel build attestation or third-party coverage inferred.",
+    }
+    return record, raw
+
+
 def verify_public():
     from urllib.request import Request, urlopen
     import subprocess
@@ -76,7 +109,8 @@ def verify_public():
     print("TAG_TREE_MATCH", TAG, COMMIT, TREE, "entries", COUNT, "notice_paths=0")
     for name, oid in BLOBS.items():
         data = get("https://raw.githubusercontent.com/PrefectHQ/fastmcp/" + COMMIT + "/" + name)
-        require(git_blob(data) == oid, "Git blob mismatch")
+        require(git_blob(data) == oid and sha(data) == (PROJECT_SHA if name == PROJECT else LICENSE_SHA),
+                "upstream content mismatch")
         if name == PROJECT:
             project = tomllib.loads(data.decode("utf-8"))["project"]
             require(project["name"] == "fastmcp-slim" and project["license"] == "Apache-2.0"

@@ -127,6 +127,75 @@ class Synthetic(unittest.TestCase):
         self.assertNotIn("/Users", json.dumps(item))
 
 
+EXPECTED = json.loads((Path(__file__).resolve().parent /
+                       "license_sources/fastmcp-slim-4.1.8/expected-source.json").read_bytes())
+SLIM = {"name": "fastmcp-slim", "version": "4.1.8", "wheel": EXPECTED["wheel"],
+        "sha256": EXPECTED["wheel_sha256"], "labels": {"License-Expression": "Apache-2.0"},
+        "files": [], "declared_files": [], "unverified": ["no_notice_text"]}
+
+
+class Supplement(unittest.TestCase):
+    def test_fixed_receipt_and_no_input_mutation(self):
+        before = json.dumps(SLIM, sort_keys=True)
+        first = lic.slim.supplement([SLIM])
+        self.assertEqual(first, lic.slim.supplement([SLIM]))
+        self.assertEqual(first[0], EXPECTED)
+        self.assertEqual(lic.sha(first[1]), EXPECTED["sha256"])
+        self.assertEqual(json.dumps(SLIM, sort_keys=True), before)
+
+    def test_only_the_exact_missing_wheel(self):
+        for key, value in (("name", "fastmcp"), ("version", "4.1.9"), ("sha256", "1" * 64),
+                           ("wheel", "fastmcp-4.1.8-py3-none-any.whl"),
+                           ("labels", {"License-Expression": "MIT"}), ("files", ["LICENSE"]),
+                           ("declared_files", ["NOTICE"]), ("unverified", [])):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                lic.slim.supplement([{**SLIM, key: value}])
+        for entries in ([], [SLIM, SLIM]):
+            with self.assertRaises(ValueError):
+                lic.slim.supplement(entries)
+
+    def test_changed_or_missing_license_leaves_no_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = Path(tmp) / "LICENSE"
+            out = Path(tmp) / "out"
+            hub = {"wheels": [SLIM]}
+            with patch.object(lic.slim, "COPY", copy), patch.object(lic, "original", return_value=hub), \
+                    patch.object(lic, "runtime", return_value={}):
+                for data in (None, b"", b"substituted text"):
+                    if data is not None:
+                        copy.write_bytes(data)
+                    with self.assertRaises(ValueError):
+                        lic.collect(None, None, None, out)
+                    self.assertFalse(out.exists())
+
+    def test_pypi_identity(self):
+        asset = {"filename": EXPECTED["wheel"], "packagetype": "bdist_wheel",
+                 "digests": {"sha256": EXPECTED["wheel_sha256"]}}
+        pkg = {"name": "fastmcp-slim", "version": "4.1.8"}
+        lic.slim.check_index({"info": pkg, "urls": [asset]})
+        for files in ([], [asset, asset], [{**asset, "digests": {"sha256": "0" * 64}}]):
+            with self.assertRaises(ValueError):
+                lic.slim.check_index({"info": pkg, "urls": files})
+
+    @patch.object(lic.slim, "COUNT", 3)
+    def test_tag_tree_and_notice_mismatch(self):
+        tag = {"ref": "refs/tags/v4.1.8", "object": {"type": "commit", "sha": EXPECTED["commit"]}}
+        commit = {"sha": EXPECTED["commit"], "tree": {"sha": EXPECTED["tree"]}}
+        nodes = [{"path": name, "mode": "100644", "type": "blob", "sha": oid}
+                 for name, oid in lic.slim.BLOBS.items()]
+        listing = {"sha": EXPECTED["tree"], "truncated": False, "tree": [*nodes, {
+            "path": "README.md", "type": "blob"}]}
+        lic.slim.check_tree(tag, commit, listing)
+        with self.assertRaisesRegex(ValueError, "tag mismatch"):
+            lic.slim.check_tree({**tag, "object": {"type": "commit", "sha": "0" * 40}}, commit, listing)
+        for change in ({"truncated": True}, {"sha": "1" * 40}, {"tree": nodes},
+                       {"tree": [*nodes, {"path": "fastmcp_slim/Notice.md", "type": "blob"}]},
+                       {"tree": [*nodes, {"path": "vendor", "type": "commit"}]},
+                       {"tree": [{**nodes[0], "sha": "0" * 40}, *listing["tree"][1:]]}):
+            with self.assertRaises(ValueError):
+                lic.slim.check_tree(tag, commit, {**listing, **change})
+
+
 def inspect(root):
     raw = (root / "inventory.json").read_bytes()
     report = json.loads(raw)
@@ -146,6 +215,11 @@ def inspect(root):
     assert report["unverified"] == lic.gaps(report["hub"], runtime)
     assert {"component": "hub/fastmcp-slim", "issues": ["no_notice_text"]} in report["unverified"]
     assert sum(bool(w["files"]) for w in wheels) == 61
+    assert report["supplements"] == [EXPECTED]
+    assert "transitive and vendored code" in report["manual_review"]
+    record, upstream = lic.slim.supplement(wheels)
+    assert (root / record["path"]).read_bytes() == upstream
+    print("SUPPLEMENT_PASS: exact source bytes separate, wheel remains missing embedded text")
     assert runtime["matched_payload_members"] == 1762
     assert len(runtime["embedded_wheels"]) == 1
     assert len(runtime["linked_library_declarations"]) == 15

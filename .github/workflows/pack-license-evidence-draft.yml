@@ -4,7 +4,7 @@ on:
     branches: ["draft/pack-fastmcp-slim-evidence-3e35bf5"]
     paths:
       - installer/fastmcp_slim_evidence.py
-      - installer/license_sources/fastmcp-slim-4.1.8/LICENSE
+      - installer/license_sources/fastmcp-slim-4.1.8/**
       - installer/trial_license_inventory.py
       - installer/test_trial_license_inventory.py
       - .github/workflows/pack-license-evidence-draft.yml

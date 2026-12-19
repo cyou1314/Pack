@@ -4,7 +4,8 @@
 python3.14 -I -B installer/trial_license_inventory.py ORIGINAL.zip INSTALL.tar.gz FULL.tar.zst OUT
 
 Pass the original Actions artifact and both Astral assets named below. The new
-directory contains inventory.json and content-addressed copies of notice bytes.
+directory contains inventory.json, original notice bytes in notices/ and the
+separate fastmcp-slim upstream copy in supplements/.
 No archive member is installed or executed. Success means collection succeeded,
 never permission to distribute. No network, environment dump or source paths.
 """
@@ -22,6 +23,7 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_trial_candidate as build
+import fastmcp_slim_evidence as slim
 from verify_trial_artifact import KIT, MAX_BYTES, files_in, require, sha, verify
 
 # https://github.com/astral-sh/python-build-standalone/releases/tag/20261215
@@ -268,10 +270,12 @@ def collect(artifact, install, full, destination):
     require(not destination.exists() and not destination.is_symlink(), "output already exists")
     texts = {}
     report = {"schema": 1, "distribution_approved": False, "review": "required",
-              "scope": "Original Hub wheels and Astral runtime inputs only",
+              "scope": "Original Hub wheels, Astral runtime inputs and separately attributed upstream material",
               "manual_review": ["transitive and vendored code", "native library coverage",
                                 "notice completeness and obligations", "final assembled contents"],
               "hub": original(artifact, texts), "runtime": runtime(install, full, texts)}
+    supplement, license_bytes = slim.supplement(report["hub"]["wheels"])
+    report["supplements"] = [supplement]
     report["unverified"] = gaps(report["hub"], report["runtime"])
     data = (json.dumps(report, sort_keys=True, indent=2, ensure_ascii=True) + "\n").encode()
     with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
@@ -279,11 +283,16 @@ def collect(artifact, install, full, destination):
         (out / "notices").mkdir(parents=True)
         for digest, raw in texts.items():
             (out / "notices" / (digest + ".txt")).write_bytes(raw)
+        external = out / slim.OUTPUT
+        external.parent.mkdir(parents=True)
+        external.write_bytes(license_bytes)
         (out / "inventory.json").write_bytes(data)
         require(not destination.exists() and not destination.is_symlink(), "output appeared")
         out.rename(destination)
     for gap in report["unverified"]:
         print("UNVERIFIED", gap["component"], ", ".join(gap["issues"]))
+    print("UPSTREAM_SUPPLEMENT", supplement["wheel"], supplement["sha256"],
+          "embedded_in_wheel=false build_provenance_verified=false")
     print(f"INVENTORY_SHA256={sha(data)} notices={len(texts)} distribution_approved=false")
 
 

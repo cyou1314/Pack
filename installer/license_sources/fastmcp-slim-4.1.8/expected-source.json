@@ -1,0 +1,27 @@
+{
+  "origin": "upstream_source",
+  "embedded_in_wheel": false,
+  "wheel": "fastmcp_slim-4.1.8-py3-none-any.whl",
+  "wheel_sha256": "2686ea58fe1112816101be10892ed2028aaf774c6205546c259be6e5f0c83530",
+  "index": "https://pypi.org/pypi/fastmcp-slim/4.1.8/json",
+  "repository": "https://github.com/PrefectHQ/fastmcp",
+  "tag": "v4.1.8",
+  "commit": "7c4cd488dc4d3e80bb53c613c3aecd66dc7a37d4",
+  "tree": "d0b7b6bee701946aa2fe56b069f8d30665ab7c51",
+  "tree_entries": 2162,
+  "tree_scan": "recursive_untruncated",
+  "notice_paths_found": [],
+  "notice_scope": "paths containing notice, case-insensitive",
+  "project": {
+    "path": "fastmcp_slim/pyproject.toml",
+    "sha256": "7453c5e2f9917b54644d820d8f31863ff6521ad20e4aa4ff2cd692928d147c41",
+    "license": "Apache-2.0"
+  },
+  "source": "https://github.com/PrefectHQ/fastmcp/blob/7c4cd488dc4d3e80bb53c613c3aecd66dc7a37d4/LICENSE",
+  "git_blob": "f49a4e16e68b128803cc2dcea614603632b04eac",
+  "sha256": "43070e2d4e532684de521b885f385d0841030efa2b1a20bafb76133a5e1379c1",
+  "bytes": 11356,
+  "path": "supplements/fastmcp-slim-4.1.8/LICENSE",
+  "build_provenance_verified": false,
+  "review": "Source association only. No wheel build attestation or third-party coverage inferred."
+}
