@@ -1,0 +1,62 @@
+name: Pack full preloaded ZIP and relocated diagnostics
+on:
+  push:
+    branches: ["draft/pack-candidate-zip-roundtrip-0f42717"]
+    paths:
+      - .github/scripts/pack_candidate_zip.py
+      - .github/workflows/pack-candidate-zip-draft.yml
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  assembly:
+    if: github.run_attempt == 1 && github.repository == 'cyou1314/Pack' && github.ref == 'refs/heads/draft/pack-candidate-zip-roundtrip-0f42717'
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            installer
+            app/trial-launch.py
+            .github/scripts/pack_listener_audit.py
+            .github/scripts/pack_doctor_recheck.py
+            .github/scripts/pack_candidate_zip.py
+          sparse-checkout-cone-mode: false
+      - name: Verify candidate recipe against 0f427175 and use native build interpreter
+        run: |
+          set -euo pipefail
+          [[ "$(/usr/bin/uname -m)" == arm64 ]]
+          py="$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3.12"
+          [[ -x "$py" ]]
+          echo "BUILD_PY=$py" >> "$GITHUB_ENV"
+          [[ "$(git hash-object installer/verify_trial_artifact.py)" == 19b0522cd78757554c5afb1b6dd56ecc550a82f6 ]]
+          [[ "$(git hash-object app/trial-launch.py)" == 7702bad7609717647f9b671a307a6fbae39af480 ]]
+          [[ "$(git hash-object installer/build_trial_candidate.py)" == 546a18442c55a3f2fcbe17f1092f1c71f1bc1fbd ]]
+          [[ "$(git hash-object .github/scripts/pack_doctor_recheck.py)" == 3c088347174b6138d2b7ffd2f7e3e885f3e3ee07 ]]
+          [[ "$(git hash-object installer/test_build_trial_candidate.py)" == c293cb61e15a2335062cc74346badd1dc94db6a3 ]]
+          [[ "$(git hash-object installer/Start-Pack-Candidate.command.in)" == 99460e61637920bea168539f290b9900e0bb012f ]]
+      - name: Fetch exact original trial artifact for this job only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          work="$(/usr/bin/mktemp -d "$RUNNER_TEMP/pack-assembly.XXXXXXXX")"
+          gh api -X GET repos/cyou1314/Pack/actions/artifacts/17214277869/zip > "$work/input.zip"
+          echo "PACK_ORIGINAL_ARTIFACT=$work/input.zip" >> "$GITHUB_ENV"
+          echo "PACK_STATIC_CANDIDATE=$work/含 空格/Pack 内测" >> "$GITHUB_ENV"
+      - name: Build full pinned candidate and inspect original assembly
+        run: |
+          set -euo pipefail
+          /bin/mkdir "$(/usr/bin/dirname "$PACK_STATIC_CANDIDATE")"
+          "$BUILD_PY" -I -B installer/build_trial_candidate.py "$PACK_ORIGINAL_ARTIFACT" "$PACK_STATIC_CANDIDATE"
+          "$BUILD_PY" -I -B installer/test_build_trial_candidate.py CandidateInspection
+      - name: Use ditto and check the relocated ZIP contents offline
+        run: |
+          set -euo pipefail
+          /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_CTYPE=UTF-8 \
+            "$BUILD_PY" -I -B .github/scripts/pack_candidate_zip.py \
+            "$PACK_STATIC_CANDIDATE" "$PACK_ORIGINAL_ARTIFACT"
