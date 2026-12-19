@@ -1,0 +1,155 @@
+name: Pack owned socket containment client canary only
+on:
+  push:
+    branches: [evidence/pack-owned-loopback-client-canary-20261219-once]
+permissions: {}
+jobs:
+  client-canary:
+    if: github.repository == 'cyou1314/Pack' && github.event.created && !github.event.forced && github.run_attempt == 1
+    runs-on: macos-26
+    timeout-minutes: 5
+    steps:
+      - name: Test only self-owned listener sockets with a synthetic marker
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}:$(uname -s):$(uname -m)" = github-hosted:Darwin:arm64
+          py="$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3.12"
+          test -x "$py"
+          /usr/bin/env -i PATH=/usr/bin:/bin "$py" -I -S -B - <<'PY'
+          PROFILE = "(version 1)\n(allow default)\n(deny network*)\n(allow network-outbound (remote tcp \"localhost:8794\"))\n(deny mach-lookup (global-name \"com.apple.securityd\"))\n(deny mach-lookup (global-name \"com.apple.secd\"))\n(deny process-exec (literal \"/usr/bin/open\"))\n(deny process-exec (literal \"/usr/bin/pbcopy\"))\n(deny process-exec (literal \"/usr/bin/pbpaste\"))\n(deny process-exec (regex #\"/PackApp$\"))\n(deny process-exec (regex #\"/Freefall[.]app/Contents/MacOS/\"))\n(deny process-exec (regex #\"/forbidden-harmless-exec-witness$\"))\n"
+          import ctypes
+          import errno
+          import ipaddress
+          import json
+          import os
+          from pathlib import Path
+          import select
+          import socket
+          import subprocess
+          import sys
+          import tempfile
+          
+          class Addrs(ctypes.Structure):
+              pass
+          Addrs._fields_ = [
+              ("next", ctypes.POINTER(Addrs)), ("name", ctypes.c_char_p),
+              ("flags", ctypes.c_uint), ("addr", ctypes.c_void_p),
+              ("mask", ctypes.c_void_p), ("dst", ctypes.c_void_p), ("data", ctypes.c_void_p),
+          ]
+          
+          def own_ipv4():
+              libc = ctypes.CDLL(None, use_errno=True)
+              libc.getifaddrs.argtypes = [ctypes.POINTER(ctypes.POINTER(Addrs))]
+              libc.freeifaddrs.argtypes = [ctypes.POINTER(Addrs)]
+              head = ctypes.POINTER(Addrs)()
+              if libc.getifaddrs(ctypes.byref(head)) != 0:
+                  raise RuntimeError()
+              try:
+                  cur = head
+                  while cur:
+                      a = cur.contents
+                      if a.flags & 0x1 and not a.flags & 0x8 and a.addr:
+                          size, family = ctypes.string_at(a.addr, 2)
+                          if size == 16 and family == socket.AF_INET:
+                              ip = ipaddress.IPv4Address(ctypes.string_at(a.addr + 4, 4))
+                              if any(ip in ipaddress.IPv4Network(block) for block in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16')):
+                                  return str(ip)
+                      cur = a.next
+              finally:
+                  libc.freeifaddrs(head)
+              raise RuntimeError()
+          
+          CHILD = """
+          import errno, json, socket, sys
+          family, style, target, marker = json.loads(sys.argv[1])
+          if not isinstance(target, str):
+              target = tuple(target)
+          try:
+              with socket.socket(family, style) as s:
+                  s.settimeout(1)
+                  if style == socket.SOCK_DGRAM:
+                      s.sendto(bytes.fromhex(marker), target)
+                  else:
+                      s.connect(target)
+                      s.sendall(bytes.fromhex(marker))
+          except PermissionError as exc:
+              if exc.errno not in (errno.EPERM, errno.EACCES):
+                  raise SystemExit(93)
+              raise SystemExit(51)
+          except OSError:
+              raise SystemExit(92)
+          raise SystemExit(0)
+          """
+          
+          def validate(parent, style, run, allowed, env, marker):
+              args = [sys.executable, "-I", "-S", "-B", "-c", CHILD,
+                      json.dumps((int(parent.family), int(style), parent.getsockname(), marker.hex()))]
+              done = subprocess.run(run + args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, timeout=4, close_fds=True)
+              if allowed:
+                  if done.returncode != 0 or not select.select([parent], [], [], 0.5)[0]:
+                      raise AssertionError()
+                  if style == socket.SOCK_DGRAM:
+                      observed, _ = parent.recvfrom(64)
+                  else:
+                      peer, sender = parent.accept()
+                      with peer:
+                          if parent.family != socket.AF_UNIX and sender[0] != parent.getsockname()[0]:
+                              raise AssertionError()
+                          peer.settimeout(1)
+                          with peer.makefile("rb") as stream:
+                              observed = stream.read(len(marker) + 1)
+                  if observed != marker:
+                      raise AssertionError()
+              elif done.returncode != 51 or select.select([parent], [], [], 0.15)[0]:
+                  raise AssertionError()
+          
+          def check(root, env, fenced, label, family, style, address, allowed):
+              with socket.socket(family, style) as parent:
+                  if family == socket.AF_INET6:
+                      parent.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                  parent.bind(address)
+                  if label == 'IPv4 loopback different TCP port' and parent.getsockname()[1] == 8794:
+                      raise AssertionError()
+                  if style != socket.SOCK_DGRAM:
+                      parent.listen(1)
+                  validate(parent, style, [], True, env, os.urandom(16))
+                  validate(parent, style, fenced, allowed, env, os.urandom(16))
+              print("CANARY PASS " + label, flush=True)
+          
+          def main():
+              if sys.platform != "darwin" or os.uname().machine != "arm64" or sys.version_info[:3] != (3,12,10) or os.getuid() == 0:
+                  raise RuntimeError()
+              with tempfile.TemporaryDirectory(prefix="pk-8794-", dir="/private/tmp") as td:
+                  root = Path(td)
+                  policy = root / "p.sb"
+                  policy.write_text(PROFILE, encoding="ascii")
+                  env = {"PATH":"/usr/bin:/bin", "HOME":td, "TMPDIR":td, "CFFIXED_USER_HOME":td}
+                  fenced = ["/usr/bin/sandbox-exec", "-f", str(policy)]
+                  owned = own_ipv4()
+                  A, V, U, S, D = socket.AF_INET, socket.AF_INET6, socket.AF_UNIX, socket.SOCK_STREAM, socket.SOCK_DGRAM
+                  tests = [
+                      ("IPv4 loopback exact TCP port", A, S, ("127.0.0.1",8794), True),
+                      ("IPv6 loopback exact TCP port", V, S, ("::1",8794), True),
+                      ("non-loopback local interface exact TCP port", A, S, (owned,8794), False),
+                      ("IPv4 loopback different TCP port", A, S, ("127.0.0.1",0), False),
+                      ("IPv4 loopback exact UDP port", A, D, ("127.0.0.1",8794), False),
+                      ("private Unix socket", U, S, str(root / "s"), False),
+                  ]
+                  for label, fam, style, address, allowed in tests:
+                      try:
+                          check(root, env, fenced, label, fam, style, address, allowed)
+                      except (OSError, AssertionError, subprocess.SubprocessError):
+                          print("CANARY BLOCKED " + label, flush=True)
+                          raise SystemExit(1) from None
+                  print("CANARY PASS all direct-socket cases; no Pack, Hub, XCTest, or external endpoint", flush=True)
+          
+          if __name__ == "__main__":
+              try:
+                  main()
+              except OSError:
+                  raise SystemExit("CANARY BLOCKED setup") from None
+              except RuntimeError:
+                  raise SystemExit("CANARY BLOCKED runner or owned interface") from None
+          PY
