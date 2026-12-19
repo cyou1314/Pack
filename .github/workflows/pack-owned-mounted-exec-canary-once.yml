@@ -1,7 +1,7 @@
 name: Owned inert mounted, staged and final execution canary only
 on:
   push:
-    branches: [evidence/pack-owned-mounted-exec-canary-20261217-once]
+    branches: [evidence/pack-owned-mounted-exec-canary-20261219-once]
 permissions: {}
 jobs:
   contained-volume-no-exec:
