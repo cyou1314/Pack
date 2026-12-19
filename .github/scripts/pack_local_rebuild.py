@@ -5,12 +5,15 @@ All network acquisition is finished before this process. Build with the real
 CLI and compare with the original unmodified tree algorithm. Never start Pack.
 """
 import errno
-import runpy
+import io
 import os
+import runpy
 from pathlib import Path
 import socket
 import subprocess
 import sys
+import tarfile
+import zipfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -54,6 +57,35 @@ def run_cli(artifact, runtime, root):
     require(seen == [True], "BAD_FENCE_COUNT")
 
 
+def check_input_files(root, archive, rows):
+    # Count shipped bytecode by provenance, not by a blanket filename ban.
+    runtime = "PythonRuntime/"
+    library = runtime + "lib/python3.12/site-packages/"
+    bytecode = {p for p in rows if p.endswith(".pyc")}
+    from_runtime = from_wheels = 0
+    with tarfile.open(archive, "r:gz") as astral:
+        for entry in astral:
+            if entry.isfile():
+                path = runtime + entry.name.removeprefix("python/")
+                require(path in rows and rows[path][1] == build.trial.sha(astral.extractfile(entry).read()),
+                        "ASTRAL_CONTENT_CHANGED")
+                if path in bytecode:
+                    bytecode.remove(path)
+                    from_runtime += 1
+    with zipfile.ZipFile(root / "Hub/wheelhouse.zip") as bundle:
+        for name in bundle.namelist():
+            with zipfile.ZipFile(io.BytesIO(bundle.read(name))) as wheel:
+                for entry in wheel.namelist():
+                    path = library + entry
+                    if path in bytecode:
+                        require(rows[path][1] == build.trial.sha(wheel.read(entry)), "WHEEL_BYTECODE_CHANGED")
+                        bytecode.remove(path)
+                        from_wheels += 1
+    print("BYTECODE_ORIGIN", "astral", from_runtime, "wheel", from_wheels,
+          "unexpected", len(bytecode), flush=True)
+    require(not bytecode, "UNEXPECTED_BUILD_BYTECODE")
+
+
 def assemble(work, label):
     stage = work / label
     stage.mkdir(mode=0o700)
@@ -70,7 +102,7 @@ def assemble(work, label):
                    cwd=stage, timeout=180, check=True)
     require(sha(artifact) == build.ARTIFACT_SHA and sha(runtime) == build.RUNTIME_SHA, "INPUT_CHANGED")
     rows, digest = baseline.inventory(root, label)
-    require(not any(p.endswith(".pyc") for p in rows), "UNEXPECTED_BUILD_BYTECODE")
+    check_input_files(root, runtime, rows)
     require((root / "Hub/SOURCE-REVISION").read_text().strip() == baseline.REVISION, "BAD_REVISION")
     for name, expected in EXPECTED.items():
         value = sha(root / name)
