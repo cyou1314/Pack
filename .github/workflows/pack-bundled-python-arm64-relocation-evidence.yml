@@ -63,13 +63,22 @@ jobs:
           from pathlib import Path
           import pip, _ssl, _sqlite3
           base, env = (Path(x).resolve(strict=True) for x in sys.argv[1:])
+          def from_base_or_builtin(module):
+              origin = module.__spec__.origin
+              if origin == "built-in":
+                  return module.__name__ in sys.builtin_module_names and not hasattr(module, "__file__")
+              return (isinstance(origin, str)
+                      and Path(origin).resolve(strict=True).is_relative_to(base)
+                      and Path(module.__file__).resolve(strict=True) == Path(origin).resolve(strict=True))
           if not (sys.version_info[:3] == (3, 12, 16) and platform.machine() == "arm64"
                   and Path(sys.base_prefix).resolve() == base and Path(sys.prefix).resolve() == env
-                  and Path(_ssl.__file__).resolve().is_relative_to(base)
-                  and Path(_sqlite3.__file__).resolve().is_relative_to(base)
+                  and Path(sys._base_executable).resolve(strict=True).is_relative_to(base)
+                  and from_base_or_builtin(_ssl) and from_base_or_builtin(_sqlite3)
                   and Path(pip.__file__).resolve().is_relative_to(env)):
               raise SystemExit("RUNTIME_WRONG_PREFIX_ARCH_OR_IMPORT")
-          assert ssl.OPENSSL_VERSION
+          assert ssl.OPENSSL_VERSION and ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+          print("NATIVE_MODULE_ORIGINS:", "ssl=" + ("built-in" if _ssl.__spec__.origin == "built-in" else "relocated-file"),
+                "sqlite=" + ("built-in" if _sqlite3.__spec__.origin == "built-in" else "relocated-file"))
           with sqlite3.connect(":memory:") as c:
               assert c.execute("select 1").fetchone() == (1,)
           print("RELOCATION_PASS: pinned ARM64 base, new venv, pip, ssl, sqlite; Unicode/space path; network denied")
