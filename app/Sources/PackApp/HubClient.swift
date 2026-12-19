@@ -325,10 +325,15 @@ actor HubClient {
 
     func scopedRoomExtensions(roomID: Int, requireReleaseChecks: Bool = false)
         async throws -> ([AgentRoomExtension], AgentExtensionSubmissionScope) {
-        struct List: Decodable { let extensions: [AgentRoomExtension] }
         let result = try await canonicalCallOnce(name: "collaboration_extension_list",
                                                  args: ["room_id": roomID, "include_submission_scope": true])
-        let scope = try extensionSubmissionScope(result, roomID: roomID)
+        return try Self.decodeScopedRoomExtensions(result, roomID: roomID, requireReleaseChecks: requireReleaseChecks)
+    }
+
+    nonisolated static func decodeScopedRoomExtensions(_ result: [String: Any], roomID: Int, requireReleaseChecks: Bool)
+        throws -> ([AgentRoomExtension], AgentExtensionSubmissionScope) {
+        struct List: Decodable { let extensions: [AgentRoomExtension] }
+        let scope = try decodeExtensionSubmissionScope(result, roomID: roomID)
         if requireReleaseChecks && optIntVal(result["scoped_release_version"]) != 2 {
             throw HubError.badResponse("Hub does not support scoped extension releases")
         }
@@ -337,6 +342,10 @@ actor HubClient {
     }
 
     private nonisolated func extensionSubmissionScope(_ result: [String: Any], roomID: Int) throws -> AgentExtensionSubmissionScope {
+        try Self.decodeExtensionSubmissionScope(result, roomID: roomID)
+    }
+
+    private nonisolated static func decodeExtensionSubmissionScope(_ result: [String: Any], roomID: Int) throws -> AgentExtensionSubmissionScope {
         guard optIntVal(result["room_id"]) == roomID,
               let raw = result["submission_scope"] as? [String: Any],
               let instanceID = raw["instance_id"] as? String,
