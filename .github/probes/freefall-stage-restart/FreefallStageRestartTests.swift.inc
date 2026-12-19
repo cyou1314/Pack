@@ -15,11 +15,16 @@ final class FreefallStageRestartTests: XCTestCase {
         return s
     }
 
+    private func milestone(_ fixed: String) {
+        FileHandle.standardError.write(Data(("PACK_STAGE_FIXTURE_" + fixed + "\n").utf8))
+    }
+
     func testPreviousStageSurvivesRestart() throws {
         let env = ProcessInfo.processInfo.environment
         guard env["PACK_TEST_FREEFALL_STAGE_RESTART"] == "1" else {
             throw XCTSkip("Requires the disposable native restart fixture")
         }
+        milestone("ENTERED")
         guard let phase = env["PACK_TEST_STAGE_PHASE"],
               ["seed", "inspect"].contains(phase), getuid() == geteuid(), getuid() != 0,
               !FreefallDeploymentPin.ReleaseGate.isEnabled
@@ -57,11 +62,15 @@ final class FreefallStageRestartTests: XCTestCase {
               after.st_mtimespec.tv_nsec == bs.st_mtimespec.tv_nsec
         else { throw Invalid.fixture }
 
+        milestone("BOOTSTRAP_OK")
         var events = 0
         do {
+            milestone("CALL_STARTED")
             try packFixtureCheckPreviousFreefallStage(home: home, seed: phase == "seed") { _ in events += 1 }
+            milestone("CALL_RETURNED")
             if phase == "inspect" { XCTFail("Existing stage was not reported") }
         } catch FreefallDeploymentError.previousStageNeedsAttention {
+            milestone("STAGE_REPORTED_PENDING")
             if phase != "inspect" { XCTFail("Fresh stage was already occupied") }
         } catch {
             XCTFail("Unexpected stage outcome")

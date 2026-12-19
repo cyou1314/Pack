@@ -124,6 +124,42 @@ def runtime_witness(root, home, tmp, profile, outside):
     require(profile.read_bytes() == PROFILE.encode("ascii"), "IMMUTABLE_PROFILE")
     print("PASS runtime fence: owned socket, outside write and inert executable explicitly denied", flush=True)
 
+def classify_failure(result, log, phase):
+    at_most = 65536
+    if os.fstat(log.fileno()).st_size > at_most:
+        print(f"FIXTURE STOP {phase}: LOG_OVERSIZE", flush=True)
+        return
+    log.seek(0)
+    raw = log.read(at_most + 1).decode("utf-8", "replace")
+    exact = CASE.replace("/", " ")
+    events = [event for name, event in EVENT.findall(raw) if name == exact]
+    if events == ["started", "failed"]:
+        event_label = "EXACT_STARTED_FAILED"
+    elif events == ["started", "passed"]:
+        event_label = "EXACT_STARTED_PASSED"
+    elif events == ["started"]:
+        event_label = "EXACT_STARTED_NO_END"
+    elif "skipped" in events:
+        event_label = "EXACT_SKIP_OBSERVED"
+    elif not events:
+        event_label = "NO_EXACT_EVENT_OBSERVED"
+    else:
+        event_label = "OTHER_EXACT_EVENTS"
+    acceptable = ("ENTERED", "BOOTSTRAP_OK", "CALL_STARTED",
+                  "CALL_RETURNED" if phase == "seed" else "STAGE_REPORTED_PENDING")
+    signals = [row[len("PACK_STAGE_FIXTURE_"):] for row in raw.splitlines()
+               if row.startswith("PACK_STAGE_FIXTURE_")]
+    reached = 0
+    for seen, expected in zip(signals, acceptable):
+        if seen != expected:
+            break
+        reached += 1
+    if result.returncode < 0:
+        exit_label = "EXIT_SIGNAL"
+    else:
+        exit_label = "EXIT_ZERO" if result.returncode == 0 else "EXIT_NONZERO"
+    print(f"FIXTURE STOP {phase}: {exit_label} {event_label} milestone_prefix={reached}", flush=True)
+
 def run_case(xctest, bundle, root, home, tmp, profile, phase):
     env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "CFFIXED_USER_HOME": str(home),
            "TMPDIR": str(tmp), "LANG": "en_US.UTF-8", "PACK_TEST_FREEFALL_STAGE_RESTART": "1",
@@ -133,11 +169,15 @@ def run_case(xctest, bundle, root, home, tmp, profile, phase):
     with tempfile.TemporaryFile(dir=tmp) as log:
         result = subprocess.run(cmd, env=env, cwd=root, stdin=subprocess.DEVNULL,
                                 stdout=log, stderr=subprocess.STDOUT, timeout=35, close_fds=True)
-        require(result.returncode == 0 and os.fstat(log.fileno()).st_size <= 65536, f"XCTEST_{phase}")
+        if result.returncode != 0 or os.fstat(log.fileno()).st_size > 65536:
+            classify_failure(result, log, phase)
+            raise AssertionError(f"XCTEST_{phase}")
         log.seek(0)
-        events = EVENT.findall(log.read().decode("utf-8", "replace"))
+        events = EVENT.findall(log.read(65536).decode("utf-8", "replace"))
         exact = CASE.replace("/", " ")
-        require(events == [(exact, "started"), (exact, "passed")], f"EXACT_XCTEST_RECEIPT_{phase}")
+        if events != [(exact, "started"), (exact, "passed")]:
+            classify_failure(result, log, phase)
+            raise AssertionError(f"EXACT_XCTEST_RECEIPT_{phase}")
 
 def main():
     require(sys.platform == "darwin" and os.uname().machine == "arm64"
