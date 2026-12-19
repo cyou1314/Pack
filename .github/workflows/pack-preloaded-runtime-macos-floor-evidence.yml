@@ -1,0 +1,189 @@
+name: Pack preloaded Python and Hub native macOS version floor
+on:
+  push:
+    branches:
+      - evidence/pack-preloaded-runtime-macos-floor-once
+    paths:
+      - '.github/workflows/pack-preloaded-runtime-macos-floor-evidence.yml'
+permissions:
+  actions: read
+jobs:
+  relocation:
+    if: github.run_attempt == 1 && github.repository == 'cyou1314/Pack'
+    runs-on: macos-26
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Fetch original trial artifact using a read-only workflow token
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          d="$(/usr/bin/mktemp -d "$RUNNER_TEMP/pack-trial-input.XXXXXXXX")"
+          gh api -X GET repos/cyou1314/Pack/actions/artifacts/17214277869/zip > "$d/exact-trial.zip"
+          echo "PACK_EVIDENCE_INPUT=$d/exact-trial.zip" >> "$GITHUB_ENV"
+      - name: Test pinned upstream runtime without system Python in launch PATH
+        run: |
+          set -euo pipefail
+          [[ "$(/usr/bin/uname -m)" == arm64 ]]
+          p312="$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3.12"
+          [[ -x "$p312" ]]
+          scratch="$(/usr/bin/mktemp -d "$RUNNER_TEMP/pack-runtime-test.XXXXXXXX")"
+          cd "$scratch"; scratch="$(/bin/pwd -P)"
+          /bin/mkdir -m 700 original 'Pack 试用 move' testhome scratch-tmp
+          asset='cpython-3.12.16+20261215-aarch64-apple-darwin-install_only.tar.gz'
+          digest='8f49cf65aeaf5f9e412ba809c8fd298bdd062e51995dcbe68fc566d70495ead4'
+          url="https://github.com/astral-sh/python-build-standalone/releases/download/20261215/$asset"
+          /usr/bin/curl -q --silent --show-error --fail --location --proto '=https' --proto-redir '=https' \
+            --connect-timeout 12 --max-time 90 --max-filesize 33554432 -o runtime.tar.gz -- "$url"
+          printf '%s  %s\n' "$digest" runtime.tar.gz | /usr/bin/shasum -a 256 -c -
+          echo 'RUNTIME_PROVENANCE: pinned published SHA-256 matched'
+          "$p312" -I -B - <<'PY'
+          from pathlib import PurePosixPath
+          import tarfile
+          seen = set()
+          total = 0
+          with tarfile.open("runtime.tar.gz", "r:gz") as archive:
+              for m in archive:
+                  p = PurePosixPath(m.name)
+                  if not p.parts or p.parts[0] != "python" or ".." in p.parts or p in seen:
+                      raise SystemExit("RUNTIME_ARCHIVE_UNEXPECTED_PATH")
+                  if not (m.isfile() or m.isdir() or m.issym() or m.islnk()):
+                      raise SystemExit("RUNTIME_ARCHIVE_UNEXPECTED_TYPE")
+                  seen.add(p)
+                  total += m.size
+                  if len(seen) > 20000 or total > 200 * 1024 * 1024:
+                      raise SystemExit("RUNTIME_ARCHIVE_OUTSIDE_LIMIT")
+              archive.extractall("original", filter="data")
+          PY
+          "$p312" -I -B - "$PACK_EVIDENCE_INPUT" <<'PY'
+          import hashlib, io, re, sys, zipfile
+          from pathlib import Path
+          def checked(raw, digest):
+              if hashlib.sha256(raw).hexdigest() != digest:
+                  raise SystemExit("PACK_TRIAL_ARTIFACT_DIGEST_MISMATCH")
+              return raw
+          external = checked(Path(sys.argv[1]).read_bytes(), "a9b0debff5ea79889e519ce4322eec98bc092198ca2d1775e6535a15cf49e055")
+          with zipfile.ZipFile(io.BytesIO(external)) as artifact:
+              inside = checked(artifact.read("Pack-First-Run.zip"),
+                               "712121d335c09de4d66f7d91f03efc2cdcd5ea25f60fcc7baf17de147b7ed23a")
+          with zipfile.ZipFile(io.BytesIO(inside)) as kit:
+              assert kit.read("Pack-First-Run/Hub/SOURCE-REVISION").decode().strip() == "6449c684018670f37af826a3ce9eec8124f20bd8"
+              Path("requirements-trial.lock").write_bytes(kit.read("Pack-First-Run/Hub/requirements-trial.lock"))
+              raw_wheels = kit.read("Pack-First-Run/Hub/wheelhouse.zip")
+          wheel_dir = Path("wheelhouse")
+          wheel_dir.mkdir(mode=0o700)
+          seen = set()
+          with zipfile.ZipFile(io.BytesIO(raw_wheels)) as wheels:
+              for info in wheels.infolist():
+                  if not re.fullmatch(r"[a-zA-Z0-9_.+-]+\.whl", info.filename) or info.filename in seen:
+                      raise SystemExit("PACK_WHEELHOUSE_UNEXPECTED_MEMBER")
+                  seen.add(info.filename)
+                  with (wheel_dir / info.filename).open("xb") as wheel:
+                      wheel.write(wheels.read(info))
+              if not seen:
+                  raise SystemExit("PACK_WHEELHOUSE_EMPTY")
+          print("EXACT_INPUT_PASS: original two ZIP digests and trial Hub revision")
+          PY
+          original="$scratch/original/python"
+          base="$original/bin/python3.12"
+          [[ -x "$base" && "$(/usr/bin/lipo -archs "$base")" == arm64 ]]
+          clean=(/usr/bin/env -i "HOME=$scratch/testhome" "TMPDIR=$scratch/scratch-tmp" PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_CTYPE=UTF-8)
+          offline=(/usr/bin/sandbox-exec -p '(version 1) (allow default) (deny network*)')
+          "${clean[@]}" "${offline[@]}" "$base" -I -B -m venv "$scratch/build-only-venv"
+          target="$("${clean[@]}" "${offline[@]}" "$base" -I -B -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+          [[ "$target" == "$original/lib/python3.12/site-packages" && -d "$target" && ! -L "$target" ]]
+          "${clean[@]}" "${offline[@]}" "$scratch/build-only-venv/bin/python" -I -B -m pip --isolated install \
+            --no-index --no-deps --only-binary=:all: --disable-pip-version-check --no-cache-dir \
+            --no-compile --target "$target" --find-links "$scratch/wheelhouse" -r "$scratch/requirements-trial.lock"
+          echo 'BUILD_PRELOAD_PASS: exact trial wheels installed into the runtime by a separate build-only venv'
+          relocated="$scratch/Pack 试用 move/python"
+          /usr/bin/ditto "$original" "$relocated"
+          /bin/chmod -R a-w "$relocated"
+          relocated_py="$relocated/bin/python3.12"
+          for phase in original-present original-absent; do
+            if [[ "$phase" == original-absent ]]; then
+              /bin/mv "$scratch/original" "$scratch/retired"
+              [[ ! -e "$original" ]]
+            fi
+            "${clean[@]}" "${offline[@]}" "$relocated_py" -I -B - "$relocated" "$phase" <<'PY'
+          import platform, ssl, sqlite3, sys
+          from pathlib import Path
+          from importlib.metadata import version
+          import fastmcp, pydantic_core, uvicorn
+
+          base = Path(sys.argv[1]).resolve(strict=True)
+          phase = sys.argv[2]
+          assert platform.machine() == "arm64" and sys.version_info[:3] == (3, 12, 16)
+          assert Path(sys.executable).resolve(strict=True).is_relative_to(base)
+          assert all(Path(value).resolve(strict=True) == base for value in (sys.prefix, sys.base_prefix))
+          assert not (base / "pyvenv.cfg").exists()
+          for module in (fastmcp, pydantic_core, uvicorn):
+              assert Path(module.__file__).resolve(strict=True).is_relative_to(base)
+          assert version("fastmcp") == "4.1.8"
+          assert fastmcp.FastMCP("offline build preload witness") is not None
+          assert pydantic_core.SchemaValidator({"type": "int"}).validate_python("3") == 3
+          assert ssl.OPENSSL_VERSION
+          with sqlite3.connect(":memory:") as c:
+              assert c.execute("select 1").fetchone() == (1,)
+          print("PRELOADED_RELOCATION_PASS", phase)
+          PY
+          done
+          "${clean[@]}" "${offline[@]}" "$relocated_py" -I -B - "$relocated" <<'PY'
+          import re, struct, subprocess, sys
+          from collections import Counter
+          from pathlib import Path
+          root = Path(sys.argv[1]).resolve(strict=True)
+          total = Counter()
+          violations = []
+          for p in sorted(root.rglob("*")):
+              if p.is_symlink():
+                  assert p.resolve(strict=True).is_relative_to(root), p.relative_to(root)
+                  continue
+              if not p.is_file():
+                  continue
+              with p.open("rb") as f:
+                  header = f.read(16)
+              if len(header) != 16:
+                  continue
+              magic = header[:4]
+              if magic in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce"):
+                  kind = struct.unpack("<I" if magic[0] in (0xce, 0xcf) else ">I", header[12:16])[0]
+                  if kind not in (2, 6, 8):
+                      continue
+              elif magic not in (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca"):
+                  continue
+              output = subprocess.run(["/usr/bin/otool", "-arch", "arm64", "-l", str(p)],
+                                      capture_output=True, check=True, text=True).stdout
+              matches = []
+              for block in re.split(r"(?m)^Load command [0-9]+\s*$", output)[1:]:
+                  if re.search(r"(?m)^\s*cmd LC_BUILD_VERSION\s*$", block):
+                      platform = re.search(r"(?m)^\s*platform (\S+)\s*$", block)
+                      if platform is None or platform[1].upper() not in ("1", "MACOS"):
+                          raise SystemExit("MACHO_NOT_MACOS: " + str(p.relative_to(root)))
+                      effective = re.search(r"(?m)^\s*minos ([0-9.]+)\s*$", block)
+                  elif re.search(r"(?m)^\s*cmd LC_VERSION_MIN_MACOSX\s*$", block):
+                      effective = re.search(r"(?m)^\s*version ([0-9.]+)\s*$", block)
+                  else:
+                      continue
+                  if effective is None:
+                      raise SystemExit("MACHO_MISSING_REQUIRED_VERSION: " + str(p.relative_to(root)))
+                  matches.append(effective[1])
+              if len(matches) != 1:
+                  raise SystemExit("MACHO_WRONG_NUM_VERSION_COMMANDS: " + str(p.relative_to(root)))
+              v = tuple(int(piece) for piece in matches[0].split("."))
+              v = v + (0,) * (3 - len(v))
+              total[v] += 1
+              if v > (14, 0, 0):
+                  violations.append((str(p.relative_to(root)), v))
+          assert sum(total.values()) > 3
+          for path, version in violations:
+              print("NATIVE_FLOOR_EXCEEDS_MACOS14:", path, version, flush=True)
+          print("NATIVE_FLOOR_INVENTORY:", sum(total.values()), "highest:", max(total), flush=True)
+          if violations:
+              raise SystemExit("NATIVE_MACOS14_NOT_ESTABLISHED")
+          print("NATIVE_MACOS14_METADATA_PASS: runtime and wheel Mach-O arm64 load commands only")
+          PY
+          echo 'SCOPE: static load command versions; no macOS 14 boot, signing, Finder, or upload'
