@@ -1,0 +1,90 @@
+name: Exact Pack 0110 relocated cold entry and synthetic restart (no artifact)
+on:
+  push:
+    branches: ["draft/pack-0110-cold-confinement-v1"]
+    paths:
+      - .github/workflows/pack-cold-confinement-draft.yml
+      - .github/checks/pack-cold-confinement.py
+
+permissions:
+  contents: read
+
+jobs:
+  exact-arm64:
+    if: github.repository == 'cyou1314/Pack' && github.ref == 'refs/heads/draft/pack-0110-cold-confinement-v1'
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/checks
+          sparse-checkout-cone-mode: false
+          path: probe
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 080497006761d4c2b16878e62c60d31dffa1d6a8
+          persist-credentials: false
+          sparse-checkout: .github/checks
+          sparse-checkout-cone-mode: false
+          path: gate
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 0110cdce186495bf8d141f1d40155e7058cb8abe
+          persist-credentials: false
+          path: product
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 885ec1a54739949656630ad5f9e0ed8a8b22a0fa
+          persist-credentials: false
+          sparse-checkout: |
+            installer
+            app/trial-launch.py
+            .github/scripts
+          sparse-checkout-cone-mode: false
+          path: bootstrap
+      - name: Prepare disposable native ARM64 workspace
+        run: |
+          set -euo pipefail
+          [[ "$(/usr/bin/uname -m)" == arm64 ]]
+          py="$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3.12"
+          [[ -x "$py" ]]
+          work="$(/usr/bin/mktemp -d "$RUNNER_TEMP/pack-source-only.XXXXXXXX")"
+          /bin/mkdir -m 700 "$work/home" "$work/temp"
+          echo "BUILD_PY=$py" >> "$GITHUB_ENV"
+          echo "WORK=$work" >> "$GITHUB_ENV"
+      - name: Acquire exactly approved upstream bytes; no resolver or historical binary
+        run: |
+          set -euo pipefail
+          /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_CTYPE=UTF-8 \
+            HOME="$WORK/home" TMPDIR="$WORK/temp" \
+            "$BUILD_PY" -I -B gate/.github/checks/pack-source-only-product.py fetch "$WORK"
+      - name: Verify outbound denial and preload the exact dependencies offline
+        run: |
+          set -euo pipefail
+          /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_CTYPE=UTF-8 \
+            HOME="$WORK/home" TMPDIR="$WORK/temp" \
+            "$BUILD_PY" -I -B gate/.github/checks/pack-source-only-product.py prime "$WORK"
+      - name: Build and ad-hoc sign trial App directly from exact 0110 sources
+        run: |
+          set -euo pipefail
+          [[ "$(git -C product rev-parse HEAD)" == "0110cdce186495bf8d141f1d40155e7058cb8abe" ]]
+          [[ "$(git -C bootstrap rev-parse HEAD)" == "885ec1a54739949656630ad5f9e0ed8a8b22a0fa" ]]
+          [[ "$(git -C product hash-object app/Package.swift)" == "2910f898313680ad012b45a1a24cf7ea16e13f8c" ]]
+          /bin/mkdir -m 700 "$WORK/fresh"
+          PACK_TRIAL_REVISION=0110cdce186495bf8d141f1d40155e7058cb8abe /bin/bash product/app/make-bundle.sh "$WORK/fresh/Pack.app"
+      - name: Assemble allowlisted source-built App and Hub with exact sealed runtime
+        run: |
+          set -euo pipefail
+          "$BUILD_PY" -I -B gate/.github/checks/pack-source-only-product.py assemble "$WORK"
+      - name: ZIP round-trip, relocated real entry and six isolated doctor checks
+        run: |
+          set -euo pipefail
+          "$BUILD_PY" -I -B gate/.github/checks/pack-source-only-product.py relocate "$WORK"
+      - name: Cold entry fails closed without outbound; synthetic committed workspace survives hard termination
+        run: |
+          set -euo pipefail
+          [[ "$(git -C gate rev-parse HEAD)" == "080497006761d4c2b16878e62c60d31dffa1d6a8" ]]
+          "$BUILD_PY" -I -B probe/.github/checks/pack-cold-confinement.py orchestrate \
+            "$WORK/relocated/已搬迁 Pack 试用" "$WORK" "$PWD/bootstrap"
+          echo "COLD_SCOPE_PASS original_artifacts_read=0 uploads=0 actual_cold_http=0 finder=0"
