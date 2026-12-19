@@ -20,6 +20,75 @@ trial = build.trial
 helpers = runpy.run_path(str(build.LAUNCHER))
 
 
+class LocalRuntime(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="Pack 离线 ")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.archive = self.root / "固定 运行时.tar.gz"
+        self.destination = self.root / "candidate"
+        self.fetch = self.enterContext(patch.object(build, "fetch_runtime", side_effect=AssertionError))
+        self.addCleanup(self.fetch.assert_not_called)
+
+    def reject(self, reason):
+        with self.assertRaisesRegex(trial.InvalidTrial, reason):
+            build.unpack_runtime(build.runtime_bytes(self.archive), self.root)
+        self.assertFalse((self.root / "python").exists())
+
+    def test_missing_no_fallback(self):
+        self.reject("local runtime archive")
+
+    def test_symlink_and_hardlink(self):
+        target = self.root / "target"
+        target.write_bytes(b"other")
+        self.archive.symlink_to(target)
+        self.reject("following links")
+        self.archive.unlink()
+        self.archive.hardlink_to(target)
+        self.reject("single link")
+
+    def test_non_regular(self):
+        os.mkfifo(self.archive)
+        self.reject("regular runtime archive")
+
+    def test_bad_digest(self):
+        self.archive.write_bytes(b"bad")
+        self.reject("Astral SHA-256")
+
+    def test_limit(self):
+        self.assertEqual(build.RUNTIME_LIMIT, 33554432)
+        with self.archive.open("wb") as output:
+            output.truncate(build.RUNTIME_LIMIT + 1)
+        self.reject("too large")
+
+    def test_local_path_uses_same_member_validation(self):
+        with tarfile.open(self.archive, "w:gz") as archive:
+            archive.addfile(tarfile.TarInfo("python/../outside"))
+        with patch.object(build, "RUNTIME_SHA", trial.sha(self.archive.read_bytes())):
+            self.reject("invalid runtime member")
+        self.assertFalse((self.root / "outside").exists())
+
+    def test_reject_original_artifact_before_local_runtime(self):
+        trial_zip = self.root / "corrupt.zip"
+        trial_zip.write_bytes(b"bad")
+        with patch.object(build.platform, "machine", return_value="arm64"), \
+                patch.object(sys, "platform", "darwin"), patch.object(sys, "version_info", (3, 12)), \
+                patch.object(build, "runtime_bytes", side_effect=AssertionError), \
+                self.assertRaisesRegex(trial.InvalidTrial, "SHA-256"):
+            build.build(trial_zip, self.destination, runtime_archive=self.archive)
+        self.assertEqual(list(self.root.iterdir()), [trial_zip])
+
+
+class DefaultRuntime(unittest.TestCase):
+    def test_omitted_option_still_uses_fixed_download(self):
+        with patch.object(subprocess, "check_output", return_value=b"download") as curl:
+            self.assertEqual(build.runtime_bytes(None), b"download")
+        command = curl.call_args.args[0]
+        self.assertEqual(command[0], "/usr/bin/curl")
+        self.assertEqual(command[-1], build.URL)
+        self.assertEqual(command[command.index("--max-filesize") + 1], "33554432")
+
+
 class Inputs(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="Pack 试用 build ")

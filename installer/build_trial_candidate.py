@@ -4,7 +4,8 @@
 python3.12 -I -B installer/build_trial_candidate.py ORIGINAL_ACTIONS.zip 'Pack 试用 candidate'
 
 The input is the original outer artifact 17214277869, not an installed kit.
-Only the pinned Astral download needs network. Never start the trial here.
+Add --runtime-archive PATH for the pinned local Astral .tar.gz. With this option
+no download or network fallback is attempted. Never start the trial here.
 """
 import argparse
 import hashlib
@@ -34,6 +35,7 @@ RUN, ATTEMPT = 50266238416, 1
 ASSET = "cpython-3.12.16+20261215-aarch64-apple-darwin-install_only.tar.gz"
 URL = "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/" + ASSET
 RUNTIME_SHA = "8f49cf65aeaf5f9e412ba809c8fd298bdd062e51995dcbe68fc566d70495ead4"
+RUNTIME_LIMIT = 32 * 1024**2
 COMMAND = "Start-Pack-Trial.command"
 LAUNCHER = HERE.parent / "app/trial-launch.py"
 CHANGED = {COMMAND, LAUNCHER.name}
@@ -78,10 +80,33 @@ def fetch_runtime():
     return subprocess.check_output([
         "/usr/bin/curl", "-q", "--silent", "--show-error", "--fail", "--location",
         "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "12",
-        "--max-time", "90", "--max-filesize", "33554432", "--", URL])
+        "--max-time", "90", "--max-filesize", str(RUNTIME_LIMIT), "--", URL])
+
+
+def runtime_bytes(archive):
+    """Only an omitted option selects the download. Replay exactly the bytes read."""
+    if archive is None:
+        return fetch_runtime()
+    try:
+        fd = os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            trial.require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+                          "expected a regular runtime archive with a single link")
+            trial.require(info.st_size <= RUNTIME_LIMIT, "runtime archive too large")
+            with os.fdopen(fd, "rb", closefd=False) as source:
+                raw = source.read(RUNTIME_LIMIT + 1)
+            trial.require(len(raw) == info.st_size and len(raw) <= RUNTIME_LIMIT,
+                          "runtime archive changed or too large")
+            return raw
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise trial.InvalidTrial("cannot open local runtime archive without following links") from exc
 
 
 def unpack_runtime(raw, work):
+    trial.require(len(raw) <= RUNTIME_LIMIT, "runtime archive too large")
     trial.require(trial.sha(raw) == RUNTIME_SHA, "wrong Astral SHA-256")
     seen, total = set(), 0
     with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
@@ -189,7 +214,7 @@ def finish(root, original, verify_manifest):
         encoding="ascii")
 
 
-def build(artifact, destination):
+def build(artifact, destination, *, runtime_archive=None):
     destination = destination.parent.resolve(strict=True) / destination.name
     trial.require(not os.path.lexists(destination), "destination already exists")
     trial.require(sys.platform == "darwin" and platform.machine() == "arm64"
@@ -200,7 +225,7 @@ def build(artifact, destination):
         work = Path(tmp)
         root = work / "candidate"
         original = stage_trial(artifact, work, root)
-        runtime = unpack_runtime(fetch_runtime(), work)
+        runtime = unpack_runtime(runtime_bytes(runtime_archive), work)
         count = preload(work, runtime, root / "Hub", helpers["extract_wheels"])
         runtime = runtime.rename(root / "PythonRuntime")
         seal(runtime)
@@ -214,5 +239,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("artifact", type=Path)
     parser.add_argument("destination", type=Path)
+    parser.add_argument("--runtime-archive", type=Path, metavar="PATH",
+                        help="use only this pinned CPython archive, with no download fallback")
     args = parser.parse_args()
-    build(args.artifact, args.destination)
+    build(args.artifact, args.destination, runtime_archive=args.runtime_archive)

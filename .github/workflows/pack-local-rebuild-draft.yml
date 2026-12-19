@@ -1,0 +1,78 @@
+name: Pack offline local CPython input
+on:
+  push:
+    branches: ["draft/pack-local-runtime-81b151e"]
+    paths:
+      - installer/build_trial_candidate.py
+      - installer/test_build_trial_candidate.py
+      - .github/scripts/pack_local_rebuild.py
+      - .github/workflows/pack-local-rebuild-draft.yml
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  local-inputs:
+    if: github.repository == 'cyou1314/Pack' && github.ref == 'refs/heads/draft/pack-local-runtime-81b151e'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Inert local archive failure cases and legacy source selection
+        run: python3.12 -I -B installer/test_build_trial_candidate.py LocalRuntime DefaultRuntime
+
+  rebuild:
+    needs: local-inputs
+    if: github.repository == 'cyou1314/Pack' && github.ref == 'refs/heads/draft/pack-local-runtime-81b151e'
+    runs-on: macos-26
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            installer
+            app/trial-launch.py
+            .github/scripts
+          sparse-checkout-cone-mode: false
+      - name: Stage original Actions artifact before isolation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$(/usr/bin/uname -m)" == arm64 ]]
+          [[ "$(git hash-object .github/scripts/pack_candidate_zip.py)" == cbf6ba585348043686944c24d3b45645e3c39619 ]]
+          [[ "$(git hash-object .github/scripts/pack_doctor_recheck.py)" == 3c088347174b6138d2b7ffd2f7e3e885f3e3ee07 ]]
+          py="$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3.12"
+          [[ -x "$py" ]]
+          work="$(/usr/bin/mktemp -d "$RUNNER_TEMP/pack-local.XXXXXXXX")"
+          gh api -X GET repos/cyou1314/Pack/actions/artifacts/17214277869/zip > "$work/trial.zip"
+          echo "BUILD_PY=$py" >> "$GITHUB_ENV"
+          echo "WORK=$work" >> "$GITHUB_ENV"
+      - name: Stage fixed public Astral input before isolation
+        run: |
+          set -euo pipefail
+          "$BUILD_PY" -I -B - "$WORK" <<'PY'
+          from pathlib import Path
+          import hashlib, sys
+          from urllib.request import urlopen
+          base = Path(sys.argv[1])
+          url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16%2B20261215-aarch64-apple-darwin-install_only.tar.gz"
+          with urlopen(url, timeout=60) as source:
+              assert source.url.startswith("https://")
+              data = source.read(33554433)
+          assert len(data) <= 33554432 and hashlib.sha256(data).hexdigest() == "8f49cf65aeaf5f9e412ba809c8fd298bdd062e51995dcbe68fc566d70495ead4"
+          assert hashlib.sha256((base / "trial.zip").read_bytes()).hexdigest() == "a9b0debff5ea79889e519ce4322eec98bc092198ca2d1775e6535a15cf49e055"
+          (base / "CPython 预备.tar.gz").write_bytes(data)
+          PY
+          /bin/chmod 400 "$WORK/trial.zip" "$WORK/CPython 预备.tar.gz"
+          /bin/mkdir -m 700 "$WORK/home" "$WORK/temp"
+      - name: Fenced local build and real check against ZIP receipt 50502683923
+        run: |
+          set -euo pipefail
+          /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_CTYPE=UTF-8 \
+            HOME="$WORK/home" TMPDIR="$WORK/temp" \
+            "$BUILD_PY" -I -B .github/scripts/pack_local_rebuild.py "$WORK"
