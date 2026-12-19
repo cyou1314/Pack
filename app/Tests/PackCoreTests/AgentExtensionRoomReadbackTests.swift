@@ -60,4 +60,46 @@ final class AgentExtensionRoomReadbackTests: XCTestCase {
         XCTAssertTrue(readback.records(current: replacement).isEmpty)
         XCTAssertTrue(readback.summary(current: replacement).canManage)
     }
+
+    func testWireReadbackOfRollbackRequiresNestedScopeAndPreservesExactPins() throws {
+        let family = stale.familyKey
+        let pinA = try XCTUnwrap(stale.activeReference)
+        let pinB = family + ":1@" + String(repeating: "e", count: 40)
+        let before = AgentRoomExtension(familyKey: family, activeReference: pinB,
+                                        previousReference: pinA, releaseRevision: 2)
+        var readback = AgentExtensionRoomReadback()
+        XCTAssertTrue(readback.acceptMatchedObservation(scope, current: scope, releases: [before]))
+        readback.beginWrite()
+
+        let nestedScope: [String: Any] = ["room_id": scope.roomID, "instance_id": scope.instanceID,
+                                          "owner_id": scope.ownerID]
+        let row: [String: Any] = ["family_id": family, "active_ref": pinA, "previous_ref": pinB,
+                                   "release_revision": 3]
+        let wire: [String: Any] = [
+            "room_id": scope.roomID, "scoped_release_version": 2,
+            "submission_scope": nestedScope, "extensions": [row],
+        ]
+        var wrongRoom = wire
+        var otherScope = nestedScope
+        otherScope["room_id"] = scope.roomID + 1
+        wrongRoom["submission_scope"] = otherScope
+        var legacy = wire
+        legacy["scoped_release_version"] = 1
+        for invalid in [wrongRoom, legacy] {
+            XCTAssertThrowsError(try HubClient.decodeScopedRoomExtensions(invalid, roomID: scope.roomID,
+                                                                          requireReleaseChecks: true))
+            XCTAssertEqual(readback.summary(current: scope, family: family), .awaitingWriteReceipt)
+            XCTAssertTrue(readback.records(current: scope).isEmpty)
+        }
+
+        let (observed, observedScope) = try HubClient.decodeScopedRoomExtensions(wire, roomID: scope.roomID,
+                                                                                 requireReleaseChecks: true)
+        XCTAssertTrue(readback.acceptMatchedObservation(observedScope, current: scope, releases: observed))
+        let current = try XCTUnwrap(readback.records(current: scope).first)
+        XCTAssertEqual(readback.records(current: scope).count, 1)
+        XCTAssertEqual(current.activeReference, pinA)
+        XCTAssertEqual(current.previousReference, pinB)
+        XCTAssertEqual(current.releaseRevision, 3)
+        XCTAssertTrue(readback.summary(current: scope, family: family).canManage)
+    }
 }
