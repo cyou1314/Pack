@@ -18,11 +18,14 @@ def parse(status, raw, diagnostic, expected, label=None):
     pid_rows = [r[1:] for r in rows if r.startswith(b"p")]
     owners = {int(p) for p in pid_rows if re.fullmatch(rb"[1-9][0-9]{0,9}", p)}
     names = [r for r in rows if r.startswith(b"n")]
-    unknown = len(rows) - len(pid_rows) - len(names)
+    fds = [i for i, row in enumerate(rows) if re.fullmatch(rb"f[0-9]{1,10}", row)]
+    unknown = len(rows) - len(pid_rows) - len(names) - len(fds)
+    tags = "".join(chr(r[0]) if r and r[0:1].isalpha() else "?" for r in rows[:10])
     if label is not None:
         print("LSOF_SHAPE", label, "rc", status, "p", len(pid_rows), "unique", len(owners),
               "n", len(names), "exact", names.count(ADDRESS), "unknown", unknown,
-              "terminal_lf", len(raw) - len(body), "stderr", int(bool(diagnostic)),
+              "tags", tags or "-", "fd", len(fds), "blank", rows.count(b""),
+              "listen_state", rows.count(b"TST=LISTEN"), "terminal_lf", len(raw) - len(body), "stderr", int(bool(diagnostic)),
               "owner_match", int(expected is not None and owners == {expected}), flush=True)
     if diagnostic:
         raise AuditError("LSOF_DIAGNOSTIC")
@@ -34,6 +37,8 @@ def parse(status, raw, diagnostic, expected, label=None):
         raise AuditError("LSOF_QUERY_FAILED")
     if unknown or not rows or not rows[0].startswith(b"p"):
         raise AuditError("UNEXPECTED_OR_UNOWNED_FIELD")
+    if fds and (len(fds) != 1 or rows[fds[0]+1:fds[0]+2] != [ADDRESS]):
+        raise AuditError("UNEXPECTED_DESCRIPTOR_FIELD")
     if any(not re.fullmatch(rb"[1-9][0-9]{0,9}", p) for p in pid_rows):
         raise AuditError("INVALID_PID_FIELD")
     if owners != {expected}:
@@ -66,8 +71,15 @@ class ListenerTests(unittest.TestCase):
                      b"p71\n" + ADDRESS + b"\np71\n"):
             parse(0, rows, b"", 71)
 
+    def test_descriptor_must_be_unique_numeric_and_precede_its_name(self):
+        parse(0, b"p71\nf1\n" + ADDRESS + b"\n", b"", 71)
+        for rows in (b"p71\nf1\nf2\n" + ADDRESS, b"p71\nfERR\n" + ADDRESS,
+                     b"p71\n" + ADDRESS + b"\nf1"):
+            with self.assertRaises(AuditError):
+                parse(0, rows, b"", 71)
+
     def test_malformed_or_unowned(self):
-        for rows in (b"", ADDRESS, ADDRESS + b"\np71", b"p71\n\n" + ADDRESS, b"p71\nf1\n" + ADDRESS,
+        for rows in (b"", ADDRESS, ADDRESS + b"\np71", b"p71\n\n" + ADDRESS, b"p71\nx1\n" + ADDRESS,
                      b"p71\np\n" + ADDRESS, b"p71\np71x\n" + ADDRESS, b"p71\n"):
             with self.assertRaises(AuditError):
                 parse(0, rows, b"", 71)
