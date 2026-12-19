@@ -1,0 +1,121 @@
+name: Pack c71921f offline rollback wire evidence (one attempt)
+
+on:
+  push:
+    branches: ["evidence/pack-c71921f-offline-rollback-wire-once"]
+
+permissions:
+  contents: read
+
+env:
+  PACK_PRODUCT: "c71921f52246c377d7f8b60c86c58419d6d5a500"
+  PACK_TREE: "844d6fb8df77c3fc1ad4f92b0af1c6402656e1be"
+  PROBE_PATH: ".github/probes/pack_c71921f_offline_rollback_wire.py"
+  WORKFLOW_PATH: ".github/workflows/pack-c71921f-offline-rollback-wire-once.yml"
+
+jobs:
+  offline-task-arm64:
+    name: Exact offline rollback wire XCTest only
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && !github.event.forced && github.ref == 'refs/heads/evidence/pack-c71921f-offline-rollback-wire-once' && github.run_attempt == 1
+    runs-on: macos-26
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require one native hosted runner
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS:$RUNNER_ENVIRONMENT:$(uname -s):$(uname -m)" = true:github-hosted:Darwin:arm64
+          test "$GITHUB_RUN_ATTEMPT:$GITHUB_SHA" = "1:$GITHUB_WORKFLOW_SHA"
+          test -x /usr/bin/sandbox-exec && test -x /usr/bin/swift && test -x /usr/bin/xcrun
+
+      - name: Check out evidence code only
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: evidence
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Check out exact product without an old build
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.PACK_PRODUCT }}
+          path: product
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Check out exact tested cleanup utility
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: b1e54ca435da2fa3c2d8e82637332608231ee585
+          path: trusted
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            .github/probes/pack_6449c68_owned_cleanup.py
+          sparse-checkout-cone-mode: false
+
+      - name: Bind exact candidate, original sources and trusted evidence
+        run: |
+          set -euo pipefail
+          for item in "evidence:$GITHUB_SHA" "product:$PACK_PRODUCT" "trusted:b1e54ca435da2fa3c2d8e82637332608231ee585"; do
+            dir="${item%%:*}"
+            pin="${item#*:}"
+            test -d "$dir" && test ! -L "$dir"
+            test "$(git -C "$dir" rev-parse HEAD)" = "$pin"
+            test -z "$(git -C "$dir" status --porcelain=v1 --untracked-files=all)"
+            if git -C "$dir" config --local --get-regexp '^(credential\.|http\..*\.extraheader$)' >/dev/null; then
+              echo '::error::SOURCE GATE: persistent Git credentials are not allowed'
+              exit 1
+            else
+              test "$?" = 1
+            fi
+          done
+          test "$(git -C evidence show -s --format=%P HEAD)" = "$PACK_PRODUCT"
+          test "$(git -C evidence diff --name-only HEAD^ HEAD)" = "$(printf '%s\n%s' "$PROBE_PATH" "$WORKFLOW_PATH")"
+          test "$(git -C evidence hash-object "$PROBE_PATH")" = 610d4ac458894eac32bc19fa8debbadc788c9be7
+          test "$(git -C product rev-parse 'HEAD^{tree}')" = "$PACK_TREE"
+          test ! -e product/app/.build && test ! -L product/app/.build
+          test "$(git -C product hash-object app/Package.swift)" = 2910f898313680ad012b45a1a24cf7ea16e13f8c
+          test "$(git -C product hash-object app/Sources/PackApp/HubClient.swift)" = 495ebdb9ba94cd6bb6645acbe976e2bec398b662
+          test "$(git -C product hash-object app/Tests/PackCoreTests/AgentExtensionRoomReadbackTests.swift)" = 7c096d5e107e9397beeedaaef2aeb015758c4372
+
+      - name: Compile once, then run only the named wire case under the existing fence
+        timeout-minutes: 17
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(id -u)" != 0
+          case "$RUNNER_TOOL_CACHE:$RUNNER_TEMP" in /*:/*) ;; *) exit 1;; esac
+          py="$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3.12"
+          test -f "$py" && test -x "$py"
+          tool="$GITHUB_WORKSPACE/trusted/.github/probes/pack_6449c68_owned_cleanup.py"
+          test "$(git hash-object "$tool")" = 90f98dcd5a1c9afee984303961121971938d1f68
+          base="$(cd -P "$RUNNER_TEMP" && pwd -P)"
+          SCOPE="$(mktemp -d "$base/pack-6449-disposable.XXXXXX")"
+          safe_cleanup() {
+            /usr/bin/env -i PATH=/usr/bin:/bin "$py" -I -S -B "$tool" "$@"
+          }
+          identity="$(safe_cleanup pin stage "$base" "$SCOPE" 2>/dev/null)"
+          [[ "$identity" =~ ^[0-9]+:[1-9][0-9]*$ ]]
+          cleanup() {
+            local original=$?
+            trap - EXIT
+            if safe_cleanup remove stage "$base" "$SCOPE" "$identity" >/dev/null 2>&1 &&
+                [[ ! -e "$SCOPE" && ! -L "$SCOPE" ]]; then
+              printf '%s\n' 'CLEANUP PASS: pinned disposable evidence directory removed.'
+            else
+              echo '::error::CLEANUP FAILED: cleanup gate could not confirm absence.'
+              if [[ "$original" == 0 ]]; then original=1; fi
+            fi
+            exit "$original"
+          }
+          trap cleanup EXIT
+          runner_env=(/usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin
+            GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted RUNNER_TEMP="$RUNNER_TEMP")
+          if [[ -n "${DEVELOPER_DIR:-}" ]]; then runner_env+=(DEVELOPER_DIR="$DEVELOPER_DIR"); fi
+          if [[ -n "${RUNNER_TRACKING_ID:-}" ]]; then runner_env+=(RUNNER_TRACKING_ID="$RUNNER_TRACKING_ID"); fi
+          "${runner_env[@]}" "$py" -I -B "$GITHUB_WORKSPACE/evidence/$PROBE_PATH" "$GITHUB_WORKSPACE/product" "$SCOPE"
+          printf '%s\n' 'Scope: one offline wire case. No Hub service, App launch, Freefall, provider, packaging, upload or whole suite.'
+
