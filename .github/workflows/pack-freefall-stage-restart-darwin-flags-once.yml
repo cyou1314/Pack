@@ -1,0 +1,53 @@
+name: Pack Freefall fake-home restart with corrected directory flags
+on:
+  push:
+    branches: [evidence/pack-freefall-stage-restart-darwin-flags-once]
+permissions:
+  contents: read
+jobs:
+  compile:
+    if: github.repository == 'cyou1314/Pack' && github.event.created && !github.event.forced && github.run_attempt == 1
+    runs-on: macos-26
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Build frozen test inputs, verify confinement and run two disposable XCTest processes
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$RUNNER_ENVIRONMENT:$(uname -s):$(uname -m)" = github-hosted:Darwin:arm64
+          test "$(id -u)" != 0
+          test "$(git show -s --format=%P HEAD)" = d21967973d8e0602cbcfbc2d84a69adaaf817c1f
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/pack-freefall-stage-restart-darwin-flags-once.yml
+          test "$(git rev-parse HEAD:app/Package.swift)" = 2910f898313680ad012b45a1a24cf7ea16e13f8c
+          test "$(git rev-parse HEAD:.github/probes/freefall-stage-restart/NativeCompanion.swift.inc)" = 2bfab43cb66b34c567650f19a14f6aecd16bd950
+          test "$(git rev-parse HEAD:.github/probes/freefall-stage-restart/run.py)" = 73222162e968424093360b65ff11738a2bfdafda
+          test "$(git rev-parse HEAD:app/Sources/PackApp/FreefallNativeDeployment.swift)" = 569aaa2dad7e73c1648c0f08eae6e76f3cf61853
+          test "$(git rev-parse HEAD:.github/probes/freefall-stage-restart/FreefallStageRestartTests.swift.inc)" = e9542e1b2c2b7053f4ebb1cdeceb5101e6bc5af8
+          stage="$(/usr/bin/mktemp -d "$RUNNER_TEMP/pack-freefall-proof.XXXXXXXX")"
+          /bin/mkdir "$stage/home" "$stage/tmp" "$stage/build"
+          git archive HEAD^ app/ | /usr/bin/tar -xf - -C "$stage"
+          /bin/cat .github/probes/freefall-stage-restart/NativeCompanion.swift.inc >> "$stage/app/Sources/PackApp/FreefallNativeDeployment.swift"
+          /bin/cp .github/probes/freefall-stage-restart/FreefallStageRestartTests.swift.inc "$stage/app/Tests/PackCoreTests/FreefallStageRestartTests.swift"
+          if ! /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$stage/home" CFFIXED_USER_HOME="$stage/home" TMPDIR="$stage/tmp" LC_ALL=C \
+             /usr/bin/swift build --package-path "$stage/app" --scratch-path "$stage/build" --build-tests -Xswiftc -DPACK_FREEFALL_STAGE_RESTART_FIXTURE >"$stage/build.log" 2>&1; then
+            /usr/bin/sed -nE 's#^.*/app/((Sources|Tests)/[^:]+\.swift:[0-9]+:[0-9]+): error:.*$#SWIFT SOURCE ERROR \1#p' "$stage/build.log" | /usr/bin/head -25 || true
+            echo '::error::FIXTURE_COMPILE_FAILED'
+            exit 1
+          fi
+          test -n "$(/usr/bin/find "$stage/build" -type f -name 'FreefallStageRestartTests.swift.o' -print -quit)"
+          test -n "$(/usr/bin/find "$stage/build" -type d -name 'PackAppPackageTests.xctest' -print -quit)"
+          echo 'PASS Freefall restart fixture compiled and linked; fixture has not executed yet.'
+          bundle="$(/usr/bin/find "$stage/build" -type d -name 'PackAppPackageTests.xctest' -print)"
+          test -d "$bundle"
+          xctest="$(/usr/bin/xcrun --find xctest)"
+          py="$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3.12"
+          test -x "$py"
+          runner=".github/probes/freefall-stage-restart/run.py"
+          /usr/bin/env -i PATH=/usr/bin:/bin HOME="$stage/home" TMPDIR="$stage/tmp" \
+            RUNNER_TEMP="$RUNNER_TEMP" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" PACK_ARM_FREEFALL_STAGE_RESTART=1 \
+            "$py" -I -S -B "$runner" "$xctest" "$bundle"
