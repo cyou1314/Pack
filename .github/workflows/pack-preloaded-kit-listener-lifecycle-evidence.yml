@@ -1,11 +1,9 @@
-name: Pack warm Hub listener lifecycle for exact preloaded kit
+name: Pack isolated packaged Hub ownership and restart evidence
 on:
   push:
-    branches: ["evidence/pack-preloaded-kit-listener-lifecycle-once"]
+    branches: ["draft/pack-hub-listener-evidence-d21aec8"]
     paths:
-      - installer/build_trial_candidate.py
-      - installer/Start-Pack-Candidate.command.in
-      - installer/test_build_trial_candidate.py
+      - .github/scripts/pack_listener_audit.py
       - .github/workflows/pack-preloaded-kit-listener-lifecycle-evidence.yml
 
 permissions:
@@ -14,7 +12,7 @@ permissions:
 
 jobs:
   assembly:
-    if: github.run_attempt == 1 && github.repository == 'cyou1314/Pack' && github.ref == 'refs/heads/evidence/pack-preloaded-kit-listener-lifecycle-once'
+    if: github.run_attempt == 1 && github.repository == 'cyou1314/Pack' && github.ref == 'refs/heads/draft/pack-hub-listener-evidence-d21aec8'
     runs-on: macos-26
     timeout-minutes: 10
     steps:
@@ -24,6 +22,7 @@ jobs:
           sparse-checkout: |
             installer
             app/trial-launch.py
+            .github/scripts/pack_listener_audit.py
           sparse-checkout-cone-mode: false
       - name: Test inert inputs and record arguments with a shell stub
         run: |
@@ -33,6 +32,7 @@ jobs:
           [[ -x "$py" ]]
           echo "BUILD_PY=$py" >> "$GITHUB_ENV"
           "$py" -I -B installer/test_build_trial_candidate.py Inputs
+          "$py" -I -B .github/scripts/pack_listener_audit.py
       - name: Fetch exact original trial artifact for this job only
         env:
           GH_TOKEN: ${{ github.token }}
@@ -83,10 +83,10 @@ jobs:
           kit="$PACK_STATIC_CANDIDATE"
           /bin/mkdir -m 700 "$w/fence-home" "$w/fence-tmp" "$w/synthetic-warm"
           env -i HOME="$w/fence-home" TMPDIR="$w/fence-tmp" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
-            "$BUILD_PY" -I -B - "$kit" "$w" <<'PY'
+            "$BUILD_PY" -I -B - "$kit" "$w" "$PWD/.github/scripts/pack_listener_audit.py" <<'PY'
           import socket, subprocess, sys
           from pathlib import Path
-          kit, work = (Path(x).resolve(strict=True) for x in sys.argv[1:])
+          kit, work, audit_file = (Path(x).resolve(strict=True) for x in sys.argv[1:])
           fenced = ["/usr/bin/sandbox-exec", "-p", "(version 1) (allow default) (deny network-outbound)"]
           py = str(kit / "PythonRuntime/bin/python3.12")
           with socket.socket() as canary:
@@ -108,10 +108,12 @@ jobs:
           print("FENCE_PASS: owned outbound denied; loopback bind/listen allowed")
           """, str(canary.getsockname()[1])], check=True)
           code = """
-          import json, os, runpy, sqlite3, subprocess, sys
+          import contextlib, inspect, json, os, runpy, sqlite3, subprocess, sys
           from contextlib import closing
           from pathlib import Path
-          kit, work = (Path(x).resolve(strict=True) for x in sys.argv[1:])
+          kit, work, audit_file = (Path(x).resolve(strict=True) for x in sys.argv[1:])
+          helper = runpy.run_path(str(audit_file))
+          audit, AuditError = helper["audit"], helper["AuditError"]
           workspace = work / "synthetic-warm"
           os.umask(0o077)
           sys.path.insert(0, str(kit / "Hub"))
@@ -129,46 +131,75 @@ jobs:
           }.items():
               trial["write_new"](workspace / trial[key], content + "\\n")
           del token
-          def listeners():
-              query = subprocess.run(["/usr/sbin/lsof", "-nP", "-iTCP:8794", "-sTCP:LISTEN", "-Fpn"],
-                                     text=True, capture_output=True)
-              if query.returncode not in (0, 1):
-                  raise RuntimeError("Cannot audit the Hub listener")
-              return query.stdout.splitlines()
-          if listeners():
-              raise SystemExit("UNOWNED_8794_IN_USE")
           from types import SimpleNamespace
-          pids = set()
-          started = []
+          audit("before")
+          db_path = workspace / "pack.db"
+          initial = db_path.stat()
+          assert actual == kit / "PythonRuntime/bin/python3.12"
+          assert Path(sys.executable).resolve(strict=True) == actual
+          expected_argv = [actual, "-B", "-E", "-s", kit / "Hub/mac-trial.py", workspace]
+          pids, started, legacy_calls = set(), [], []
           def observe_popen(argv, **kwargs):
-              assert argv[0] == actual and argv[-1] == workspace
-              assert argv[-2] == kit / "Hub/mac-trial.py"
+              if argv != expected_argv:
+                  raise AuditError("WRONG_BUNDLED_COMMAND")
               child = subprocess.Popen(argv, **kwargs)
               started.append(child)
               return child
-          # Observe only the launcher's Popen call; keep its real start/stop logic.
-          launch["running_hub"].__globals__["subprocess"] = SimpleNamespace(Popen=observe_popen)
-          for phase in (1, 2):
-              try:
-                  with launch["running_hub"](actual, kit / "Hub", workspace, work / f"hub-{phase}.log"):
-                      bound = listeners()
-                      found = [x[1:] for x in bound if x.startswith("p")]
-                      assert [x for x in bound if x.startswith("n")] == ["n127.0.0.1:8794"]
-                      assert len(found) == 1 and found[0] not in pids
-                      assert len(started) == phase and str(started[-1].pid) == found[0]
-                      assert started[-1].poll() is None
-                      pids.add(found[0])
-                      print("PACKAGED_HUB_LISTENED", phase, flush=True)
-              except (AssertionError, RuntimeError, OSError) as e:
-                  print("PACKAGED_HUB_FIXTURE_STOP", phase, type(e).__name__, flush=True)
-                  raise
-              assert started[-1].poll() is not None and not listeners()
-              with closing(sqlite3.connect((workspace / "pack.db").as_uri() + "?mode=ro", uri=True)) as db:
-                  assert db.execute("PRAGMA quick_check").fetchone() == ("ok",)
-              assert trial["validate_workspace"](workspace, revision) == "c1" * 16
-              print("PACKAGED_HUB_STOPPED", phase, flush=True)
+          def legacy_probe(*args, **kwargs):
+              legacy_calls.append(True)
+              raise AuditError("UNEXPECTED_WRAPPER_POPEN")
+
+          # The old probe wrote to the @contextmanager wrapper's namespace.
+          # Compare both lookup sites in the same fenced processes. Only the
+          # generator's observer may forward the exact command to real Popen.
+          wrapped = launch["running_hub"]
+          original = inspect.unwrap(wrapped)
+          wrapper_globals, generator_globals = wrapped.__globals__, original.__globals__
+          assert wrapper_globals is vars(contextlib) and wrapper_globals is not generator_globals
+          assert Path(original.__code__.co_filename).resolve(strict=True) == kit / "trial-launch.py"
+          assert generator_globals["subprocess"] is subprocess
+          assert "subprocess" not in wrapper_globals
+          print("OBSERVER_NAMESPACES wrapper=contextlib generator=trial-launch distinct=1", flush=True)
+          wrapper_globals["subprocess"] = SimpleNamespace(Popen=legacy_probe)
+          generator_globals["subprocess"] = SimpleNamespace(Popen=observe_popen)
+          try:
+              for phase in (1, 2):
+                  with wrapped(actual, kit / "Hub", workspace, work / f"hub-{phase}.log"):
+                      print("POPEN_COUNTS", phase, "wrapper", len(legacy_calls),
+                            "generator", len(started), flush=True)
+                      if legacy_calls or len(started) != phase:
+                          raise AuditError("CHILD_CAPTURE_COUNT")
+                      child = started[-1]
+                      if child.args != expected_argv or child.poll() is not None:
+                          raise AuditError("CHILD_COMMAND_OR_LIVENESS")
+                      if child.pid in pids:
+                          raise AuditError("REUSED_CHILD_PID")
+                      audit(f"live-{phase}", child.pid)
+                      if child.poll() is not None:
+                          raise AuditError("CHILD_EXITED_DURING_AUDIT")
+                      pids.add(child.pid)
+                      print("PACKAGED_HUB_LISTENED", phase, "exact_bundled_command=1", flush=True)
+                  if child.poll() is None:
+                      raise AuditError("CHILD_STILL_RUNNING")
+                  audit(f"stopped-{phase}")
+                  assert not db_path.is_symlink()
+                  assert os.path.samestat(initial, db_path.stat())
+                  with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
+                      assert db.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+                      assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+                  assert trial["validate_workspace"](workspace, revision) == "c1" * 16
+                  print("PACKAGED_HUB_STOPPED", phase, "same_db=1 integrity=ok instance=stable", flush=True)
+          except Exception as error:
+              reason = str(error) if isinstance(error, AuditError) else type(error).__name__
+              print("PACKAGED_HUB_FIXTURE_STOP", reason, flush=True)
+              raise SystemExit(1) from None
+          finally:
+              generator_globals["subprocess"] = subprocess
+              del wrapper_globals["subprocess"]
           print("PACKAGED_HUB_LIFECYCLE_PASS: two real child processes, fixed loopback only, normal launcher teardown")
           """
-          subprocess.run([*fenced, py, "-I", "-B", "-c", code, str(kit), str(work)], check=True)
+          result = subprocess.run([*fenced, py, "-I", "-B", "-c", code, str(kit), str(work), str(audit_file)])
+          if result.returncode != 0:
+              raise SystemExit("FENCED_HUB_TEST_FAILED")
           PY
           echo 'SCOPE: pre-seeded synthetic warm Hub only; no HTTP client, clean Finder provisioning, App, accounts, or artifact upload.'
