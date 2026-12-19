@@ -1,4 +1,4 @@
-name: Pack bundled Python: exact Hub initialization and ASGI lifespan
+name: "Pack bundled Python: exact Hub initialization and ASGI lifespan"
 on:
   push:
     branches:
