@@ -1,0 +1,165 @@
+name: Pack bundled Python: exact Hub initialization and ASGI lifespan
+on:
+  push:
+    branches:
+      - evidence/pack-bundled-python-hub-lifespan-once
+    paths:
+      - '.github/workflows/pack-bundled-python-hub-lifespan-evidence.yml'
+permissions:
+  actions: read
+jobs:
+  relocation:
+    if: github.run_attempt == 1 && github.repository == 'cyou1314/Pack'
+    runs-on: macos-26
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Fetch original trial artifact using a read-only workflow token
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          d="$(/usr/bin/mktemp -d "$RUNNER_TEMP/pack-trial-input.XXXXXXXX")"
+          gh api -X GET repos/cyou1314/Pack/actions/artifacts/17214277869/zip > "$d/exact-trial.zip"
+          echo "PACK_EVIDENCE_INPUT=$d/exact-trial.zip" >> "$GITHUB_ENV"
+      - name: Test pinned upstream runtime without system Python in launch PATH
+        run: |
+          set -euo pipefail
+          [[ "$(/usr/bin/uname -m)" == arm64 ]]
+          p312="$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3.12"
+          [[ -x "$p312" ]]
+          scratch="$(/usr/bin/mktemp -d "$RUNNER_TEMP/pack-runtime-test.XXXXXXXX")"
+          cd "$scratch"; scratch="$(/bin/pwd -P)"
+          /bin/mkdir -m 700 original 'Pack 试用 move' testhome scratch-tmp
+          asset='cpython-3.12.16+20261215-aarch64-apple-darwin-install_only.tar.gz'
+          digest='8f49cf65aeaf5f9e412ba809c8fd298bdd062e51995dcbe68fc566d70495ead4'
+          url="https://github.com/astral-sh/python-build-standalone/releases/download/20261215/$asset"
+          /usr/bin/curl -q --silent --show-error --fail --location --proto '=https' --proto-redir '=https' \
+            --connect-timeout 12 --max-time 90 --max-filesize 33554432 -o runtime.tar.gz -- "$url"
+          printf '%s  %s\n' "$digest" runtime.tar.gz | /usr/bin/shasum -a 256 -c -
+          echo 'RUNTIME_PROVENANCE: pinned published SHA-256 matched'
+          "$p312" -I -B - <<'PY'
+          from pathlib import PurePosixPath
+          import tarfile
+          seen = set()
+          total = 0
+          with tarfile.open("runtime.tar.gz", "r:gz") as archive:
+              for m in archive:
+                  p = PurePosixPath(m.name)
+                  if not p.parts or p.parts[0] != "python" or ".." in p.parts or p in seen:
+                      raise SystemExit("RUNTIME_ARCHIVE_UNEXPECTED_PATH")
+                  if not (m.isfile() or m.isdir() or m.issym() or m.islnk()):
+                      raise SystemExit("RUNTIME_ARCHIVE_UNEXPECTED_TYPE")
+                  seen.add(p)
+                  total += m.size
+                  if len(seen) > 20000 or total > 200 * 1024 * 1024:
+                      raise SystemExit("RUNTIME_ARCHIVE_OUTSIDE_LIMIT")
+              archive.extractall("original", filter="data")
+          PY
+          "$p312" -I -B - "$PACK_EVIDENCE_INPUT" <<'PY'
+          import hashlib, io, re, sys, zipfile
+          from pathlib import Path
+          def checked(raw, digest):
+              if hashlib.sha256(raw).hexdigest() != digest:
+                  raise SystemExit("PACK_TRIAL_ARTIFACT_DIGEST_MISMATCH")
+              return raw
+          external = checked(Path(sys.argv[1]).read_bytes(), "a9b0debff5ea79889e519ce4322eec98bc092198ca2d1775e6535a15cf49e055")
+          with zipfile.ZipFile(io.BytesIO(external)) as artifact:
+              inside = checked(artifact.read("Pack-First-Run.zip"),
+                               "712121d335c09de4d66f7d91f03efc2cdcd5ea25f60fcc7baf17de147b7ed23a")
+          with zipfile.ZipFile(io.BytesIO(inside)) as kit:
+              assert kit.read("Pack-First-Run/Hub/SOURCE-REVISION").decode().strip() == "6449c684018670f37af826a3ce9eec8124f20bd8"
+              kit.extractall("Pack 试用 move")
+          print("EXACT_INPUT_PASS: original two ZIP digests and trial Hub revision")
+          PY
+          /bin/mv original/python 'Pack 试用 move/python'
+          /bin/rmdir original
+          pyhome="$scratch/Pack 试用 move/python"
+          /bin/chmod -R a-w "$pyhome"
+          base="$pyhome/bin/python3.12"
+          [[ -x "$base" && "$(/usr/bin/lipo -archs "$base")" == arm64 ]]
+          clean=(/usr/bin/env -i "HOME=$scratch/testhome" "TMPDIR=$scratch/scratch-tmp" PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_CTYPE=UTF-8)
+          offline=(/usr/bin/sandbox-exec -p '(version 1) (allow default) (deny network*)')
+          kit="$scratch/Pack 试用 move/Pack-First-Run"
+          /bin/chmod u+x "$kit/Start-Pack-Trial.command"
+          (
+            cd "$kit"
+            "${clean[@]}" "${offline[@]}" /usr/bin/env "PATH=$pyhome/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+             ./Start-Pack-Trial.command --check
+          )
+          echo "ORIGINAL_CHECK_PASS: exact Pack launcher verified app and kit using only relocated Python"
+          rt="$scratch/isolated-launch-runtime"
+          /bin/mkdir -m 700 "$rt"
+          "${clean[@]}" "${offline[@]}" "$base" -I -B - "$kit" "$rt" <<'PY'
+          import runpy, sys
+          from pathlib import Path
+          kit, runtime = (Path(p).resolve(strict=True) for p in sys.argv[1:])
+          launch = runpy.run_path(str(kit / "trial-launch.py"))
+          lock = kit / "Hub/requirements-trial.lock"
+          main = launch["hub_python"]
+          first = main(runtime, lock)
+          receipt = runtime / "venv/.pack-requirements-sha256"
+          assert receipt.is_file()
+          before = receipt.stat()
+          assert first == main(runtime, lock)
+          assert receipt.stat().st_mtime_ns == before.st_mtime_ns
+          print("ORIGINAL_PREPARE_PASS: real launcher installed exact wheels and reused unchanged receipt")
+          PY
+          "${clean[@]}" "${offline[@]}" "$rt/venv/bin/python" -I -B -m pip --isolated check
+          "${clean[@]}" "${offline[@]}" "$rt/venv/bin/python" -I -B - "$pyhome" "$rt/venv" <<'PY'
+          import platform, ssl, sqlite3, sys
+          from pathlib import Path
+          import pip, _ssl, _sqlite3, fastmcp, pydantic_core, uvicorn
+          base, env = (Path(x).resolve(strict=True) for x in sys.argv[1:])
+          if not (sys.version_info[:3] == (3, 12, 16) and platform.machine() == "arm64"
+                  and Path(sys.base_prefix).resolve() == base and Path(sys.prefix).resolve() == env
+                  and Path(sys._base_executable).resolve(strict=True).is_relative_to(base)
+                  and Path(pip.__file__).resolve().is_relative_to(env)):
+              raise SystemExit("RUNTIME_WRONG_PREFIX_ARCH_OR_IMPORT")
+          from importlib.metadata import version
+          assert version("fastmcp") == "4.1.8"
+          for module in (fastmcp, pydantic_core, uvicorn):
+              assert Path(module.__file__).resolve(strict=True).is_relative_to(env)
+          assert pydantic_core.SchemaValidator({"type": "int"}).validate_python("3") == 3
+          assert fastmcp.FastMCP("offline witness") is not None
+          assert ssl.OPENSSL_VERSION
+          with sqlite3.connect(":memory:") as c:
+              assert c.execute("select 1").fetchone() == (1,)
+          print("EXACT_WHEELHOUSE_PASS: pinned ARM64 base with exact trial wheels; FastMCP, pydantic_core and uvicorn import; network denied")
+          PY
+          space="$scratch/hub-fixture"
+          /bin/mkdir -m 700 "$space"
+          for phase in cold reopen; do
+            "${clean[@]}" "${offline[@]}" "$rt/venv/bin/python" -I -B - "$kit" "$space" "$phase" <<'PY'
+          import asyncio, os, runpy, sqlite3, sys
+          from contextlib import closing
+          from pathlib import Path
+
+          kit, workspace = (Path(x).resolve(strict=True) for x in sys.argv[1:3])
+          phase = sys.argv[3]
+          assert phase in ("cold", "reopen") and workspace.name == "hub-fixture"
+          db = workspace / "pack.db"
+          assert db.is_file() == (phase == "reopen")
+          os.umask(0o077)
+          sys.path.insert(0, str(kit / "Hub"))
+          harness = runpy.run_path(str(kit / "Hub/mac-trial.py"))
+          app_hub = harness["initialize_hub"](workspace)
+          assert Path(app_hub.DB_PATH).resolve(strict=True) == db
+          with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)) as conn:
+              assert conn.execute("pragma quick_check").fetchall() == [("ok",)]
+              assert conn.execute("pragma foreign_key_check").fetchone() is None
+
+          server_tools = app_hub.build_server()
+          app = server_tools.http_app(path="/mcp", transport="streamable-http")
+          assert any(getattr(route, "path", None) == "/mcp" for route in app.routes)
+          async def lifetime():
+              async with app.router.lifespan_context(app):
+                  print("HUB_LIFESPAN_STARTED", phase, flush=True)
+              print("HUB_LIFESPAN_STOPPED", phase, flush=True)
+          asyncio.run(lifetime())
+          PY
+          done
+          echo 'HUB_LIFESPAN_PASS: bundled runtime; two fresh processes; same disposable SQLite fixture; no listener or external traffic'
+          echo 'SCOPE: in-process Hub initialization and ASGI lifespan only; no HTTP service, cold network provisioning, App, Finder, accounts or artifacts'
