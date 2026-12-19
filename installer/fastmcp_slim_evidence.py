@@ -57,6 +57,12 @@ def git_blob(data):
 
 def verify_public():
     from urllib.request import Request, urlopen
+    import subprocess
+
+    def github(path):
+        if len(sys.argv) == 2 and sys.argv[1] == "--gh-api":
+            return json.loads(subprocess.check_output(["gh", "api", "repos/PrefectHQ/fastmcp" + path]))
+        return json.loads(get(API + path))
 
     def get(url):
         with urlopen(Request(url, headers={"User-Agent": "Pack-license-evidence"}), timeout=30) as r:
@@ -64,9 +70,8 @@ def verify_public():
             return r.read(4 * 1024 * 1024)
 
     check_index(json.loads(get(PYPI)))
-    check_tree(json.loads(get(API + "/git/ref/tags/" + TAG)),
-               json.loads(get(API + "/git/commits/" + COMMIT)),
-               json.loads(get(API + "/git/trees/" + TREE + "?recursive=1")))
+    check_tree(github("/git/ref/tags/" + TAG), github("/git/commits/" + COMMIT),
+               github("/git/trees/" + TREE + "?recursive=1"))
     print("INDEX_MATCH", WHEEL, WHEEL_SHA)
     print("TAG_TREE_MATCH", TAG, COMMIT, TREE, "entries", COUNT, "notice_paths=0")
     for name, oid in BLOBS.items():

@@ -27,7 +27,9 @@ jobs:
         with:
           python-version: '3.14.10'
       - name: Independently verify public release and unmodified upstream license
-        run: python -I -B installer/fastmcp_slim_evidence.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -I -B installer/fastmcp_slim_evidence.py --gh-api
       - name: Synthetic failures
         run: python -I -B installer/test_trial_license_inventory.py
       - name: Fetch exact trial archive to job scratch only
