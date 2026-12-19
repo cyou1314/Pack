@@ -1,0 +1,121 @@
+name: Pack bundled runtime candidate layout round trip
+on:
+  push:
+    branches:
+      - evidence/pack-runtime-candidate-layout-once
+    paths:
+      - '.github/workflows/pack-runtime-candidate-layout-evidence.yml'
+permissions:
+  actions: read
+jobs:
+  relocation:
+    if: github.run_attempt == 1 && github.repository == 'cyou1314/Pack'
+    runs-on: macos-26
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Fetch original trial artifact using a read-only workflow token
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          d="$(/usr/bin/mktemp -d "$RUNNER_TEMP/pack-trial-input.XXXXXXXX")"
+          gh api -X GET repos/cyou1314/Pack/actions/artifacts/17214277869/zip > "$d/exact-trial.zip"
+          echo "PACK_EVIDENCE_INPUT=$d/exact-trial.zip" >> "$GITHUB_ENV"
+      - name: Test pinned upstream runtime without system Python in launch PATH
+        run: |
+          set -euo pipefail
+          [[ "$(/usr/bin/uname -m)" == arm64 ]]
+          p312="$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3.12"
+          [[ -x "$p312" ]]
+          scratch="$(/usr/bin/mktemp -d "$RUNNER_TEMP/pack-runtime-test.XXXXXXXX")"
+          cd "$scratch"; scratch="$(/bin/pwd -P)"
+          /bin/mkdir -m 700 original 'Pack 试用 move' testhome scratch-tmp
+          asset='cpython-3.12.16+20261215-aarch64-apple-darwin-install_only.tar.gz'
+          digest='8f49cf65aeaf5f9e412ba809c8fd298bdd062e51995dcbe68fc566d70495ead4'
+          url="https://github.com/astral-sh/python-build-standalone/releases/download/20261215/$asset"
+          /usr/bin/curl -q --silent --show-error --fail --location --proto '=https' --proto-redir '=https' \
+            --connect-timeout 12 --max-time 90 --max-filesize 33554432 -o runtime.tar.gz -- "$url"
+          printf '%s  %s\n' "$digest" runtime.tar.gz | /usr/bin/shasum -a 256 -c -
+          echo 'RUNTIME_PROVENANCE: pinned published SHA-256 matched'
+          "$p312" -I -B - <<'PY'
+          from pathlib import PurePosixPath
+          import tarfile
+          seen = set()
+          total = 0
+          with tarfile.open("runtime.tar.gz", "r:gz") as archive:
+              for m in archive:
+                  p = PurePosixPath(m.name)
+                  if not p.parts or p.parts[0] != "python" or ".." in p.parts or p in seen:
+                      raise SystemExit("RUNTIME_ARCHIVE_UNEXPECTED_PATH")
+                  if not (m.isfile() or m.isdir() or m.issym() or m.islnk()):
+                      raise SystemExit("RUNTIME_ARCHIVE_UNEXPECTED_TYPE")
+                  seen.add(p)
+                  total += m.size
+                  if len(seen) > 20000 or total > 200 * 1024 * 1024:
+                      raise SystemExit("RUNTIME_ARCHIVE_OUTSIDE_LIMIT")
+              archive.extractall("original", filter="data")
+          PY
+          "$p312" -I -B - "$PACK_EVIDENCE_INPUT" <<'PY'
+          import hashlib, io, re, sys, zipfile
+          from pathlib import Path
+          def checked(raw, digest):
+              if hashlib.sha256(raw).hexdigest() != digest:
+                  raise SystemExit("PACK_TRIAL_ARTIFACT_DIGEST_MISMATCH")
+              return raw
+          external = checked(Path(sys.argv[1]).read_bytes(), "a9b0debff5ea79889e519ce4322eec98bc092198ca2d1775e6535a15cf49e055")
+          with zipfile.ZipFile(io.BytesIO(external)) as artifact:
+              inside = checked(artifact.read("Pack-First-Run.zip"),
+                               "712121d335c09de4d66f7d91f03efc2cdcd5ea25f60fcc7baf17de147b7ed23a")
+          with zipfile.ZipFile(io.BytesIO(inside)) as kit:
+              assert kit.read("Pack-First-Run/Hub/SOURCE-REVISION").decode().strip() == "6449c684018670f37af826a3ce9eec8124f20bd8"
+              kit.extractall("Pack 试用 move")
+          print("EXACT_INPUT_PASS: original two ZIP digests and trial Hub revision")
+          PY
+          candidate="$scratch/Pack 试用 move"
+          kit="$candidate/Pack-First-Run"
+          /bin/mkdir -m 700 "$scratch/stage-test"
+          /bin/chmod u+x "$kit/Start-Pack-Trial.command"
+          cat > "$candidate/Start-Pack-Candidate.command" <<'BASH'
+          #!/bin/bash
+          set -euo pipefail
+          umask 077
+          here="$(cd "$(/usr/bin/dirname "$0")" && /bin/pwd -P)"
+          archive="$here/PythonRuntime.tar.gz"
+          digest=8f49cf65aeaf5f9e412ba809c8fd298bdd062e51995dcbe68fc566d70495ead4
+          if [[ ! -f "$archive" || -L "$archive" ]]; then
+            echo 'BOOTSTRAP_MISSING_RUNTIME' >&2; exit 17
+          fi
+          work="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/pack-bootstrap-test.XXXXXXXX")"
+          trap '/bin/rm -rf -- "$work"' EXIT
+          /bin/cp "$archive" "$work/runtime.tar.gz"
+          actual="$(/usr/bin/shasum -a 256 "$work/runtime.tar.gz")"
+          if [[ "${actual%% *}" != "$digest" ]]; then
+            echo 'BOOTSTRAP_RUNTIME_DIGEST_MISMATCH' >&2; exit 18
+          fi
+          /usr/bin/tar -xzf "$work/runtime.tar.gz" -C "$work"
+          python="$work/python/bin/python3.12"
+          [[ -x "$python" && "$(/usr/bin/lipo -archs "$python")" == arm64 ]]
+          echo 'BOOTSTRAP_VERIFIED_RUNTIME'
+          cd "$here/Pack-First-Run"
+          # An internal verification-only candidate, not a distributable build.
+          /usr/bin/env "PATH=$work/python/bin:/usr/bin:/bin:/usr/sbin:/sbin" ./Start-Pack-Trial.command --check
+          BASH
+          /bin/chmod u+x "$candidate/Start-Pack-Candidate.command"
+          clean=(/usr/bin/env -i "HOME=$scratch/testhome" "TMPDIR=$scratch/stage-test" PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_CTYPE=UTF-8)
+          offline=(/usr/bin/sandbox-exec -p '(version 1) (allow default) (deny network*)')
+          /bin/cp "$scratch/runtime.tar.gz" "$candidate/PythonRuntime.tar.gz"
+          /usr/bin/ditto -c -k --keepParent "$candidate" "$scratch/local-only-candidate.zip"
+          /bin/mkdir -m 700 "$scratch/重新解压 copy"
+          /usr/bin/ditto -x -k "$scratch/local-only-candidate.zip" "$scratch/重新解压 copy"
+          relocated="$scratch/重新解压 copy/Pack 试用 move"
+          [[ -x "$relocated/Start-Pack-Candidate.command" && -x "$relocated/Pack-First-Run/Start-Pack-Trial.command" ]]
+          /usr/bin/diff -qr "$kit" "$relocated/Pack-First-Run"
+          /usr/bin/cmp -s "$scratch/runtime.tar.gz" "$relocated/PythonRuntime.tar.gz"
+          "${clean[@]}" "${offline[@]}" "$relocated/Start-Pack-Candidate.command"
+          [[ -z "$(/usr/bin/find "$scratch/stage-test" -mindepth 1 -maxdepth 1 -print)" ]]
+          [[ ! -e "$relocated/Pack-First-Run/Pack-Trial" && ! -e "$relocated/Pack-First-Run/.trial-runtime" ]]
+          echo 'CANDIDATE_LAYOUT_PASS: archive round trip preserved original kit, executable bits and pinned runtime; relocated verification-only entry passed'
+          echo 'SCOPE: no distribution, no upload, no Hub or app process, no Finder or notarization'
