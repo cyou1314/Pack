@@ -240,6 +240,87 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         print("PASS Drive pagination: incomplete search, duplicate ID, cursor cycles and empty-page budget held; separate physical records retained")
     }
 
+
+    func testTruncatedCompletionMarkerHidesPublishedPlanBaseline() async throws {
+        let fm = FileManager.default
+        let root = try directory(fm.temporaryDirectory, UUID().uuidString)
+        addTeardownBlock { try fm.removeItem(at: root) }
+        let trial = try directory(root, "source")
+        let stash = trial.appendingPathComponent("media", isDirectory: true)
+        let cloud = try DriveFixture(root.appendingPathComponent("appData"))
+        let space = UUID()
+        let input = root.appendingPathComponent("opaque.mp4")
+        try Data(repeating: 42, count: 160).write(to: input, options: .withoutOverwriting)
+        func reopen() -> WorkspaceMediaBackupController {
+            WorkspaceMediaBackupController(files: cloud.client(), origin: space,
+                root: stash, trial: trial, checkContent: { _, _ in })
+        }
+        let controller = reopen()
+        let id = try await controller.prepare(controller.review([input]))
+        let backup = try await controller.resumeAndList(id)
+        XCTAssertEqual(backup.visible, [backup.item])
+        XCTAssertEqual(cloud.posts, 4)
+        XCTAssertEqual(cloud.allocations, 1)
+        let folder = stash.appendingPathComponent(id.uuidString, isDirectory: true)
+        let complete = folder.appendingPathComponent("completed")
+        let stop = folder.appendingPathComponent("catalog-attempt")
+        XCTAssertEqual(try Data(contentsOf: complete), Data("confirmed".utf8))
+        XCTAssertEqual(try Data(contentsOf: stop), Data("v1".utf8))
+        XCTAssertNil(controller.pendingWork().warning)
+
+        func remoteSnapshot() throws -> [String: String] {
+            let contents = try fm.contentsOfDirectory(at: cloud.folder, includingPropertiesForKeys: nil)
+            return try Dictionary(uniqueKeysWithValues: contents.map {
+                let bytes = try Data(contentsOf: $0)
+                return ($0.lastPathComponent, SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined())
+            })
+        }
+        let objects = try remoteSnapshot()
+        XCTAssertEqual(objects.count, 4)
+        // Deterministic fixture state representing a prefix left by a short
+        // write to the *owned* marker. No ENOSPC or remote failure is injected.
+        do {
+            let handle = try FileHandle(forWritingTo: complete)
+            defer { try? handle.close() }
+            try handle.truncate(atOffset: 4)
+            try handle.synchronize()
+        }
+        XCTAssertEqual(try Data(contentsOf: complete), Data("conf".utf8))
+
+        let restarted = reopen()
+        let work = restarted.pendingWork()
+        XCTAssertTrue(work.uncertain)
+        XCTAssertFalse(work.allowsNewPlan)
+        XCTAssertNotNil(work.warning)
+        XCTAssertTrue(work.actions.isEmpty)
+        XCTAssertEqual(work.verificationCount, 0)
+        XCTAssertThrowsError(try restarted.pendingPlans()) {
+            guard case WorkspaceIssue.unavailable = $0 else { return XCTFail("Unexpected pending failure") }
+        }
+        do {
+            _ = try await restarted.prepare(restarted.review([input]))
+            XCTFail("A truncated completion marker must block new plans in this baseline")
+        } catch WorkspaceIssue.unavailable {}
+        let listed = try await restarted.list()
+        XCTAssertEqual(listed, [backup.item], "The remotely visible backup is still recoverable")
+
+        let reads = cloud.objectReads
+        let recheck = try await restarted.resumeAndList(id) // Diagnostic uses known fixture ID; no bypass in production.
+        XCTAssertGreaterThan(cloud.objectReads, reads)
+        XCTAssertEqual(recheck.item, backup.item)
+        XCTAssertEqual(recheck.visible, [backup.item])
+        XCTAssertEqual(try Data(contentsOf: complete), Data("conf".utf8), "Known baseline: verification skips marker repair")
+        XCTAssertEqual(try Data(contentsOf: stop), Data("v1".utf8))
+        XCTAssertTrue(reopen().pendingWork().uncertain)
+        XCTAssertFalse(reopen().pendingWork().allowsNewPlan)
+        XCTAssertTrue(reopen().pendingWork().actions.isEmpty)
+        XCTAssertEqual(cloud.posts, 4)
+        XCTAssertEqual(cloud.creates, 4)
+        XCTAssertEqual(cloud.allocations, 1)
+        XCTAssertEqual(try remoteSnapshot(), objects)
+        print("BASELINE reproduced: truncated marker hides verify action; read-only recheck exact; zero new uploads; marker remains truncated")
+    }
+
     func testMediaCommitWaitsForVisibleCatalogAndRechecksWithoutPosting() async throws {
         let fm = FileManager.default
         let root = try directory(fm.temporaryDirectory, UUID().uuidString)
