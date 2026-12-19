@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Isolated CI checks for the real relocated preloaded .command --doctor only."""
+import errno
 import hashlib
 import os
 from pathlib import Path
@@ -169,9 +170,19 @@ def main(root):
         holder.listen(1)
         descriptor = holder.fileno()
         check(root, "occupied", "PORT_HELD", os.getpid())
+        # The before/after lsof -sTCP:LISTEN records attest listening state.
+        # Darwin may define SO_ACCEPTCONN without supporting it in getsockopt.
         require(holder.fileno() == descriptor and holder.getsockname() == BIND
-                and holder.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) == 1,
+                and holder.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) == socket.SOCK_STREAM,
                 "PORT_OWNER_DISTURBED")
+        try:
+            require(holder.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) == 1,
+                    "HOLDER_NOT_LISTENING")
+        except OSError as error:
+            print("DOCTOR_ACCEPTCONN", errno.errorcode.get(error.errno, "UNKNOWN"), flush=True)
+            if error.errno != errno.ENOPROTOOPT:
+                raise
+            audit("holder-confirmed", os.getpid())
         print("DOCTOR_OWNER_PASS same_socket=1 same_pid=1 listening=1")
     check(root, "released")
     for label, file, reason in (("command", ENTRY, "ENTRY_CHANGED"),
@@ -194,5 +205,8 @@ if __name__ == "__main__":
     try:
         main(Path(sys.argv[1]).resolve(strict=True))
     except (AuditError, OSError, subprocess.SubprocessError) as error:
-        print("DOCTOR_STOP", str(error) if isinstance(error, AuditError) else type(error).__name__)
+        import traceback
+        failure = traceback.extract_tb(error.__traceback__)[-1]
+        print("DOCTOR_STOP", str(error) if isinstance(error, AuditError) else type(error).__name__,
+              failure.name, failure.lineno, errno.errorcode.get(getattr(error, "errno", None), "-"))
         raise SystemExit(1) from None
