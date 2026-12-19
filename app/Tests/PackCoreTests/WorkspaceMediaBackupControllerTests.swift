@@ -32,11 +32,19 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         var beforeNextObjectRead: (() throws -> Void)?
         var loseOnCreate: Int?
         var properties: [String: [String: String]] = [:]
+        var beforeExchange: ((URLRequest) throws -> Void)?
+        var afterPersistedCreate: ((String, URL, [String: String]) throws -> Void)?
 
-        init(_ folder: URL) throws {
+        init(_ folder: URL, reopen: Bool = false) throws {
             self.folder = folder
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
-                                                    attributes: [.posixPermissions: 0o700])
+            let fm = FileManager.default
+            if reopen {
+                let metadata = try folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                guard metadata.isDirectory == true, metadata.isSymbolicLink == false else { throw WorkspaceIssue.invalid }
+            } else {
+                try fm.createDirectory(at: folder, withIntermediateDirectories: false,
+                                       attributes: [.posixPermissions: 0o700])
+            }
         }
 
         func client(subject: String = "fixture-account", clientID: String = "fixture-desktop-client") -> WorkspaceMediaDriveFiles {
@@ -53,6 +61,7 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         }
 
         func exchange(_ request: URLRequest, limit: Int) throws -> Data {
+            try beforeExchange?(request)
             let url = try XCTUnwrap(request.url)
             let components = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
             XCTAssertEqual(url.scheme, "https")
@@ -93,6 +102,7 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
                 try payload.write(to: destination, options: .withoutOverwriting)
                 creates += 1
                 properties[id] = metadata["appProperties"] as? [String: String] ?? [:]
+                try afterPersistedCreate?(id, destination, properties[id] ?? [:])
                 if creates == loseOnCreate {
                     loseOnCreate = nil
                     throw Fault.lostACK
@@ -1063,18 +1073,19 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         try Data(String(getpid()).utf8).write(to: root.appendingPathComponent("audited-media"), options: .withoutOverwriting)
     }
 
-    private func runMediaChild(_ root: URL, id: UUID, seed: Bool) async throws {
+    private func runMediaChild(_ root: URL, id: UUID, seed: Bool,
+                               method: String, fixtureEnv: String) async throws {
         let runner = try XCTUnwrap(Bundle.main.executableURL)
         guard runner.lastPathComponent == "xctest" else { throw WorkspaceIssue.invalid }
         let child = Process()
         child.executableURL = runner
         child.arguments = ["-XCTest",
-            "PackCoreTests.WorkspaceMediaBackupControllerTests/testInterruptedMediaRecoveryOwnedStageAfterHardRestart",
+            "PackCoreTests.WorkspaceMediaBackupControllerTests/\(method)",
             Bundle(for: WorkspaceMediaBackupControllerTests.self).bundleURL.path]
         var env = ProcessInfo.processInfo.environment
         env.removeValue(forKey: "XCTestConfigurationFilePath")
-        env[Self.restartEnv] = id.uuidString
-        env[Self.restartEnv + "_PHASE"] = seed ? "seed" : "audit"
+        env[fixtureEnv] = id.uuidString
+        env[fixtureEnv + "_PHASE"] = seed ? "seed" : "audit"
         child.environment = env
         let log = root.appendingPathComponent(seed ? "seed.log" : "audit.log")
         try Data().write(to: log, options: .withoutOverwriting)
@@ -1131,9 +1142,151 @@ final class WorkspaceMediaBackupControllerTests: XCTestCase {
         let root = try directory(temp, "PackInterruptedMedia-" + id.uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         try Data(id.uuidString.utf8).write(to: root.appendingPathComponent("nonce"), options: .withoutOverwriting)
-        try await runMediaChild(root, id: id, seed: true)
-        try await runMediaChild(root, id: id, seed: false)
+        let method = "testInterruptedMediaRecoveryOwnedStageAfterHardRestart"
+        try await runMediaChild(root, id: id, seed: true, method: method, fixtureEnv: Self.restartEnv)
+        try await runMediaChild(root, id: id, seed: false, method: method, fixtureEnv: Self.restartEnv)
         print("PASS media hard restart: owned partial synthetic MP4 reported read-only; verified stage and fixture Drive bytes unchanged; foreign, replaced and damaged evidence refused")
+    }
+
+
+    private static let producerEnv = "PACK_TEST_PRODUCER_ROOT_ACK"
+
+    private struct ProducerEvidence: Codable {
+        let plan: UUID
+        let workspace: UUID
+        let rootID: String
+        let keyID: String
+        let properties: [String: [String: String]]
+        let objectDigests: [String: String]
+    }
+
+    private func recordMockPost(_ cloudRoot: URL, method: String?) throws {
+        guard method == "POST" else { return }
+        let file = cloudRoot.appendingPathComponent("post-ledger")
+        let handle = try FileHandle(forWritingTo: file)
+        defer { try? handle.close() }
+        _ = try handle.seekToEnd()
+        try handle.write(contentsOf: Data("MOCK_POST\n".utf8))
+        try handle.synchronize()
+    }
+
+    private func createCommittedRootWithoutAcknowledging(_ root: URL, workspace: UUID) async throws {
+        let trial = try directory(root, "producer-trial")
+        let stash = trial.appendingPathComponent("media")
+        let cloud = try DriveFixture(root.appendingPathComponent("fixture-cloud"))
+        let ledger = root.appendingPathComponent("post-ledger")
+        try Data().write(to: ledger, options: .withoutOverwriting)
+        cloud.beforeExchange = { try self.recordMockPost(root, method: $0.httpMethod) }
+        let controller = WorkspaceMediaBackupController(files: cloud.client(), origin: workspace,
+            root: stash, trial: trial, checkContent: { _, _ in })
+        let picked = root.appendingPathComponent("synthetic.mp4")
+        try Data(repeating: 17, count: 256).write(to: picked, options: .withoutOverwriting)
+        let plan = try await controller.prepare(controller.review([picked]))
+        let markerDir = stash.appendingPathComponent(plan.uuidString)
+        cloud.afterPersistedCreate = { physical, object, metadata in
+            guard metadata["kind"] == "media-root-v3" else { return }
+            XCTAssertEqual(cloud.posts, 4)
+            XCTAssertEqual(cloud.creates, 4)
+            XCTAssertEqual(try Data(contentsOf: markerDir.appendingPathComponent("catalog-attempt")),
+                           Data("v1".utf8))
+            XCTAssertFalse(FileManager.default.fileExists(atPath:
+                markerDir.appendingPathComponent("completed").path))
+            let persisted = try FileHandle(forWritingTo: object)
+            defer { try? persisted.close() }
+            try persisted.synchronize()
+            let key = try XCTUnwrap(metadata["mediaKey"])
+            let evidence = ProducerEvidence(plan: plan, workspace: workspace, rootID: physical, keyID: key,
+                properties: cloud.properties, objectDigests: try self.digests(in: cloud.folder))
+            XCTAssertEqual(evidence.objectDigests.count, 4)
+            XCTAssertEqual(metadata["archive"], plan.uuidString)
+            XCTAssertEqual(metadata["workspace"], workspace.uuidString)
+            try JSONEncoder().encode(evidence).write(to: root.appendingPathComponent("evidence"), options: .atomic)
+            // The root's synthetic bytes and metadata are on disk. The fixture
+            // has not returned an ACK, nor let the controller mark completion.
+            try Data(String(getpid()).utf8).write(to: root.appendingPathComponent("ready-media"), options: .atomic)
+            if Darwin.raise(SIGSTOP) != 0 { throw WorkspaceIssue.invalid }
+            XCTFail("owned producer should be killed, not allowed to receive an ACK")
+            throw WorkspaceIssue.invalid
+        }
+        defer { cloud.afterPersistedCreate = nil }
+        _ = try await controller.resumeAndList(plan)
+        XCTFail("producer finished instead of stopping before ACK")
+    }
+
+    private func auditCommittedRootAfterProducerKill(_ root: URL, workspace: UUID) async throws {
+        let trial = root.appendingPathComponent("producer-trial")
+        let stash = trial.appendingPathComponent("media")
+        // Restore fixture-store metadata only; the controller reads its own
+        // independently persisted plan, binding and write stop from disk.
+        let evidence = try JSONDecoder().decode(ProducerEvidence.self, from:
+            Data(contentsOf: root.appendingPathComponent("evidence")))
+        XCTAssertEqual(evidence.workspace, workspace)
+        let markerDir = stash.appendingPathComponent(evidence.plan.uuidString)
+        let completion = markerDir.appendingPathComponent("completed")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: completion.path))
+        XCTAssertEqual(try Data(contentsOf: markerDir.appendingPathComponent("catalog-attempt")), Data("v1".utf8))
+        let cloud = try DriveFixture(root.appendingPathComponent("fixture-cloud"), reopen: true)
+        cloud.properties = evidence.properties
+        let ledger = root.appendingPathComponent("post-ledger")
+        let previous = try Data(contentsOf: ledger)
+        XCTAssertEqual(previous, Data(String(repeating: "MOCK_POST\n", count: 4).utf8))
+        XCTAssertEqual(try digests(in: cloud.folder), evidence.objectDigests)
+        XCTAssertEqual(evidence.objectDigests.count, 4)
+        cloud.beforeExchange = { request in
+            try self.recordMockPost(root, method: request.httpMethod)
+            guard request.httpMethod == "GET" else {
+                XCTFail("reopened producer attempted a non-GET transport operation")
+                throw WorkspaceIssue.invalid
+            }
+        }
+        let controller = WorkspaceMediaBackupController(files: cloud.client(), origin: workspace,
+            root: stash, trial: trial, checkContent: { _, _ in })
+        XCTAssertEqual(controller.pendingWork().actions.filter(\.verifyOnly).map(\.id), [evidence.plan])
+        XCTAssertEqual(controller.pendingWork().resumableCount, 0)
+        // Invoke ordinary resume, not the forced verifyOnly flag. Persisted
+        // state alone must force reconciliation in a new process.
+        let result = try await controller.resumeAndList(evidence.plan)
+        XCTAssertEqual(result.item.id, evidence.rootID)
+        XCTAssertEqual(result.item.keyID, evidence.keyID)
+        XCTAssertEqual(result.item.archive, evidence.plan)
+        XCTAssertEqual(result.item.workspace, workspace)
+        XCTAssertEqual(result.visible, [result.item])
+        let listed = try await controller.list()
+        XCTAssertEqual(listed, [result.item])
+        XCTAssertGreaterThan(cloud.objectReads, 0)
+        XCTAssertEqual(cloud.posts, 0)
+        XCTAssertEqual(cloud.allocations, 0)
+        XCTAssertEqual(cloud.creates, 0)
+        XCTAssertEqual(try Data(contentsOf: ledger), previous)
+        XCTAssertEqual(try digests(in: cloud.folder), evidence.objectDigests)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: completion.path))
+        XCTAssertTrue(try controller.pendingPlans().isEmpty)
+        try Data(String(getpid()).utf8).write(to: root.appendingPathComponent("audited-media"), options: .withoutOverwriting)
+    }
+
+    func testProducerHardKillAfterPersistedMediaRootBeforeACK() async throws {
+        let temp = FileManager.default.temporaryDirectory
+        let environment = ProcessInfo.processInfo.environment
+        if let value = environment[Self.producerEnv] {
+            let id = try XCTUnwrap(UUID(uuidString: value))
+            let root = temp.appendingPathComponent("PackProducerRootACK-" + id.uuidString, isDirectory: true)
+            guard try String(contentsOf: root.appendingPathComponent("nonce"), encoding: .utf8) == value
+            else { throw WorkspaceIssue.invalid }
+            switch environment[Self.producerEnv + "_PHASE"] {
+            case "seed": try await createCommittedRootWithoutAcknowledging(root, workspace: id)
+            case "audit": try await auditCommittedRootAfterProducerKill(root, workspace: id)
+            default: throw WorkspaceIssue.invalid
+            }
+            return
+        }
+        let id = UUID()
+        let root = try directory(temp, "PackProducerRootACK-" + id.uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data(id.uuidString.utf8).write(to: root.appendingPathComponent("nonce"), options: .withoutOverwriting)
+        let method = "testProducerHardKillAfterPersistedMediaRootBeforeACK"
+        try await runMediaChild(root, id: id, seed: true, method: method, fixtureEnv: Self.producerEnv)
+        try await runMediaChild(root, id: id, seed: false, method: method, fixtureEnv: Self.producerEnv)
+        print("PASS producer hard kill: committed synthetic root ACK withheld; new process exact list; repeat POSTs 0; objects 4 unchanged")
     }
 
     func testPortraitMovieThroughPickerDriveStagingAndExport() async throws {

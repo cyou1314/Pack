@@ -1,0 +1,20 @@
+name: Pack synthetic producer hard kill
+on:
+  push:
+    branches: ['draft/pack-media-root-ack-hard-kill-0110']
+permissions:
+  contents: read
+jobs:
+  producer:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Run owned producer SIGKILL and cold-process read-only reconciliation
+        shell: bash
+        run: |
+          set -euo pipefail
+          swift test --package-path app --filter 'WorkspaceMediaBackupControllerTests/testProducerHardKillAfterPersistedMediaRootBeforeACK' | tee "$RUNNER_TEMP/pack-root-ack.log"
+          grep -Fx 'PASS producer hard kill: committed synthetic root ACK withheld; new process exact list; repeat POSTs 0; objects 4 unchanged' "$RUNNER_TEMP/pack-root-ack.log"
