@@ -1,0 +1,50 @@
+name: Pack internal license evidence
+on:
+  push:
+    branches: ["draft/pack-preloaded-licenses-734f546"]
+    paths:
+      - installer/trial_license_inventory.py
+      - installer/test_trial_license_inventory.py
+      - .github/workflows/pack-license-evidence-draft.yml
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  evidence:
+    if: github.repository == 'cyou1314/Pack' && github.ref == 'refs/heads/draft/pack-preloaded-licenses-734f546'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout: installer
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.14'
+      - name: Synthetic failures
+        run: python -I -B installer/test_trial_license_inventory.py
+      - name: Fetch exact trial archive to job scratch only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          d="$(mktemp -d "$RUNNER_TEMP/pack-notices.XXXXXXXX")"
+          gh api -X GET repos/cyou1314/Pack/actions/artifacts/17214277869/zip > "$d/trial.zip"
+          echo "INPUT_DIR=$d" >> "$GITHUB_ENV"
+      - name: Collect and verify evidence with no installation or execution of inputs
+        run: |
+          set -euo pipefail
+          url='https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16%2B20261215-aarch64-apple-darwin'
+          for suffix in install_only.tar.gz pgo%2Blto-full.tar.zst; do
+            curl -q -fsSL --proto '=https' --proto-redir '=https' --max-filesize 67108864 \
+              --connect-timeout 15 --max-time 90 -o "$INPUT_DIR/$suffix" -- "$url-$suffix"
+          done
+          for name in '证据 1' '证据 2'; do
+            python -I -B installer/trial_license_inventory.py "$INPUT_DIR/trial.zip" \
+              "$INPUT_DIR/install_only.tar.gz" "$INPUT_DIR/pgo%2Blto-full.tar.zst" "$INPUT_DIR/$name"
+          done
+          diff -qr "$INPUT_DIR/证据 1" "$INPUT_DIR/证据 2"
+          python -I -B installer/test_trial_license_inventory.py --inspect "$INPUT_DIR/证据 1"
