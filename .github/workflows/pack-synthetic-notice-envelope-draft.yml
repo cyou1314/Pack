@@ -1,0 +1,32 @@
+name: Draft synthetic Pack notice envelope
+on:
+  push:
+    branches: ['draft/pack-synthetic-notice-envelope-v2-0110']
+permissions:
+  contents: read
+jobs:
+  synthetic-notices:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Test only generated harmless fixtures in an isolated network namespace
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD^ | grep -Fx 0110cdce186495bf8d141f1d40155e7058cb8abe
+          python="$(command -v python3)"
+          outside_ns="$(readlink /proc/self/ns/net)"
+          sudo -n unshare --net -- setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups "$python" -I -B -c '
+          import fcntl, os, runpy, socket, struct, sys
+          assert os.readlink("/proc/self/ns/net") != sys.argv.pop(2)
+          assert [name for _, name in socket.if_nameindex()] == ["lo"]
+          with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+              flags = fcntl.ioctl(sock, 0x8913, struct.pack("16s24x", b"lo"))
+              assert struct.unpack_from("H", flags, 16)[0] & 1 == 0
+          print("PASS synthetic execution network namespace: only loopback, down", flush=True)
+          runpy.run_path(sys.argv.pop(1), run_name="__main__")
+          ' "installer/test_synthetic_notice_envelope.py" "$outside_ns"
