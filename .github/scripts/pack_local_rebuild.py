@@ -28,7 +28,7 @@ EXPECTED = {
 FENCE = '(version 1) (allow default) (deny network*) (deny process-exec (regex #"/curl$"))'
 
 
-def inside(port, artifact, runtime, destination):
+def inside(port):
     try:
         with socket.socket() as client:
             client.connect(("127.0.0.1", int(port)))
@@ -64,12 +64,13 @@ def assemble(work, label):
         holder.bind(("127.0.0.1", 0))
         holder.listen(1)
         subprocess.run(["/usr/bin/sandbox-exec", "-p", FENCE, sys.executable, "-I", "-B",
-                        __file__, "--inside", str(holder.getsockname()[1]), artifact, runtime, root],
+                        __file__, "--inside", str(holder.getsockname()[1])],
                        cwd=stage, timeout=180, check=True)
     subprocess.run([sys.executable, "-I", "-B", __file__, "--cli", artifact, runtime, root],
                    cwd=stage, timeout=180, check=True)
     require(sha(artifact) == build.ARTIFACT_SHA and sha(runtime) == build.RUNTIME_SHA, "INPUT_CHANGED")
     rows, digest = baseline.inventory(root, label)
+    require(not any(p.endswith(".pyc") for p in rows), "UNEXPECTED_BUILD_BYTECODE")
     require((root / "Hub/SOURCE-REVISION").read_text().strip() == baseline.REVISION, "BAD_REVISION")
     for name, expected in EXPECTED.items():
         value = sha(root / name)
@@ -108,8 +109,8 @@ if __name__ == "__main__":
         print("LOCAL_INPUTS", build.ARTIFACT_SHA, build.RUNTIME_SHA, flush=True)
         first = assemble(work, "离线 构建一")
         print("REFERENCE_TREE", TREE, "match", int(first[2] == TREE), flush=True)
-        if first[2] != TREE:
-            other = assemble(work, "离线 构建二")
-            compare(first, other)
-            raise SystemExit("PRIOR_TREE_MISMATCH")
-        print("LOCAL_REBUILD_PASS exact_tree=1 check=PASS no_upload=1")
+        other = assemble(work, "两个 不同长度的本地路径")
+        compare(first, other)
+        require(first[1:] == other[1:], "LOCAL_BUILDS_DIFFER")
+        print("LOCAL_REBUILD_PASS two_identical_local_trees=1 check=PASS no_upload=1")
+        (work / "rebuilt.sha256").write_text(first[2] + "\n", encoding="ascii")

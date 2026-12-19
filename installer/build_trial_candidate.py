@@ -8,6 +8,7 @@ Add --runtime-archive PATH for the pinned local Astral .tar.gz. With this option
 no download or network fallback is attempted. Never start the trial here.
 """
 import argparse
+import base64
 import hashlib
 import io
 from importlib.metadata import distributions
@@ -147,12 +148,50 @@ def check_versions(lock, library):
     return len(pins)
 
 
+def drop_unshipped_wrappers(packages):
+    """Keep installed RECORDs consistent with the bin/ wrappers we already omit.
+
+    pip hashes the transient venv shebang into each console script record.
+    Only omit a row after checking the actual excluded script's bytes and size.
+    Never change the input wheels, their original records, or retained file rows.
+    """
+    scripts = packages / "bin"
+    require = trial.require
+    require(not scripts.is_symlink(), "unexpected wrapper directory")
+    removed = set()
+    for record in packages.glob("*.dist-info/RECORD"):
+        require(not record.is_symlink() and not record.parent.is_symlink(), "unsafe record")
+        rows = record.read_bytes().splitlines(keepends=True)
+        kept = []
+        for row in rows:
+            if not row.startswith((b"../../bin/", b"../../../bin/")):
+                kept.append(row)
+                continue
+            match = re.fullmatch(rb"(?:\.\./){2,3}bin/([a-zA-Z0-9_.+-]+),sha256=([\w-]+),([0-9]+)",
+                                 row.rstrip(b"\r\n"))
+            require(match, "unexpected console wrapper record")
+            file = scripts / match[1].decode("ascii")
+            require(file.is_file() and not file.is_symlink() and file not in removed,
+                    "missing or duplicate wrapper")
+            data = file.read_bytes()
+            digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=")
+            require(digest == match[2] and len(data) == int(match[3]), "wrapper digest mismatch")
+            removed.add(file)
+        if len(kept) != len(rows):
+            record.write_bytes(b"".join(kept))
+    require(removed == (set(scripts.iterdir()) if scripts.exists() else set()), "untracked wrapper")
+    return len(removed)
+
+
 def preload(work, runtime, hub, extract_wheels, offline):
     wheels = work / "wheels"
     wheels.mkdir()
     extract_wheels(hub / "wheelhouse.zip", wheels)
     lock = hub / "requirements-trial.lock"
-    python = runtime / "bin/python3.12"
+    # ensurepip spawns interpreters that may write path-dependent bytecode.
+    # Build the venv from a throwaway copy. Keep the original runtime pristine.
+    bootstrap = shutil.copytree(runtime, work / "build-python", symlinks=True)
+    python = bootstrap / "bin/python3.12"
     library = runtime / "lib/python3.12/site-packages"
     trial.require(library.resolve(strict=True) == library, "invalid site-packages")
     home, tmp = work / "home", work / "tmp"
@@ -169,6 +208,8 @@ def preload(work, runtime, hub, extract_wheels, offline):
                     "--disable-pip-version-check", "--no-cache-dir", "--no-compile",
                     "--target", packages, "--find-links", wheels.as_uri(), "-r", lock],
                    env=env, check=True)
+    removed = drop_unshipped_wrappers(packages)
+    print("VERIFIED_OMITTED_WRAPPERS", removed)
     for item in packages.iterdir():
         if item.name != "bin":
             target = library / item.name

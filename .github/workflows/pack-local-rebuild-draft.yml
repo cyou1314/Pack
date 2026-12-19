@@ -26,6 +26,8 @@ jobs:
 
   rebuild:
     needs: local-inputs
+    outputs:
+      tree: ${{ steps.assembly.outputs.tree }}
     if: github.repository == 'cyou1314/Pack' && github.ref == 'refs/heads/draft/pack-local-runtime-81b151e'
     runs-on: macos-26
     timeout-minutes: 12
@@ -71,8 +73,27 @@ jobs:
           /bin/chmod 400 "$WORK/trial.zip" "$WORK/CPython 预备.tar.gz"
           /bin/mkdir -m 700 "$WORK/home" "$WORK/temp"
       - name: Fenced local build and real check against ZIP receipt 50502683923
+        id: assembly
         run: |
           set -euo pipefail
           /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_CTYPE=UTF-8 \
             HOME="$WORK/home" TMPDIR="$WORK/temp" \
             "$BUILD_PY" -I -B .github/scripts/pack_local_rebuild.py "$WORK"
+          echo "tree=$(cat "$WORK/rebuilt.sha256")" >> "$GITHUB_OUTPUT"
+
+  prior-tree-identity:
+    needs: rebuild
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Report exact identity separately from offline rebuild success
+        env:
+          CURRENT: ${{ needs.rebuild.outputs.tree }}
+        run: |
+          set -euo pipefail
+          previous=092c251c1045db6241aaec2ff81c6433a7dc7c2260ce48d1758053106df79a91
+          echo "ZIP_50502683923_TREE=$previous"
+          echo "REBUILT_TREE=$CURRENT"
+          if [[ "$CURRENT" != "$previous" ]]; then
+            echo "::error::PRIOR_TREE_MISMATCH. This build cannot inherit acceptance of ZIP 50502683923."
+            exit 1
+          fi

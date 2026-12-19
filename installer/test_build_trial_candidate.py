@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Inert input tests, plus opt-in static inspection of a freshly built directory."""
+import base64
+import hashlib
 import io
 import os
 from pathlib import Path
@@ -78,6 +80,30 @@ class LocalRuntime(unittest.TestCase):
             build._assemble(trial_zip, self.destination, runtime_archive=self.archive, offline=())
         self.assertEqual(list(self.root.iterdir()), [trial_zip])
 
+
+    def test_only_excluded_wrapper_rows_change(self):
+        scripts = self.root / "bin"
+        scripts.mkdir()
+        dist = self.root / "sample.dist-info"
+        dist.mkdir()
+        record = dist / "RECORD"
+        body = b"#!/temporary/venv/bin/python\n"
+        (scripts / "sample").write_bytes(body)
+        digest = base64.urlsafe_b64encode(hashlib.sha256(body).digest()).rstrip(b"=")
+        omitted = b"../../bin/sample,sha256=%s,%d\r\n" % (digest, len(body))
+        keep = b"sample.py,sha256=other,12\r\nsample.dist-info/RECORD,,\r\n"
+        record.write_bytes(omitted + keep)
+        self.assertEqual(build.drop_unshipped_wrappers(self.root), 1)
+        self.assertEqual(record.read_bytes(), keep)
+        self.assertEqual((scripts / "sample").read_bytes(), body)
+
+    def test_wrong_wrapper_hash_fails_closed(self):
+        (self.root / "bin").mkdir()
+        (self.root / "bin/sample").write_bytes(b"x")
+        (self.root / "sample.dist-info").mkdir()
+        (self.root / "sample.dist-info/RECORD").write_bytes(b"../../../bin/sample,sha256=wrong,1\n")
+        with self.assertRaisesRegex(trial.InvalidTrial, "wrapper digest mismatch"):
+            build.drop_unshipped_wrappers(self.root)
 
     def test_sandbox_failure_cannot_retry_without_isolation(self):
         with patch.object(sys, "platform", "darwin"), \
