@@ -75,8 +75,21 @@ class LocalRuntime(unittest.TestCase):
                 patch.object(sys, "platform", "darwin"), patch.object(sys, "version_info", (3, 12)), \
                 patch.object(build, "runtime_bytes", side_effect=AssertionError), \
                 self.assertRaisesRegex(trial.InvalidTrial, "SHA-256"):
-            build.build(trial_zip, self.destination, runtime_archive=self.archive)
+            build._assemble(trial_zip, self.destination, runtime_archive=self.archive, offline=())
         self.assertEqual(list(self.root.iterdir()), [trial_zip])
+
+
+    def test_sandbox_failure_cannot_retry_without_isolation(self):
+        with patch.object(sys, "platform", "darwin"), \
+                patch.object(subprocess, "run", side_effect=OSError("sandbox refused")) as run, \
+                self.assertRaisesRegex(OSError, "sandbox refused"):
+            build.build(self.root / "original.zip", self.destination, runtime_archive=self.archive)
+        run.assert_called_once()
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[:3], ["/usr/bin/sandbox-exec", "-p", build.LOCAL_PROFILE])
+        self.assertIn("(deny network*)", argv[2])
+        self.assertIn("(deny process-exec", argv[2])
+        self.assertEqual(argv[-1], self.archive)
 
 
 class DefaultRuntime(unittest.TestCase):

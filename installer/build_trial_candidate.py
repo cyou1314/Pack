@@ -147,7 +147,7 @@ def check_versions(lock, library):
     return len(pins)
 
 
-def preload(work, runtime, hub, extract_wheels):
+def preload(work, runtime, hub, extract_wheels, offline):
     wheels = work / "wheels"
     wheels.mkdir()
     extract_wheels(hub / "wheelhouse.zip", wheels)
@@ -160,7 +160,6 @@ def preload(work, runtime, hub, extract_wheels):
     tmp.mkdir()
     env = {"HOME": str(home), "TMPDIR": str(tmp), "LC_CTYPE": "UTF-8", "PATH": PATH,
            "PIP_CONFIG_FILE": os.devnull}
-    offline = ["/usr/bin/sandbox-exec", "-p", "(version 1) (allow default) (deny network*)"]
     venv = work / "build-venv"
     subprocess.run([*offline, python, "-I", "-B", "-m", "venv", venv], env=env, check=True)
     # Keep bin/ console wrappers pointing at the transient build venv out of the kit.
@@ -214,7 +213,29 @@ def finish(root, original, verify_manifest):
         encoding="ascii")
 
 
+OFFLINE = ("/usr/bin/sandbox-exec", "-p", "(version 1) (allow default) (deny network*)")
+LOCAL_PROFILE = '(version 1) (allow default) (deny network*) (deny process-exec (regex #"/curl$"))'
+
+
 def build(artifact, destination, *, runtime_archive=None):
+    """Use a single inherited sandbox for the entire local assembly on macOS."""
+    if runtime_archive is None:
+        return _assemble(artifact, destination, runtime_archive=None, offline=OFFLINE)
+    trial.require(sys.platform == "darwin", "local assembly requires macOS")
+    # macOS refuses nested sandbox-exec. No environment switch or CLI bypass:
+    # only this sandboxed child omits the per-command venv/pip prefix.
+    worker = (
+        "from pathlib import Path; import runpy, sys; "
+        "assemble = runpy.run_path(sys.argv[1])['_assemble']; "
+        "assemble(Path(sys.argv[2]), Path(sys.argv[3]), "
+        "runtime_archive=Path(sys.argv[4]), offline=())"
+    )
+    subprocess.run(["/usr/bin/sandbox-exec", "-p", LOCAL_PROFILE, sys.executable,
+                    "-I", "-B", "-c", worker, Path(__file__).resolve(),
+                    artifact, destination, runtime_archive], check=True)
+
+
+def _assemble(artifact, destination, *, runtime_archive, offline):
     destination = destination.parent.resolve(strict=True) / destination.name
     trial.require(not os.path.lexists(destination), "destination already exists")
     trial.require(sys.platform == "darwin" and platform.machine() == "arm64"
@@ -226,7 +247,7 @@ def build(artifact, destination, *, runtime_archive=None):
         root = work / "candidate"
         original = stage_trial(artifact, work, root)
         runtime = unpack_runtime(runtime_bytes(runtime_archive), work)
-        count = preload(work, runtime, root / "Hub", helpers["extract_wheels"])
+        count = preload(work, runtime, root / "Hub", helpers["extract_wheels"], offline)
         runtime = runtime.rename(root / "PythonRuntime")
         seal(runtime)
         finish(root, original, helpers["verify_manifest"])

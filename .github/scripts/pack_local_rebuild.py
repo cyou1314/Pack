@@ -37,14 +37,21 @@ def inside(port, artifact, runtime, destination):
     else:
         raise SystemExit("NETWORK_NOT_DENIED")
 
+    print("LOCAL_BUILD_FENCE_PASS outbound=denied curl_exec=denied", flush=True)
+
+
+def run_cli(artifact, runtime, root):
+    seen = []
+
     def audit(event, args):
-        if event == "subprocess.Popen" and Path(os.fsdecode(args[0])).name == "curl":
-            raise SystemExit("UNEXPECTED_CURL")
+        if event == "subprocess.Popen":
+            require(args[1][:3] == ["/usr/bin/sandbox-exec", "-p", FENCE], "UNFENCED_LOCAL_BUILD")
+            seen.append(True)
 
     sys.addaudithook(audit)
-    print("LOCAL_BUILD_FENCE_PASS outbound=denied curl_exec=denied", flush=True)
-    sys.argv = [build.__file__, artifact, destination, "--runtime-archive", runtime]
+    sys.argv = [build.__file__, artifact, root, "--runtime-archive", runtime]
     runpy.run_path(build.__file__, run_name="__main__")
+    require(seen == [True], "BAD_FENCE_COUNT")
 
 
 def assemble(work, label):
@@ -59,6 +66,8 @@ def assemble(work, label):
         subprocess.run(["/usr/bin/sandbox-exec", "-p", FENCE, sys.executable, "-I", "-B",
                         __file__, "--inside", str(holder.getsockname()[1]), artifact, runtime, root],
                        cwd=stage, timeout=180, check=True)
+    subprocess.run([sys.executable, "-I", "-B", __file__, "--cli", artifact, runtime, root],
+                   cwd=stage, timeout=180, check=True)
     require(sha(artifact) == build.ARTIFACT_SHA and sha(runtime) == build.RUNTIME_SHA, "INPUT_CHANGED")
     rows, digest = baseline.inventory(root, label)
     require((root / "Hub/SOURCE-REVISION").read_text().strip() == baseline.REVISION, "BAD_REVISION")
@@ -91,6 +100,8 @@ def compare(left, right):
 if __name__ == "__main__":
     if sys.argv[1] == "--inside":
         inside(*sys.argv[2:])
+    elif sys.argv[1] == "--cli":
+        run_cli(*sys.argv[2:])
     else:
         work = Path(sys.argv[1]).resolve(strict=True)
         doctor.PROFILE += "\n(deny network*)\n"
