@@ -2,8 +2,10 @@
 import asyncio
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -11,12 +13,24 @@ import threading
 from unittest.mock import patch
 
 import hub
-from test_collaboration_tools import call, free_port, wait_port
+from test_collaboration_tools import call, wait_port
 from test_extension_rollback_missing_receipt import OmitOneReceipt, persisted
 
 
 CASE = "PackCoreTests.AgentExtensionHubReceiptIntegrationTests/testLocalHubRollbackWithMissingReceiptRequiresFreshReadback"
 XCTEST = re.compile(r"/Applications/Xcode[^/]*/Contents/Developer/.*?/xctest\Z")
+
+
+LOOPBACK_PORT = 8794  # The same explicit HTTP port that PackHubURLPolicy accepts.
+
+
+@contextmanager
+def owned_listener(port):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
+        # Bind without reuse before any HTTP probe. If occupied, never contact that service.
+        reservation.bind(("127.0.0.1", port))
+        with reservation.dup() as listener:
+            yield listener
 
 
 class SwiftRoomReceipt(OmitOneReceipt):
@@ -67,7 +81,8 @@ def main():
     if not XCTEST.fullmatch(str(xctest)) or bundle.name != "PackAppPackageTests.xctest":
         raise AssertionError("unexpected XCTest executable or bundle")
     # The outer hosted gate must provide the loopback-only process environment.
-    with tempfile.TemporaryDirectory(prefix="pack-swift-rollback-") as root:
+    port = LOOPBACK_PORT
+    with owned_listener(port) as listener, tempfile.TemporaryDirectory(prefix="pack-swift-rollback-") as root:
         root_path = Path(root)
         hub.BASE = root
         hub.DB_PATH = str(root_path / "pack.db")
@@ -78,9 +93,9 @@ def main():
             server = hub.build_server()
         middleware = SwiftRoomReceipt(hub.DB_PATH)
         server.add_middleware(middleware)
-        port = free_port()
         threading.Thread(target=server.run, kwargs={
             "transport": "http", "host": "127.0.0.1", "port": port, "path": "/mcp",
+            "sockets": [listener], "uvicorn_config": {"loop": "asyncio"},
         }, daemon=True).start()
         if not wait_port(port, timeout=5):
             raise AssertionError("temporary localhost Hub did not become ready")
