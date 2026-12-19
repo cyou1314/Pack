@@ -7,6 +7,7 @@ import XCTest
 
 final class ChatMediaTests: XCTestCase {
     private final class Wire: MediaWire {
+        var videoReceiptLatch: VideoReceiptLatch?
         var posts = 0
         var queries = 0
         var downloads = 0
@@ -36,6 +37,7 @@ final class ChatMediaTests: XCTestCase {
                 if let content = fields["content"] as? [[String: Any]] {
                     XCTAssertEqual(fields["duration"] as? Int, 5)
                     XCTAssertEqual(content.last?["role"] as? String, "first_frame")
+                    if let videoReceiptLatch { await videoReceiptLatch.hold() }
                     return try JSONSerialization.data(withJSONObject: ["id": job])
                 }
                 XCTAssertEqual(fields["response_format"] as? String, "b64_json")
@@ -63,6 +65,151 @@ final class ChatMediaTests: XCTestCase {
             downloads += 1
             return try XCTUnwrap(movie)
         }
+    }
+
+
+    private actor VideoReceiptLatch {
+        private(set) var arrived = false
+        private var opened = false
+        private var waiter: CheckedContinuation<Void, Never>?
+
+        func hold() async {
+            arrived = true
+            if opened { return }
+            await withCheckedContinuation { waiter = $0 }
+        }
+
+        func release() {
+            opened = true
+            waiter?.resume()
+            waiter = nil
+        }
+    }
+
+    @MainActor
+    private func waitForLateMedia(_ phase: String, _ ready: () async -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(5)
+        while !(await ready()) && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard await ready() else {
+            XCTFail("Synthetic media fixture did not finish phase: \(phase)")
+            throw ChatMediaError.unavailable
+        }
+    }
+
+    @MainActor
+    private func assertNoMediaWireSecrets(_ media: ChatMediaConversation, _ card: MediaCard) throws {
+        let disk = media.store.url(card).deletingLastPathComponent()
+        for file in try FileManager.default.contentsOfDirectory(at: disk, includingPropertiesForKeys: nil) {
+            let bytes = try Data(contentsOf: file)
+            XCTAssertNil(bytes.range(of: Data(key.utf8)))
+            XCTAssertNil(bytes.range(of: Data("private-link-marker".utf8)))
+        }
+    }
+
+    // This isolated entry proves durable original-card persistence only.
+    // The packaged case below separately exercises the authenticated target.
+    @MainActor
+    func testLateVideoConfirmationPersistsOriginalCardBeforeAnyPolling() async throws {
+        let wire = Wire()
+        let (state, session) = try fixture(wire)
+        let media = try XCTUnwrap(state.chatMedia)
+        state.draftMessage = "把这张图做成 5 秒视频"
+        state.submitComposer()
+        let card = try XCTUnwrap(media.cards.first)
+        XCTAssertEqual(card.plan.kind, .video)
+        let latch = VideoReceiptLatch()
+        wire.videoReceiptLatch = latch
+        let send = Task { await media.confirm(card, room: card.room, key: key) }
+        do {
+            try await waitForLateMedia("first POST") { await latch.arrived }
+            let inFlight = try XCTUnwrap(media.store.all().first { $0.id == card.id })
+            XCTAssertEqual(inFlight.status, .uncertain)
+            XCTAssertNil(inFlight.receipt)
+            XCTAssertEqual(wire.posts, 1)
+            // An explicit second click on the original draft cannot repeat POST.
+            await media.confirm(card, room: card.room, key: key)
+            XCTAssertEqual(wire.posts, 1)
+            await latch.release()
+            await send.value
+        } catch {
+            await latch.release()
+            await send.value
+            throw error
+        }
+        let reopened = ChatMediaConversation(session: session, wire: wire)
+        let saved = try XCTUnwrap(reopened.cards.first { $0.id == card.id })
+        XCTAssertEqual(saved.room, card.room)
+        XCTAssertEqual(saved.receipt, "cgt-20261214-abcde")
+        XCTAssertEqual(saved.status, .polling)
+        XCTAssertEqual(wire.posts, 1)
+        XCTAssertEqual(wire.queries, 0)
+        XCTAssertEqual(wire.downloads, 0)
+        try assertNoMediaWireSecrets(reopened, saved)
+        print("PASS delayed synthetic video receipt: original card durable, duplicate click made no second request")
+    }
+
+    @MainActor
+    private func exerciseLateVideoReceiptWithPackagedHub(_ state: AppState, _ session: PackTrialLaunch.Session,
+                                                       _ hub: HubClient, _ jpeg: Data) async throws {
+        let original = try XCTUnwrap(state.agentReplyTarget())
+        let otherName = "video-late-scope-packaged"
+        let created = try await hub.call(name: "room_create", args: ["name": otherName])
+        let otherID = try XCTUnwrap(created["room_id"] as? Int)
+        await state.refresh()
+        XCTAssertEqual(state.agentReplyTarget(), original)
+        let initialMessages = state.messages.map(\.id)
+        let wire = Wire()
+        wire.movie = try await makeVideo(in: session.workspace)
+        let latch = VideoReceiptLatch()
+        wire.videoReceiptLatch = latch
+        let media = ChatMediaConversation(session: session, owner: state, wire: wire)
+        state.chatMedia = media
+        let prompt = "把这张图做成 5 秒视频"
+        let plan = try XCTUnwrap(MediaPlan.parse(prompt, references: 1))
+        let newID = try media.prepare(plan: plan, room: original.roomID, anchor: nil, attachment: jpeg)
+        let review = try XCTUnwrap(media.cards.first { $0.id == newID })
+        media.run(review, room: original.roomID, key: key)
+        do {
+            try await waitForLateMedia("approved POST") { await latch.arrived }
+            XCTAssertEqual(wire.posts, 1)
+            // Change both the generation and room ID through AppState, then
+            // wait for the distinct authenticated synthetic target.
+            state.selectRoom(otherName)
+            try await waitForLateMedia("distinct scope") { state.agentReplyTarget()?.roomID == otherID }
+            XCTAssertNotEqual(state.agentReplyTarget(), original)
+            await latch.release()
+            try await waitForLateMedia("watcher exit") { !media.watching(review.id) }
+        } catch {
+            media.pause(review.id)
+            await latch.release()
+            throw error
+        }
+        XCTAssertEqual(wire.queries, 0)
+        XCTAssertEqual(wire.downloads, 0)
+        XCTAssertNil(state.sendingMessage)
+        let late = try XCTUnwrap(media.store.all().first { $0.id == review.id })
+        XCTAssertEqual(late.room, original.roomID)
+        XCTAssertEqual(late.receipt, "cgt-20261214-abcde")
+        XCTAssertEqual(late.status, .polling)
+        try assertNoMediaWireSecrets(media, late)
+        state.selectRoom(original.room)
+        try await waitForLateMedia("restored scope") { state.agentReplyTarget()?.roomID == original.roomID }
+        XCTAssertEqual(wire.queries, 0, "Returning must not itself perform a provider query")
+        media.run(late, room: original.roomID, key: key)
+        try await waitForLateMedia("explicit resumed query and verification") { !media.watching(review.id) }
+        let finished = try XCTUnwrap(media.store.all().first { $0.id == review.id })
+        XCTAssertEqual(finished.room, original.roomID)
+        XCTAssertEqual(finished.status, .completed)
+        XCTAssertEqual(try media.store.bytes(finished), wire.movie)
+        XCTAssertEqual(wire.posts, 1)
+        XCTAssertEqual(wire.queries, 1)
+        XCTAssertEqual(wire.downloads, 1) // Wire counts downloads only for nil key and body.
+        XCTAssertNil(state.sendingMessage)
+        XCTAssertEqual(state.messages.map(\.id), initialMessages)
+        try assertNoMediaWireSecrets(media, finished)
+        print("PASS late scoped video receipt: no cross-room query, explicit original-room GET and validated download, no replay or message")
     }
 
     private let key = "synthetic-noncredential-1234"
@@ -909,6 +1056,7 @@ final class ChatMediaTests: XCTestCase {
         // Exercise the same in-flight path with a usable owner and a real
         // packaged Hub. The Python witness rejects any extra room post.
         let dispatcher = HubClient(cfg: PackConfig(hubUrl: PackTrialLaunch.hubURL, token: token, ownerToken: owner))
+        try await exerciseLateVideoReceiptWithPackagedHub(state, session, dispatcher, wire.jpg)
         try await exerciseArchiveWithPackagedHub(state, dispatcher)
     }
 
