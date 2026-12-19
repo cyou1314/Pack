@@ -105,6 +105,12 @@ def wheel(filename, raw, texts):
             declared.append(path)
         materials = {p: archive.read(p) for p in files if notice(p) or p in declared}
     report = evidence(materials, declared, texts)
+    # AUTHORS / NOTICE alone are useful context but not a substitute for terms.
+    if report["files"] and not any(
+        f["path"] in declared or re.match(r"(?i)(licen[cs]e|copying)", f["path"].split("/")[-1])
+        for f in report["files"]
+    ):
+        report["unverified"].append("only_supplementary_notices")
     # Never copy a free-form License field, email, URI or raw METADATA into JSON.
     # Keep a fingerprint for legacy text and expose short labels only.
     labels = {}
@@ -249,6 +255,15 @@ def runtime(install, full, texts):
                                 for p, raw in sorted(nested.items())]}
 
 
+def gaps(hub, runtime):
+    sections = [("hub/" + w["name"], w) for w in hub["wheels"]]
+    sections += [("runtime/" + k, runtime[k]) for k in ("python", "full", "install_only")]
+    sections += [("embedded/" + w["name"], w) for w in runtime["embedded_wheels"]]
+    sections += [("extension/" + x["module"], x) for x in runtime["linked_library_declarations"]]
+    return [{"component": name, "issues": item["unverified"]}
+            for name, item in sections if item["unverified"]]
+
+
 def collect(artifact, install, full, destination):
     require(not destination.exists() and not destination.is_symlink(), "output already exists")
     texts = {}
@@ -257,6 +272,7 @@ def collect(artifact, install, full, destination):
               "manual_review": ["transitive and vendored code", "native library coverage",
                                 "notice completeness and obligations", "final assembled contents"],
               "hub": original(artifact, texts), "runtime": runtime(install, full, texts)}
+    report["unverified"] = gaps(report["hub"], report["runtime"])
     data = (json.dumps(report, sort_keys=True, indent=2, ensure_ascii=True) + "\n").encode()
     with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
         out = Path(tmp) / "evidence"
@@ -266,6 +282,8 @@ def collect(artifact, install, full, destination):
         (out / "inventory.json").write_bytes(data)
         require(not destination.exists() and not destination.is_symlink(), "output appeared")
         out.rename(destination)
+    for gap in report["unverified"]:
+        print("UNVERIFIED", gap["component"], ", ".join(gap["issues"]))
     print(f"INVENTORY_SHA256={sha(data)} notices={len(texts)} distribution_approved=false")
 
 

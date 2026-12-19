@@ -57,6 +57,11 @@ class Synthetic(unittest.TestCase):
         self.assertIn("missing:" + INFO + "licenses/vendor/NOTICE", item["unverified"])
         self.assertIn("empty:" + INFO + "licenses/LICENSE", item["unverified"])
 
+    def test_author_list_alone_is_not_a_license(self):
+        meta = META.split("License-File:")[0]
+        item = lic.wheel(NAME, archive({INFO + "METADATA": meta, INFO + "AUTHORS": "Team"}), {})
+        self.assertIn("only_supplementary_notices", item["unverified"])
+
     def test_legacy_path_and_private_license_value(self):
         meta = ("Name: test_pkg\nVersion: 1\nMetadata-Version: 2.1\n"
                 "License: /Users/private/build\nLicense-File: LICENSE\n")
@@ -138,10 +143,17 @@ def inspect(root):
             assert len(text) == item["bytes"] and lic.sha(text) == item["sha256"]
             seen.add(item["sha256"])
     assert seen == {p.stem for p in (root / "notices").iterdir()}
+    assert report["unverified"] == lic.gaps(report["hub"], runtime)
+    assert {"component": "hub/fastmcp-slim", "issues": ["no_notice_text"]} in report["unverified"]
+    assert sum(bool(w["files"]) for w in wheels) == 61
+    assert runtime["matched_payload_members"] == 1762
+    assert len(runtime["embedded_wheels"]) == 1
+    assert len(runtime["linked_library_declarations"]) == 15
+    assert not runtime["python"]["unverified"] and not runtime["full"]["unverified"]
     print("WHEEL_TEXT_COUNT", sum(bool(w["files"]) for w in wheels), "of", len(wheels))
     for w in wheels + runtime["embedded_wheels"]:
         if w["unverified"]:
-            print("WHEEL_REVIEW", w["name"], w["unverified"])
+            print("WHEEL_REVIEW", w["wheel"], w["sha256"], w["labels"], w["unverified"])
     for key in ("python", "install_only", "full"):
         print("RUNTIME_REVIEW", key, len(runtime[key].get("files", [])), runtime[key]["unverified"])
     declarations = runtime["linked_library_declarations"]
