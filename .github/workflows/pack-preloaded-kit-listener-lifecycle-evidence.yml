@@ -161,7 +161,7 @@ jobs:
           assert "subprocess" not in wrapper_globals
           print("OBSERVER_NAMESPACES wrapper=contextlib generator=trial-launch distinct=1", flush=True)
           wrapper_globals["subprocess"] = SimpleNamespace(Popen=legacy_probe)
-          generator_globals["subprocess"] = SimpleNamespace(Popen=observe_popen)
+          generator_globals["subprocess"] = SimpleNamespace(Popen=observe_popen, STDOUT=subprocess.STDOUT)
           try:
               for phase in (1, 2):
                   with wrapped(actual, kit / "Hub", workspace, work / f"hub-{phase}.log"):
@@ -191,7 +191,9 @@ jobs:
                   print("PACKAGED_HUB_STOPPED", phase, "same_db=1 integrity=ok instance=stable", flush=True)
           except Exception as error:
               reason = str(error) if isinstance(error, AuditError) else type(error).__name__
-              print("PACKAGED_HUB_FIXTURE_STOP", reason, flush=True)
+              import traceback
+              location = traceback.extract_tb(error.__traceback__)[-1]
+              print("PACKAGED_HUB_FIXTURE_STOP", reason, location.name, location.lineno, flush=True)
               raise SystemExit(1) from None
           finally:
               generator_globals["subprocess"] = subprocess
