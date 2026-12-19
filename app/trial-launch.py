@@ -170,6 +170,16 @@ def inspect_venv_bin(venv):
     return dangling
 
 
+def validate_dependency_stamp(stamp):
+    """Check a venv-specific receipt without creating or following it."""
+    try:
+        info = stamp.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+        raise ValueError("试用依赖标记的路径不安全。")
+
+
 def hub_python(runtime, requirements):
     # The production caller holds the trial runtime lock during recovery.
     private_directory(runtime)
@@ -179,13 +189,7 @@ def hub_python(runtime, requirements):
     # A completion receipt belongs to this venv, not to a previous incarnation.
     stamp = venv / ".pack-requirements-sha256"
     expected = dependency_receipt(requirements)
-    try:
-        info = stamp.lstat()
-    except FileNotFoundError:
-        pass
-    else:
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
-            raise ValueError("试用依赖标记的路径不安全。")
+    validate_dependency_stamp(stamp)
     dangling = inspect_venv_bin(venv)
     rebuild = not python.exists()
     if rebuild and dangling:
@@ -250,7 +254,7 @@ def stop_launch(_signal, _frame):
 def doctor(root, scratch):
     """Check the local prerequisites without preparing or opening the trial."""
     unpack_verified(root, scratch)
-    print("候选包文件、开发签名及系统版本检查通过。")
+    print("候选包文件、开发签名及系统版本的结构校验通过；这一步不代表可启动。")
     if not os.access(root, os.W_OK | os.X_OK):
         raise ValueError("试用包所在目录不可写。请解压到当前测试账户拥有的本地目录。")
     def check_private_writable_dir(path, message):
@@ -265,7 +269,11 @@ def doctor(root, scratch):
             raise ValueError(message)
 
     runtime = root / ".trial-runtime"
-    check_private_writable_dir(runtime, "运行缓存目录不安全或不可写。请保留旧目录，并在新目录中解压。")
+    try:
+        check_private_writable_dir(runtime, "运行缓存目录不安全或不可写。请保留旧目录，并在新目录中解压。")
+    except (OSError, ValueError) as error:
+        print("DEPENDENCIES=BLOCKED", file=sys.stderr)
+        raise ValueError("运行缓存目录不可用。请保留旧目录，并在新目录中重新解压试用包。") from error
     hub = runpy.run_path(str(root / "Hub/mac-trial.py"))
     upgrade = runpy.run_path(str(root / "trial-upgrade.py"))
     revision = (root / "Hub/SOURCE-REVISION").read_text(encoding="utf-8").strip()
@@ -287,18 +295,24 @@ def doctor(root, scratch):
         except OSError as error:
             raise ValueError("测试端口 8794 不可用。先确认占用它的服务，再重试；诊断不会关闭任何服务。") from error
     venv = runtime / "venv"
-    check_private_writable_dir(venv, "试用 Python 缓存异常或不可写。请保留旧目录，并在新目录中解压。")
     stamp = venv / ".pack-requirements-sha256"
-    if stamp.is_symlink() or (stamp.exists() and not stamp.is_file()):
-        raise ValueError("试用 Python 依赖标记异常。请保留旧目录，并在新目录中解压。")
     python = venv / "bin/python"
-    if python.exists() and (not python.is_file() or not os.access(python, os.X_OK)):
-        raise ValueError("试用 Python 解释器不可执行。请保留旧目录，并在新目录中解压。")
-    ready = (python.is_file() and stamp.is_file()
-             and stamp.read_text(encoding="utf-8").strip() == dependency_receipt(root / "Hub/requirements-trial.lock"))
+    try:
+        check_private_writable_dir(venv, "试用 Python 缓存异常或不可写。")
+        validate_dependency_stamp(stamp)
+        dangling = inspect_venv_bin(venv)
+        ready = (python.is_file() and stamp.is_file()
+                 and stamp.read_text(encoding="utf-8").strip() == dependency_receipt(root / "Hub/requirements-trial.lock"))
+        rebuild_on_start = dangling and not python.exists()
+    except (OSError, ValueError) as error:
+        print("DEPENDENCIES=BLOCKED", file=sys.stderr)
+        raise ValueError("试用 Python 缓存不安全、不兼容或不可读。请保留旧目录，并在新目录中重新解压试用包。") from error
     print("DEPENDENCIES=READY" if ready else "DEPENDENCIES=INSTALL_ON_START")
-    if not ready:
-        print("首次正常启动时从试用包安装固定依赖。")
+    if rebuild_on_start:
+        print("PYTHON_CACHE=REBUILD_ON_START")
+        print("旧 Python 解释器链接已失效。正常启动时会保留旧缓存，再从试用包新建缓存；诊断不会修改它。")
+    elif not ready:
+        print("正常启动时从试用包安装固定依赖。")
     # READY is deliberately local. This diagnostic does not prove a remote
     # coordinator, sign-in, provider reachability, or payment authority.
     print("READINESS_SCOPE=THIS_LOCAL_TRIAL_ONLY")
