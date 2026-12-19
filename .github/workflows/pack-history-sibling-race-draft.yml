@@ -1,0 +1,65 @@
+name: Pack history simultaneous resolutions after final read
+on:
+  push:
+    branches: ["draft/pack-history-sibling-race-0110"]
+    paths:
+      - app/Tests/PackCoreTests/WorkspaceHistoryResolutionRaceTests.swift
+      - .github/workflows/pack-history-sibling-race-draft.yml
+
+permissions:
+  contents: read
+
+jobs:
+  exact-arm64:
+    if: github.repository == 'cyou1314/Pack' && github.ref == 'refs/heads/draft/pack-history-sibling-race-0110'
+    runs-on: macos-26
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Build tests from exact 0110 source and one test-only addition
+        run: |
+          set -euo pipefail
+          [[ "$(/usr/bin/uname -m)" == arm64 ]]
+          [[ "$(git rev-parse HEAD^)" == 0110cdce186495bf8d141f1d40155e7058cb8abe ]]
+          [[ "$(git hash-object app/Sources/PackApp/WorkspaceHistory.swift)" == 9d6a36c0934c22062c656e81af9ca70ec4f6cb5e ]]
+          [[ "$(git diff --name-only HEAD^ HEAD)" == "$(printf '%s\n' .github/workflows/pack-history-sibling-race-draft.yml app/Tests/PackCoreTests/WorkspaceHistoryResolutionRaceTests.swift)" ]]
+          swift build --package-path app --build-tests
+      - name: Verify no-network fence then run exactly one Swift actor race fixture
+        run: |
+          set -euo pipefail
+          py="$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3.12"
+          bin="$(swift build --package-path app --show-bin-path)"
+          xctest="$(/usr/bin/xcrun --find xctest)"
+          [[ -x "$py" && -x "$xctest" && -d "$bin/PackAppPackageTests.xctest" ]]
+          "$py" -I -B - "$xctest" "$bin/PackAppPackageTests.xctest" "$RUNNER_TEMP" <<'PY'
+          from pathlib import Path
+          import os
+          import socket
+          import subprocess
+          import sys
+          import tempfile
+          tool,bundle,base=sys.argv[1:]
+          fence=["/usr/bin/sandbox-exec","-p","(version 1) (allow default) (deny network*)"]
+          with tempfile.TemporaryDirectory(prefix="pack-history-race-",dir=base) as td:
+              root=Path(td)
+              home=root/"home"; home.mkdir(mode=0o700)
+              scratch=root/"tmp"; scratch.mkdir(mode=0o700)
+              env={"HOME":str(home),"TMPDIR":str(scratch),"PATH":"/usr/bin:/bin:/usr/sbin:/sbin","LC_CTYPE":"UTF-8"}
+              with socket.socket() as canary:
+                  canary.bind(("127.0.0.1",0)); canary.listen()
+                  code="import errno,socket,sys\ntry:\n s=socket.socket(); s.connect(('127.0.0.1',int(sys.argv[1])))\nexcept OSError as e:\n assert e.errno in (errno.EPERM,errno.EACCES)\nelse:\n raise SystemExit('outbound was not denied')\nprint('HISTORY_RACE_FENCE_PASS')"
+                  subprocess.run([*fence,sys.executable,"-I","-B","-c",code,str(canary.getsockname()[1])],
+                                 check=True,env=env,cwd=root,timeout=15)
+              selector="PackCoreTests.WorkspaceHistoryResolutionRaceTests/testConcurrentResolutionsAfterFinalReadRemainSiblingManifests"
+              p=subprocess.run([*fence,tool,"-XCTest",selector,bundle],env=env,cwd=root,capture_output=True,
+                               text=True,timeout=90)
+              print(p.stdout,end="")
+              print(p.stderr,end="",file=sys.stderr)
+              assertion="RESOLUTION_SIBLING_RACE_ASSERTED final_reads=2 writes=2 siblings=2 readable=5 stale_retry_writes=0"
+              assert p.returncode==0 and p.stdout.splitlines().count(assertion)==1
+              assert "Executed 1 test, with 0 failures" in p.stdout
+              print("HISTORY_RACE_PASS no_network=1 no_real_account=1")
+          PY
