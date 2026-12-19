@@ -1,0 +1,78 @@
+name: Pack exact assembled candidate entry offline
+on:
+  push:
+    branches: ["evidence/pack-preloaded-kit-exact-entry-once"]
+    paths:
+      - installer/build_trial_candidate.py
+      - installer/Start-Pack-Candidate.command.in
+      - installer/test_build_trial_candidate.py
+      - .github/workflows/pack-preloaded-kit-exact-entry-evidence.yml
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  assembly:
+    if: github.run_attempt == 1 && github.repository == 'cyou1314/Pack' && github.ref == 'refs/heads/evidence/pack-preloaded-kit-exact-entry-once'
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            installer
+            app/trial-launch.py
+          sparse-checkout-cone-mode: false
+      - name: Test inert inputs and record arguments with a shell stub
+        run: |
+          set -euo pipefail
+          [[ "$(/usr/bin/uname -m)" == arm64 ]]
+          py="$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3.12"
+          [[ -x "$py" ]]
+          echo "BUILD_PY=$py" >> "$GITHUB_ENV"
+          "$py" -I -B installer/test_build_trial_candidate.py Inputs
+      - name: Fetch exact original trial artifact for this job only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          work="$(/usr/bin/mktemp -d "$RUNNER_TEMP/pack-assembly.XXXXXXXX")"
+          gh api -X GET repos/cyou1314/Pack/actions/artifacts/17214277869/zip > "$work/input.zip"
+          echo "PACK_ORIGINAL_ARTIFACT=$work/input.zip" >> "$GITHUB_ENV"
+          echo "PACK_STATIC_CANDIDATE=$work/已搬迁 Pack 试用" >> "$GITHUB_ENV"
+      - name: Assemble in scratch space and statically inspect after relocation
+        run: |
+          set -euo pipefail
+          stage="$(/usr/bin/dirname "$PACK_ORIGINAL_ARTIFACT")/含 空格"
+          /bin/mkdir "$stage"
+          "$BUILD_PY" -I -B installer/build_trial_candidate.py "$PACK_ORIGINAL_ARTIFACT" "$stage/Pack 内测"
+          /bin/mv "$stage/Pack 内测" "$PACK_STATIC_CANDIDATE"
+          /bin/rmdir "$stage"
+          "$BUILD_PY" -I -B installer/test_build_trial_candidate.py CandidateInspection
+      - name: Exercise the actual candidate entry under a clean shell without network
+        run: |
+          set -euo pipefail
+          stage="$(/usr/bin/dirname "$PACK_ORIGINAL_ARTIFACT")"
+          /bin/mkdir -m 700 "$stage/empty-home" "$stage/temp"
+          clean=(/usr/bin/env -i "HOME=$stage/empty-home" "TMPDIR=$stage/temp" PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_CTYPE=UTF-8)
+          offline=(/usr/bin/sandbox-exec -p '(version 1) (allow default) (deny network*)')
+          entry="$PACK_STATIC_CANDIDATE/Start-Pack-Trial.command"
+          [[ -x "$entry" ]]
+          "${clean[@]}" "${offline[@]}" "$entry" --check > "$stage/valid.out" 2>&1
+          /usr/bin/grep -F '试用包校验通过。' "$stage/valid.out"
+          [[ ! -e "$PACK_STATIC_CANDIDATE/.trial-runtime" && ! -e "$PACK_STATIC_CANDIDATE/Pack-Trial" ]]
+          echo 'EXACT_CANDIDATE_ENTRY_PASS: real relocated candidate command verified real app bundle and preloaded dependencies'
+          /usr/bin/ditto "$PACK_STATIC_CANDIDATE" "$stage/tampered"
+          changed="$stage/tampered/trial-launch.py"
+          /bin/chmod u+w "$changed"
+          printf '\n# fixture-only alteration\n' >> "$changed"
+          if "${clean[@]}" "${offline[@]}" "$stage/tampered/Start-Pack-Trial.command" --check > "$stage/tampered.out" 2>&1; then
+            echo 'INVALID_CANDIDATE_UNEXPECTEDLY_ACCEPTED'; exit 1
+          fi
+          /usr/bin/grep -F '随包运行时或启动文件校验失败' "$stage/tampered.out"
+          [[ ! -e "$stage/tampered/.trial-runtime" && ! -e "$stage/tampered/Pack-Trial" ]]
+          echo 'EXACT_CANDIDATE_TAMPER_REFUSED: changed launcher rejected before workspace or venv creation'
+          echo 'SCOPE: real --check entry only; no Hub or App startup, Finder, signing, or upload.'
+
