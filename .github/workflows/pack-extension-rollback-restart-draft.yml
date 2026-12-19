@@ -1,0 +1,55 @@
+name: Pack rollback no-receipt restart (synthetic)
+on:
+  push:
+    branches: ["draft/pack-extension-rollback-restart-0110"]
+permissions:
+  contents: read
+jobs:
+  evidence:
+    if: github.repository == 'cyou1314/Pack' && github.ref == 'refs/heads/draft/pack-extension-rollback-restart-0110'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Require the exact product base and test-only additions
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS:$RUNNER_ENVIRONMENT:$(uname -s):$(uname -m)" = true:github-hosted:Linux:x86_64
+          test "$(git rev-list --parents -1 HEAD)" = "$GITHUB_SHA 0110cdce186495bf8d141f1d40155e7058cb8abe"
+          test "$(git hash-object hub/hub.py)" = 5c82d99a81109e03dec3ac74934b9f8241f879d7
+          test "$(git hash-object hub/requirements-ci.txt)" = ab3d8150894a7b27b34b20492250a58378d3ff2a
+          diff -u <(printf 'A\t%s\n' '.github/workflows/pack-extension-rollback-restart-draft.yml' 'hub/test_extension_rollback_restart_no_socket.py') <(git diff --name-status HEAD^ HEAD)
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.12.10"
+          architecture: x64
+          check-latest: false
+      - name: Witness SIGKILL across two Hub processes with no socket transport
+        run: |
+          set -euo pipefail
+          umask 077
+          py="$(command -v python3.12)"
+          dir="$(mktemp -d "$RUNNER_TEMP/pack-offline-rollback.XXXXXX")"
+          trap 'rm -rf -- "$dir"' EXIT
+          mkdir -m 700 "$dir/home" "$dir/tmp" "$dir/xdg"
+          clean=(/usr/bin/env -i HOME="$dir/home" TMPDIR="$dir/tmp" XDG_CONFIG_HOME="$dir/xdg" PATH="$(dirname "$py"):/usr/bin:/bin" LANG=C.UTF-8 PIP_CONFIG_FILE=/dev/null)
+          "${clean[@]}" "$py" -I -B -m venv "$dir/venv"
+          if ! "${clean[@]}" "$dir/venv/bin/python" -I -B -m pip install --isolated --no-input --no-cache-dir --disable-pip-version-check --index-url https://pypi.org/simple -r hub/requirements-ci.txt >"$dir/pip.log" 2>&1; then
+            echo '::error::Existing pinned dependency installation failed; raw logs withheld.'
+            exit 1
+          fi
+          "${clean[@]}" "$dir/venv/bin/python" -I -B -c 'import importlib.metadata as m; assert m.version("fastmcp") == "4.1.8"'
+          test "$(id -u)" != 0
+          if ! /usr/bin/sudo -n /usr/bin/unshare --net -- /usr/bin/setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all -- \
+               "${clean[@]}" /usr/bin/timeout --kill-after=5s 70s "$dir/venv/bin/python" -B hub/test_extension_rollback_restart_no_socket.py >"$dir/result.log" 2>&1; then
+            grep -E '^DIAGNOSTIC [A-Z_]+ [A-Za-z]+$' "$dir/result.log" || true
+            echo '::error::Fixture failed; raw logs and synthetic credentials withheld.'
+            exit 1
+          fi
+          grep -Fx 'PASS fence: socket/bind/connect/listen denied; memory MCP only' "$dir/result.log"
+          grep -Fx 'PASS owned producer SIGKILL after SQLite commit, before in-memory success receipt' "$dir/result.log"
+          grep -Fx 'PASS fresh Hub: exact scoped pins/revision, stale approval refused, audit and neighbor unchanged' "$dir/result.log"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
