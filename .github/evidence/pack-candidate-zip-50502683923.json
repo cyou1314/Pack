@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "receipt": {
+    "app_zip_sha256": "aed211f90c7311266582b7b5d9c58a588349dac6e341ff6d11c60ba811ebb02f",
+    "artifact_id": 17214277869,
+    "candidate_base": "0f427175a6b6780d1e3fdf106a34785d547b30df",
+    "command_sha256": "eac68de5285957f511834302b19a52d4c8e2a40d2ef21e2ba346c2f3d3329b1a",
+    "kit_sha256": "712121d335c09de4d66f7d91f03efc2cdcd5ea25f60fcc7baf17de147b7ed23a",
+    "launcher_blob": "7702bad7609717647f9b671a307a6fbae39af480",
+    "launcher_sha256": "fd12c5bdac11fa2faa09456e0a44e0882d14bfbee3b2d98eda7ec32122374d54",
+    "manifest_sha256": "9041fc5860668de6b187cca6b7a31c0e86d5e3c727d128c1900a82dc5d546be6",
+    "original_artifact_sha256": "a9b0debff5ea79889e519ce4322eec98bc092198ca2d1775e6535a15cf49e055",
+    "runtime_archive_sha256": "8f49cf65aeaf5f9e412ba809c8fd298bdd062e51995dcbe68fc566d70495ead4",
+    "scope": "temporary internal archive, local digests only, no distribution signature",
+    "tree_sha256": "092c251c1045db6241aaec2ff81c6433a7dc7c2260ce48d1758053106df79a91",
+    "trial_revision": "6449c684018670f37af826a3ce9eec8124f20bd8",
+    "zip_bytes": 70666652,
+    "zip_sha256": "ecb221dc2df22ef107cc2db098b014148a51746a3c87937f806b45f7b6d97b0b"
+  },
+  "verification": {
+    "workflow_commit": "81b151e5aa6c112658d97621d61eac6ace643ba5",
+    "job_url": "https://github.com/cyou1314/Pack/actions/runs/50502683923/job/155829296182",
+    "runner": "macos-26-arm64",
+    "candidate_archive_uploaded": false,
+    "actions_artifact_count": 0,
+    "tree_stages": [
+      "assembled",
+      "extracted",
+      "relocated",
+      "after-diagnostics"
+    ],
+    "entries": 6360,
+    "command_mode": "0755",
+    "runtime_relative_links": 10,
+    "runtime_read_only_files_and_directories": 6329,
+    "old_paths_absent": true,
+    "network_outbound": "denied",
+    "check": "PASS",
+    "doctor": [
+      "DEPENDENCIES=PRELOADED",
+      "PACK_TRIAL_DOCTOR=READY"
+    ],
+    "finder_app_hub_launch": false
+  },
+  "comparison": {
+    "implementation": ".github/scripts/pack_candidate_zip.py::inventory",
+    "zip": "This digest identifies the ephemeral CI ZIP only. Rebuilding can change the bytes. Record and verify the actual archive before a device test.",
+    "tree": "SHA-256 of compact ASCII JSON rows sorted by relative POSIX path. Include root '.', mode with type bits and file SHA-256, raw symlink target or null for a directory. Excludes timestamps, inode and ownership.",
+    "scope": "No signature, notarization or distribution approval is asserted."
+  }
+}
