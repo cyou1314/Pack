@@ -1,0 +1,26 @@
+#!/bin/bash
+# Internal candidate only. This checks for damage, not authenticity or notarization.
+set -euo pipefail
+umask 077
+unset CDPATH __PYVENV_LAUNCHER__ PYTHONHOME PYTHONPATH PERL5LIB PERL5OPT
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+fail() {
+    if [[ "${1:-}" == --doctor ]]; then echo 'PACK_TRIAL_DOCTOR=BLOCKED' >&2; fi
+    echo '随包运行时或启动文件校验失败，请重新获取完整的内部候选包。' >&2
+    exit 1
+}
+[[ ! -L "$0" ]] || fail "$@"
+cd -P -- "$(/usr/bin/dirname "$0")" || fail "$@"
+here="$PWD"
+python="$here/PythonRuntime/bin/python3.12"
+[[ -f "$python" && -x "$python" && ! -L "$python" &&
+   -f trial-launch.py && ! -L trial-launch.py ]] || fail "$@"
+
+# Fingerprint the same relative tree as the builder, including symlink targets.
+# Keep the checksum work independent of both system and bundled Python.
+actual="$(
+    export LC_ALL=C
+    @INVENTORY@
+)" || fail "$@"
+[[ "${actual%% *}" == '@DIGEST@' ]] || fail "$@"
+exec "$python" -I -B "$here/trial-launch.py" --preloaded-runtime "$@"

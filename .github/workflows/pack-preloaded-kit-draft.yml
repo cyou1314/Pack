@@ -1,0 +1,54 @@
+name: Pack internal candidate assembly (static)
+on:
+  push:
+    branches: ["draft/pack-preloaded-kit-f533714"]
+    paths:
+      - installer/build_trial_candidate.py
+      - installer/Start-Pack-Candidate.command.in
+      - installer/test_build_trial_candidate.py
+      - .github/workflows/pack-preloaded-kit-draft.yml
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  assembly:
+    if: github.repository == 'cyou1314/Pack' && github.ref == 'refs/heads/draft/pack-preloaded-kit-f533714'
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            installer
+            app/trial-launch.py
+          sparse-checkout-cone-mode: false
+      - name: Test inert inputs and record arguments with a shell stub
+        run: |
+          set -euo pipefail
+          [[ "$(/usr/bin/uname -m)" == arm64 ]]
+          py="$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3.12"
+          [[ -x "$py" ]]
+          echo "BUILD_PY=$py" >> "$GITHUB_ENV"
+          "$py" -I -B installer/test_build_trial_candidate.py Inputs
+      - name: Fetch exact original trial artifact for this job only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          work="$(/usr/bin/mktemp -d "$RUNNER_TEMP/pack-assembly.XXXXXXXX")"
+          gh api -X GET repos/cyou1314/Pack/actions/artifacts/17214277869/zip > "$work/input.zip"
+          echo "PACK_ORIGINAL_ARTIFACT=$work/input.zip" >> "$GITHUB_ENV"
+          echo "PACK_STATIC_CANDIDATE=$work/已搬迁 Pack 试用" >> "$GITHUB_ENV"
+      - name: Assemble in scratch space and statically inspect after relocation
+        run: |
+          set -euo pipefail
+          stage="$(/usr/bin/dirname "$PACK_ORIGINAL_ARTIFACT")/含 空格"
+          /bin/mkdir "$stage"
+          "$BUILD_PY" -I -B installer/build_trial_candidate.py "$PACK_ORIGINAL_ARTIFACT" "$stage/Pack 内测"
+          /bin/mv "$stage/Pack 内测" "$PACK_STATIC_CANDIDATE"
+          /bin/rmdir "$stage"
+          "$BUILD_PY" -I -B installer/test_build_trial_candidate.py CandidateInspection
+          echo 'SCOPE: internal assembly and static inspection only. No candidate run, Hub, App, signing or upload.'
