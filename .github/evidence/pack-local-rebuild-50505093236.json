@@ -1,0 +1,71 @@
+{
+  "tested_commit": "e3e53026722c04a9dd32b937fbe645c11d4af358",
+  "base": "81b151e5aa6c112658d97621d61eac6ace643ba5",
+  "ci": {
+    "run": 50505093236,
+    "conclusion": "failure",
+    "linux": {
+      "job": 155836779557,
+      "tests_passed": 11
+    },
+    "macos_26_arm64": {
+      "job": 155836806631,
+      "conclusion": "success",
+      "assemblies": 2,
+      "real_entry_check_passes": 2,
+      "changed_entries_between_rebuilds": 0
+    },
+    "prior_tree_identity": {
+      "job": 155837064932,
+      "conclusion": "failure",
+      "reason": "PRIOR_TREE_MISMATCH"
+    },
+    "uploaded_artifacts": 0
+  },
+  "inputs": {
+    "artifact_id": 17214277869,
+    "revision": "6449c684018670f37af826a3ce9eec8124f20bd8",
+    "original_outer_sha256": "a9b0debff5ea79889e519ce4322eec98bc092198ca2d1775e6535a15cf49e055",
+    "original_kit_sha256": "712121d335c09de4d66f7d91f03efc2cdcd5ea25f60fcc7baf17de147b7ed23a",
+    "runtime_archive_sha256": "8f49cf65aeaf5f9e412ba809c8fd298bdd062e51995dcbe68fc566d70495ead4"
+  },
+  "rebuilt_candidate": {
+    "entry_count": 6173,
+    "tree_sha256": "9137cea894b7922db63e52e21be1af6fbbb7bbebcbbe85de26aafe71114e63da",
+    "file_sha256": {
+      "trial-launch.py": "fd12c5bdac11fa2faa09456e0a44e0882d14bfbee3b2d98eda7ec32122374d54",
+      "Pack.app.zip": "aed211f90c7311266582b7b5d9c58a588349dac6e341ff6d11c60ba811ebb02f",
+      "Start-Pack-Trial.command": "a5d28c7c62e7bc5af44b8753604b67f8eedbcf45286ba600132a31bfd2c5c170",
+      "SHA256SUMS": "1130c9a54faef7f643927f4af6a92f8198089b55f5b9081624c4da485aca4543"
+    },
+    "bytecode_files_matching_original_runtime": 3,
+    "unmatched_bytecode_files": 0,
+    "verified_unshipped_script_records": 14
+  },
+  "prior_zip": {
+    "run": 50502683923,
+    "entry_count": 6360,
+    "tree_sha256": "092c251c1045db6241aaec2ff81c6433a7dc7c2260ce48d1758053106df79a91",
+    "zip_sha256": "ecb221dc2df22ef107cc2db098b014148a51746a3c87937f806b45f7b6d97b0b",
+    "matched": [
+      "trial-launch.py",
+      "Pack.app.zip"
+    ],
+    "different": [
+      "Start-Pack-Trial.command",
+      "SHA256SUMS"
+    ],
+    "tree_matches": false
+  },
+  "scope": "No Hub, App or Finder launch. No new ZIP produced. Not a signature. The previous temporary ZIP and its per-file inventory were not retained, so a complete historical file delta is unavailable.",
+  "pre_fix_rebuilds": {
+    "run": 50504774415,
+    "job": 155835798835,
+    "differences_between_two_new_builds": {
+      "bytecode": 169,
+      "wrapper_records": 14,
+      "derived_files": 3
+    },
+    "note": "These differences are between two intermediate builds only, not a comparison against the historical archive."
+  }
+}
