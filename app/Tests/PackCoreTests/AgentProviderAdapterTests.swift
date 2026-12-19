@@ -180,6 +180,62 @@ private actor CoordinatorHubFixture {
     func history() -> [String] { commands }
 }
 
+
+private actor RoomASGIFixture: RoomWorkerHub {
+    let subprocess: PipeRoomASGI
+    let name: String
+    init(_ subprocess: PipeRoomASGI, _ name: String) { self.subprocess = subprocess; self.name = name }
+    func roomWorkerCall(_ name: String, _ args: [String: Any]) async throws -> [String: Any] {
+        try await subprocess.call(actor: self.name, tool: name, arguments: args)
+    }
+}
+
+private actor PipeRoomASGI {
+    private let process = Process()
+    private let input = Pipe()
+    private let output = Pipe()
+
+    init(directory: URL, python: String) throws {
+        let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("hub", isDirectory: true)
+            .appendingPathComponent("test_room_worker_asgi_bridge.py")
+        process.executableURL = URL(fileURLWithPath: python)
+        process.arguments = ["-B", source.path]
+        process.currentDirectoryURL = directory
+        process.environment = ["HOME": directory.path, "PACK_ROOM_ASGI_READY": "1", "PATH": "/usr/bin:/bin"]
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = FileHandle.standardError
+        try process.run()
+    }
+
+    func stop() {
+        try? input.fileHandleForWriting.close()
+        if process.isRunning { process.terminate() }
+        process.waitUntilExit()
+    }
+
+    func call(actor: String, tool: String, arguments: [String: Any]) throws -> [String: Any] {
+        var request = try JSONSerialization.data(withJSONObject: ["actor": actor, "tool": tool, "args": arguments])
+        guard request.count < 65535 else { throw HubError.badResponse("fixture input bound") }
+        request.append(10)
+        try input.fileHandleForWriting.write(contentsOf: request)
+        var response = Data()
+        for _ in 0..<65536 {
+            guard let bytes = try output.fileHandleForReading.read(upToCount: 1),
+                  let byte = bytes.first else { throw HubError.badResponse("fixture child exited") }
+            if byte == 10 {
+                let object = try XCTUnwrap(JSONSerialization.jsonObject(with: response) as? [String: Any])
+                if let failure = object["error"] as? String { throw HubError.toolError(failure) }
+                return try XCTUnwrap(object["result"] as? [String: Any])
+            }
+            response.append(byte)
+        }
+        throw HubError.badResponse("fixture output bound")
+    }
+}
+
 final class AgentProviderAdapterTests: XCTestCase {
     private let fixtureKey = "fixture-provider-api-key"
 
@@ -322,6 +378,128 @@ final class AgentProviderAdapterTests: XCTestCase {
         let holds = await client.collaborationCostReservations(scopeID: batch.operation)
         XCTAssertEqual(submissions, 0)
         XCTAssertTrue(holds.isEmpty)
+    }
+
+
+    @MainActor
+    func testRealHubRulesThroughSocketFreeASGIBridge() async throws {
+        guard ProcessInfo.processInfo.environment["PACK_ROOM_ASGI_READY"] == "1",
+              let python = ProcessInfo.processInfo.environment["PACK_FIXTURE_PYTHON"] else {
+            throw XCTSkip("Requires the deny-all network harness")
+        }
+        let openai = "pack-agent-openai-fixture", gemini = "pack-agent-gemini-fixture"
+        let work = "Verify synthetic record B"
+        let checkpoint = "Synthetic checkpoint A; continue at record B."
+        for mode in ["explicit", "generic", "lost"] {
+            let dir = try privateDirectory()
+            let process = try PipeRoomASGI(directory: dir, python: python)
+            do {
+                func call(_ actor: String, _ tool: String, _ args: [String: Any] = [:]) async throws -> [String: Any] {
+                    try await process.call(actor: actor, tool: tool, arguments: args)
+                }
+                let native = "checkpoint-fixture"
+                for (name, profile) in [("owner", ""), (native, ""), (openai, "Pack API Agent · openai"),
+                                        (gemini, "Pack API Agent · gemini-api")] {
+                    _ = try await call("dispatcher", "member_register", ["name": name, "profile": profile])
+                }
+                let members = [native, openai, gemini]
+                let roomName = "worker-fixture"
+                let room = try await call("owner", "room_team_create", ["name": roomName, "member_names": members,
+                    "operation_id": UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()])
+                let roomID = try XCTUnwrap(room["room_id"] as? Int)
+                let batch = RoomAPIBatch(operation: UUID(), roomID: roomID, title: "Read synthetic checklist",
+                                         brief: "One fixture task", budget: 1_000_000,
+                                         deadline: Date().addingTimeInterval(100))
+                let setup = try await call("owner", "room_team_launch", ["room_id": roomID, "title": batch.title,
+                    "brief": batch.brief, "operation_id": batch.operationKey,
+                    "lanes": [["member": native, "work": work, "backups": [openai, gemini]]],
+                    "api_members": [openai, gemini]])
+                let taskIDs = try XCTUnwrap(setup["task_ids"] as? [Int])
+                XCTAssertEqual(taskIDs.count, 1)
+                let task = try XCTUnwrap(taskIDs.first)
+                let poll: [String: Any] = ["room_id": roomID, "task_id": task, "operation_id": batch.operationKey]
+                let aWait = try await call(openai, "task_team_api_poll", poll)
+                let bWait = try await call(gemini, "task_team_api_poll", poll)
+                XCTAssertEqual(aWait["action"] as? String, "wait")
+                XCTAssertEqual(bWait["action"] as? String, "wait")
+                let nativeClaim = try await call(native, "task_claim", ["task_id": task])
+                let nativeToken = try XCTUnwrap(nativeClaim["claim_token"] as? String)
+                let saved = try await call(native, "task_team_checkpoint", ["task_id": task, "claim_token": nativeToken,
+                    "expected_revision": 0, "body": checkpoint])
+                XCTAssertEqual(saved["revision"] as? Int, 1)
+                _ = try await call(native, "heartbeat")
+                _ = try await call("dispatcher", "member_quota_set", ["member_name": native, "week_used_pct": 100])
+                let relay = try await call(native, "task_block", ["task_id": task, "claim_token": nativeToken,
+                    "reason": "Fixture checkpoint only", "fail_class": "quota", "verified_not_sent": true])
+                XCTAssertEqual(relay["relayed_to"] as? String, openai)
+                let aReady = try await call(openai, "task_team_api_poll", poll)
+                XCTAssertEqual(aReady["action"] as? String, "accept")
+                let aMember = try XCTUnwrap(aReady["member_id"] as? Int)
+                let bMember = try XCTUnwrap(bWait["member_id"] as? Int)
+
+                let aProfile = profile(providerID: "openai", modelID: "gpt-6.2-sol")
+                let bProfile = profile(providerID: "gemini-api", modelID: "gemini-4-carbon")
+                let vault = AgentCredentialVault(backend: ProviderTestSecretBackend())
+                let registry = try AgentRegistryStore(directory: dir)
+                try await registry.provisionAPIProfile(aProfile, apiKey: fixtureKey, vault: vault)
+                try await registry.provisionAPIProfile(bProfile, apiKey: fixtureKey, vault: vault)
+                let aRate = try XCTUnwrap(AgentModelPricingCatalog.lookup(providerID: "openai", modelID: "gpt-6.2-sol"))
+                let bRate = try XCTUnwrap(AgentModelPricingCatalog.lookup(providerID: "gemini-api", modelID: "gemini-4-carbon"))
+                let journal = try AgentExecutionJournal(directory: dir)
+                let ledger = try AgentCostLedger(directory: dir)
+                let errorBody = mode == "explicit" ? #"{"error":{"code":"insufficient_quota"}}"# :
+                    #"{"error":{"code":"rate_limit_exceeded"}}"#
+                let aTransport = mode == "lost" ? StubAgentHTTPTransport(failure: .requestTimedOut) :
+                    StubAgentHTTPTransport(response: .init(statusCode: 429, headers: [:], body: Data(errorBody.utf8)))
+                let ok = #"{"status":"completed","service_tier":"standard","model":"gemini-4-carbon","steps":[{"type":"model_output","content":[{"type":"text","text":"Synthetic B complete"}]}],"usage":{"total_input_tokens":20,"total_output_tokens":9,"total_thought_tokens":5}}"#
+                let bTransport = StubAgentHTTPTransport(response: .init(statusCode: 200, headers: [:], body: Data(ok.utf8)))
+                func worker(_ name: String, _ member: Int, _ profile: AgentProfile, _ rate: AgentModelPricing,
+                            _ transport: StubAgentHTTPTransport) -> RoomAPIWorker {
+                    let target = RoomAPITarget(binding: .init(profileID: profile.id,
+                        hubURL: "http://127.0.0.1:8794/mcp", memberID: member, memberName: name),
+                        pricing: rate, displayName: "Synthetic API")
+                    return RoomAPIWorker(target: target, hub: RoomASGIFixture(process, name),
+                        provider: AgentProviderClient(registry: registry, vault: vault, journal: journal,
+                            costLedger: ledger, transport: transport))
+                }
+                await worker(openai, aMember, aProfile, aRate, aTransport)
+                    .watch(batch: batch, taskID: task, work: work, review: false) { true }
+                let aCount = await aTransport.callCount()
+                XCTAssertEqual(aCount, 1)
+                let bReady = try await call(gemini, "task_team_api_poll", poll)
+                XCTAssertEqual(bReady["action"] as? String, mode == "explicit" ? "accept" : "stop")
+                let postA = await ledger.snapshot(scopeID: batch.operation)
+                XCTAssertEqual(postA.count, 1)
+                XCTAssertEqual(postA.first?.state, .unknown)
+                if mode == "explicit" {
+                    await worker(gemini, bMember, bProfile, bRate, bTransport)
+                        .watch(batch: batch, taskID: task, work: work, review: false) { true }
+                    let record = await bTransport.lastRequest()
+                    let body = String(decoding: try XCTUnwrap(record).body, as: UTF8.self)
+                    XCTAssertTrue(body.contains(checkpoint))
+                    XCTAssertFalse(body.contains(batch.operationKey))
+                    XCTAssertFalse(body.contains(nativeToken))
+                    let retired = try await call(gemini, "task_team_api_poll", poll)
+                    XCTAssertEqual(retired["action"] as? String, "stop")
+                }
+                let bCount = await bTransport.callCount()
+                XCTAssertEqual(bCount, mode == "explicit" ? 1 : 0)
+                let board = try await call("owner", "task_list", ["room": roomName])
+                let rows = try XCTUnwrap(board["tasks"] as? [[String: Any]])
+                XCTAssertEqual(rows.compactMap { $0["id"] as? Int }, taskIDs)
+                XCTAssertEqual(rows.first?["status"] as? String, mode == "explicit" ? "review" : "blocked")
+                let reservations = await ledger.snapshot(scopeID: batch.operation)
+                XCTAssertEqual(reservations.count, mode == "explicit" ? 2 : 1)
+                XCTAssertEqual(reservations.filter { $0.state == .unknown }.count, 1)
+                print("PASS socket-free room worker scenario: \(mode)")
+            } catch {
+                await process.stop()
+                try? FileManager.default.removeItem(at: dir)
+                throw error
+            }
+            await process.stop()
+            try FileManager.default.removeItem(at: dir)
+        }
     }
 
     func testRoomQuotaRequiresStructuredRefusal() throws {

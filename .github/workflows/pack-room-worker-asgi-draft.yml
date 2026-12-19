@@ -1,0 +1,64 @@
+name: Draft socket-free Pack Room API worker
+on:
+  push:
+    branches: ['draft/pack-room-worker-asgi-0110']
+permissions:
+  contents: read
+jobs:
+  worker:
+    runs-on: macos-26
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --disable-pip-version-check -r hub/requirements-ci.txt
+      - name: Build test targets
+        run: |
+          set -eu
+          git rev-parse HEAD^ | grep -Fx 0110cdce186495bf8d141f1d40155e7058cb8abe
+          swift build --build-tests --package-path app
+      - name: Verify strict network deny and run owned pipe-based integration
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="$(swift build --show-bin-path --package-path app)"
+          bundle="$bin/PackAppPackageTests.xctest"
+          test -d "$bundle"
+          python - "$bundle" <<'PY' | tee "$RUNNER_TEMP/pack-asgi-room.log"
+          import errno, os, socket, subprocess, sys
+          # This witness targets only an owned, nonaccepting listener. The
+          # sandboxed witness must prove the exact route is denied first.
+          with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+              listener.bind(("127.0.0.1", 0))
+              listener.listen(1)
+              profile = "(version 1)(allow default)(deny network*)"
+              sandbox = ["/usr/bin/sandbox-exec", "-p", profile]
+              witness = """import errno, socket, sys
+          with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+              s.settimeout(2)
+              try:
+                  s.connect(("127.0.0.1", int(sys.argv[1])))
+              except OSError as e:
+                  if e.errno not in {errno.EACCES, errno.EPERM}:
+                      raise
+              else:
+                  raise SystemExit("FAIL loopback network access unexpectedly permitted")
+          print("PASS sandbox denied TCP to owned witness")
+          """
+              subprocess.run(sandbox + [sys.executable, "-c", witness, str(listener.getsockname()[1])],
+                             check=True, timeout=10)
+          env = os.environ.copy()
+          env["PACK_ROOM_ASGI_READY"] = "1"
+          env["PACK_FIXTURE_PYTHON"] = sys.executable
+          subprocess.run(sandbox + ["/usr/bin/xcrun", "xctest", "-XCTest",
+                         "PackCoreTests.AgentProviderAdapterTests/testRealHubRulesThroughSocketFreeASGIBridge",
+                         sys.argv[1]], check=True, timeout=140, env=env)
+          PY
+          for scenario in explicit generic lost; do
+            grep -Fx "PASS socket-free room worker scenario: $scenario" "$RUNNER_TEMP/pack-asgi-room.log"
+          done
