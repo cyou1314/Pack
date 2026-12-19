@@ -145,7 +145,8 @@ def classify_failure(result, log, phase):
         event_label = "NO_EXACT_EVENT_OBSERVED"
     else:
         event_label = "OTHER_EXACT_EVENTS"
-    acceptable = ("ENTERED", "BOOTSTRAP_OK", "CALL_STARTED",
+    acceptable = ("ENTERED", "PHASE_ENV_OK", "CWD_HOME_OK", "ROOT_FD_OK", "HOME_FD_OK",
+                  "BOOTSTRAP_OK", "CALL_STARTED",
                   "CALL_RETURNED" if phase == "seed" else "STAGE_REPORTED_PENDING")
     signals = [row[len("PACK_STAGE_FIXTURE_"):] for row in raw.splitlines()
                if row.startswith("PACK_STAGE_FIXTURE_")]
@@ -158,7 +159,8 @@ def classify_failure(result, log, phase):
         exit_label = "EXIT_SIGNAL"
     else:
         exit_label = "EXIT_ZERO" if result.returncode == 0 else "EXIT_NONZERO"
-    print(f"FIXTURE STOP {phase}: {exit_label} {event_label} milestone_prefix={reached}", flush=True)
+    last = acceptable[reached - 1] if reached else "NONE"
+    print(f"FIXTURE STOP {phase}: {exit_label} {event_label} milestone_prefix={reached} last={last}", flush=True)
 
 def run_case(xctest, bundle, root, home, tmp, profile, phase):
     env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "CFFIXED_USER_HOME": str(home),

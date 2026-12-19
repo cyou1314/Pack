@@ -30,22 +30,27 @@ final class FreefallStageRestartTests: XCTestCase {
               !FreefallDeploymentPin.ReleaseGate.isEnabled
         else { throw Invalid.fixture }
 
+        milestone("PHASE_ENV_OK")
         let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
         let home = root.appendingPathComponent("fake-home", isDirectory: true)
         guard root.lastPathComponent.hasPrefix("pack-freefall-restart-"),
               env["HOME"] == home.path, env["CFFIXED_USER_HOME"] == home.path
         else { throw Invalid.fixture }
         let dirFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
-        let rfd = Darwin.open(root.path, dirFlags | O_NOFOLLOW_ANY)
+        milestone("CWD_HOME_OK")
+        // Darwin rejects combining O_NOFOLLOW with O_NOFOLLOW_ANY, which is stricter.
+        let rfd = Darwin.open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY)
         guard rfd >= 0 else { throw Invalid.fixture }
         defer { _ = Darwin.close(rfd) }
         let rs = try checked(rfd, mode_t(S_IFDIR), 0o700)
+        milestone("ROOT_FD_OK")
 
         let hfd = openat(rfd, "fake-home", dirFlags)
         guard hfd >= 0 else { throw Invalid.fixture }
         defer { _ = Darwin.close(hfd) }
         let hs = try checked(hfd, mode_t(S_IFDIR), 0o700)
         guard hs.st_dev == rs.st_dev else { throw Invalid.fixture }
+        milestone("HOME_FD_OK")
 
         let fd = openat(rfd, phase + ".boot", O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw Invalid.fixture }
