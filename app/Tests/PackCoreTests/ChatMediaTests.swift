@@ -734,6 +734,8 @@ final class ChatMediaTests: XCTestCase {
             ("@小林 生成5秒视频", .chat, .chat), ("@小林2 生成5秒视频", .hold, .hold),
             ("@参考图 生成5秒视频", .hold, .hold), ("＠参考图 生成5秒视频", .hold, .hold),
             ("根据@参考图生成5秒视频", .hold, .review), ("生成一张图片，两个人", .review, .review),
+            ("生成一张雨夜海报，不要做成视频", .hold, .hold),
+            ("请画一张雨夜插画，不用生成视频。", .hold, .hold),
             ("不要生成视频", .chat, .hold), ("不要配音，把这张图做成5秒视频", .hold, .hold),
             ("别发群，按这张图生成一版", .hold, .hold), ("@小林 不要发群，生成一张图", .hold, .hold),
             ("别把这张图发到群里", .hold, .hold), ("@小林 不要把这张图发群，生成一张图", .hold, .hold),
@@ -1152,6 +1154,12 @@ final class ChatMediaTests: XCTestCase {
         }
         XCTAssertThrowsError(try MediaPlan.parse("把这张图做成 5 秒视频", references: 0))
         XCTAssertThrowsError(try MediaPlan.parse("用这张参考图生成一版", references: 2))
+        for n in 0...1 {
+            XCTAssertThrowsError(try MediaPlan.parse("生成一张雨夜海报，不要做成视频", references: n))
+            XCTAssertThrowsError(try MediaPlan.parse("请画一张雨夜插画，不用生成视频。", references: n))
+            XCTAssertEqual(try MediaPlan.parse("生成一段5秒的雨夜视频，不要配音", references: n)?.kind, .video)
+            XCTAssertEqual(try MediaPlan.parse("生成一张雨夜海报，不要生成字幕", references: n)?.kind, .image)
+        }
         XCTAssertThrowsError(try MediaPlan.parse("生成30秒视频", references: 0))
         XCTAssertFalse(ArkMedia.permitsDownload(URL(string: "https://example.invalid/out.mp4")!))
         XCTAssertFalse(ArkMedia.permitsDownload(URL(string: "https://ark-acg-cn-beijing.tos-cn-beijing.volces.com@invalid.test/file")!))

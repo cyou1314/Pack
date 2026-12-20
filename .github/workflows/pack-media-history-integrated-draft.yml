@@ -1,0 +1,78 @@
+name: Pack integrated media and history ARM64
+on:
+  push:
+    branches: ['draft/pack-media-history-integrated-69befa75-v1']
+
+permissions:
+  contents: read
+
+jobs:
+  exact-arm64:
+    if: github.repository == 'cyou1314/Pack' && github.event.created && !github.event.forced && github.ref == 'refs/heads/draft/pack-media-history-integrated-69befa75-v1' && github.run_attempt == 1
+    runs-on: macos-26
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify exact integrated blobs and build SwiftPM test products
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_ACTIONS:$RUNNER_ENVIRONMENT:$(uname -s):$(uname -m)" == true:github-hosted:Darwin:arm64 ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(git rev-parse HEAD^)" == 69befa75e3c11c9c2a277ed58888249969b4486d ]]
+          [[ "$(git hash-object app/Sources/PackApp/WorkspaceHistory.swift)" == 9d6a36c0934c22062c656e81af9ca70ec4f6cb5e ]]
+          diff -u <(printf '%s\n' .github/workflows/pack-media-history-integrated-draft.yml app/Sources/PackApp/ChatMediaPlan.swift app/Tests/PackCoreTests/ChatMediaTests.swift app/Tests/PackCoreTests/WorkspaceHistoryTests.swift) <(git diff --name-only HEAD^ HEAD)
+          [[ "$(git hash-object app/Sources/PackApp/ChatMediaPlan.swift)" == 7869f65c1104806366f22d989f444fdca9d3909b ]]
+          [[ "$(git hash-object app/Tests/PackCoreTests/ChatMediaTests.swift)" == 477112d05b836239b34c581e2ea3bec5c316faf2 ]]
+          printf 'INTEGRATED_HEAD=%s INTEGRATED_TREE=%s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')"
+          [[ "$(git rev-parse HEAD^1^{tree})" == 9bd3b17dd42923838131e91d4b2f063c935a4f9d ]]
+          [[ "$(git rev-parse HEAD^:app/Tests/PackCoreTests/WorkspaceHistoryTests.swift)" == fac87b8d03308a12cf98bdbac811e116025e8dd8 ]]
+          [[ "$(git hash-object app/Tests/PackCoreTests/WorkspaceHistoryTests.swift)" == 5c532c85a74c3dbcb2dff0fb2635882498fa3a93 ]]
+          [[ "$(git hash-object app/Package.swift)" == 2910f898313680ad012b45a1a24cf7ea16e13f8c ]]
+          swift build --package-path app --build-tests
+      - name: Prove network denial and run exactly three targeted XCTest cases
+        run: |
+          set -euo pipefail
+          py="$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3.12"
+          bin="$(swift build --package-path app --show-bin-path)"
+          xctest="$(/usr/bin/xcrun --find xctest)"
+          [[ -x "$py" && -x "$xctest" && -d "$bin/PackAppPackageTests.xctest" ]]
+          "$py" -I -B - "$xctest" "$bin/PackAppPackageTests.xctest" "$RUNNER_TEMP" <<'PY'
+          from pathlib import Path
+          import re
+          import socket
+          import subprocess
+          import sys
+          import tempfile
+          tool,bundle,base=sys.argv[1:]
+          fence=["/usr/bin/sandbox-exec","-p","(version 1) (allow default) (deny network*)"]
+          with tempfile.TemporaryDirectory(prefix="pack-history-lostack-",dir=base) as td:
+              root=Path(td)
+              home=root/"home"; home.mkdir(mode=0o700)
+              scratch=root/"tmp"; scratch.mkdir(mode=0o700)
+              env={"HOME":str(home),"TMPDIR":str(scratch),"PATH":"/usr/bin:/bin:/usr/sbin:/sbin","LC_CTYPE":"UTF-8"}
+              with socket.socket() as canary:
+                  canary.bind(("127.0.0.1",0)); canary.listen()
+                  code="import errno,socket,sys\ntry:\n s=socket.socket(); s.connect(('127.0.0.1',int(sys.argv[1])))\nexcept OSError as e:\n assert e.errno in (errno.EPERM,errno.EACCES)\nelse:\n raise SystemExit('outbound was not denied')\nprint('INTEGRATED_FENCE_PASS')"
+                  subprocess.run([*fence,sys.executable,"-I","-B","-c",code,str(canary.getsockname()[1])],
+                                 check=True,env=env,cwd=root,timeout=15)
+              cases = (
+                  ("ChatMediaTests", "testComposerPlansDoNotTreatOrdinaryMessagesAsApprovals"),
+                  ("ChatMediaTests", "testComposerRoutingConsumesPrivateRequestsBeforeAnyRoomPost"),
+                  ("WorkspaceHistoryTests", "testLostManifestAckThenSiblingPublishAndClientRestartPreserveBothDrafts"),
+              )
+              for suite, case in cases:
+                  qualified = "PackCoreTests." + suite
+                  p = subprocess.run([*fence, tool, "-XCTest", qualified + "/" + case, bundle],
+                                     env=env, cwd=root, capture_output=True, text=True, timeout=90)
+                  print(p.stdout, end="", flush=True)
+                  print(p.stderr, end="", file=sys.stderr, flush=True)
+                  output = p.stdout + "\n" + p.stderr
+                  counts = re.findall(r"Executed (\d+) tests?, with (\d+) failures", output)
+                  passed = f"Test Case '-[{qualified} {case}]' passed ("
+                  assert p.returncode == 0 and output.count(passed) == 1, case
+                  assert counts and all(pair == ("1", "0") for pair in counts), case
+              print("INTEGRATED_XCTEST_PASS cases=3 no_network=1", flush=True)
+          PY

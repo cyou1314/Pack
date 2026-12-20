@@ -38,6 +38,11 @@ struct MediaPlan: Equatable, Codable {
             }
             return nil
         }
+        // A trailing explicit refusal of video is not a request to buy one.
+        // Keep mixed requests in the composer rather than silently rerouting.
+        if image && video && matches(#"(?:^|[,，;；。!?！？、])(?:请)?(?:不要|不用|不需要|别)(?:再)?(?:生成|制作|做成|做|转成|转为|变成)?(?:视频|短片|动画)(?:了)?(?=[,，;；。!?！？、]|$)"#) {
+            throw ChatMediaError.invalid
+        }
         let portrait = matches(#"竖屏|竖版|9:16"#)
         let landscape = matches(#"横屏|横版|16:9"#)
         guard text.utf8.count <= 4000, references <= 1,
