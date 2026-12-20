@@ -1,0 +1,111 @@
+name: Pack current preloaded payload notice inventory (evidence only)
+on:
+  push:
+    branches: ["draft/pack-69befa7-private-notice-counts-v1"]
+    paths:
+      - .github/workflows/pack-current-notice-audit-draft.yml
+      - .github/checks/pack-current-notice-audit.py
+
+permissions:
+  contents: read
+
+jobs:
+  exact-arm64:
+    if: github.repository == 'cyou1314/Pack' && github.ref == 'refs/heads/draft/pack-69befa7-private-notice-counts-v1'
+    runs-on: macos-26
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/checks
+          sparse-checkout-cone-mode: false
+          path: probe
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: c98da32071b6c3c546c8215aa32e014a35469334
+          persist-credentials: false
+          sparse-checkout: .github/checks
+          sparse-checkout-cone-mode: false
+          path: gate
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 69befa75e3c11c9c2a277ed58888249969b4486d
+          persist-credentials: false
+          path: product
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 885ec1a54739949656630ad5f9e0ed8a8b22a0fa
+          persist-credentials: false
+          sparse-checkout: |
+            installer
+            app/trial-launch.py
+            .github/scripts
+          sparse-checkout-cone-mode: false
+          path: bootstrap
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 6845098357bee2f018823d059351cf6a39b85386
+          persist-credentials: false
+          sparse-checkout: installer
+          sparse-checkout-cone-mode: false
+          path: licensed-evidence
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.14.10'
+      - name: Prepare disposable native ARM64 workspace
+        run: |
+          set -euo pipefail
+          [[ "$(/usr/bin/uname -m)" == arm64 ]]
+          py="$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3.12"
+          [[ -x "$py" ]]
+          work="$(/usr/bin/mktemp -d "$RUNNER_TEMP/pack-source-only.XXXXXXXX")"
+          /bin/mkdir -m 700 "$work/home" "$work/temp"
+          echo "BUILD_PY=$py" >> "$GITHUB_ENV"
+          echo "WORK=$work" >> "$GITHUB_ENV"
+      - name: Acquire exactly approved upstream bytes; no resolver or historical binary
+        run: |
+          set -euo pipefail
+          /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_CTYPE=UTF-8 \
+            HOME="$WORK/home" TMPDIR="$WORK/temp" \
+            "$BUILD_PY" -I -B gate/.github/checks/pack-presence-integrated-candidate.py fetch "$WORK"
+      - name: Verify outbound denial and preload the exact dependencies offline
+        run: |
+          set -euo pipefail
+          /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_CTYPE=UTF-8 \
+            HOME="$WORK/home" TMPDIR="$WORK/temp" \
+            "$BUILD_PY" -I -B gate/.github/checks/pack-presence-integrated-candidate.py prime "$WORK"
+      - name: Verify evidence helper pins and fetch the official full declaration source
+        run: |
+          set -euo pipefail
+          [[ "$(git -C gate rev-parse HEAD)" == c98da32071b6c3c546c8215aa32e014a35469334 ]]
+          [[ "$(git -C licensed-evidence rev-parse HEAD)" == 6845098357bee2f018823d059351cf6a39b85386 ]]
+          [[ "$(git -C licensed-evidence hash-object installer/trial_license_inventory.py)" == 58eb63ba6c95eafbcf6e238671d533a3430b3ffc ]]
+          [[ "$(git -C licensed-evidence hash-object installer/fastmcp_slim_evidence.py)" == b3016f6b789fc9e259da562069362bfbb2ff88b0 ]]
+          [[ "$(git -C licensed-evidence hash-object installer/license_sources/fastmcp-slim-4.1.8/LICENSE)" == f49a4e16e68b128803cc2dcea614603632b04eac ]]
+          py="$(command -v python3.14)"
+          echo "AUDIT_PY=$py" >> "$GITHUB_ENV"
+          /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_CTYPE=UTF-8 HOME="$WORK/home" TMPDIR="$WORK/temp" \
+            "$py" -I -B probe/.github/checks/pack-current-notice-audit.py fetch-full "$WORK"
+      - name: Audit only the real staged wheel and runtime bytes with all networking and writes denied
+        run: |
+          set -euo pipefail
+          "$AUDIT_PY" -I -B - "$WORK" <<'PY'
+          from pathlib import Path
+          import os, socket, subprocess, sys
+          w=Path(sys.argv[1]).resolve(strict=True)
+          script=Path("probe/.github/checks/pack-current-notice-audit.py").resolve(strict=True)
+          licensed=Path("licensed-evidence").resolve(strict=True)
+          # The classifier reads only the staged payload and pinned source notices.
+          profile='(version 1)(allow default)(deny network*)(deny process-exec (literal "/usr/bin/open"))(deny file-write* (require-not (literal "/dev/null")))'
+          fence=["/usr/bin/sandbox-exec","-p",profile]
+          env={"HOME":str(w/"home"),"TMPDIR":str(w/"temp"),"PATH":"/usr/bin:/bin:/usr/sbin:/sbin","LC_CTYPE":"UTF-8"}
+          with socket.socket() as carrier:
+              carrier.bind(("127.0.0.1",0)); carrier.listen()
+              witness="import sys,errno,socket\nfrom pathlib import Path\ndef check(f):\n try: f()\n except OSError as e:\n  assert e.errno in (errno.EACCES,errno.EPERM); return\n raise SystemExit('unexpected allow')\ndef net():\n with socket.socket() as s: s.connect(('127.0.0.1',int(sys.argv[1])))\ncheck(net)\ncheck(lambda:Path(sys.argv[2]).touch())\nprint('NOTICE_AUDIT_FENCE_PASS no_network=1 no_writes=1')"
+              path=w/"denied-notice-write"
+              subprocess.run([*fence,sys.executable,"-I","-B","-c",witness,str(carrier.getsockname()[1]),path],
+                             env=env,check=True,timeout=20,cwd=w)
+              assert not path.exists()
+          subprocess.run([*fence,sys.executable,"-I","-B",script,"audit",w,licensed],env=env,check=True,timeout=100,cwd=w)
+          PY
