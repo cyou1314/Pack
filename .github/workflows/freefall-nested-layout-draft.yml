@@ -1,0 +1,20 @@
+name: Draft Freefall nested data layout
+on:
+  push:
+    branches: ['draft/freefall-nested-data-layout-189']
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Probe generated inert bytes only in separate network namespace
+        run: |
+          set -eu
+          git rev-parse HEAD^ | grep -Fx 247ffc9bcd61483789f28f2de16fdf7fca64792e
+          sudo -n unshare --net -- setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups "$(command -v python3)" -I -B -c 'import socket,runpy,sys; assert [n for _,n in socket.if_nameindex()] == ["lo"]; runpy.run_path(sys.argv.pop(1),run_name="__main__")' installer/test_freefall_nested_layout_fixture.py
