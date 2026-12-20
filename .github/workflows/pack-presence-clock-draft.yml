@@ -1,0 +1,24 @@
+name: Draft Pack local presence clock baseline
+on:
+  push:
+    branches: ['draft/pack-presence-clock-roundtrip-43db']
+permissions:
+  contents: read
+jobs:
+  baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --disable-pip-version-check -r hub/requirements-ci.txt
+      - name: Run signed synthetic timing fixture without a listening Hub
+        run: |
+          set -eu
+          git rev-parse HEAD^ | grep -Fx 43db88e446690c478b0c7c0441d849d65429dc5f
+          sudo -n unshare --net -- setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups "$(command -v python)" -B hub/test_presence_wall_clock_fixture.py
