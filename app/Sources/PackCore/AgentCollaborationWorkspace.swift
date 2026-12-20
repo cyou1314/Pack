@@ -190,6 +190,12 @@ package actor AgentCollaborationWorkspace {
     private let approvedRequests: AgentApprovedRequestStore
     private let secretBackend: any AgentSecretBackend
     private var active = false
+    #if PACK_CODEX_BUTTON_OFFLINE_FIXTURE
+    private var codexButtonFixture: AgentWorkspaceOfflineCodexFixture?
+    func setCodexButtonFixtureForTests(_ fixture: AgentWorkspaceOfflineCodexFixture) {
+        codexButtonFixture = fixture
+    }
+    #endif
 
     package init(directory: URL, registry: AgentRegistryStore,
                  memberBindings: AgentHubMemberBindingStore, vault: AgentCredentialVault,
@@ -307,6 +313,14 @@ package actor AgentCollaborationWorkspace {
         guard !active else { throw AgentCollaborationWorkspaceError.runBusy }
         active = true
         defer { active = false }
+        #if PACK_CODEX_BUTTON_OFFLINE_FIXTURE
+        if let fixture = codexButtonFixture {
+            // Do not fall through to pricing, prepare, pairing, or
+            // legacy execution on success OR rejection of a fixture.
+            try await fixture.checkAndRun(review)
+            return [:]
+        }
+        #endif
         let requests = Dictionary(uniqueKeysWithValues: review.steps.map { ($0.key, $0.request) })
         let grants = Dictionary(uniqueKeysWithValues: review.steps.map { ($0.key, $0.allowedDependencyOutputs) })
         let fresh = try await self.review(review.preview, requests: requests, grants: grants,

@@ -1,0 +1,76 @@
+name: Pack default-off macOS compile
+on:
+  push:
+    branches: [draft/pack-codex-disabled-arm64-8f-v1]
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    name: Compile PackApp and verify fixture is absent
+    if: >-
+      github.repository == 'cyou1314/Pack' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/draft/pack-codex-disabled-arm64-8f-v1' &&
+      github.event.created && !github.event.deleted && !github.event.forced &&
+      github.run_attempt == 1
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - name: Check out this exact draft with no credential persistence
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Compile natively and check the local Mach-O
+        shell: bash
+        run: |
+          set -euo pipefail
+          die() { printf '%s\n' "$1" >&2; exit 1; }
+          base=8f905e63e69e2cd5796ca59342d9cb79e01a4d13
+          workspace=app/Sources/PackCore/AgentCollaborationWorkspace.swift
+          fixture=app/Sources/PackCore/AgentWorkspaceOfflineCodexFixture.swift
+          workflow=.github/workflows/pack-codex-disabled-arm64-8f.yml
+          [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ] || die 'Wrong candidate commit.'
+          [ "$(git rev-list --parents -n1 HEAD)" = "$GITHUB_SHA $base" ] || die 'Wrong candidate parent.'
+          expected_paths="$(printf '%s\n' "$workflow" "$workspace" "$fixture")"
+          [ "$(git diff --name-only "$base" HEAD)" = "$expected_paths" ] || die 'Candidate contains unexpected paths.'
+          [ "$(git rev-parse "HEAD:$workspace")" = 4bf878934c71a539d670912d0c6f08ac6643103f ] || die 'Wrong Workspace blob.'
+          [ "$(git rev-parse "HEAD:$fixture")" = 9a7d2b611f51a83991d3180b3b28650ed28285a2 ] || die 'Wrong fixture blob.'
+          [ "$(git rev-parse HEAD:app/Package.swift)" = 2910f898313680ad012b45a1a24cf7ea16e13f8c ] || die 'Wrong SwiftPM manifest.'
+          [ "$(git rev-parse HEAD:app/make-bundle.sh)" = 5814b33582bc0b1f1950cd10f9e26069f9a864c7 ] || die 'Wrong bundle launcher provenance.'
+          [ -z "$(git status --porcelain)" ] || die 'Checkout is not clean.'
+          printf '%s\n' 'PASS exact product base and two reviewed guard files; unchanged package and launcher.'
+
+          [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] || die 'Requires native Darwin arm64.'
+          umask 077
+          work="$(mktemp -d "$RUNNER_TEMP/pack-private-compile.XXXXXXXX")"
+          trap 'rm -rf "$work"' EXIT
+          mkdir "$work/home" "$work/tmp"
+          clean() {
+            /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C \
+              HOME="$work/home" TMPDIR="$work/tmp" "$@"
+          }
+          [ -d "$(clean /usr/bin/xcrun --sdk macosx --show-sdk-path 2>"$work/sdk.stderr")" ] || die 'Preinstalled macOS SDK is unavailable.'
+          args=(build --package-path "$GITHUB_WORKSPACE/app" --scratch-path "$work/build" -c debug --product PackApp -j 2)
+          clean /usr/bin/xcrun swift "${args[@]}" -v >"$work/compile.log" 2>&1 || die 'Native PackApp compile failed; raw output was not published.'
+          /usr/bin/grep -Eq 'arm64-apple-macosx' "$work/compile.log" || die 'No native compile target evidence.'
+          rc=0
+          /usr/bin/grep -Fq 'PACK_CODEX_BUTTON_OFFLINE_FIXTURE' "$work/compile.log" || rc=$?
+          [ "$rc" -eq 1 ] || die 'Fixture define or unreadable compiler evidence.'
+          bin_dir="$(clean /usr/bin/xcrun swift "${args[@]}" --show-bin-path 2>"$work/bin.stderr")" || die 'Could not find carrier product.'
+          bin="$bin_dir/PackApp"
+          case "$bin" in "$work/build/"*) ;; *) die 'Product path escaped isolated scratch.' ;; esac
+          [ -f "$bin" ] && [ ! -L "$bin" ] && [ -x "$bin" ] || die 'No native product in scratch.'
+          [ "$(clean /usr/bin/xcrun lipo -archs "$bin" 2>"$work/arch.stderr")" = arm64 ] || die 'The Mach-O is not arm64 only.'
+          clean /usr/bin/xcrun nm -a "$bin" >"$work/nm.txt" 2>"$work/nm.stderr" || die 'Mach-O symbol inspection failed.'
+          clean /usr/bin/xcrun swift-demangle <"$work/nm.txt" >"$work/demangled.txt" 2>"$work/demangle.stderr" || die 'Mach-O symbol demangling failed.'
+          clean /usr/bin/strings -a "$bin" >"$work/strings.txt" 2>"$work/strings.stderr" || die 'Mach-O marker inspection failed.'
+          /usr/bin/grep -Fq 'PackCore.AgentCollaborationWorkspace.executeApproved' "$work/demangled.txt" || die 'Normal Workspace symbol absent; scan is inconclusive.'
+          printf '%s\n' PACK_CODEX_BUTTON_OFFLINE_FIXTURE AgentWorkspaceOfflineCodexFixture setCodexButtonFixtureForTests codexButtonFixture pack-offline-fixture >"$work/denied"
+          rc=0
+          /usr/bin/grep -Fq -f "$work/denied" "$work/nm.txt" "$work/demangled.txt" "$work/strings.txt" || rc=$?
+          [ "$rc" -eq 1 ] || die 'Unexpected fixture marker or unreadable inspection evidence.'
+          printf '%s\n' 'PASS full native Debug PackApp (arm64); regular Workspace symbol present; offline fixture absent.'
+          printf '%s\n' 'COMPILE ONLY: no launch, install, signing step, upload, or release.'
