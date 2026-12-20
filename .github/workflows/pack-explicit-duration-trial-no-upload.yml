@@ -1,0 +1,129 @@
+name: Pack 202e9099 ARM64 trial build and entry (no upload)
+on:
+  push:
+    branches: ["draft/pack-arm64-explicit-duration-202e9099-no-upload-v1"]
+
+
+permissions:
+  contents: read
+
+jobs:
+  exact-arm64:
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && !github.event.forced && github.run_attempt == 1 && github.ref == 'refs/heads/draft/pack-arm64-explicit-duration-202e9099-no-upload-v1'
+    runs-on: macos-26
+    timeout-minutes: 28
+    steps:
+      - name: Enforce hosted macOS ARM64 and the single allowed attempt
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_ACTIONS:$RUNNER_ENVIRONMENT:$(/usr/bin/uname -s):$(/usr/bin/uname -m)" == true:github-hosted:Darwin:arm64 ]]
+          [[ "$GITHUB_RUN_ATTEMPT:$GITHUB_SHA" == "1:$GITHUB_WORKFLOW_SHA" ]]
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: c98da32071b6c3c546c8215aa32e014a35469334
+          persist-credentials: false
+          sparse-checkout: .github/checks
+          sparse-checkout-cone-mode: false
+          path: gate
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 202e9099df0487682d0861a441daf78321f62585
+          persist-credentials: false
+          path: product
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 885ec1a54739949656630ad5f9e0ed8a8b22a0fa
+          persist-credentials: false
+          sparse-checkout: |
+            installer
+            app/trial-launch.py
+            .github/scripts
+          sparse-checkout-cone-mode: false
+          path: bootstrap
+      - name: Prepare disposable native ARM64 workspace
+        run: |
+          set -euo pipefail
+          [[ "$(/usr/bin/uname -m)" == arm64 ]]
+          py="$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3.12"
+          [[ -x "$py" ]]
+          work="$(/usr/bin/mktemp -d "$RUNNER_TEMP/pack-source-only.XXXXXXXX")"
+          /bin/mkdir -m 700 "$work/home" "$work/temp"
+          echo "BUILD_PY=$py" >> "$GITHUB_ENV"
+          echo "WORK=$work" >> "$GITHUB_ENV"
+      - name: Bind reviewed recipe to the exact integrated product
+        run: |
+          set -euo pipefail
+          [[ "$(git -C gate rev-parse HEAD)" == c98da32071b6c3c546c8215aa32e014a35469334 ]]
+          [[ "$(git -C product rev-parse HEAD^{tree})" == f82c9a66d972ad6c0e700cf8ac9b962330f49f1d ]]
+          "$BUILD_PY" -I -B - <<'PY'
+          from pathlib import Path
+          checks = Path("gate/.github/checks")
+          replacements = {"69befa75e3c11c9c2a277ed58888249969b4486d":"202e9099df0487682d0861a441daf78321f62585","9bd3b17dd42923838131e91d4b2f063c935a4f9d":"f82c9a66d972ad6c0e700cf8ac9b962330f49f1d","9fb5b71bbec473ca589d920ee95fe3984674a6a6":"fc13377a7c021185d995e2887c674d7b245fa0db","4a018bb70eff595e00ff8c9abd51306d9a56ea8a":"6f51a266aa9aa94d6e086b241fae2008414fb9d0","Pack-69befa7-internal.zip":"Pack-202e9099-internal.zip","Product lineage: 43db integrated base 43db88e446690c478b0c7c0441d849d65429dc5f; reviewed local presence display expiry child; 0110 baseline.":"Product lineage: 02e2001d plus explicit-duration media parsing and its tests.","Test provenance: original media assertions plus byte-identical verified history race fixture.":"Prior source-only verification: targeted XCTest in Actions 50616169255."}
+          seen = set()
+          for name in ("pack-presence-integrated-candidate.py",):
+              text = (checks / name).read_text(encoding="utf-8")
+              for previous, current in replacements.items():
+                  if previous in text:
+                      text = text.replace(previous, current)
+                      seen.add(previous)
+              (checks / ("integrated-" + name)).write_text(text, encoding="utf-8")
+          assert seen == set(replacements)
+          PY
+      - name: Acquire exactly approved upstream bytes; no resolver or historical binary
+        run: |
+          set -euo pipefail
+          /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_CTYPE=UTF-8 \
+            HOME="$WORK/home" TMPDIR="$WORK/temp" \
+            "$BUILD_PY" -I -B gate/.github/checks/integrated-pack-presence-integrated-candidate.py fetch "$WORK"
+      - name: Verify outbound denial and preload the exact dependencies offline
+        run: |
+          set -euo pipefail
+          /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_CTYPE=UTF-8 \
+            HOME="$WORK/home" TMPDIR="$WORK/temp" \
+            "$BUILD_PY" -I -B gate/.github/checks/integrated-pack-presence-integrated-candidate.py prime "$WORK"
+      - name: Build and ad-hoc sign trial App directly from exact 202e9099 sources
+        run: |
+          set -euo pipefail
+          [[ "$(git -C product rev-parse HEAD)" == "202e9099df0487682d0861a441daf78321f62585" ]]
+          [[ "$(git -C bootstrap rev-parse HEAD)" == "885ec1a54739949656630ad5f9e0ed8a8b22a0fa" ]]
+          [[ "$(git -C product hash-object app/Package.swift)" == "2910f898313680ad012b45a1a24cf7ea16e13f8c" ]]
+          [[ "$(git -C product hash-object app/Sources/PackApp/ChatMediaPlan.swift)" == "1528b828a267b83ae4ac87efb9dd34295e431f1f" ]]
+          printf 'PRODUCT_MEDIA_BLOB=%s\n' "$(git -C product hash-object app/Sources/PackApp/ChatMediaPlan.swift)"
+          /bin/mkdir -m 700 "$WORK/fresh"
+          PACK_TRIAL_REVISION=202e9099df0487682d0861a441daf78321f62585 /bin/bash product/app/make-bundle.sh "$WORK/fresh/Pack.app"
+      - name: Assemble allowlisted source-built App and Hub with exact sealed runtime
+        run: |
+          set -euo pipefail
+          "$BUILD_PY" -I -B gate/.github/checks/integrated-pack-presence-integrated-candidate.py assemble "$WORK"
+      - name: ZIP round-trip and relocated genuine entry
+        run: |
+          set -euo pipefail
+          "$BUILD_PY" -I -B gate/.github/checks/integrated-pack-presence-integrated-candidate.py relocate "$WORK"
+      - name: Verify genuine doctor readiness in the reviewed fence
+        run: |
+          set -euo pipefail
+          "$BUILD_PY" -I -B - "$WORK" "$PWD/bootstrap" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+          work, bootstrap = map(Path, sys.argv[1:])
+          sys.path.insert(0, str(bootstrap / ".github/scripts"))
+          from pack_candidate_zip import doctor, inventory
+          kit = work / "relocated/已搬迁 Pack 试用"
+          before, digest = inventory(kit, "pre-doctor")
+          assert digest == json.loads((work / "candidate.json").read_text())["content_tree"]
+          assert all(".github" not in Path(name).parts for name in before)
+          doctor.verify_fence(kit)
+          doctor.check(kit, "relocated-integrated")
+          assert inventory(kit, "post-doctor", before)[1] == digest
+          print("INTEGRATED_TRIAL_READY exact_tree=1 ci_files=0 upload=0", flush=True)
+          PY
+      - name: Remove temporary build files
+        if: always()
+        run: |
+          set -euo pipefail
+          if [[ -n "${WORK:-}" && "$WORK" == "$RUNNER_TEMP"/pack-source-only.* && -d "$WORK" && ! -L "$WORK" ]]; then
+            /usr/bin/find -P "$WORK" -type d -exec /bin/chmod u+rwx {} +
+            /bin/rm -rf -- "$WORK"
+            [[ ! -e "$WORK" ]]
+          fi
