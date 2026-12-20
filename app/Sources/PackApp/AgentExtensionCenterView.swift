@@ -8,6 +8,7 @@ struct AgentExtensionCenterView: View {
 
     private let catalog = AgentWorkflowCatalog()
     @State private var entries: [AgentWorkflowVersion] = []
+    @State private var publicCatalogRateLimited = false
     @State private var listedRepositoryID: Int64?
     @State private var skills: [String] = []
     @State private var releaseReadback = AgentExtensionRoomReadback()
@@ -77,6 +78,15 @@ struct AgentExtensionCenterView: View {
                 }.buttonStyle(.borderedProminent)
             }.disabled(busy)
             if busy { ProgressView().controlSize(.small) }
+            if publicCatalogRateLimited {
+                Text("GitHub 已限制公开目录的读取。请稍后刷新，无需登录或提供令牌。")
+                    .font(.caption).textSelection(.enabled)
+                let names = AgentWorkflowCatalog.shippedPublicSampleNames()
+                if !names.isEmpty {
+                    Text("随包只读示例（不是实时目录，不能在此启用或运行）：\(names.joined(separator: "、"))")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
             if !status.isEmpty { Text(status).font(.caption).textSelection(.enabled) }
             if !canManageRoomRelease {
                 Text(roomSummary().label + "。核对版本不会重试启用或停用。")
@@ -298,8 +308,12 @@ struct AgentExtensionCenterView: View {
         busy = true
         defer { busy = false }
         status = ""
+        publicCatalogRateLimited = false
         do {
             entries = try await catalog.latest()
+        } catch is AgentPublicCatalogThrottled {
+            entries = []
+            publicCatalogRateLimited = true
         } catch {
             entries = []
             status = "暂时无法读取公开扩展示例。"

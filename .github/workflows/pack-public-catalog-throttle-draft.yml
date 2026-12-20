@@ -1,0 +1,74 @@
+name: Pack public extension catalog throttling
+on:
+  push:
+    branches: ['draft/pack-public-catalog-throttle-202e9099-v1']
+
+permissions:
+  contents: read
+
+jobs:
+  exact-arm64:
+    if: github.repository == 'cyou1314/Pack' && github.event.created && !github.event.forced && github.ref == 'refs/heads/draft/pack-public-catalog-throttle-202e9099-v1' && github.run_attempt == 1
+    runs-on: macos-26
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify exact integrated blobs and build SwiftPM test products
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_ACTIONS:$RUNNER_ENVIRONMENT:$(uname -s):$(uname -m)" == true:github-hosted:Darwin:arm64 ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(git rev-parse HEAD^)" == 202e9099df0487682d0861a441daf78321f62585 ]]
+          diff -u <(printf '%s\n' .github/workflows/pack-public-catalog-throttle-draft.yml app/Sources/PackApp/AgentExtensionCenterView.swift app/Sources/PackCore/AgentWorkflowTemplate.swift app/Tests/PackCoreTests/AgentWorkflowCatalogTests.swift) <(git diff --name-only HEAD^ HEAD)
+          printf 'INTEGRATED_HEAD=%s INTEGRATED_TREE=%s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')"
+          [[ "$(git rev-parse HEAD^1^{tree})" == f82c9a66d972ad6c0e700cf8ac9b962330f49f1d ]]
+          [[ "$(git hash-object app/Package.swift)" == 2910f898313680ad012b45a1a24cf7ea16e13f8c ]]
+          swift build --package-path app --build-tests
+      - name: Prove network denial and run four offline catalog XCTest cases
+        run: |
+          set -euo pipefail
+          py="$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3.12"
+          bin="$(swift build --package-path app --show-bin-path)"
+          xctest="$(/usr/bin/xcrun --find xctest)"
+          [[ -x "$py" && -x "$xctest" && -d "$bin/PackAppPackageTests.xctest" ]]
+          "$py" -I -B - "$xctest" "$bin/PackAppPackageTests.xctest" "$RUNNER_TEMP" <<'PY'
+          from pathlib import Path
+          import re
+          import socket
+          import subprocess
+          import sys
+          import tempfile
+          tool,bundle,base=sys.argv[1:]
+          fence=["/usr/bin/sandbox-exec","-p","(version 1) (allow default) (deny network*)"]
+          with tempfile.TemporaryDirectory(prefix="pack-catalog-",dir=base) as td:
+              root=Path(td)
+              home=root/"home"; home.mkdir(mode=0o700)
+              scratch=root/"tmp"; scratch.mkdir(mode=0o700)
+              env={"HOME":str(home),"TMPDIR":str(scratch),"PATH":"/usr/bin:/bin:/usr/sbin:/sbin","LC_CTYPE":"UTF-8"}
+              with socket.socket() as canary:
+                  canary.bind(("127.0.0.1",0)); canary.listen()
+                  code="import errno,socket,sys\ntry:\n s=socket.socket(); s.connect(('127.0.0.1',int(sys.argv[1])))\nexcept OSError as e:\n assert e.errno in (errno.EPERM,errno.EACCES)\nelse:\n raise SystemExit('outbound was not denied')\nprint('INTEGRATED_FENCE_PASS')"
+                  subprocess.run([*fence,sys.executable,"-I","-B","-c",code,str(canary.getsockname()[1])],
+                                 check=True,env=env,cwd=root,timeout=15)
+              cases = (
+                  ("AgentWorkflowCatalogTests", "testPublicThrottleIsSpecificToUnauthenticatedListing"),
+                  ("AgentWorkflowCatalogTests", "testShippedSampleIsPinnedAndNamesOnly"),
+                  ("AgentWorkflowCatalogTests", "testExistingRunReadsItsGitObjectAfterCatalogChanges"),
+                  ("AgentWorkflowCatalogTests", "testRejectsGitCatalogContentThatDoesNotMatchItsBlobID"),
+              )
+              for suite, case in cases:
+                  qualified = "PackCoreTests." + suite
+                  p = subprocess.run([*fence, tool, "-XCTest", qualified + "/" + case, bundle],
+                                     env=env, cwd=root, capture_output=True, text=True, timeout=90)
+                  print(p.stdout, end="", flush=True)
+                  print(p.stderr, end="", file=sys.stderr, flush=True)
+                  output = p.stdout + "\n" + p.stderr
+                  counts = re.findall(r"Executed (\d+) tests?, with (\d+) failures", output)
+                  passed = f"Test Case '-[{qualified} {case}]' passed ("
+                  assert p.returncode == 0 and output.count(passed) == 1, case
+                  assert counts and all(pair == ("1", "0") for pair in counts), case
+              print("INTEGRATED_XCTEST_PASS cases=4 no_network=1", flush=True)
+          PY

@@ -121,6 +121,8 @@ package struct AgentWorkflowVersion: Identifiable, Equatable, Sendable {
     }
 }
 
+package struct AgentPublicCatalogThrottled: Error {}
+
 package enum AgentWorkflowCatalogError: Error, Equatable {
     case invalidCatalog
     case unavailable
@@ -435,6 +437,62 @@ package struct AgentWorkflowCatalog: Sendable {
         return (catalog, blob.sha)
     }
 
+    // Frozen public v1 seed from the pack-workflows branch, blob c2dd3a8555a2ad91bae05720d7c4143b8bcd81b1.
+    // Names are display-only: never use this seed as a current catalog or executable version.
+    private static let shippedPublicSample = Data((#"""
+    {
+      "schemaVersion": 1,
+      "templates": [
+        {
+          "familyID": "40638824-d690-4745-bf1e-3fa8606a7581",
+          "version": 1,
+          "name": "资料对比与报告",
+          "mode": "compare",
+          "workerCount": 1,
+          "budgetMicrosUSD": 500000,
+          "instructions": {
+            "independent-analysis": "独立核对资料，列出一致点、分歧、缺失证据和来源。",
+            "synthesis": "复核获准的分析结果，整理带来源的对照报告，并列出仍待确认的问题。"
+          }
+        },
+        {
+          "familyID": "f22e051e-5f5e-4aae-ae4c-53d8389ce215",
+          "version": 1,
+          "name": "需求评审与决策",
+          "mode": "team",
+          "workerCount": 1,
+          "budgetMicrosUSD": 500000,
+          "instructions": {
+            "worker": "拆解需求，列出目标、依赖、风险、验收条件和待确认项。",
+            "review": "独立审查获准的拆解结果，检查遗漏和假设，指出需要修订的条目。",
+            "synthesis": "基于获准的拆解与复核意见，交付决策记录、修订项和可检验的验收条件。"
+          }
+        }
+      ]
+    }
+    """# + "\n").utf8)
+
+    package static func shippedPublicSampleNames() -> [String] {
+        shippedPublicSampleNames(from: shippedPublicSample)
+    }
+
+    static func shippedPublicSampleNames(from bytes: Data) -> [String] {
+        guard bytes.count == 1094, gitBlobSHA(bytes) == "c2dd3a8555a2ad91bae05720d7c4143b8bcd81b1",
+              let doc = try? JSONDecoder().decode(Document.self, from: bytes),
+              doc.schemaVersion == 1, doc.templates.count == 2,
+              doc.templates.allSatisfy({ $0.isValid && $0.extensionConfig == nil }),
+              Set(doc.templates.map(\.id)).count == doc.templates.count else { return [] }
+        return doc.templates.map(\.name)
+    }
+
+    static func isPublicListingThrottle(_ request: URLRequest, _ http: HTTPURLResponse) -> Bool {
+        guard (request.httpMethod ?? "GET") == "GET",
+              request.value(forHTTPHeaderField: "Authorization") == nil,
+              request.url == contentsURL || request.url == orchestrationURL else { return false }
+        return http.statusCode == 429 || (http.statusCode == 403 &&
+            http.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0")
+    }
+
     // Git computes a blob object's identity over the header and the exact file bytes.
     static func gitBlobSHA(_ bytes: Data) -> String {
         var object = Data("blob \(bytes.count)\0".utf8)
@@ -466,6 +524,7 @@ package struct AgentWorkflowCatalog: Sendable {
         let (bytes, response) = try await session.bytes(for: request)
         defer { bytes.task.cancel() }
         guard let http = response as? HTTPURLResponse else { throw AgentWorkflowCatalogError.unavailable }
+        if isPublicListingThrottle(request, http) { throw AgentPublicCatalogThrottled() }
         if request.httpMethod == "PUT" {
             switch http.statusCode {
             case 200, 201: break

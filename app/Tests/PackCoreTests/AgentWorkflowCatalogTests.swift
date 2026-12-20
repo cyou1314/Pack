@@ -53,6 +53,37 @@ struct AgentWorkflowGitHubFixture {
 }
 
 final class AgentWorkflowCatalogTests: XCTestCase {
+    func testPublicThrottleIsSpecificToUnauthenticatedListing() throws {
+        for url in [AgentWorkflowCatalog.contentsURL, AgentWorkflowCatalog.orchestrationURL] {
+            func check(_ status: Int, remaining: String?, method: String = "GET",
+                       token: Bool = false, at target: URL? = nil) throws -> Bool {
+                let u = target ?? url
+                var request = URLRequest(url: u)
+                request.httpMethod = method
+                if token { request.setValue("Bearer test-fixture", forHTTPHeaderField: "Authorization") }
+                let response = try XCTUnwrap(HTTPURLResponse(url: u, statusCode: status, httpVersion: nil,
+                    headerFields: remaining.map { ["X-RateLimit-Remaining": $0] }))
+                return AgentWorkflowCatalog.isPublicListingThrottle(request, response)
+            }
+            XCTAssertTrue(try check(403, remaining: "0"))
+            XCTAssertTrue(try check(429, remaining: nil))
+            XCTAssertFalse(try check(403, remaining: "1"))
+            XCTAssertFalse(try check(403, remaining: nil))
+            XCTAssertFalse(try check(404, remaining: "0"))
+            XCTAssertFalse(try check(200, remaining: "0"))
+            XCTAssertFalse(try check(429, remaining: "0", method: "PUT"))
+            XCTAssertFalse(try check(403, remaining: "0", token: true))
+            XCTAssertFalse(try check(429, remaining: nil,
+                at: try XCTUnwrap(URL(string: "https://example.invalid/catalog"))))
+        }
+    }
+
+    func testShippedSampleIsPinnedAndNamesOnly() {
+        XCTAssertEqual(AgentWorkflowCatalog.shippedPublicSampleNames(), ["资料对比与报告", "需求评审与决策"])
+        XCTAssertEqual(AgentWorkflowCatalog.shippedPublicSampleNames(from: Data(repeating: 65, count: 1094)), [])
+        XCTAssertEqual(AgentWorkflowCatalog.shippedPublicSampleNames(from: Data()), [])
+    }
+
     func testExistingRunReadsItsGitObjectAfterCatalogChanges() async throws {
         let fixture = try AgentWorkflowGitHubFixture()
         let latest = try await fixture.catalog.latest()
