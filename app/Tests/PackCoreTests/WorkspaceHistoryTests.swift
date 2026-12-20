@@ -131,6 +131,59 @@ final class WorkspaceHistoryTests: XCTestCase {
         }
     }
 
+
+    // Two writers share a journal; a commit receipt can be lost even when the
+    // manifest is durable. A retry must not choose the other writer's newer tip.
+    func testLostManifestAckThenSiblingPublishAndClientRestartPreserveBothDrafts() async throws {
+        let drive = JournalDrive()
+        let firstClient = try await WorkspaceHistory(drive: drive, root: drive.root)
+        let otherClient = try await WorkspaceHistory(drive: drive, root: drive.root)
+        let original = try sample("base")
+        let a = try sample("A offline draft")
+        let b = try sample("B offline draft")
+        let base = try await firstClient.backup(original, cursor: nil, graph: firstClient.list())
+        let oldGraph = try await otherClient.list()
+
+        drive.loseManifestAck = true
+        do {
+            _ = try await firstClient.backup(a, cursor: base, graph: oldGraph)
+            XCTFail("The fixture must drop the receipt AFTER manifest publication")
+            return
+        } catch HistoryIssue.changed {
+            // Expected synthetic transport error; do not swallow other failures.
+        }
+        drive.loseManifestAck = false
+        let afterLostAck = try await otherClient.list()
+        let aID = try XCTUnwrap(afterLostAck.tips.first)
+        XCTAssertEqual(afterLostAck.tips, [aID])
+        XCTAssertNotEqual(aID, base.id)
+        XCTAssertEqual(afterLostAck.byID[aID]?.parents, [base.id])
+
+        // B publishes from its original observation, not a rebase onto A.
+        let bCursor = try await otherClient.backup(b, cursor: base, graph: oldGraph)
+        let beforeRetry = try await otherClient.list()
+        XCTAssertEqual(beforeRetry.tips, [aID, bCursor.id])
+        XCTAssertEqual(beforeRetry.byID.count, 3)
+        let physicalFiles = drive.catalog.map(\.id)
+        let storedBytes = drive.storage
+
+        // A has no returned cursor. A fresh client retries from the old base.
+        let fresh = try await WorkspaceHistory(drive: drive, root: drive.root)
+        let retried = try await fresh.backup(a, cursor: base, graph: fresh.list())
+        XCTAssertEqual(retried.id, aID)
+        let final = try await fresh.list()
+        XCTAssertEqual(final.tips, beforeRetry.tips)
+        XCTAssertEqual(final.byID.count, 3)
+        XCTAssertEqual(final.byID[bCursor.id]?.parents, [base.id])
+        for (id, expected) in [(base.id, original), (aID, a), (bCursor.id, b)] {
+            let version = try XCTUnwrap(final.byID[id])
+            let restored = try await fresh.content(version)
+            XCTAssertEqual(try restored.encode(), try expected.encode())
+        }
+        XCTAssertEqual(drive.catalog.map(\.id), physicalFiles, "No new block or manifest")
+        XCTAssertEqual(drive.storage, storedBytes, "No existing bytes changed")
+    }
+
     func testIncompleteBackupLostAckAndDuplicateListing() async throws {
         let drive = JournalDrive()
         let stream = try await WorkspaceHistory(drive: drive, root: drive.root)

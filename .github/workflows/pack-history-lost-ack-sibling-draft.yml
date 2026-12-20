@@ -1,0 +1,70 @@
+name: Pack offline history lost receipt and sibling revision
+on:
+  push:
+    branches: ["draft/pack-history-lost-ack-sibling-69befa7-v1"]
+    paths:
+      - app/Tests/PackCoreTests/WorkspaceHistoryTests.swift
+      - .github/workflows/pack-history-lost-ack-sibling-draft.yml
+
+permissions:
+  contents: read
+
+jobs:
+  exact-arm64:
+    if: github.repository == 'cyou1314/Pack' && github.ref == 'refs/heads/draft/pack-history-lost-ack-sibling-69befa7-v1' && github.run_attempt == 1
+    runs-on: macos-26
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Build tests from exact 69befa7 and one synthetic test
+        run: |
+          set -euo pipefail
+          [[ "$(/usr/bin/uname -m)" == arm64 ]]
+          [[ "$(git rev-parse HEAD^)" == 69befa75e3c11c9c2a277ed58888249969b4486d ]]
+          [[ "$(git hash-object app/Sources/PackApp/WorkspaceHistory.swift)" == 9d6a36c0934c22062c656e81af9ca70ec4f6cb5e ]]
+          [[ "$(git diff --name-only HEAD^ HEAD)" == "$(printf '%s\n' .github/workflows/pack-history-lost-ack-sibling-draft.yml app/Tests/PackCoreTests/WorkspaceHistoryTests.swift)" ]]
+          [[ "$(git rev-parse HEAD^1^{tree})" == 9bd3b17dd42923838131e91d4b2f063c935a4f9d ]]
+          [[ "$(git rev-parse HEAD^:app/Tests/PackCoreTests/WorkspaceHistoryTests.swift)" == fac87b8d03308a12cf98bdbac811e116025e8dd8 ]]
+          [[ "$(git hash-object app/Tests/PackCoreTests/WorkspaceHistoryTests.swift)" == 5c532c85a74c3dbcb2dff0fb2635882498fa3a93 ]]
+          swift build --package-path app --build-tests
+      - name: Verify no-network fence then run exactly one lost receipt and sibling fixture
+        run: |
+          set -euo pipefail
+          py="$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3.12"
+          bin="$(swift build --package-path app --show-bin-path)"
+          xctest="$(/usr/bin/xcrun --find xctest)"
+          [[ -x "$py" && -x "$xctest" && -d "$bin/PackAppPackageTests.xctest" ]]
+          "$py" -I -B - "$xctest" "$bin/PackAppPackageTests.xctest" "$RUNNER_TEMP" <<'PY'
+          from pathlib import Path
+          import re
+          import socket
+          import subprocess
+          import sys
+          import tempfile
+          tool,bundle,base=sys.argv[1:]
+          fence=["/usr/bin/sandbox-exec","-p","(version 1) (allow default) (deny network*)"]
+          with tempfile.TemporaryDirectory(prefix="pack-history-lostack-",dir=base) as td:
+              root=Path(td)
+              home=root/"home"; home.mkdir(mode=0o700)
+              scratch=root/"tmp"; scratch.mkdir(mode=0o700)
+              env={"HOME":str(home),"TMPDIR":str(scratch),"PATH":"/usr/bin:/bin:/usr/sbin:/sbin","LC_CTYPE":"UTF-8"}
+              with socket.socket() as canary:
+                  canary.bind(("127.0.0.1",0)); canary.listen()
+                  code="import errno,socket,sys\ntry:\n s=socket.socket(); s.connect(('127.0.0.1',int(sys.argv[1])))\nexcept OSError as e:\n assert e.errno in (errno.EPERM,errno.EACCES)\nelse:\n raise SystemExit('outbound was not denied')\nprint('HISTORY_LOSTACK_FENCE_PASS')"
+                  subprocess.run([*fence,sys.executable,"-I","-B","-c",code,str(canary.getsockname()[1])],
+                                 check=True,env=env,cwd=root,timeout=15)
+              selector="PackCoreTests.WorkspaceHistoryTests/testLostManifestAckThenSiblingPublishAndClientRestartPreserveBothDrafts"
+              p=subprocess.run([*fence,tool,"-XCTest",selector,bundle],env=env,cwd=root,capture_output=True,
+                               text=True,timeout=90)
+              print(p.stdout,end="")
+              print(p.stderr,end="",file=sys.stderr)
+              output=p.stdout+"\n"+p.stderr
+              counts=re.findall(r"Executed (\d+) tests?, with (\d+) failures",output)
+              case="Test Case '-[PackCoreTests.WorkspaceHistoryTests testLostManifestAckThenSiblingPublishAndClientRestartPreserveBothDrafts]' passed ("
+              assert p.returncode==0 and output.count(case)==1
+              assert counts and all(pair==("1","0") for pair in counts)
+              print("HISTORY_LOSTACK_SIBLING_PASS no_network=1 no_real_account=1")
+          PY
