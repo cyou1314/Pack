@@ -110,6 +110,10 @@ class Directory:
             if not row:
                 continue
             age = elapsed(row["seen"], now) if row["seen"] else float("inf")
+            # Once observed stale or invalid, this sample cannot regain
+            # freshness on a wall-clock round trip. Only beat replaces it.
+            if age >= 90:
+                row["seen"] = None
             # Milliseconds rounded up. Unknown is not evidence of offline.
             devices.append({"id": identifier, "age": int(age * 1000) + 1 if age < 90 else -1})
         receipt = json.dumps({"digest": digest, "workspace": self.workspace,
