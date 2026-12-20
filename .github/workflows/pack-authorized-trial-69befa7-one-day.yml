@@ -1,0 +1,177 @@
+name: Pack 69befa7 owner-approved one-day Actions trial (one attempt)
+on:
+  push:
+    branches: ["draft/pack-69befa7-authorized-trial-one-day-once"]
+
+
+permissions:
+  contents: read
+
+jobs:
+  exact-arm64:
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && !github.event.forced && github.run_attempt == 1 && github.ref == 'refs/heads/draft/pack-69befa7-authorized-trial-one-day-once'
+    runs-on: macos-26
+    timeout-minutes: 28
+    steps:
+      - name: Enforce hosted macOS ARM64 and the single allowed attempt
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_ACTIONS:$RUNNER_ENVIRONMENT:$(/usr/bin/uname -s):$(/usr/bin/uname -m)" == true:github-hosted:Darwin:arm64 ]]
+          [[ "$GITHUB_RUN_ATTEMPT:$GITHUB_SHA" == "1:$GITHUB_WORKFLOW_SHA" ]]
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/checks
+          sparse-checkout-cone-mode: false
+          path: delivery
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: c98da32071b6c3c546c8215aa32e014a35469334
+          persist-credentials: false
+          sparse-checkout: .github/checks
+          sparse-checkout-cone-mode: false
+          path: gate
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 69befa75e3c11c9c2a277ed58888249969b4486d
+          persist-credentials: false
+          path: product
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 885ec1a54739949656630ad5f9e0ed8a8b22a0fa
+          persist-credentials: false
+          sparse-checkout: |
+            installer
+            app/trial-launch.py
+            .github/scripts
+          sparse-checkout-cone-mode: false
+          path: bootstrap
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 686385a7cb4a3fe818159caf0a7419017f12d4be
+          persist-credentials: false
+          sparse-checkout: .github/checks/pack-detached-notice-plan.py
+          sparse-checkout-cone-mode: false
+          path: sidecar
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 6845098357bee2f018823d059351cf6a39b85386
+          persist-credentials: false
+          sparse-checkout: installer
+          sparse-checkout-cone-mode: false
+          path: licensed
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 3623a8c2624fb56b95a86a7eabda7e1dcd159613
+          persist-credentials: false
+          sparse-checkout: installer/test_synthetic_notice_envelope.py
+          sparse-checkout-cone-mode: false
+          path: synthetic-verifier
+      - name: Prepare disposable native ARM64 workspace
+        run: |
+          set -euo pipefail
+          [[ "$(/usr/bin/uname -m)" == arm64 ]]
+          py="$RUNNER_TOOL_CACHE/Python/3.12.10/arm64/bin/python3.12"
+          [[ -x "$py" ]]
+          work="$(/usr/bin/mktemp -d "$RUNNER_TEMP/pack-source-only.XXXXXXXX")"
+          /bin/mkdir -m 700 "$work/home" "$work/temp"
+          echo "BUILD_PY=$py" >> "$GITHUB_ENV"
+          echo "WORK=$work" >> "$GITHUB_ENV"
+      - name: Acquire exactly approved upstream bytes; no resolver or historical binary
+        run: |
+          set -euo pipefail
+          /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_CTYPE=UTF-8 \
+            HOME="$WORK/home" TMPDIR="$WORK/temp" \
+            "$BUILD_PY" -I -B gate/.github/checks/pack-presence-integrated-candidate.py fetch "$WORK"
+      - name: Verify outbound denial and preload the exact dependencies offline
+        run: |
+          set -euo pipefail
+          /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_CTYPE=UTF-8 \
+            HOME="$WORK/home" TMPDIR="$WORK/temp" \
+            "$BUILD_PY" -I -B gate/.github/checks/pack-presence-integrated-candidate.py prime "$WORK"
+      - name: Build and ad-hoc sign trial App directly from exact reviewed 69befa7 sources
+        run: |
+          set -euo pipefail
+          [[ "$(git -C product rev-parse HEAD)" == "69befa75e3c11c9c2a277ed58888249969b4486d" ]]
+          [[ "$(git -C bootstrap rev-parse HEAD)" == "885ec1a54739949656630ad5f9e0ed8a8b22a0fa" ]]
+          [[ "$(git -C product hash-object app/Package.swift)" == "2910f898313680ad012b45a1a24cf7ea16e13f8c" ]]
+          /bin/mkdir -m 700 "$WORK/fresh"
+          PACK_TRIAL_REVISION=69befa75e3c11c9c2a277ed58888249969b4486d /bin/bash product/app/make-bundle.sh "$WORK/fresh/Pack.app"
+      - name: Assemble allowlisted source-built App and Hub with exact sealed runtime
+        run: |
+          set -euo pipefail
+          "$BUILD_PY" -I -B gate/.github/checks/pack-presence-integrated-candidate.py assemble "$WORK"
+      - name: ZIP round-trip and relocated genuine entry
+        run: |
+          set -euo pipefail
+          "$BUILD_PY" -I -B gate/.github/checks/pack-presence-integrated-candidate.py relocate "$WORK"
+      - name: Verify exact packaged module and named wall-clock fixture with no network
+        run: |
+          set -euo pipefail
+          "$BUILD_PY" -I -B gate/.github/checks/pack-presence-packaged.py probe \
+            "$WORK/relocated/已搬迁 Pack 试用" "$WORK" "$PWD/product" "$PWD/bootstrap"
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.14.10'
+      - name: Acquire separately pinned source notice inputs only
+        run: |
+          set -euo pipefail
+          [[ "$(git -C gate rev-parse HEAD)" == "c98da32071b6c3c546c8215aa32e014a35469334" ]]
+          [[ "$(git -C sidecar rev-parse HEAD)" == "686385a7cb4a3fe818159caf0a7419017f12d4be" ]]
+          [[ "$(git -C licensed rev-parse HEAD)" == "6845098357bee2f018823d059351cf6a39b85386" ]]
+          [[ "$(git -C synthetic-verifier rev-parse HEAD)" == "3623a8c2624fb56b95a86a7eabda7e1dcd159613" ]]
+          py="$(command -v python3.14)"
+          echo "NOTICE_PY=$py" >> "$GITHUB_ENV"
+          /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_CTYPE=UTF-8 \
+            HOME="$WORK/home" TMPDIR="$WORK/temp" \
+            "$py" -I -B delivery/.github/checks/pack-authorized-trial-69befa7.py notice-fetch \
+            "$WORK" "$PWD/gate" "$PWD/sidecar" "$PWD/licensed" "$PWD/synthetic-verifier"
+      - name: Bind exact opaque trial byte hash to independently pinned detached notice and verify allowed public payload
+        run: |
+          set -euo pipefail
+          "$NOTICE_PY" -I -B - "$WORK" <<'PY'
+          from pathlib import Path
+          import socket, subprocess, sys
+          work=Path(sys.argv[1])
+          script=Path("delivery/.github/checks/pack-authorized-trial-69befa7.py").resolve()
+          paths=[Path(x).resolve() for x in ("gate","bootstrap","sidecar","licensed","synthetic-verifier")]
+          env={"HOME":str(work/"home"),"TMPDIR":str(work/"temp"),"PATH":"/usr/bin:/bin:/usr/sbin:/sbin","LC_CTYPE":"UTF-8"}
+          profile="(version 1) (allow default) (deny network*) (deny process-exec (literal \"/usr/bin/open\"))"
+          fence=["/usr/bin/sandbox-exec","-p",profile]
+          with socket.socket() as listener:
+              listener.bind(("127.0.0.1",0)); listener.listen()
+              witness="import errno,socket,sys\ntry:\n s=socket.socket(); s.connect(('127.0.0.1',int(sys.argv[1])))\nexcept OSError as e:\n assert e.errno in (errno.EPERM,errno.EACCES)\nelse:\n raise SystemExit('network was not denied')\nprint('TEMPORARY_TRIAL_NO_NETWORK_PASS')"
+              subprocess.run([*fence,sys.executable,"-I","-B","-c",witness,str(listener.getsockname()[1])],
+                             cwd=work,env=env,check=True,timeout=15)
+          subprocess.run([*fence,sys.executable,"-I","-B",script,"stage",work,*paths],
+                         cwd=work,env=env,check=True,timeout=120)
+          subprocess.run([*fence,sys.executable,"-I","-B",script,"verify",work],
+                         cwd=work,env=env,check=True,timeout=60)
+          PY
+          [[ -d "$WORK/public-trial-only" && ! -L "$WORK/public-trial-only" ]]
+          echo "APPROVED_STAGE=$WORK/public-trial-only" >> "$GITHUB_ENV"
+      - name: Upload only the explicitly owner-approved trial files; one-day retention
+        id: trial
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Pack-69befa7-AppleSilicon-Internal-Trial
+          path: |
+            ${{ env.APPROVED_STAGE }}/Pack-69befa7-AppleSilicon-Internal-Trial.zip
+            ${{ env.APPROVED_STAGE }}/Pack-69befa7-Third-Party-Notice-Evidence.zip
+            ${{ env.APPROVED_STAGE }}/READ-ME-FIRST.txt
+            ${{ env.APPROVED_STAGE }}/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+          overwrite: false
+          include-hidden-files: false
+      - name: Report the immutable Actions artifact receipt (not a Release)
+        env:
+          ARTIFACT_ID: ${{ steps.trial.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.trial.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          artifact_sha="${ARTIFACT_DIGEST#sha256:}"
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$artifact_sha" =~ ^[0-9a-f]{64}$ ]]
+          "$NOTICE_PY" -I -B delivery/.github/checks/pack-authorized-trial-69befa7.py verify "$WORK"
+          printf 'OWNER_APPROVED_TRIAL_UPLOAD artifact_id=%s artifact_zip_sha256=%s retention_days=1 formal_release=0\n' "$ARTIFACT_ID" "$artifact_sha"
