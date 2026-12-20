@@ -1,0 +1,72 @@
+name: Draft Pack mixed media intent (69befa7)
+on:
+  push:
+    branches: ['draft/pack-media-negated-kind-69befa7']
+permissions:
+  contents: read
+
+jobs:
+  isolated-xctest:
+    if: github.repository == 'cyou1314/Pack' && github.event_name == 'push' && github.event.created && !github.event.forced && github.run_attempt == 1 && github.ref == 'refs/heads/draft/pack-media-negated-kind-69befa7'
+    runs-on: macos-26
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact candidate base, contents and ARM64 host
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS:$RUNNER_ENVIRONMENT:$(uname -s):$(uname -m)" = true:github-hosted:Darwin:arm64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = 69befa75e3c11c9c2a277ed58888249969b4486d
+          test "$(git hash-object app/Package.swift)" = 2910f898313680ad012b45a1a24cf7ea16e13f8c
+          test "$(git hash-object app/Sources/PackApp/ChatMediaPlan.swift)" = 7869f65c1104806366f22d989f444fdca9d3909b
+          test "$(git hash-object app/Tests/PackCoreTests/ChatMediaTests.swift)" = 477112d05b836239b34c581e2ea3bec5c316faf2
+          diff -u <(printf '%s\n' '.github/workflows/pack-media-negated-kind-69befa7.yml' app/Sources/PackApp/ChatMediaPlan.swift app/Tests/PackCoreTests/ChatMediaTests.swift) <(git diff-tree --no-commit-id --name-only -r HEAD)
+          swift build --build-tests --package-path app
+      - name: Verify exact parser and no provider submission fixture under network deny
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="$(swift build --show-bin-path --package-path app)/PackAppPackageTests.xctest"
+          test -d "$bundle"
+          python3 - "$bundle" <<'PY'
+          import errno, re, socket, subprocess, sys
+          sandbox = ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network*)"]
+          # Prove the deny profile using a throwaway owned loopback canary.
+          with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+              listener.bind(("127.0.0.1", 0))
+              listener.listen(1)
+              witness = """import errno, socket, sys
+          with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+              s.settimeout(2)
+              try:
+                  s.connect(("127.0.0.1", int(sys.argv[1])))
+              except OSError as exc:
+                  if exc.errno not in {errno.EACCES, errno.EPERM}:
+                      raise
+              else:
+                  raise SystemExit("owned TCP connection unexpectedly succeeded")
+          """
+              subprocess.run(sandbox + [sys.executable, "-c", witness, str(listener.getsockname()[1])],
+                             check=True, timeout=12)
+          print("PASS sandbox denied TCP to owned witness", flush=True)
+          # Only synthetic fixture data and its fake wire below. No Hub,
+          # provider, credential, account, export, packaging or artifact.
+          for case in ("testComposerPlansDoNotTreatOrdinaryMessagesAsApprovals",
+                       "testComposerRoutingConsumesPrivateRequestsBeforeAnyRoomPost"):
+              test = subprocess.run(
+                  sandbox + ["/usr/bin/xcrun", "xctest", "-XCTest",
+                             "PackCoreTests.ChatMediaTests/" + case, sys.argv[1]],
+                  capture_output=True, text=True, timeout=140)
+              log = test.stdout + "\n" + test.stderr
+              print(log, flush=True)
+              if test.returncode != 0 or not any(
+                  line.startswith("Test Case ") and case in line and " passed " in line
+                  for line in log.splitlines()):
+                  raise SystemExit("Selected XCTest did not pass: " + case)
+              print("PASS focused media intent XCTest: " + case, flush=True)
+          PY
