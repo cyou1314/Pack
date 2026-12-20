@@ -1,0 +1,77 @@
+name: Pack detached notice source plan (static evidence, no delivery)
+on:
+  push:
+    branches: ["draft/pack-69befa7-detached-notice-plan-v1"]
+    paths:
+      - .github/workflows/pack-detached-notice-plan-draft.yml
+      - .github/checks/pack-detached-notice-plan.py
+
+permissions:
+  contents: read
+
+jobs:
+  static-source-evidence:
+    if: github.repository == 'cyou1314/Pack' && github.ref == 'refs/heads/draft/pack-69befa7-detached-notice-plan-v1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/checks
+          sparse-checkout-cone-mode: false
+          path: probe
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: c98da32071b6c3c546c8215aa32e014a35469334
+          persist-credentials: false
+          sparse-checkout: .github/checks
+          sparse-checkout-cone-mode: false
+          path: gate
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 6845098357bee2f018823d059351cf6a39b85386
+          persist-credentials: false
+          sparse-checkout: installer
+          sparse-checkout-cone-mode: false
+          path: licensed
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 3623a8c2624fb56b95a86a7eabda7e1dcd159613
+          persist-credentials: false
+          sparse-checkout: installer/test_synthetic_notice_envelope.py
+          sparse-checkout-cone-mode: false
+          path: synthetic-verifier
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.14.10'
+      - name: Acquire only independently pinned official source bytes (no previous kit or artifact)
+        run: |
+          set -euo pipefail
+          [[ "$(git -C gate rev-parse HEAD)" == c98da32071b6c3c546c8215aa32e014a35469334 ]]
+          [[ "$(git -C licensed rev-parse HEAD)" == 6845098357bee2f018823d059351cf6a39b85386 ]]
+          [[ "$(git -C synthetic-verifier rev-parse HEAD)" == 3623a8c2624fb56b95a86a7eabda7e1dcd159613 ]]
+          work="$(mktemp -d "$RUNNER_TEMP/pack-detached-plan.XXXXXXXX")"
+          mkdir -m 700 "$work/home" "$work/tmp"
+          py="$(command -v python)"
+          echo "PLAN_WORK=$work" >> "$GITHUB_ENV"
+          /usr/bin/env -i "HOME=$work/home" "TMPDIR=$work/tmp" PATH=/usr/bin:/bin LC_CTYPE=C.UTF-8 \
+            "$py" -I -B probe/.github/checks/pack-detached-notice-plan.py fetch "$work" "$PWD/gate"
+      - name: Build and verify actual source-material sidecar in a no-network namespace
+        run: |
+          set -euo pipefail
+          py="$(command -v python)"
+          outside="$(readlink /proc/self/ns/net)"
+          sudo -n unshare --net -- setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups \
+            /usr/bin/env -i "HOME=$PLAN_WORK/home" "TMPDIR=$PLAN_WORK/tmp" PATH=/usr/bin:/bin LC_CTYPE=C.UTF-8 \
+            "$py" -I -B -c '
+          import fcntl,os,runpy,socket,struct,sys
+          assert os.readlink("/proc/self/ns/net") != sys.argv.pop(2)
+          assert [name for _,name in socket.if_nameindex()] == ["lo"]
+          with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as s:
+              flags=fcntl.ioctl(s,0x8913,struct.pack("16s24x",b"lo"))
+              assert struct.unpack_from("H",flags,16)[0] & 1 == 0
+          print("DETACHED_NOTICE_NAMESPACE_PASS no_network=1",flush=True)
+          runpy.run_path(sys.argv.pop(1),run_name="__main__")
+          ' "$PWD/probe/.github/checks/pack-detached-notice-plan.py" "$outside" proof \
+            "$PLAN_WORK" "$PWD/gate" "$PWD/licensed" "$PWD/synthetic-verifier"
