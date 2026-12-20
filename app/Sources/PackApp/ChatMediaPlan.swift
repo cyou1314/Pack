@@ -43,19 +43,26 @@ struct MediaPlan: Equatable, Codable {
         if image && video && matches(#"(?:^|[,，;；。!?！？、])(?:请)?(?:不要|不用|不需要|别)(?:再)?(?:生成|制作|做成|做|转成|转为|变成)?(?:视频|短片|动画)(?:了)?(?=[,，;；。!?！？、]|$)"#) {
             throw ChatMediaError.invalid
         }
+        // Normalize only the duration view, not the original prompt sent for review.
+        // A fullwidth ３０秒 is an explicit 30 seconds, never the five-second default.
+        let durationText = compact.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? compact
         let portrait = matches(#"竖屏|竖版|9:16"#)
         let landscape = matches(#"横屏|横版|16:9"#)
         guard text.utf8.count <= 4000, references <= 1,
               references > 0 || !matches(#"这张|参考图|这幅|上传的图|图生图|图生视频|动起来"#),
               !matches(#"--[a-z]|[一二三四五六七八九十几两多半]+秒|分钟|([二三四五六七八九十几两多2-9]|[0-9]{2,})(条|段|版|张|个(?=(视频|短片|动画|图|海报|版本)))"#),
-              !matches(#"[0-9]+[～~–—至到-][0-9]+(秒|s)|[0-9]+(秒|s).*[0-9]+(秒|s)|[0-9]k|1080p"#),
+              durationText.range(of: #"\p{Nd}+[～~–—至到-]\p{Nd}+(秒|s)|\p{Nd}+(秒|s).*\p{Nd}+(秒|s)"#,
+                                 options: .regularExpression) == nil,
+              !matches(#"[0-9]k|1080p"#),
               !(video && matches(#"(?<!不要)(?<!不用)(?<!不需)(?<!无)(?<!不)(有声|配音)"#)),
               !matches(#"(?<![0-9])(?!(16:9|9:16)(?![0-9]))[0-9]+:[0-9]+"#),
               !(portrait && landscape), !(video && matches(#"(生图|一张图|一张照片).*(视频|动画)|视频.*生成一张"#))
         else { throw ChatMediaError.invalid }
         var seconds = video ? 5 : 0
-        if let span = compact.range(of: #"[0-9.]+(秒|s)"#, options: .regularExpression) {
-            guard video, let requested = Int(compact[span].dropLast()), (4...15).contains(requested)
+        if let span = durationText.range(of: #"[\p{Nd}.]+(秒|s)"#, options: .regularExpression) {
+            let digits = durationText[span].dropLast()
+            guard video, digits.utf8.allSatisfy({ (48...57).contains($0) }),
+                  let requested = Int(digits), (4...15).contains(requested)
             else { throw ChatMediaError.invalid }
             seconds = requested
         }

@@ -763,6 +763,45 @@ final class ChatMediaTests: XCTestCase {
     }
 
     @MainActor
+    func testExplicitNonASCIIDurationNeverFallsBackToAutomaticFiveSeconds() throws {
+        let wire = Wire()
+        let (state, _) = try fixture(wire)
+        let media = try XCTUnwrap(state.chatMedia)
+        let original = state.attachments
+        for text in ["生成一段３０秒雨夜视频", "生成一段４～８秒雨夜视频",
+                     "生成一段５．５秒雨夜视频", "生成一段٤秒雨夜视频"] {
+            for selected in [[], original] {
+                XCTAssertThrowsError(try MediaPlan.parse(text, references: selected.count), text)
+                state.attachmentsByRoom[state.currentRoom] = selected
+                state.draftMessage = text
+                state.attachmentNoticeByRoom[state.currentRoom] = nil
+                XCTAssertTrue(state.prepareMediaIfRequested(text: text, selected: selected), text)
+                XCTAssertEqual(state.draftMessage, text)
+                XCTAssertEqual(state.attachments.map(\.id), selected.map(\.id))
+                XCTAssertNotNil(state.attachmentNoticeByRoom[state.currentRoom])
+                XCTAssertTrue(media.cards.isEmpty)
+            }
+        }
+
+        // Correction leads only to a new review in the original room, not a submission.
+        let corrected = "生成一段６秒雨夜视频，故事日期是２０２６年１２月２０日"
+        state.attachmentsByRoom[state.currentRoom] = original
+        state.draftMessage = corrected
+        XCTAssertTrue(state.prepareMediaIfRequested(text: corrected, selected: original))
+        let review = try XCTUnwrap(media.cards.first)
+        XCTAssertEqual(review.plan.seconds, 6)
+        XCTAssertEqual(review.plan.prompt, corrected)
+        XCTAssertEqual(review.room, 7)
+        XCTAssertEqual(review.status, .review)
+        XCTAssertNotNil(review.reference)
+        XCTAssertEqual(media.cards.count, 1)
+        XCTAssertEqual(wire.posts, 0)
+        XCTAssertEqual(try MediaPlan.parse("生成一段6秒雨夜视频", references: 0)?.seconds, 6)
+        XCTAssertEqual(try MediaPlan.parse("生成一段６ｓ雨夜视频", references: 0)?.seconds, 6)
+        XCTAssertEqual(try MediaPlan.parse("生成一段雨夜视频", references: 0)?.seconds, 5)
+    }
+
+    @MainActor
     func testPortraitApprovalUsesButtonActionAndCannotDuplicateAcrossControllers() async throws {
         let wire = Wire()
         wire.shape = "720x1280"
