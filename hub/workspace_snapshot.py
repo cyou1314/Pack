@@ -1,5 +1,6 @@
 """Portable Pack content for the private Mac trial. No SQL or paths from Drive."""
 import base64
+import errno
 import hashlib
 import json
 import os
@@ -17,6 +18,7 @@ from pathlib import Path
 LIMIT = 64 * 1024 * 1024
 REQUEST = ".pack-restore-request"
 RECEIPT = ".pack-restore-receipt"
+RESTORE_STAGE_PREFIX = ".Pack-Trial.restore-"
 WELCOME = "首次协作试用：请用两条简短的要点说明今天的工作计划。"
 
 # Order is also the insert order. Keep new tables/columns local by default.
@@ -329,11 +331,26 @@ def import_tables(db, tables):
         check(not db.execute(f"SELECT 1 FROM {table} WHERE {column} NOT IN (SELECT id FROM {parent})").fetchone())
 
 
+def retryable_restore_storage_error(error):
+    # SQLite extended codes retain their primary code in the low byte.
+    if isinstance(error, sqlite3.OperationalError):
+        code = getattr(error, "sqlite_errorcode", None)
+        return type(code) is int and (code & 0xff) in {
+            sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_FULL,
+        }
+    return isinstance(error, OSError) and error.errno in {errno.EAGAIN, errno.EBUSY, errno.ENOSPC}
+
+
 def restore(path, revision, trial):
     request = path / REQUEST
     if not os.path.lexists(request):
         return
+    if path.name.startswith(RESTORE_STAGE_PREFIX):
+        # A retained original is readable, but its old request is not actionable.
+        print("PACK_RESTORE=ARCHIVED_REQUEST_IGNORED", flush=True)
+        return
     stage = None
+    exchange_attempted = False
     try:
         raw = read(trial["private_file"](request), LIMIT)
         check(len(raw) <= LIMIT)
@@ -345,7 +362,7 @@ def restore(path, revision, trial):
               re.fullmatch("[0-9a-f]{32}", prefs["id"]))
         doc = json.loads(data)
         check(doc.keys() == {"schema", "tables", "attachments", "agents"} and doc["schema"] == 1)
-        stage = Path(tempfile.mkdtemp(prefix=".Pack-Trial.restore-", dir=path.parent))
+        stage = Path(tempfile.mkdtemp(prefix=RESTORE_STAGE_PREFIX, dir=path.parent))
         with closing(sqlite3.connect(path / "pack.db")) as source, closing(sqlite3.connect(stage / "pack.db")) as db:
             if not empty_workspace(source, path):
                 raise FileExistsError()
@@ -388,8 +405,17 @@ def restore(path, revision, trial):
             # pending jobs and approvals have intentionally been rewritten.
             prefs["journalBody"] = hashlib.sha256(snapshot(stage, hub).encode()).hexdigest()
         trial["write_new"](stage / RECEIPT, encoded(prefs))
+        exchange_attempted = True
         trial["exchange_workspaces"](stage, path)
     except Exception as error:
+        if not exchange_attempted and retryable_restore_storage_error(error):
+            if stage:
+                shutil.rmtree(stage, ignore_errors=True)
+            # Stop this launch before the Hub is ready. Reopen is explicit.
+            raise RuntimeError(
+                "恢复暂未应用，原请求已保留。请检查磁盘空间或关闭占用工作区的程序，"
+                "再重新双击 Start-Pack-Trial.command 重试。"
+            ) from None
         # No imported values or credentials in diagnostics.
         print("Workspace check:", type(error).__name__,
               [frame.lineno for frame in traceback.extract_tb(error.__traceback__)], flush=True)
@@ -400,5 +426,9 @@ def restore(path, revision, trial):
         notice.unlink(missing_ok=True)
         trial["write_new"](notice, "occupied" if isinstance(error, FileExistsError) else "invalid")
     else:
-        # Keep the original local workspace intact, excluding the transport copy.
-        (stage / REQUEST).unlink(missing_ok=True)
+        # The live workspace and receipt are already committed; only the old
+        # private transport copy remains. Never replay or roll back for cleanup.
+        try:
+            (stage / REQUEST).unlink(missing_ok=True)
+        except OSError:
+            print("PACK_RESTORE=COMMITTED_CLEANUP_DEFERRED", flush=True)

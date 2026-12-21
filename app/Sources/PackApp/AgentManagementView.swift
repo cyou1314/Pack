@@ -5,9 +5,21 @@ import PackCore
 final class AgentManagementModel: ObservableObject {
     static let shared = AgentManagementModel()
 
-    private init() {}
+    init(accountCheckProbes: [AgentLocalAccountCheckService.Provider: any AgentLocalAccountStatusProbe] = [:],
+         accountCheckClock: (any AgentAccountCheckScheduling)? = nil,
+         initialProfiles: [AgentProfile] = []) {
+        self.accountCheckProbes = accountCheckProbes
+        self.accountCheckClock = accountCheckClock
+        self.profiles = initialProfiles
+    }
 
     @Published private(set) var profiles: [AgentProfile] = []
+    @Published private var publishedLocalAccountCheck: AgentLocalAccountCheckService.Snapshot = .initial
+
+    var localAccountCheckSnapshot: AgentLocalAccountCheckService.Snapshot {
+        guard !accountCheckProbes.isEmpty else { return .initial }
+        return localAccountCheck.visibleSnapshot
+    }
     @Published private(set) var credentialAvailability: [UUID: AgentCredentialAvailability] = [:]
     @Published private(set) var hubBindings: [AgentHubMemberBinding] = []
     @Published private(set) var pendingHubRegistrations: [AgentHubPendingRegistration] = []
@@ -23,6 +35,13 @@ final class AgentManagementModel: ObservableObject {
     @Published private(set) var pricingStorageUnavailable = false
     @Published var statusMessage = ""
     @Published var errorMessage = ""
+
+    private let accountCheckProbes: [AgentLocalAccountCheckService.Provider: any AgentLocalAccountStatusProbe]
+    private let accountCheckClock: (any AgentAccountCheckScheduling)?
+    private lazy var localAccountCheck = AgentLocalAccountCheckService(
+        probes: accountCheckProbes, clock: accountCheckClock) { [weak self] snapshot in
+        self?.publishedLocalAccountCheck = snapshot
+    }
 
     private var registry: AgentRegistryStore?
     private var workspaceLease: AgentWorkspaceLease?
@@ -315,7 +334,7 @@ final class AgentManagementModel: ObservableObject {
         await refreshPricingSelection()
         do {
             let store = try registryServices()
-            profiles = await store.list()
+            replaceManagedProfiles(await store.list())
             do {
                 let bindingStore = try bindingServices()
                 hubBindings = await bindingStore.list()
@@ -436,6 +455,38 @@ final class AgentManagementModel: ObservableObject {
         }
     }
 
+    /// The composition seam is separate from the legacy manual WebKit action.
+    /// There is intentionally no call to openNativeSession on this path.
+    func supportsLocalAccountCheck(profileID: UUID) -> Bool {
+        guard !accountCheckProbes.isEmpty,
+              let profile = profiles.first(where: { $0.id == profileID }) else { return false }
+        return localAccountCheck.supports(profile)
+    }
+
+    @discardableResult
+    func checkLocalAccount(profileID: UUID, ownerID: UUID,
+                           intent: AgentLocalAccountCheckService.Intent = .firstCheck) -> Bool {
+        guard !accountCheckProbes.isEmpty,
+              !activeNativeSessionIDs.contains(profileID),
+              let profile = profiles.first(where: { $0.id == profileID }) else { return false }
+        return localAccountCheck.begin(profile: profile, ownerID: ownerID, intent: intent)
+    }
+
+    func cancelLocalAccountCheck(ownerID: UUID) {
+        guard !accountCheckProbes.isEmpty else { return }
+        localAccountCheck.cancel(ownerID: ownerID)
+    }
+
+    func replaceManagedProfiles(_ newProfiles: [AgentProfile]) {
+        profiles = newProfiles
+        if !accountCheckProbes.isEmpty { localAccountCheck.reconcile(profiles: newProfiles) }
+    }
+
+    private func invalidateLocalAccountCheck(profileID: UUID) {
+        guard !accountCheckProbes.isEmpty else { return }
+        localAccountCheck.invalidate(profileID: profileID)
+    }
+
     func openNativeSession(id: UUID) -> Bool {
         guard profiles.contains(where: { $0.id == id && $0.mode == .nativeAccount }) else {
             errorMessage = "找不到原生账号 Agent"
@@ -445,6 +496,7 @@ final class AgentManagementModel: ObservableObject {
             errorMessage = "该 Agent 的会话已在另一个 Pack 窗口打开"
             return false
         }
+        invalidateLocalAccountCheck(profileID: id)
         errorMessage = ""
         return true
     }
@@ -472,6 +524,7 @@ final class AgentManagementModel: ObservableObject {
             errorMessage = "请先关闭该 Agent 的账号会话窗口"
             return false
         }
+        invalidateLocalAccountCheck(profileID: id)
         defer { activeNativeSessionIDs.remove(id) }
         do {
             let store = try registryServices()
@@ -501,6 +554,7 @@ final class AgentManagementModel: ObservableObject {
             errorMessage = "请先关闭该 Agent 的账号会话窗口"
             return false
         }
+        invalidateLocalAccountCheck(profileID: id)
         defer { activeNativeSessionIDs.remove(id) }
         do {
             let store = try registryServices()
@@ -877,6 +931,8 @@ struct AgentManagementView: View {
     @State private var newModelID = ""
     @State private var newAPIKey = ""
     @State private var selectedProfileID: UUID?
+    @State private var accountCheckOwnerID = UUID()
+    @Environment(\.scenePhase) private var accountCheckScenePhase
     @State private var editDisplayName = ""
     @State private var editModelID = ""
     @State private var replacementAPIKey = ""
@@ -958,7 +1014,11 @@ struct AgentManagementView: View {
             }
         }
         .onChange(of: selectedProfileID) { _, _ in
+            model.cancelLocalAccountCheck(ownerID: accountCheckOwnerID)
             syncEditorFromSelection()
+        }
+        .onChange(of: accountCheckScenePhase) { _, phase in
+            if phase != .active { model.cancelLocalAccountCheck(ownerID: accountCheckOwnerID) }
         }
         .onChange(of: model.profiles) { _, profiles in
             if let selectedProfileID,
@@ -982,6 +1042,7 @@ struct AgentManagementView: View {
                 onClose: { model.closeNativeSession(id: profile.id) })
         }
         .onDisappear {
+            model.cancelLocalAccountCheck(ownerID: accountCheckOwnerID)
             if let id = activeNativeProfileID {
                 model.closeNativeSession(id: id)
             }
@@ -1215,6 +1276,32 @@ struct AgentManagementView: View {
                         guard model.openNativeSession(id: profile.id) else { return }
                         activeNativeProfileID = profile.id
                         activeNativeProfile = profile
+                    }
+                }
+
+                // With the shared model's empty probe configuration, this
+                // block is absent. Nothing launches when the view appears.
+                if model.supportsLocalAccountCheck(profileID: profile.id) {
+                    let receipt = model.localAccountCheckSnapshot
+                    let ownsReceipt = receipt.request?.ownerID == accountCheckOwnerID
+                        && receipt.request?.profileID == profile.id
+                    HStack {
+                        Text(ownsReceipt ? receipt.status.label : "账号未验证")
+                            .font(.system(size: 10)).foregroundStyle(.secondary)
+                        Spacer()
+                        if ownsReceipt && receipt.status == .checking {
+                            Button("取消检查") { model.cancelLocalAccountCheck(ownerID: accountCheckOwnerID) }
+                        } else {
+                            let prior = ownsReceipt ? receipt.request?.id : nil
+                            Button(prior == nil ? "检查本机账号" : "重新检查") {
+                                let intent: AgentLocalAccountCheckService.Intent = prior.map {
+                                    .recheck(previousRequestID: $0)
+                                } ?? .firstCheck
+                                model.checkLocalAccount(profileID: profile.id, ownerID: accountCheckOwnerID,
+                                                        intent: intent)
+                            }
+                            .disabled(receipt.status == .checking || model.activeNativeSessionIDs.contains(profile.id))
+                        }
                     }
                 }
 

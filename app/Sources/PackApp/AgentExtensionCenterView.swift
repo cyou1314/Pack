@@ -9,7 +9,17 @@ struct AgentExtensionCenterView: View {
     private let catalog = AgentWorkflowCatalog()
     @State private var entries: [AgentWorkflowVersion] = []
     @State private var publicCatalogRateLimited = false
-    @State private var listedRepositoryID: Int64?
+    @State private var catalogStatus = ""
+    @State private var catalogAppearance: UUID?
+    @State private var catalogReading: CatalogReadScope?
+    @State private var catalogPublished: CatalogReadScope?
+    @State private var catalogTask: Task<Void, Never>?
+    @State private var catalogRefreshQueued = false
+
+    private struct CatalogReadScope: Equatable {
+        let appearance: UUID
+        let settings: UUID
+    }
     @State private var skills: [String] = []
     @State private var releaseReadback = AgentExtensionRoomReadback()
     @State private var submissions: [HubClient.ExtensionSubmission] = []
@@ -18,11 +28,18 @@ struct AgentExtensionCenterView: View {
     @State private var editor: Edit?
     @State private var releaseSheet: ReleaseSheet?
 
+    private struct PrivateReleaseScope {
+        let catalog: CatalogReadScope
+        let reference: String
+        let requiresListedEntry: Bool
+    }
+
     private struct ReleaseSheet: Identifiable {
         let id = UUID()
         let target: AgentRoomReplyTarget
         let review: AgentExtensionReleaseReview
         let proof: HubClient.ExtensionReleaseProof
+        let privateScope: PrivateReleaseScope?
     }
 
     @State private var authoring = false
@@ -48,8 +65,43 @@ struct AgentExtensionCenterView: View {
         let pending: AgentExtensionSubmissionIntent?
     }
 
+    private var catalogScope: CatalogReadScope? {
+        catalogAppearance.map { .init(appearance: $0, settings: state.privateExtensionCatalogGeneration) }
+    }
+
+    private var catalogIsCurrent: Bool {
+        guard let catalogScope else { return false }
+        return catalogPublished == catalogScope
+    }
+
+    private var visibleEntries: [AgentWorkflowVersion] { catalogIsCurrent ? entries : [] }
+    private var displayStatus: String { status.isEmpty && catalogIsCurrent ? catalogStatus : status }
+
+    private func privateReleaseScope(_ reference: String, displayed: CatalogReadScope?,
+                                     requiresListedEntry: Bool) -> PrivateReleaseScope? {
+        guard AgentWorkflowVersion.privateRepositoryID(for: reference) != nil, let displayed else { return nil }
+        return .init(catalog: displayed, reference: reference, requiresListedEntry: requiresListedEntry)
+    }
+
+    // Internal trial only: a view-side pin does not verify the Hub send boundary.
+    private static let trialPrivateReleaseUnavailable = "私有扩展的启用和恢复暂不可用（待传输验证）。"
+
+    private func allowsTrialReleaseTarget(_ reference: String?) -> Bool {
+        guard let reference else { return true } // Owner review can still disable a room release.
+        // A private pin uses the repository suffix. Reject malformed private-marked pins too.
+        return AgentWorkflowVersion.privateRepositoryID(for: reference) == nil && !reference.contains("~")
+    }
+
+    private func allowsPrivateRelease(_ pinned: PrivateReleaseScope?, reference: String?) -> Bool {
+        guard let reference, let repositoryID = AgentWorkflowVersion.privateRepositoryID(for: reference)
+        else { return pinned == nil }
+        guard let pinned, pinned.reference == reference, pinned.catalog == catalogScope,
+              state.privateExtensionCatalog?.privateRepositoryID == repositoryID else { return false }
+        return !pinned.requiresListedEntry || visibleEntries.contains { $0.id == reference }
+    }
+
     private var latest: [AgentWorkflowVersion] {
-        Dictionary(grouping: entries, by: { entry in
+        Dictionary(grouping: visibleEntries, by: { entry in
             "\(entry.repositoryID ?? 0):\(entry.template.familyKey)"
         }).values.compactMap {
             $0.max { $0.template.version < $1.template.version }
@@ -61,7 +113,7 @@ struct AgentExtensionCenterView: View {
             HStack {
                 Text("当前房间：\(state.currentRoom)").foregroundStyle(.secondary)
                 Spacer()
-                Button("刷新目录与房间状态") { Task { await refresh() } }
+                Button("刷新目录与房间状态") { requestCatalogRefresh(force: true) }
                 Button("仅核对房间状态") { Task { await refreshOnlyRoom() } }
                 Button(state.privateExtensionCatalog?.privateRepositoryName ?? "连接私有扩展仓库…") {
                     showPrivateRepository = true
@@ -78,7 +130,7 @@ struct AgentExtensionCenterView: View {
                 }.buttonStyle(.borderedProminent)
             }.disabled(busy)
             if busy { ProgressView().controlSize(.small) }
-            if publicCatalogRateLimited {
+            if catalogIsCurrent, publicCatalogRateLimited {
                 Text("GitHub 已限制公开目录的读取。请稍后刷新，无需登录或提供令牌。")
                     .font(.caption).textSelection(.enabled)
                 let names = AgentWorkflowCatalog.shippedPublicSampleNames()
@@ -87,7 +139,7 @@ struct AgentExtensionCenterView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            if !status.isEmpty { Text(status).font(.caption).textSelection(.enabled) }
+            if !displayStatus.isEmpty { Text(displayStatus).font(.caption).textSelection(.enabled) }
             if !canManageRoomRelease {
                 Text(roomSummary().label + "。核对版本不会重试启用或停用。")
                     .font(.caption).foregroundStyle(.secondary)
@@ -109,13 +161,20 @@ struct AgentExtensionCenterView: View {
             }
         }
         .padding(16)
-        .task { await refresh() }
+        .onAppear { catalogAppeared() }
+        .onDisappear { catalogDisappeared() }
+        .onChange(of: state.privateExtensionCatalogGeneration) { _, _ in
+            if let item = releaseSheet, !allowsPrivateRelease(item.privateScope, reference: item.review.version?.id) {
+                releaseSheet = nil
+            }
+            requestCatalogRefresh()
+        }
         .onChange(of: state.agentReplyTarget()) { _, newTarget in
             // A reconnect may come back with the same generation; an
             // observation from before the interruption still needs refresh.
             if newTarget != target { releaseReadback.forgetObservation() }
         }
-        .sheet(isPresented: $showPrivateRepository, onDismiss: { Task { await refresh() } }) {
+        .sheet(isPresented: $showPrivateRepository) {
             AgentPrivateExtensionRepositoryView(state: state)
         }
         .sheet(isPresented: $authoring, onDismiss: {
@@ -129,17 +188,11 @@ struct AgentExtensionCenterView: View {
                 authoring = false
             }
         }
-        .sheet(item: $editor, onDismiss: {
-            if listedRepositoryID != state.privateExtensionCatalog?.privateRepositoryID {
-                Task { await refresh() }
-            }
-        }) { edit in
+        .sheet(item: $editor) { edit in
             AgentExtensionEditorView(state: state, knownSkills: skills, draft: edit.draft,
                                      expectedRepositoryID: edit.expectedRepositoryID) { saved in
                 editor = nil
-                entries.removeAll { $0.repositoryID == saved.repositoryID && $0.template.id == saved.template.id }
-                entries.append(saved)
-                status = "已保存 \(saved.template.name) v\(saved.template.version) 到私有 GitHub 仓库。"
+                catalogDidSave(saved, settings: state.privateExtensionCatalogGeneration)
             }
         }
         .sheet(item: $releaseSheet) { item in
@@ -173,7 +226,7 @@ struct AgentExtensionCenterView: View {
     // A disconnected private catalog must not strand an active release.
     // Disabling depends on the scoped room record only, never a catalog read.
     private var unlistedActive: [AgentRoomExtension] {
-        let families = Set(entries.filter { $0.template.extensionConfig != nil }.map { $0.template.familyKey })
+        let families = Set(visibleEntries.filter { $0.template.extensionConfig != nil }.map { $0.template.familyKey })
         return roomVersions.filter { $0.activeReference != nil && !families.contains($0.familyKey) }
     }
 
@@ -192,6 +245,11 @@ struct AgentExtensionCenterView: View {
     private func extensionRow(_ entry: AgentWorkflowVersion) -> some View {
         let template = entry.template
         let release = roomVersions.first { $0.familyKey == template.familyKey }
+        let displayed = catalogScope
+        let listedPrivateScope = privateReleaseScope(entry.id, displayed: displayed, requiresListedEntry: true)
+        let allowsEnable = allowsTrialReleaseTarget(entry.id)
+        let previous = release?.previousReference
+        let defersRestore = previous != release?.activeReference && !allowsTrialReleaseTarget(previous)
         return GroupBox {
             VStack(alignment: .leading, spacing: 8) {
                 Text(template.name).font(.headline)
@@ -199,6 +257,9 @@ struct AgentExtensionCenterView: View {
                 Text("\(directory) · v\(template.version)").font(.caption).foregroundStyle(.secondary)
                 if template.extensionConfig != nil {
                     Text(roomSummary(template.familyKey).label).font(.caption).foregroundStyle(.secondary)
+                    if !allowsEnable || defersRestore {
+                        Text(Self.trialPrivateReleaseUnavailable).font(.caption).foregroundStyle(.secondary)
+                    }
                 } else {
                     Text("可复制的工作流").font(.caption).foregroundStyle(.secondary)
                 }
@@ -212,8 +273,11 @@ struct AgentExtensionCenterView: View {
                             }
                         }
                         Button("启用 v\(template.version)") {
-                            Task { await activate(reference: entry.id, family: template.familyKey, replacing: release?.activeReference) }
-                        }.disabled(!canManageRoomRelease || release?.activeReference == entry.id)
+                            Task {
+                                await activate(reference: entry.id, family: template.familyKey,
+                                               replacing: release?.activeReference, privateScope: listedPrivateScope)
+                            }
+                        }.disabled(!allowsEnable || !canManageRoomRelease || release?.activeReference == entry.id)
                         if canManageRoomRelease, let active = release?.activeReference {
                             Button("打开功能…") { Task { await open(reference: active) } }
                                 .buttonStyle(.borderedProminent)
@@ -226,10 +290,13 @@ struct AgentExtensionCenterView: View {
                                     }
                                 }
                                 if let previous = release.previousReference, previous != release.activeReference {
+                                    let previousScope = privateReleaseScope(previous, displayed: displayed,
+                                                                           requiresListedEntry: false)
                                     Button("恢复至 v\(referenceVersion(previous))") {
                                         Task { await activate(reference: previous, family: template.familyKey,
-                                                              replacing: release.activeReference, restoring: true) }
-                                    }
+                                                              replacing: release.activeReference, restoring: true,
+                                                              privateScope: previousScope) }
+                                    }.disabled(!allowsTrialReleaseTarget(previous))
                                 }
                             }
                         }
@@ -256,7 +323,7 @@ struct AgentExtensionCenterView: View {
     private func checkPendingReceipt(_ item: AgentExtensionSubmissionStore.Pending) async {
         guard !busy, let target, let scope = submissionScope, state.agentReplyTarget() == target else { return }
         busy = true
-        defer { busy = false }
+        defer { finishBusy() }
         do {
             let client = try state.collaborationClient(for: target)
             let id = try await client.lookupExtensionSubmission(operationID: item.intent.operationID,
@@ -285,7 +352,7 @@ struct AgentExtensionCenterView: View {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(submissions) { submission in
                     let templateID = submission.reference.split(separator: "@", maxSplits: 1).first.map { String($0) }
-                    let name = entries.first { $0.template.id == templateID }?.template.name ?? "扩展"
+                    let name = visibleEntries.first { $0.template.id == templateID }?.template.name ?? "扩展"
                     HStack {
                         Text("\(name) · v\(referenceVersion(submission.reference)) · 消息 #\(submission.id)")
                         Spacer()
@@ -303,28 +370,91 @@ struct AgentExtensionCenterView: View {
         return descriptor.split(separator: ":").last.map { String($0) } ?? "?"
     }
 
-    private func refresh() async {
-        guard !busy else { return }
-        busy = true
-        defer { busy = false }
-        status = ""
-        publicCatalogRateLimited = false
-        do {
-            entries = try await catalog.latest()
-        } catch is AgentPublicCatalogThrottled {
-            entries = []
-            publicCatalogRateLimited = true
-        } catch {
-            entries = []
-            status = "暂时无法读取公开扩展示例。"
+    private func catalogAppeared() {
+        guard catalogAppearance == nil else { return }
+        catalogAppearance = UUID()
+        requestCatalogRefresh()
+    }
+
+    private func catalogDisappeared() {
+        catalogAppearance = nil
+        catalogPublished = nil
+        catalogRefreshQueued = false
+        catalogTask?.cancel()
+    }
+
+    private func requestCatalogRefresh(force: Bool = false) {
+        guard let scope = catalogScope else { return }
+        if busy {
+            guard catalogReading != scope else { return }
+            catalogRefreshQueued = true
+            catalogTask?.cancel()
+            return
         }
+        guard force || catalogPublished != scope else { return }
+        catalogRefreshQueued = false
+        catalogReading = scope
+        catalogPublished = nil
+        busy = true
+        status = ""
+        catalogTask = Task { await refreshCatalog(scope) }
+    }
+
+    private func finishBusy() {
+        busy = false
+        guard catalogRefreshQueued else { return }
+        catalogRefreshQueued = false
+        requestCatalogRefresh(force: true)
+    }
+
+    private func catalogDidSave(_ saved: AgentWorkflowVersion, settings: UUID) {
+        guard catalogScope?.settings == settings,
+              saved.repositoryID != nil,
+              saved.repositoryID == state.privateExtensionCatalog?.privateRepositoryID else { return }
+        if catalogReading != nil {
+            // A listing started before the saved version was confirmed.
+            catalogRefreshQueued = true
+            catalogTask?.cancel()
+        } else if catalogIsCurrent {
+            entries.removeAll { $0.repositoryID == saved.repositoryID && $0.template.id == saved.template.id }
+            entries.append(saved)
+        } else {
+            requestCatalogRefresh()
+        }
+        status = "已保存 \(saved.template.name) v\(saved.template.version) 到私有 GitHub 仓库。"
+    }
+
+    private func refreshCatalog(_ scope: CatalogReadScope) async {
+        defer {
+            catalogTask = nil
+            catalogReading = nil
+            finishBusy()
+        }
+        guard catalogScope == scope, !Task.isCancelled else { return }
         let privateCatalog = state.privateExtensionCatalog
-        listedRepositoryID = privateCatalog?.privateRepositoryID
+        var publicEntries: [AgentWorkflowVersion] = []
+        var limited = false
+        var message = ""
+        do {
+            publicEntries = try await catalog.latest()
+        } catch is AgentPublicCatalogThrottled {
+            limited = true
+        } catch {
+            message = "暂时无法读取公开扩展示例。"
+        }
+        guard catalogScope == scope, !Task.isCancelled else { return }
+        entries = publicEntries
+        publicCatalogRateLimited = limited
+        catalogStatus = message
+        catalogPublished = scope
         if let privateCatalog {
             do {
-                entries += try await privateCatalog.latest()
+                let privateEntries = try await privateCatalog.latest()
+                guard catalogScope == scope, !Task.isCancelled else { return }
+                entries += privateEntries
             } catch {
-                status = "暂时无法读取已连接的私有目录。请核对仓库和令牌。"
+                guard catalogScope == scope, !Task.isCancelled else { return }
+                catalogStatus = "暂时无法读取已连接的私有目录。请核对仓库和令牌。"
             }
         }
         await refreshRoomState()
@@ -333,7 +463,7 @@ struct AgentExtensionCenterView: View {
     private func refreshOnlyRoom() async {
         guard !busy else { return }
         busy = true
-        defer { busy = false }
+        defer { finishBusy() }
         status = ""
         await refreshRoomState()
     }
@@ -345,7 +475,7 @@ struct AgentExtensionCenterView: View {
         localPending = []
         submissions = []
         guard let room = state.agentReplyTarget() else {
-            if status.isEmpty { status = "连接当前房间后可启用扩展。" }
+            if displayStatus.isEmpty { status = "连接当前房间后可启用扩展。" }
             return
         }
         do {
@@ -360,7 +490,8 @@ struct AgentExtensionCenterView: View {
             guard state.agentReplyTarget() == room, !Task.isCancelled else { return }
             skills = names
         } catch {
-            if status.isEmpty { status = "无法核实当前 Hub 的扩展提交身份。请确认 Hub 与 App 版本匹配。" }
+            guard state.agentReplyTarget() == room, !Task.isCancelled else { return }
+            if displayStatus.isEmpty { status = "无法核实当前 Hub 的扩展提交身份。请确认 Hub 与 App 版本匹配。" }
         }
     }
 
@@ -372,23 +503,31 @@ struct AgentExtensionCenterView: View {
             do { localPending = try AgentManagementModel.shared.extensionSubmissionStore().intents(scope: scope) }
             catch {
                 localPending = []
-                if status.isEmpty { status = "无法读取本机待核对的表单记录。" }
+                if displayStatus.isEmpty { status = "无法读取本机待核对的表单记录。" }
             }
         }
-        if pending == nil, status.isEmpty { status = "当前 Hub 暂时无法读取待继续的表单。" }
+        if pending == nil, displayStatus.isEmpty { status = "当前 Hub 暂时无法读取待继续的表单。" }
     }
 
     private func activate(reference: String?, family: String, replacing expected: String?,
-                          restoring: Bool = false) async {
+                          restoring: Bool = false, privateScope: PrivateReleaseScope? = nil) async {
         guard !busy, canManageRoomRelease, let target, let scope = submissionScope, target.roomID == scope.roomID,
               state.agentReplyTarget() == target else { return }
+        guard allowsTrialReleaseTarget(reference) else {
+            status = Self.trialPrivateReleaseUnavailable
+            return
+        }
+        guard allowsPrivateRelease(privateScope, reference: reference) else {
+            status = "私有扩展目录已变化，请刷新后重新核对。"
+            return
+        }
         let current = roomVersions.first { $0.familyKey == family }
         guard current?.activeReference == expected else {
             status = "当前版本已变化，请刷新后重试。"
             return
         }
         busy = true
-        defer { busy = false }
+        defer { finishBusy() }
         do {
             let client = try state.collaborationClient(for: target)
             let (entries, fresh) = try await client.scopedRoomExtensions(roomID: target.roomID, requireReleaseChecks: true)
@@ -398,17 +537,20 @@ struct AgentExtensionCenterView: View {
                 status = "房间身份或版本已变化，请仅核对房间状态后重试。"
                 return
             }
+            guard allowsPrivateRelease(privateScope, reference: reference) else { return }
             var version: AgentWorkflowVersion?
             if let reference {
                 version = try await state.workflowVersion(reference: reference)
                 guard version?.id == reference else { throw AgentWorkflowCatalogError.invalidDraft }
             }
-            guard state.agentReplyTarget() == target, submissionScope == scope, !Task.isCancelled else { return }
+            guard state.agentReplyTarget() == target, submissionScope == scope, !Task.isCancelled,
+                  allowsPrivateRelease(privateScope, reference: reference) else { return }
             let review = try AgentExtensionReleaseReview(scope: scope, family: family, current: current,
                                                          version: version, restoring: restoring)
             let proof = try await client.prepareRoomExtension(review)
-            guard state.agentReplyTarget() == target, submissionScope == scope, !Task.isCancelled else { return }
-            releaseSheet = ReleaseSheet(target: target, review: review, proof: proof)
+            guard state.agentReplyTarget() == target, submissionScope == scope, !Task.isCancelled,
+                  allowsPrivateRelease(privateScope, reference: reference) else { return }
+            releaseSheet = ReleaseSheet(target: target, review: review, proof: proof, privateScope: privateScope)
         } catch {
             releaseReadback.forgetObservation()
             status = "未改动房间，暂不能核实当前版本。请核对房间状态，并确认 Hub 与 App 匹配。"
@@ -418,12 +560,17 @@ struct AgentExtensionCenterView: View {
     private func applyRelease(_ item: ReleaseSheet, checked: Set<Int>) async {
         let review = item.review
         guard !busy, canManageRoomRelease, target == item.target, state.agentReplyTarget() == item.target,
-              submissionScope == review.scope, ContinuousClock.now < item.proof.deadline else {
+              submissionScope == review.scope, ContinuousClock.now < item.proof.deadline,
+              allowsPrivateRelease(item.privateScope, reference: review.version?.id) else {
             status = "确认已过期或房间已变化，请刷新后重新核对。"
             return
         }
+        guard allowsTrialReleaseTarget(review.version?.id) else {
+            status = Self.trialPrivateReleaseUnavailable
+            return
+        }
         busy = true
-        defer { busy = false }
+        defer { finishBusy() }
         var requesting = false
         do {
             var version: AgentWorkflowVersion?
@@ -438,6 +585,14 @@ struct AgentExtensionCenterView: View {
             }
             let client = try state.collaborationClient(for: item.target)
             let lastObservation = roomVersions.filter { $0.familyKey != review.family }
+            guard allowsPrivateRelease(item.privateScope, reference: review.version?.id) else {
+                status = "私有扩展目录已变化，请刷新后重新核对。"
+                return
+            }
+            guard allowsTrialReleaseTarget(ticket.reference) else {
+                status = Self.trialPrivateReleaseUnavailable
+                return
+            }
             requesting = true
             releaseReadback.beginWrite()
             let saved = try await client.setRoomExtension(ticket, proof: item.proof)
@@ -455,7 +610,7 @@ struct AgentExtensionCenterView: View {
         guard !busy, canManageRoomRelease, let target, let scope = submissionScope,
               scope.roomID == target.roomID, state.agentReplyTarget() == target else { return }
         busy = true
-        defer { busy = false }
+        defer { finishBusy() }
         do {
             let version = try await state.workflowVersion(reference: reference)
             guard version.template.extensionConfig != nil, state.agentReplyTarget() == target else {
@@ -494,7 +649,7 @@ struct AgentExtensionCenterView: View {
         guard !busy, state.agentReplyTarget() == room,
               let client = try? state.collaborationClient(for: room) else { return }
         busy = true
-        defer { busy = false }
+        defer { finishBusy() }
         await refreshSubmissions(client, in: room)
     }
 }
@@ -964,7 +1119,13 @@ struct AgentExtensionEditorView: View {
         status = "正在提交 GitHub 版本…"
         defer { busy = false }
         do {
-            onSave(try await catalog.savePrivate(configured))
+            let settings = state.privateExtensionCatalogGeneration
+            let saved = try await catalog.savePrivate(configured)
+            guard settings == state.privateExtensionCatalogGeneration else {
+                status = "版本已保存到原仓库，当前目录未改动。"
+                return
+            }
+            onSave(saved)
         } catch AgentWorkflowCatalogError.invalidToken {
             status = "GitHub 拒绝写入。请检查当前令牌的 Contents 写权限。"
         } catch AgentWorkflowCatalogError.privateRepositoryRequired, AgentWorkflowCatalogError.repositoryChanged {

@@ -234,6 +234,10 @@ def running_hub(python, hub, workspace, log_path, environment=None):
                 raise RuntimeError(f"测试 Hub 启动失败。{reason}")
             if "Test Hub ready" in log_path.read_text(encoding="utf-8"):
                 yield
+                # Check for an exit before the launcher intentionally stops its child.
+                if process.poll() is not None:
+                    raise RuntimeError("测试 Hub 在 Pack 试用期间意外退出，已停止自动续开。"
+                                       "请重新双击 Start-Pack-Trial.command。")
                 return
             time.sleep(0.1)
         raise RuntimeError("等待测试 Hub 超时。请查看试用目录中的 Hub 日志。")
@@ -336,13 +340,18 @@ def launch(python, hub, workspace, app, runtime, on_ready):
                     checked(["/usr/bin/open", "-n", "-W", "-a", app, "--args",
                              "--pack-trial-workspace", workspace], "无法打开 Pack 试用。")
                 if not (workspace / ".pack-restore-request").is_file():
-                    break
+                    return
         except RuntimeError:
             output = runtime / "hub-last-error.log"
-            if log.is_file() and not output.is_symlink():
-                shutil.copyfile(log, output)
-                print(f"启动日志：{output}", file=sys.stderr)
+            try:
+                if log.is_file() and not output.is_symlink():
+                    shutil.copyfile(log, output)
+                    print(f"启动日志：{output}", file=sys.stderr)
+            except OSError:
+                pass  # A best-effort diagnostic must not replace the original failure.
             raise
+        # Both allowed launches finished. Leave any later request for an explicit reopen.
+        raise RuntimeError("试用已退出，仍有待恢复请求。原请求已保留，请重新双击 Start-Pack-Trial.command 继续。")
 
 
 def main():

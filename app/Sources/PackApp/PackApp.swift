@@ -116,7 +116,12 @@ final class AppState: ObservableObject {
         }
     }
     @Published var rooms: [RoomItem] = []
-    @Published var privateExtensionCatalog: AgentWorkflowCatalog?
+    // The same repository ID can be disconnected/reconnected with different
+    // settings. Invalidate outstanding reads synchronously on every replacement.
+    @Published private(set) var privateExtensionCatalogGeneration = UUID()
+    @Published var privateExtensionCatalog: AgentWorkflowCatalog? {
+        didSet { privateExtensionCatalogGeneration = UUID() }
+    }
     @Published var roomDrafts: [String: String] = PackPreferences.current.dictionary(forKey: "pack.roomDrafts") as? [String: String] ?? [:]
     @Published var showRoomDialog = false
     @Published var roomDialogName = ""

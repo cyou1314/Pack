@@ -340,6 +340,131 @@ final class ChatMediaTests: XCTestCase {
         XCTAssertThrowsError(try reopened.store.bytes(result))
     }
 
+    #if DEBUG
+    @MainActor
+    func testImageWriterInterruptedAfterJPEGRecoversSameResultOnlyOnce() async throws {
+        enum InjectedWriteInterruption: Error, Equatable { case afterJPEG }
+        let wire = Wire()
+        let (state, session) = try fixture(wire)
+        let media = try XCTUnwrap(state.chatMedia)
+        let plan = try XCTUnwrap(MediaPlan.parse("生成一张图片", references: 0))
+        let id = try media.prepare(plan: plan, room: 7, anchor: nil, attachment: nil)
+        let review = try XCTUnwrap(media.cards.first { $0.id == id })
+        var hold = review
+        hold.status = .uncertain
+        hold.account = mediaDigest(Data(key.utf8))
+        hold.submitted = Date()
+        try media.store.save(hold, replacing: review)
+        var prior = hold
+        prior.status = .invalidOutput
+        try media.store.save(prior, replacing: hold)
+        let expectedJPEG = wire.jpg
+        var final = prior
+        final.status = .completed
+        final.output = mediaDigest(expectedJPEG)
+        let jpeg = media.store.url(prior)
+        let row = jpeg.deletingPathExtension().appendingPathExtension("json")
+        let receipt = jpeg.deletingPathExtension().appendingPathExtension("image-commit-v1")
+        let priorBytes = try Data(contentsOf: row)
+        let decoder = JSONDecoder()
+        var interruptions = 0
+        let interruptedStore = ChatMediaStore(session: session, testAfterImagePublish: {
+            interruptions += 1
+            XCTAssertEqual(try Data(contentsOf: jpeg), expectedJPEG)
+            XCTAssertEqual(try Data(contentsOf: row), priorBytes)
+            XCTAssertEqual(try decoder.decode(MediaCard.self, from: Data(contentsOf: receipt)), final)
+            throw InjectedWriteInterruption.afterJPEG
+        })
+        XCTAssertThrowsError(try interruptedStore.save(final, replacing: prior, data: expectedJPEG)) {
+            XCTAssertEqual($0 as? InjectedWriteInterruption, .afterJPEG)
+        }
+        XCTAssertEqual(interruptions, 1)
+        XCTAssertEqual(try interruptedStore.all().first { $0.id == id }, prior)
+        let publishedReceipt = try Data(contentsOf: receipt)
+
+        for _ in 0..<2 {
+            let reopened = ChatMediaConversation(session: session, wire: wire)
+            let recovered = try XCTUnwrap(reopened.cards.first { $0.id == id })
+            XCTAssertEqual(recovered, final)
+            XCTAssertEqual(try Data(contentsOf: row), publishedReceipt)
+            XCTAssertEqual(try reopened.store.bytes(recovered), expectedJPEG)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: receipt.path))
+            await reopened.confirm(review, room: 7, key: key)
+        }
+        XCTAssertEqual(interruptions, 1)
+        XCTAssertEqual(wire.posts, 0)
+        XCTAssertEqual(wire.queries, 0)
+        XCTAssertEqual(wire.downloads, 0)
+    }
+    #endif
+
+    @MainActor
+    func testInterruptedImagePublishOnlyRecoversVerifiedOriginalReceipt() async throws {
+        let wire = Wire()
+        let (state, session) = try fixture(wire)
+        let media = try XCTUnwrap(state.chatMedia)
+        let plan = try XCTUnwrap(MediaPlan.parse("生成一张图片", references: 0))
+        var scenarios: [(review: MediaCard, prior: MediaCard, next: MediaCard,
+                         receipt: URL, jpeg: URL, originalReceipt: Data?,
+                         originalJPEG: Data?, promoted: Bool)] = []
+        let account = mediaDigest(Data(key.utf8))
+        for mode in ["matched", "beforeJPEG", "legacy", "wrongDigest", "wrongRoom",
+                     "nonFinal", "malformed", "nonJPEG", "wrongTrial", "wrongApproval"] {
+            let id = try media.prepare(plan: plan, room: 7, anchor: nil, attachment: nil)
+            let review = try XCTUnwrap(media.cards.first { $0.id == id })
+            var hold = review
+            hold.status = .uncertain
+            hold.account = account
+            hold.submitted = Date()
+            try media.store.save(hold, replacing: review)
+            var prior = hold
+            prior.status = .invalidOutput
+            try media.store.save(prior, replacing: hold)
+            let jpeg = media.store.url(prior)
+            let receipt = jpeg.deletingPathExtension().appendingPathExtension("image-commit-v1")
+            var next = prior
+            next.status = .completed
+            let jpegBytes = mode == "nonJPEG" ? Data("Not an image".utf8) : wire.jpg
+            next.output = mediaDigest(mode == "wrongDigest" ? Data("Different".utf8) : jpegBytes)
+            var record = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(next)) as? [String: Any])
+            if mode == "wrongRoom" { record["room"] = 8 }
+            if mode == "wrongTrial" { record["trial"] = "wrong-trial" }
+            if mode == "wrongApproval" { record["account"] = mediaDigest(Data("Other".utf8)) }
+            if mode == "nonFinal" { record = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(prior)) as? [String: Any]) }
+            if mode != "legacy" {
+                let raw = mode == "malformed" ? Data("{".utf8) : try JSONSerialization.data(withJSONObject: record)
+                try raw.write(to: receipt)
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: receipt.path)
+            }
+            if mode != "beforeJPEG" {
+                try jpegBytes.write(to: jpeg)
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: jpeg.path)
+            }
+            scenarios.append((review, prior, next, receipt, jpeg, try? Data(contentsOf: receipt),
+                              try? Data(contentsOf: jpeg), mode == "matched"))
+        }
+        let fm = FileManager.default
+        for _ in 0..<2 {
+            let reopened = ChatMediaConversation(session: session, wire: wire)
+            XCTAssertFalse(reopened.unavailable)
+            for scenario in scenarios {
+                let found = try XCTUnwrap(reopened.cards.first { $0.id == scenario.next.id })
+                XCTAssertEqual(found, scenario.promoted ? scenario.next : scenario.prior)
+                if scenario.promoted {
+                    XCTAssertFalse(fm.fileExists(atPath: scenario.receipt.path))
+                    XCTAssertEqual(try reopened.store.bytes(found), wire.jpg)
+                } else {
+                    XCTAssertEqual(try? Data(contentsOf: scenario.receipt), scenario.originalReceipt)
+                    XCTAssertEqual(try? Data(contentsOf: scenario.jpeg), scenario.originalJPEG)
+                }
+                await reopened.confirm(scenario.review, room: 7, key: key)
+            }
+        }
+        XCTAssertEqual(wire.posts, 0)
+        XCTAssertEqual(wire.queries, 0)
+        XCTAssertEqual(wire.downloads, 0)
+    }
+
     @MainActor
     func testCompletedMediaOriginUsesOnlyTheCurrentRoomAndVisibleTranscript() async throws {
         let wire = Wire()

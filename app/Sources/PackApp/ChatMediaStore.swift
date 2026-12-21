@@ -78,6 +78,25 @@ struct ChatMediaStore {
     let session: PackTrialLaunch.Session
     private let fm = FileManager.default
     private var directory: URL { session.workspace.appendingPathComponent("Agents/ChatMedia", isDirectory: true) }
+    #if DEBUG
+    private let testAfterImagePublish: (() throws -> Void)?
+    #endif
+
+    init(session: PackTrialLaunch.Session) {
+        self.session = session
+        #if DEBUG
+        testAfterImagePublish = nil
+        #endif
+    }
+
+    #if DEBUG
+    // Local test dependency only. No production constructor, environment,
+    // workspace state or network value can opt into this interruption.
+    init(session: PackTrialLaunch.Session, testAfterImagePublish: @escaping () throws -> Void) {
+        self.session = session
+        self.testAfterImagePublish = testAfterImagePublish
+    }
+    #endif
 
     func url(_ card: MediaCard, reference: Bool = false) -> URL {
         let suffix = reference ? ".ref.jpg" : (card.plan.kind == .image ? ".jpg" : ".mp4")
@@ -95,7 +114,7 @@ struct ChatMediaStore {
         else { throw ChatMediaError.unavailable }
     }
 
-    private func locked<T>(_ action: () throws -> T) throws -> T {
+    private func locked<T>(_ action: (Int32) throws -> T) throws -> T {
         try privateDirectory(session.workspace, create: false)
         try privateDirectory(directory.deletingLastPathComponent(), create: true)
         try privateDirectory(directory, create: true)
@@ -104,7 +123,7 @@ struct ChatMediaStore {
         defer { close(fd) }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw ChatMediaError.stale }
         defer { flock(fd, LOCK_UN) }
-        let result = try action()
+        let result = try action(fd)
         guard fsync(fd) == 0 else { throw ChatMediaError.unavailable }
         return result
     }
@@ -158,6 +177,34 @@ struct ChatMediaStore {
         }.sorted { $0.created < $1.created }
     }
 
+    private func imageCommitURL(_ card: MediaCard) -> URL {
+        directory.appendingPathComponent(card.id.uuidString + ".image-commit-v1")
+    }
+
+    /// Only a saved, matching receipt can finish an interrupted local image
+    /// commit. This never retries generation or infers success from a stray file.
+    func recoverImageCompletions() throws {
+        guard fm.fileExists(atPath: directory.path) else { return }
+        try privateDirectory(directory.deletingLastPathComponent(), create: false)
+        try privateDirectory(directory, create: false)
+        guard try fm.contentsOfDirectory(atPath: directory.path).contains(where: {
+            $0.hasSuffix(".image-commit-v1")
+        }) else { return }
+        try locked { fd in
+            for prior in try all() where prior.status == .invalidOutput && prior.plan.kind == .image {
+                let receipt = imageCommitURL(prior)
+                guard let raw = try? read(receipt, limit: 32768),
+                      let next = try? JSONDecoder().decode(MediaCard.self, from: raw),
+                      next.status == .completed, next.valid, next.follows(prior),
+                      let data = try? bytes(next),
+                      (try? ChatMediaFile.decode(data, expected: prior.plan)) != nil else { continue }
+                try write(raw, to: directory.appendingPathComponent(prior.id.uuidString + ".json"))
+                guard fsync(fd) == 0 else { throw ChatMediaError.unavailable }
+                try? fm.removeItem(at: receipt)
+            }
+        }
+    }
+
     /// Commit by comparing against the last on-disk record, not a view's cache.
     /// Persist uncertainty (and its hold) BEFORE a non-idempotent external POST.
     func save(_ card: MediaCard, replacing old: MediaCard? = nil, data: Data? = nil) throws {
@@ -173,7 +220,7 @@ struct ChatMediaStore {
     }
 
     private func commit(_ card: MediaCard, replacing old: MediaCard?, data: Data?, localReview: Bool) throws {
-        try locked {
+        try locked { fd in
             let prior = try all()
             let creating = old == nil || localReview
             let expectedOnDisk: MediaCard? = localReview ? nil : old
@@ -196,24 +243,40 @@ struct ChatMediaStore {
                     $0 + ((try $1.resourceValues(forKeys: [.fileSizeKey])).fileSize ?? 0)
                 }
                 let pending = active.filter { [.uncertain, .polling, .downloading].contains($0.status) }
-                    .reduce(0) { $0 + ($1.plan.kind == .image ? ArkMedia.imageMax : ArkMedia.movieMax) }
-                let resultSpace = old == nil ? 0 : (card.plan.kind == .image ? ArkMedia.imageMax : ArkMedia.movieMax)
+                    .reduce(0) { $0 + ($1.plan.kind == .image ? ArkMedia.imageMax + 32768 : ArkMedia.movieMax) }
+                // An image submission also reserves one bounded completion receipt.
+                let resultSpace = old == nil ? 0 : (card.plan.kind == .image ? ArkMedia.imageMax + 32768 : ArkMedia.movieMax)
                 let need = resultSpace + (creating ? (data?.count ?? 0) : 0)
                 guard (!creating || prior.count < 500), used + pending + need + 32768 <= 512 * 1024 * 1024
                 else { throw ChatMediaError.limit }
             }
+            let record = try JSONEncoder().encode(card)
+            var imageReceipt: URL?
             if let data {
                 guard mediaDigest(data) == (creating ? card.reference : card.output) else { throw ChatMediaError.invalid }
+                if card.plan.kind == .image, old?.status == .invalidOutput, card.status == .completed {
+                    let receipt = imageCommitURL(card)
+                    try write(record, to: receipt)
+                    guard fsync(fd) == 0 else { throw ChatMediaError.unavailable }
+                    imageReceipt = receipt
+                }
                 try write(data, to: url(card, reference: creating))
+                #if DEBUG
+                if imageReceipt != nil { try testAfterImagePublish?() }
+                #endif
             }
-            try write(JSONEncoder().encode(card), to: directory.appendingPathComponent(card.id.uuidString + ".json"))
+            try write(record, to: directory.appendingPathComponent(card.id.uuidString + ".json"))
+            if let imageReceipt {
+                guard fsync(fd) == 0 else { throw ChatMediaError.unavailable }
+                try? fm.removeItem(at: imageReceipt)
+            }
         }
     }
 
     func verifyVideo(_ data: Data, plan: MediaPlan) async throws {
         guard data.count <= ArkMedia.movieMax else { throw ChatMediaError.badFile }
         let file = directory.appendingPathComponent(UUID().uuidString + ".check.mp4")
-        try locked { try write(data, to: file) }
+        try locked { _ in try write(data, to: file) }
         defer { try? fm.removeItem(at: file) }
         try await ChatMediaFile.validateMovie(file, bytes: data, plan: plan)
     }

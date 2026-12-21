@@ -28,6 +28,7 @@ final class ChatMediaConversation: ObservableObject {
         self.owner = owner
         store = ChatMediaStore(session: session)
         ark = ArkMedia(wire: wire)
+        try? store.recoverImageCompletions()
         reload()
     }
 
