@@ -312,23 +312,23 @@ final class AgentManagementModel: ObservableObject {
     }
 
     func executionHistory() async throws -> [AgentExecutionRecord] {
-        try journalServices().completedRecords()
+        try await journalServices().completedRecords()
     }
 
     func executionStorageStatus() async throws -> AgentResultStorageStatus {
-        try journalServices().resultStorageStatus()
+        try await journalServices().resultStorageStatus()
     }
 
     func uncommittedExecutionHistory() async throws -> [AgentExecutionRecord] {
-        try journalServices().uncommittedResultRecords()
+        try await journalServices().uncommittedResultRecords()
     }
 
     func inspectUncommittedExecutionResult(_ id: UUID) async throws -> AgentExecutionStoredResponse {
-        try journalServices().inspectUncommittedResult(id)
+        try await journalServices().inspectUncommittedResult(id)
     }
 
     func readExecutionResult(_ id: UUID) async throws -> AgentExecutionStoredResponse {
-        try journalServices().readCompletedResult(id)
+        try await journalServices().readCompletedResult(id)
     }
 
     func refreshExecutionJournal() async {
@@ -336,7 +336,7 @@ final class AgentManagementModel: ObservableObject {
             unresolvedExecutions = []
             return
         }
-        unresolvedExecutions = journal.unresolvedRecords()
+        unresolvedExecutions = await journal.unresolvedRecords()
     }
 
     func refresh() async {
