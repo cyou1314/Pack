@@ -12,6 +12,9 @@ const j = (o,headers={}) => new Response(JSON.stringify(o),{status:200,headers:{
 globalThis.fetch = async (url, opt={}) => {
   const u = String(url);
   if (u.startsWith('https://raw.githubusercontent.com/')) return new Response('https://mock.invalid/mcp');
+  // Answer the main ref, so discovery stays on its primary source and the
+  // git ls-remote fallback never reaches the network.
+  if (u === 'https://api.github.com/repos/cyou1314/Pack/git/ref/heads/main') return j({object:{sha:'0'.repeat(40)}});
   if (u === 'https://mock.invalid/mcp') {
     const req=JSON.parse(opt.body); if (req.method==='notifications/initialized') return new Response(null,{status:202});
     let result={};

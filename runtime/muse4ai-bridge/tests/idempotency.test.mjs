@@ -52,11 +52,13 @@ function makeProvider() {
 }
 
 // The bridge retries the create in the same phase, with the same persisted
-// attempt and fence, until it gets an answer.
-async function createWithRetry(muse, key, retries) {
+// attempt and fence, until it gets an answer; the key is derived again on
+// every attempt, exactly as the bridge derives it. recovery.test.mjs drives
+// that real loop; this file pins the request and the key.
+async function createWithRetry(muse, t, retries) {
   let failure;
   for (let i = 0; i < retries; i++) {
-    try { return await muse.request('/v1/jobs', 'POST', CREATE, key); }
+    try { return await muse.request('/v1/jobs', 'POST', CREATE, createIdempotencyKey(t.taskId, t.attempt, t.fence)); }
     catch (e) { failure = e; }
   }
   throw failure;
@@ -69,7 +71,7 @@ async function withProvider(provider, body) {
   finally { globalThis.fetch = original; }
 }
 
-test('a lost create is retried under the same key and billed once', async () => {
+test('every retry of one create carries the same derived key and is billed once', async () => {
   const rand = rng(20261222);
   for (let i = 0; i < 500; i++) {
     const t = sample(rand);
@@ -78,7 +80,7 @@ test('a lost create is retried under the same key and billed once', async () => 
     const lost = Math.floor(rand() * 4); // 0..3 lost answers for the same create
     provider.drop.set(key, lost);
 
-    const result = await withProvider(provider, muse => createWithRetry(muse, key, 8));
+    const result = await withProvider(provider, muse => createWithRetry(muse, t, 8));
 
     assert.equal(result.jobs[0].id, 'job-0');
     assert.equal(provider.billed, 1, 'a retry inside one attempt and fence must not bill twice');
