@@ -6,7 +6,7 @@ import XCTest
 final class SharedHubLoopbackTests: XCTestCase {
     private struct Provision: Decodable {
         let port: UInt16
-        let ca, leaf, ledger, key: Data
+        let ca, leaf, ledger, device, workspace, key: Data
     }
 
     private struct Witness: Decodable {
@@ -16,6 +16,7 @@ final class SharedHubLoopbackTests: XCTestCase {
 
     private enum Scenario: String {
         case valid, badPin, wrongCA, wrongSAN, wrongLedger, wrongSigner
+        case wrongDevice, wrongWorkspace
         case switched = "switch"
         case disconnect, stall, redirect, extra, oversize
     }
@@ -65,6 +66,8 @@ final class SharedHubLoopbackTests: XCTestCase {
         let config = SharedHubReadiness.Provisioning(port: value.port,
             tlsFingerprint: scenario == .badPin ? Data(repeating: 0, count: 32) : value.leaf,
             ledgerIdentity: scenario == .wrongLedger ? Data(repeating: 0, count: 32) : value.ledger,
+            deviceIdentity: scenario == .wrongDevice ? Data(repeating: 0, count: 32) : value.device,
+            workspaceIdentity: scenario == .wrongWorkspace ? Data(repeating: 0, count: 32) : value.workspace,
             signingKey: scenario == .wrongSigner ? Curve25519.Signing.PrivateKey().publicKey.rawRepresentation : value.key)
         let session = Session()
         let original = session.id
@@ -108,7 +111,8 @@ final class SharedHubLoopbackTests: XCTestCase {
         XCTAssertGreaterThan(witness.attempts, 0, scenario.rawValue)
         XCTAssertEqual(witness.requests, deniedTLS ? 0 : 1, scenario.rawValue)
         XCTAssertEqual(witness.proofs, witness.requests)
-        if [Scenario.valid, .wrongLedger, .wrongSigner, .switched, .extra, .oversize].contains(scenario) {
+        if [Scenario.valid, .wrongLedger, .wrongSigner, .wrongDevice, .wrongWorkspace,
+            .switched, .extra, .oversize].contains(scenario) {
             XCTAssertEqual(witness.sent, 1, scenario.rawValue)
         }
         XCTAssertEqual(witness.unexpected, 0)
@@ -133,6 +137,12 @@ final class SharedHubLoopbackTests: XCTestCase {
     func testRejectOtherLedgerAndSigningKeyOverValidTLS() async throws {
         try await probe(.wrongLedger)
         try await probe(.wrongSigner)
+    }
+
+    @MainActor
+    func testRejectOtherDeviceAndWorkspaceOverValidTLS() async throws {
+        try await probe(.wrongDevice)
+        try await probe(.wrongWorkspace)
     }
 
     @MainActor

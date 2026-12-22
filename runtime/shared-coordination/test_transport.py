@@ -8,6 +8,7 @@ import json
 from http.client import HTTPSConnection, RemoteDisconnected
 from ipaddress import ip_address
 from pathlib import Path
+import secrets
 import sqlite3
 import ssl
 from tempfile import TemporaryDirectory
@@ -15,6 +16,7 @@ from threading import Thread
 import unittest
 
 from cryptography import x509
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 from cryptography.x509.oid import NameOID
@@ -150,7 +152,8 @@ class TransportTests(unittest.TestCase):
 
     def test_inert_readiness_proof_never_mutates_the_ledger(self):
         key = ed25519.Ed25519PrivateKey.generate()
-        readiness = FixtureReadiness(self.pin, self.fingerprint, key)
+        device, workspace = self.devices[0], secrets.token_hex(32)
+        readiness = FixtureReadiness(self.pin, self.fingerprint, key, device, workspace)
         nonce = "9FE46436-A63A-40B4-B7BF-747B9201458E"
         before = self.db.read_bytes()
 
@@ -168,9 +171,62 @@ class TransportTests(unittest.TestCase):
             code, body = post(hub, {"nonce": nonce})
             self.assertEqual(code, 200)
             key.public_key().verify(base64.b64decode(body["signature"]),
-                                    readiness_message(nonce, self.pin, self.fingerprint))
+                                    readiness_message(nonce, self.pin, self.fingerprint, device, workspace))
             self.assertEqual(post(hub, {"nonce": nonce, "op": "start"})[0], 403)
         self.assertEqual(self.db.read_bytes(), before)
+
+    def test_readiness_proof_is_bound_to_device_and_workspace(self):
+        key = ed25519.Ed25519PrivateKey.generate()
+        device, workspace = self.devices[0], secrets.token_hex(32)
+        other_device, other_workspace = self.devices[1], secrets.token_hex(32)
+        self.assertNotEqual(other_device, device)
+        self.assertNotEqual(other_workspace, workspace)
+        readiness = FixtureReadiness(self.pin, self.fingerprint, key, device, workspace)
+        nonce = "9FE46436-A63A-40B4-B7BF-747B9201458E"
+        before = self.db.read_bytes()
+
+        with self.listening(readiness=readiness) as hub:
+            with closing(HTTPSConnection("127.0.0.1", hub.server_port, timeout=3,
+                         context=ssl.create_default_context(cafile=self.ca))) as conn:
+                conn.request("POST", "/fixture/readiness/v1", json.dumps({"nonce": nonce}),
+                             {"Content-Type": "application/json"})
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200)
+                body = json.loads(response.read())
+                # Neither identity travels in the answer.
+                self.assertEqual(set(body), {"signature"})
+                signature = base64.b64decode(body["signature"])
+
+        # An identity sent in the request is refused: neither travels on the wire.
+        for extra in ({"device": other_device}, {"workspace": other_workspace}):
+            with self.listening(readiness=readiness) as hub:
+                with closing(HTTPSConnection("127.0.0.1", hub.server_port, timeout=3,
+                             context=ssl.create_default_context(cafile=self.ca))) as conn:
+                    conn.request("POST", "/fixture/readiness/v1", json.dumps({"nonce": nonce, **extra}),
+                                 {"Content-Type": "application/json"})
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, 403)
+                    response.read()
+
+        public = key.public_key()
+        public.verify(signature, readiness_message(nonce, self.pin, self.fingerprint, device, workspace))
+        # A proof issued for one device or workspace must not verify for another.
+        for wrong in ((other_device, workspace), (device, other_workspace), (other_device, other_workspace)):
+            with self.assertRaises(InvalidSignature):
+                public.verify(signature, readiness_message(nonce, self.pin, self.fingerprint, *wrong))
+        # The previous message, which covered neither identity, no longer verifies.
+        with self.assertRaises(InvalidSignature):
+            public.verify(signature, f"PackFixtureReadiness/v1|{nonce}|{self.pin}|{self.fingerprint}".encode("ascii"))
+        self.assertEqual(self.db.read_bytes(), before)
+
+    def test_readiness_wire_vector_matches_swift(self):
+        key = ed25519.Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
+        signature = key.sign(readiness_message("9FE46436-A63A-40B4-B7BF-747B9201458E",
+                                               "31"*32, "92"*32, "5a"*32, "a5"*32))
+        self.assertEqual(key.public_key().public_bytes_raw().hex(),
+                         "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8")
+        self.assertEqual(base64.b64encode(signature).decode("ascii"),
+                         "tjr6BYS8a8uktyLH7W58tvQC5lqE+9xDYfUAl/yHpQe1fbHOIUPnqVeUuFNtyG40TI9DilrRPaxZdOnM66FyAA==")
 
     def test_two_connections_share_one_lease(self):
         self.approve(0)

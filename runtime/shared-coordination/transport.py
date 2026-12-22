@@ -70,21 +70,27 @@ class PairingDesk:
             self.coord.enroll(device)
 
 
-def readiness_message(nonce, ledger, certificate):
-    return f"PackFixtureReadiness/v1|{nonce}|{ledger}|{certificate}".encode("ascii")
+def readiness_message(nonce, ledger, certificate, device, workspace):
+    # The signed message carries its own version, so a proof issued without
+    # the device and workspace identities can never verify against a v2
+    # verifier. The request path stays at /fixture/readiness/v1.
+    return f"PackFixtureReadiness/v2|{nonce}|{ledger}|{certificate}|{device}|{workspace}".encode("ascii")
 
 
 class FixtureReadiness:
     """Inert signing fixture; deliberately holds no ledger handle or device key."""
 
-    def __init__(self, ledger, certificate, signing_key):
-        require(hexval(ledger, 64) and hexval(certificate, 64))
+    def __init__(self, ledger, certificate, signing_key, device, workspace):
+        require(hexval(ledger, 64) and hexval(certificate, 64)
+                and hexval(device, 64) and hexval(workspace, 64))
         self.ledger, self.certificate, self.signing_key = ledger, certificate, signing_key
+        self.device, self.workspace = device, workspace
 
     def respond(self, data):
         require(set(data) == {"nonce"} and isinstance(data["nonce"], str)
                 and _NONCE.fullmatch(data["nonce"]) is not None)
-        signature = self.signing_key.sign(readiness_message(data["nonce"], self.ledger, self.certificate))
+        signature = self.signing_key.sign(readiness_message(
+            data["nonce"], self.ledger, self.certificate, self.device, self.workspace))
         return {"signature": base64.b64encode(signature).decode("ascii")}
 
 

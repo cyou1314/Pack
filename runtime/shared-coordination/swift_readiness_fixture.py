@@ -7,6 +7,7 @@ from ipaddress import ip_address
 import json
 import os
 from pathlib import Path
+import secrets
 import sqlite3
 from socketserver import TCPServer
 import ssl
@@ -169,8 +170,10 @@ def main(mode, directory):
     print("Readiness fixture: preparing TLS", file=sys.stderr, flush=True)
     context, root, leaf = tls(mode)
     key = ed25519.Ed25519PrivateKey.generate()
-    signer = FixtureReadiness(coord.pin, leaf.hex(), key)
-    # No pairing desk. The signer holds only pins and the disposable signing key.
+    device = secrets.token_bytes(32)
+    workspace = secrets.token_bytes(32)
+    signer = FixtureReadiness(coord.pin, leaf.hex(), key, device.hex(), workspace.hex())
+    # No pairing desk. The signer holds only pins, two disposable identities and the disposable signing key.
     print("Readiness fixture: binding loopback", file=sys.stderr, flush=True)
     with WitnessHub(coord, context, readiness=signer) as server:
         server.mode = mode
@@ -178,6 +181,7 @@ def main(mode, directory):
         server.timeout = 0.025
         publish("provision.json", dict(port=server.server_port, ca=b64(root), leaf=b64(leaf),
                                        ledger=b64(bytes.fromhex(coord.pin)),
+                                       device=b64(device), workspace=b64(workspace),
                                        key=b64(key.public_key().public_bytes_raw())))
         print("Readiness fixture: provision published", file=sys.stderr, flush=True)
         deadline = time.monotonic() + 35

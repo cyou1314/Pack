@@ -3,12 +3,16 @@ import Foundation
 
 /// App-side verifier for an independently provisioned, isolated readiness fixture.
 /// This type cannot return an authorized Hub, device, or execution capability.
+/// The proof binds the nonce, ledger identity, TLS leaf, device identity and
+/// workspace identity. None of them is learned from the fixture response.
 @MainActor
 struct SharedHubReadiness {
     struct Provisioning {
         let port: UInt16
         let tlsFingerprint: Data
         let ledgerIdentity: Data
+        let deviceIdentity: Data
+        let workspaceIdentity: Data
         let signingKey: Data
     }
 
@@ -44,8 +48,12 @@ struct SharedHubReadiness {
         data.map { String(format: "%02x", $0) }.joined()
     }
 
-    static func proofMessage(nonce: String, ledger: Data, certificate: Data) -> Data {
-        Data("PackFixtureReadiness/v1|\(nonce)|\(hex(ledger))|\(hex(certificate))".utf8)
+    /// The signed message carries its own version, so a proof issued without
+    /// the device and workspace identities can never verify here. The request
+    /// path stays at /fixture/readiness/v1.
+    static func proofMessage(nonce: String, ledger: Data, certificate: Data,
+                             device: Data, workspace: Data) -> Data {
+        Data("PackFixtureReadiness/v2|\(nonce)|\(hex(ledger))|\(hex(certificate))|\(hex(device))|\(hex(workspace))".utf8)
     }
 
     /// Production supplies neither provisioning nor an active route. No
@@ -57,6 +65,7 @@ struct SharedHubReadiness {
         guard let config = provisioning else { return .notConfigured }
         guard currentContext() == context, !Task.isCancelled else { return .contextChanged }
         guard config.port > 0, config.tlsFingerprint.count == 32, config.ledgerIdentity.count == 32,
+              config.deviceIdentity.count == 32, config.workspaceIdentity.count == 32,
               let key = try? Curve25519.Signing.PublicKey(rawRepresentation: config.signingKey),
               let url = URL(string: "https://127.0.0.1:\(config.port)/fixture/readiness/v1")
         else { return .unavailable }
@@ -76,7 +85,8 @@ struct SharedHubReadiness {
               let body = try? JSONDecoder().decode(Body.self, from: answer.body),
               let proof = Data(base64Encoded: body.signature), proof.count == 64,
               key.isValidSignature(proof, for: proofMessage(nonce: nonce,
-                    ledger: config.ledgerIdentity, certificate: config.tlsFingerprint))
+                    ledger: config.ledgerIdentity, certificate: config.tlsFingerprint,
+                    device: config.deviceIdentity, workspace: config.workspaceIdentity))
         else { return .unavailable }
         return .isolatedFixtureVerified
     }
