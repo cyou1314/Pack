@@ -6,8 +6,9 @@ import XCTest
 @testable import PackCore
 
 /// Test-target contract only. Compare an operator's independent local snapshot
-/// around the existing diagnostic. The Ed25519 proof covers its nonce, ledger
-/// and TLS leaf, NOT the owner, device or their authority to run anything.
+/// around the existing diagnostic. The Ed25519 proof covers its nonce, ledger,
+/// TLS leaf, device identity and workspace identity, NOT the owner, authority
+/// or any capability to run anything.
 /// No endpoint is discovered; no production integration or capability exists.
 private struct FixtureScope: Equatable {
     var owner = UUID()
@@ -21,6 +22,8 @@ private struct FixtureScope: Equatable {
     var revision = UUID() // independent installation observer; rotate even on A -> B -> A
     var ledger = Data(repeating: 0x18, count: 32)
     var leaf = Data(repeating: 0x29, count: 32)
+    var deviceIdentity = Data(repeating: 0x5a, count: 32)
+    var workspaceIdentity = Data(repeating: 0xa5, count: 32)
     var signer: Data
 }
 
@@ -38,6 +41,7 @@ private func reviewFixture(
     guard snapshot() == expected, !Task.isCancelled else { return .changed }
     let config = SharedHubReadiness.Provisioning(
         port: 12345, tlsFingerprint: expected.leaf, ledgerIdentity: expected.ledger,
+        deviceIdentity: expected.deviceIdentity, workspaceIdentity: expected.workspaceIdentity,
         signingKey: expected.signer)
     let result = await SharedHubReadiness.check(
         provisioning: config, context: expected.revision,
@@ -51,7 +55,7 @@ private func reviewFixture(
 /// are tripwires, never used as dependencies of the capability-free contract.
 @MainActor
 private final class ScopeHarness: AgentSecretBackend, AgentDispatchStagingTransport {
-    enum Fault: Equatable { case none, disconnect, oldNonce, wrongLedger, wrongLeaf }
+    enum Fault: Equatable { case none, disconnect, oldNonce, wrongLedger, wrongLeaf, wrongDevice, wrongWorkspace }
     let signer = Curve25519.Signing.PrivateKey()
     private(set) var active: FixtureScope?
     private(set) var calls = 0
@@ -87,7 +91,9 @@ private final class ScopeHarness: AgentSecretBackend, AgentDispatchStagingTransp
             let message = SharedHubReadiness.proofMessage(
                 nonce: fault == .oldNonce ? UUID().uuidString : request.nonce,
                 ledger: fault == .wrongLedger ? before.leaf : before.ledger,
-                certificate: before.leaf)
+                certificate: before.leaf,
+                device: fault == .wrongDevice ? Data(repeating: 0x5b, count: 32) : before.deviceIdentity,
+                workspace: fault == .wrongWorkspace ? Data(repeating: 0xa6, count: 32) : before.workspaceIdentity)
             let signature = try self.signer.signature(for: message)
             let data = try JSONEncoder().encode(["signature": signature.base64EncodedString()])
             // The reply is already signed. Change only the independently
@@ -143,7 +149,8 @@ final class SharedHubScopeContractTests: XCTestCase {
 
     @MainActor
     func testOnlyStableScopeAndVerifiedReplyGiveADiagnostic() async {
-        for fault in [ScopeHarness.Fault.none, .disconnect, .oldNonce, .wrongLedger, .wrongLeaf] {
+        for fault in [ScopeHarness.Fault.none, .disconnect, .oldNonce, .wrongLedger, .wrongLeaf,
+                      .wrongDevice, .wrongWorkspace] {
             let harness = ScopeHarness()
             let approved = harness.capture()
             let report = await harness.inspect(approved, fault: fault)
@@ -162,6 +169,8 @@ final class SharedHubScopeContractTests: XCTestCase {
             { $0.installationKey = P256.Signing.PrivateKey().publicKey.x963Representation },
             { $0.session = UUID() }, { $0.ledger = Data(repeating: 1, count: 32) },
             { $0.leaf = Data(repeating: 2, count: 32) },
+            { $0.deviceIdentity = Data(repeating: 3, count: 32) },
+            { $0.workspaceIdentity = Data(repeating: 4, count: 32) },
             { $0.signer = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation }
         ]
         for (index, mutate) in mutations.enumerated() {
