@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Pack hub Skill 模组 S1 专测（只打 staging13：8813 + 全新 DB）。
-覆盖：新版工具目录含协作控制、房间分工和六个 skill 工具 / publish v1→v2 版本递增且全量留版 /
+覆盖：新版工具目录含六个协作控制工具、房间分工和六个 skill 工具 / publish v1→v2 版本递增且全量留版 /
 成员读未指派被拒 / assign 后可读、目录只见自己的 / 成员间隔离 /
 调度员全读 / rollback 生成新版本且正文等于目标版、回滚不存在版本被拒 /
 超限 publish（正文 20001 字、简介 201 字）整笔拒绝不落版 /
@@ -101,7 +101,7 @@ async def main():
     # ---------- 工具面 ----------
     entries = await tools_of(disp)
     tools = [tool.name for tool in entries]
-    check("工具数 91", len(tools) == 91 and len(set(tools)) == 91, f"got {len(tools)}")
+    check("工具数 94", len(tools) == 94 and len(set(tools)) == 94, f"got {len(tools)}")
     move = next((tool for tool in entries if tool.name == "room_team_move_v1"), None)
     move_schema = move.inputSchema if move else {}
     check("新版停源需要全部原范围字段",
@@ -119,9 +119,10 @@ async def main():
         "room_team_create", "room_team_get", "room_team_launch", "room_team_move",
         "task_team_api_poll", "task_team_context", "task_team_checkpoint", "task_team_child_create",
     )))
-    check("含三个协作控制工具", all(t in tools for t in (
+    check("含六个协作控制工具", all(t in tools for t in (
         "collaboration_run_create", "collaboration_run_get",
-        "collaboration_run_cancel")))
+        "collaboration_run_enable", "collaboration_step_claim",
+        "collaboration_step_finish", "collaboration_run_cancel")))
     check("含六个 skill 工具", all(t in tools for t in (
         "skill_publish", "skill_list", "skill_read",
         "skill_assign", "skill_unassign", "skill_rollback")))

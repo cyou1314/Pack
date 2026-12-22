@@ -291,7 +291,36 @@ async def verify_scoped_form_publish(port, token, room_id):
     print("PASS scoped form: legacy registration absent, invalid scope refused, lost ACK reconciled once, inactive pin not posted")
 
 
+def verify_switch_migration():
+    """A ledger written before the explicit switch migrates to disabled."""
+    legacy = collaboration_store.SCHEMA.replace(
+        "    execution_enabled INTEGER NOT NULL DEFAULT 0 "
+        "CHECK(execution_enabled IN (0,1)),\n", "")
+    assert "execution_enabled" not in legacy, "legacy schema fixture is stale"
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.executescript(legacy)
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute(
+            "INSERT INTO collaboration_runs(id,room_id,source_message_id,owner_id,mode,"
+            "plan_json,max_calls,calls_used,deadline,status,created_at,updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("a" * 32, 1, 1, 1, "focus", "{}", 1, 0, 1.0, "active", 1.0, 1.0))
+        conn.commit()
+        conn.execute("PRAGMA foreign_keys=ON")
+        collaboration_store.initialize(conn)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(collaboration_runs)")}
+        assert "execution_enabled" in columns, columns
+        assert conn.execute(
+            "SELECT execution_enabled FROM collaboration_runs").fetchall() == [(0,)]
+        # Re-opening an already migrated ledger must be a no-op.
+        collaboration_store.initialize(conn)
+        assert conn.execute(
+            "SELECT execution_enabled FROM collaboration_runs").fetchall() == [(0,)]
+
+
 def main():
+    verify_switch_migration()
     with tempfile.TemporaryDirectory(prefix="pack-collaboration-tools-") as temp:
         hub.BASE = temp
         hub.DB_PATH = os.path.join(temp, "pack.db")
@@ -372,6 +401,126 @@ def main():
                     "SELECT status,fail_class FROM tasks WHERE id=?", (task_id,)
                 ).fetchone()
                 assert task == ("cancelled", "collaboration_cancelled"), task
+
+            # Explicit step control stays inert until the owner enables the run.
+            explicit_source = await call(port, owner["token"], "room_post", {
+                "room": "pack-main", "body": "explicit step control fixture"})
+            explicit = await call(port, owner["token"], "collaboration_run_create", {
+                **args, "source_message_id": explicit_source["message_id"]})
+            assert "error" not in explicit, explicit
+            explicit_id = explicit["run"]["id"]
+            explicit_task = explicit["task_ids"]["answer"]
+            claim_key = uuid.uuid4().hex
+
+            inert = await call(port, agent["token"], "collaboration_step_claim", {
+                "run_id": explicit_id, "step_key": "answer",
+                "claim_request_id": claim_key})
+            assert inert == {"claimed": False, "reason": "execution_disabled"}, inert
+            assert "error" in await call(port, agent["token"], "collaboration_run_enable",
+                                         {"run_id": explicit_id})
+            assert "error" in await call(port, dispatcher_token, "collaboration_run_enable",
+                                         {"run_id": explicit_id})
+
+            enabled = await call(port, owner["token"], "collaboration_run_enable",
+                                 {"run_id": explicit_id})
+            assert enabled.get("changed") is True, enabled
+            assert enabled["execution_enabled"] is True, enabled
+            assert enabled["run"]["execution_enabled"] is True, enabled
+            repeated = await call(port, owner["token"], "collaboration_run_enable",
+                                  {"run_id": explicit_id})
+            assert repeated.get("changed") is False, repeated
+            assert repeated["execution_enabled"] is True, repeated
+
+            unassigned = await call(port, peer["token"], "collaboration_step_claim", {
+                "run_id": explicit_id, "step_key": "answer",
+                "claim_request_id": uuid.uuid4().hex})
+            assert unassigned.get("claimed") is False, unassigned
+            assert "error" in await call(port, agent["token"], "collaboration_step_claim", {
+                "run_id": explicit_id, "step_key": "answer",
+                "claim_request_id": "not-a-hex-id"})
+
+            claimed = await call(port, agent["token"], "collaboration_step_claim", {
+                "run_id": explicit_id, "step_key": "answer",
+                "claim_request_id": claim_key})
+            assert claimed.get("claimed") is True, claimed
+            assert claimed["fence"] == claim_key, claimed
+            assert claimed["task_id"] == explicit_task, claimed
+            assert claimed["step"]["status"] == "running", claimed
+            replayed = await call(port, agent["token"], "collaboration_step_claim", {
+                "run_id": explicit_id, "step_key": "answer",
+                "claim_request_id": claim_key})
+            assert replayed.get("claimed") is True, replayed
+            assert replayed["fence"] == claim_key, replayed
+            other_key = await call(port, agent["token"], "collaboration_step_claim", {
+                "run_id": explicit_id, "step_key": "answer",
+                "claim_request_id": uuid.uuid4().hex})
+            assert other_key.get("claimed") is False, other_key
+            with sqlite3.connect(hub.DB_PATH) as conn:
+                claim_audits = conn.execute(
+                    "SELECT COUNT(*) FROM audit WHERE action='collaboration_step_claim'"
+                ).fetchone()[0]
+            assert claim_audits == 1, claim_audits
+
+            wrong_fence = await call(port, agent["token"], "collaboration_step_finish", {
+                "run_id": explicit_id, "step_key": "answer",
+                "fence": uuid.uuid4().hex, "succeeded": True})
+            assert wrong_fence.get("accepted") is False, wrong_fence
+            wrong_member = await call(port, peer["token"], "collaboration_step_finish", {
+                "run_id": explicit_id, "step_key": "answer",
+                "fence": claim_key, "succeeded": True})
+            assert wrong_member.get("accepted") is False, wrong_member
+            finished = await call(port, agent["token"], "collaboration_step_finish", {
+                "run_id": explicit_id, "step_key": "answer",
+                "fence": claim_key, "succeeded": True})
+            assert finished.get("accepted") is True, finished
+            assert finished["run"]["status"] == "succeeded", finished
+            assert finished["execution_enabled"] is False, finished
+            with sqlite3.connect(hub.DB_PATH) as conn:
+                task = conn.execute(
+                    "SELECT status,fail_class,result FROM tasks WHERE id=?",
+                    (explicit_task,),
+                ).fetchone()
+            assert task == ("cancelled", "collaboration_cancelled", None), task
+
+            failing_source = await call(port, owner["token"], "room_post", {
+                "room": "pack-main", "body": "explicit failure fixture"})
+            failing = await call(port, owner["token"], "collaboration_run_create", {
+                **args, "source_message_id": failing_source["message_id"]})
+            assert "error" not in failing, failing
+            failing_id = failing["run"]["id"]
+            assert (await call(port, owner["token"], "collaboration_run_enable", {
+                "run_id": failing_id}))["execution_enabled"] is True
+            failing_key = uuid.uuid4().hex
+            assert (await call(port, agent["token"], "collaboration_step_claim", {
+                "run_id": failing_id, "step_key": "answer",
+                "claim_request_id": failing_key}))["claimed"] is True
+            failed = await call(port, agent["token"], "collaboration_step_finish", {
+                "run_id": failing_id, "step_key": "answer",
+                "fence": failing_key, "succeeded": False})
+            assert failed.get("accepted") is True, failed
+            assert failed["run"]["status"] == "failed", failed
+            assert failed["execution_enabled"] is False, failed
+            with sqlite3.connect(hub.DB_PATH) as conn:
+                assert conn.execute(
+                    "SELECT status,fail_class FROM tasks WHERE id=?",
+                    (failing["task_ids"]["answer"],),
+                ).fetchone() == ("cancelled", "collaboration_cancelled")
+
+            # Cancelling an enabled run closes the switch with it.
+            closing_source = await call(port, owner["token"], "room_post", {
+                "room": "pack-main", "body": "explicit cancel fixture"})
+            closing_run = await call(port, owner["token"], "collaboration_run_create", {
+                **args, "source_message_id": closing_source["message_id"]})
+            closing_id = closing_run["run"]["id"]
+            assert (await call(port, owner["token"], "collaboration_run_enable", {
+                "run_id": closing_id}))["execution_enabled"] is True
+            closed_run = await call(port, owner["token"], "collaboration_run_cancel",
+                                    {"run_id": closing_id})
+            assert closed_run.get("changed") is True, closed_run
+            assert closed_run["execution_enabled"] is False, closed_run
+            assert (await call(port, agent["token"], "collaboration_step_claim", {
+                "run_id": closing_id, "step_key": "answer",
+                "claim_request_id": uuid.uuid4().hex})).get("claimed") is False
 
             # The periodic Hub sweeper expires collaboration reservations
             # and cancels their blocked native task placeholders automatically.
@@ -495,6 +644,14 @@ def main():
             assert "error" in denied, denied
             accepted = await command(bind)
             assert accepted.get("accepted") is True, accepted
+            # A run bound to a paired executor stays on the signed protocol
+            # even after the owner turns the explicit switch on.
+            assert (await call(execution_port, owner["token"], "collaboration_run_enable",
+                               {"run_id": rid}))["execution_enabled"] is True
+            refused = await call(execution_port, agent["token"], "collaboration_step_claim", {
+                "run_id": rid, "step_key": "answer",
+                "claim_request_id": uuid.uuid4().hex})
+            assert refused.get("claimed") is False, refused
             claim = {"action": "claim", "run_id": rid, "step_key": "answer",
                      "execution_id": execution}
             envelope = signed(claim)
