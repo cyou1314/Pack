@@ -116,3 +116,32 @@
 - 保留：#154（候选本身）、#197–#201（本轮）、#164 #190 #191 #193 #194 #195 #196（候选上的后续草稿）。
 - 待定 10 个需要产品判断：#103 #128（候选确实缺内容）、#72 #73（基线是 main）、#48 #51 #75 #88 #180 #192（基线是候选外的中间分支）。
 - 与当天早些时候的减法合计：共关闭 104 个草稿 PR，开放 PR 由 126 降到 23。
+
+## 九、集成线：把候选外的内容合入候选（2026-12-22，全部草稿 PR，不合并）
+
+用户要求 10 条待定内容全部进入候选。做法：stacked 草稿 PR，每个以“候选 + 前一个”为基线，只推分支，不合并、不部署。
+
+| PR | 来源 | 分支 | head | run | Hub | Runtime | macOS | Chromium |
+|---|---|---|---|---|---|---|---|---|
+| #202 | #128 设备钉住 | `codex/pack-next-device-pinned-20261222` | `b530ada` | [51054537379](https://github.com/cyou1314/Pack/actions/runs/51054537379) | success | success | success | 排队中 |
+| #203 | #103 豆包 CLI 演练 | `codex/pack-next-doubao-cli-rehearsal-20261222` | `f055de9` | [51055275313](https://github.com/cyou1314/Pack/actions/runs/51055275313) | 进行中 | success | 排队中 | success |
+| #204 | #180 Freefall 2B 评审 | `codex/pack-next-freefall-2b-review-20261222` | `5436e0d` | [51055363821](https://github.com/cyou1314/Pack/actions/runs/51055363821) | success | success | 排队中 | 排队中 |
+| #205 | #192 Freefall 安装联锁 | `codex/pack-next-freefall-installer-interlock-20261222` | `eef3c19` | [51055419019](https://github.com/cyou1314/Pack/actions/runs/51055419019) | success | success | 进行中 | 排队中 |
+
+本地验证：#103 分支隔离回归链 `PY=/home/user/pack-work/venv/bin/python ./run-all-suites.sh` 全绿（`REGRESSION: ALL GREEN`，exit=0）；Node 测试 39 项（#128 段）与 44 项（#103 段，含新增 5 项 doubao-task）全过。#192 全是 Swift 与文档，Linux 无法编译，只能等云端 macOS 作业。
+
+隔离环境回归链此前 28 个失败的根因：系统 Python 的 fastmcp 是 2.14.7，`get_http_headers` 没有 `include` 参数，`hub/hub.py` 的 `authenticate()` 抛异常被吞掉，所有 hub HTTP 用例报 `unauthorized`；CI 固定 `fastmcp==4.1.8`。已建 `/home/user/pack-work/venv`（fastmcp 4.1.8），之后回归一律用它。
+
+## 十、其余 6 条待定内容的缺口核实（2026-12-22）
+
+#128 / #103 / #180 / #192 确实是候选没有的新内容（已做成 #202–#205）。其余 6 条里，4 条在候选中已有后继实现，2 条是真缺。
+
+| 来源 | 候选里的现状 | 判定 |
+|---|---|---|
+| #72 | 候选的 `hub/collaboration_task_adapter.py` 已有绑定执行器的步骤控制（`bind_local_execution` / `claim_bound_step` / `recover_unstarted_claim` / `start_bound_step` / `finish_bound_step` / `pair_executor` / `execute_signed_command`），比 #72 的 `claim_linked_step` / `finish_linked_step` 更完整；#72 独有的是 `enable_run` 与 `collaboration_run_enable` / `collaboration_step_claim` / `collaboration_step_finish` 三个显式工具，候选把 `execution_enabled` 硬编码为 `False`，App 与 runtime 都不调用显式工具 | 已被后继实现覆盖；只缺“负责人手动开启执行”开关 |
+| #73 | 候选已有 `AgentExecutionJournal.swift` 与 14 个测试，含“完成结果不重复派发”“中断结果可查看但不可重放”“结果缺失不得解释为可重试” | 已覆盖 |
+| #75 | 候选已有 `AgentLocalDispatcher` / `AgentExecutorAuthenticator` / `AgentCredentialVault` / `AgentLongTaskProcessTests` / `WorkspaceDispatchEscrow` / `SingleWindowReadScope`；#75 另有 39 个候选没有的文件（如 `app/desktop-test-helper/` 只读桌面测试助手） | 大部分已覆盖；独立能力待挑 |
+| #88 | 候选已有扩展中心（`AgentExtensionDefinition` / `Lab` / `Preparation` / `SubmissionStore` / `ReleaseReview` / `DemoPlan` 与 12 个测试文件）、`AgentMCPPublicAddress` / `AgentMCPResourceClient` / `AgentGitHubReview`；#88 另有 190 个候选没有的文件（账号管理、协作专用 Hub、原生浏览器开发包等） | 大部分已覆盖；独立能力待挑 |
+| #48 / #51 | 候选的 hub 里没有 inbox / outbox / 会话投影模块 | 真缺（M2：Hub 事件投影、收件箱/发件箱、会话绑定） |
+
+注意：#48 / #51 / #88 / #75 的“候选没有的文件”多数是旧版 App 架构（`AppState+*.swift` 拆分、`Networking/HubTransport.swift`、`Components.swift` 等），候选已重构为另一套结构；原样合并等于把 App 改回旧架构。
