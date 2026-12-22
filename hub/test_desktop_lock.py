@@ -281,6 +281,25 @@ async def scenario(port, dispatcher):
           and row["holder"] is None and row["generation"] is None and row["fenced"] == 0,
           f"{forced} {dict(row)}")
 
+    # --- the three remaining auto-release reasons share one helper ---------
+    for reason in ("orphan_on_claim", "team_receipt_unknown", "max_attempts"):
+        t1, tok1 = await new_claimed_task(port, dispatcher, "alice", alice, f"{reason} exit")
+        held = await call(port, alice, "desktop_acquire",
+                          {"task_id": t1, "claim_token": tok1, "fenced": True})
+        check(f"alice holds before {reason}", held.get("held") is True, str(held))
+        conn = hub.db()
+        try:
+            released = hub._desktop_release_for_task(conn, t1, "sweeper", reason)
+            conn.commit()
+        finally:
+            conn.close()
+        row = raw_row()
+        check(f"auto release on {reason}",
+              released is True
+              and (await call(port, dispatcher, "desktop_status", {})).get("held") is False
+              and row["generation"] is None and row["fenced"] == 0,
+              f"{released} {dict(row)}")
+
     # --- concurrent acquire: exactly one winner ---------------------------
     ta, toka = await new_claimed_task(port, dispatcher, "alice", alice, "race a")
     tb, tokb = await new_claimed_task(port, dispatcher, "alice", alice, "race b")
