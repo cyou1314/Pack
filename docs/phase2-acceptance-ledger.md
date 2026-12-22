@@ -185,3 +185,14 @@
 - 草稿 PR #208（分支 `codex/pack-next-desktop-app-20261222`，基线 #207 分支，head `c865b0f`）：#75 的 App 端——PackCore 夹具模型与交接解析器（含两个 XCTest）、注册表 `capabilitiesByMode` 与 `AgentComputerUseDeclaration`、PackApp 执行历史视图与 DEBUG 夹具视图、`AgentManagementView` 接线（`unresolvedExecutions`、历史入口、结果未知恢复提示）、`app/desktop-test-helper` 整包、`app/prepare-desktop-smoke.sh`、`hub/test_desktop_swift_app.py`；macOS 作业新增 Node 22、夹具 Node 路径、已认证 App 集成、助手包测试与无权限冒烟包准备。Swift 无法在 Linux 云主机编译，只能由云端 macOS 作业验证。
   - 首次云端 macOS（`1ecdc0c`）在 `swift test` 编译阶段失败：`AgentManagementView.swift` 六个日志读取包装漏 `await`（`AgentExecutionJournal` 是 actor）；`dd19095` 修复。
   - 变基到 #207 的 `7987a7d`（head `c865b0f`）：相对 `dd19095` 的树差异只有 `app/test-mac-trial-migration.py`、`hub/test_desktop_lock.py`、`regression-summary.txt`。
+
+## 十四、减法（#201）覆盖审计（2026-12-22）
+
+结论：**没有丢失已执行或仍适用的覆盖**，#201 可以按原样保留。
+
+- 被删的 24 个套件（20 22 25 26 27 28 29 30 31 32 33 34 35 36 37 47 48 49 50 51 52 53 54 55）既不被回归运行器调用（`run-all-suites.sh` 只点名 staging21 的 `--full` 与 staging24），也不被 CI 调用（`.github/workflows/ci.yml` 只点名 hub-staging56）。
+- 这些套件各自带一份旧 `hub.py` 快照；运行器的 `prepare_stage <n> 1` 会把候选当前的 `hub.py` 与四个模块覆盖到副本上，所以它们若被重新启用，测的是当前实现。
+- 仍存在于候选 hub 的行为都有活跃测试覆盖：`task_audit`（12 个活跃测试文件）、`approval`（28）、`urgent`（11）、`quota`（24）、`login_state`（3）、`question_state`（5）、`skill_assign`（21）、`avatar`（19）。
+- 候选 hub 已无实现的两项（`member_admin`、`task_fields`，各 0 命中）对应的旧测试无法对当前实现运行，属过时。
+- 唯一被改动的活跃测试文件 `hub/test_resolve_mention.py` 只改了文档字符串，没有删断言；`tests/README.md` 记录了被删目录清单与 git 历史取回方式。
+- 被删的 `tests/hub-staging25/test_desktop_lock.py` 已被 #207 的 `hub/test_desktop_lock.py`（54 项检查，针对当前 hub）取代。
