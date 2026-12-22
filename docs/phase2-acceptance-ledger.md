@@ -72,6 +72,9 @@
 - 真实共享 Hub（当前所有诊断都指向隔离回环 fixture）
 - 仓库分支保护与必需检查配置（令牌没有 Administration 读权限，未核实；#198 合入后 docs-only 推送会跳过 macOS 与 Chromium 两组，是否影响必需检查需在 Settings → Branches 核对）
 - `ci-cancelled-retry.yml` 的自动触发与 `workflow_dispatch`（两者都只认默认分支上的 workflow 文件，需进入 `main` 才能生效）
+- #199 的 Swift 编译与测试：隔离环境没有 Swift 工具链；云端 macOS 作业在排队约 19.5 分钟后被取消，尚未实跑（见第六节）
+- 真实 Muse4AI 服务端对重复 `Idempotency-Key` 的去重与计费语义（#200 的“只计费一次”是测试内的模型，不是真实服务端）
+- `runtime/muse4ai-bridge/tests/mock.mjs` 的其余三个场景（chat / approval / image）仍不在 CI 中；只有 recovery 场景由 `recovery.test.mjs` 驱动
 
 ## 五、维护规则
 
@@ -86,5 +89,11 @@
 |---|---|---|---|---|---|---|---|---|
 | #197 文档 | `3084d0e` | [51005321493](https://github.com/cyou1314/Pack/actions/runs/51005321493)（1） | — | success | success | success | **cancelled** | 任务取消：Chromium 排队 20 分钟未获 runner |
 | #198 CI | `6498509` | [51005987881](https://github.com/cyou1314/Pack/actions/runs/51005987881)（1） | success | success | success | success | success | 实跑通过（5 个作业） |
+| #197 文档 | `a702501` | [51011903228](https://github.com/cyou1314/Pack/actions/runs/51011903228)（1） | — | success | success | **cancelled** | **cancelled** | 任务取消：macOS 排队约 19.5 分钟、Chromium 排队 15 分钟，均未获 runner |
+| #198 CI | `0a5d251` | [51011715144](https://github.com/cyou1314/Pack/actions/runs/51011715144)（2） | success | success | success | success | **cancelled** | 任务取消：Chromium 的 attempt 1 与 attempt 2（逐作业重跑）都未获 runner；其余四个作业实跑通过 |
+| #199 签名 | `96ad9c9` | [51015365473](https://github.com/cyou1314/Pack/actions/runs/51015365473)（2） | — | success | success | 见下方“#199 的 macOS” | success | 未定：Swift 编译与测试取决于 macOS 作业 |
+| #200 幂等键 | `c472611` | [51015949224](https://github.com/cyou1314/Pack/actions/runs/51015949224)（2） | — | success | success | **cancelled**（未重跑：本 PR 不改 Swift） | success（attempt 2） | 任务取消：macOS 未获 runner；Node 测试（含新增的响应丢失用例）已在 Chromium 作业通过 |
 
 #197 是纯文档 PR，它的 Chromium 作业本不该排队：这正是 #198 的 `CI scope` 要解决的问题。
+
+排队取消的根因（2026-12-22 实测）：`macOS App / build` 与 `Browser / Chromium isolation` 两个作业都是 `runs-on: macos-latest`。Chromium 作业带 `timeout-minutes: 15`，排队满 15 分钟即被取消；App 作业没有 timeout，排队约 19.5 分钟被取消。两者被取消时 `runner_name` 为空、`steps` 为 0，即从未拿到 runner。ubuntu 的 Hub / Runtime / CI scope 作业不受影响。
