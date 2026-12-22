@@ -38,13 +38,16 @@ final class SharedHubReadinessTests: XCTestCase {
                 XCTAssertEqual(request.url.absoluteString, "https://127.0.0.1:12345/fixture/readiness/v1")
                 XCTAssertNotNil(UUID(uuidString: request.nonce))
                 // "v1" signs the previous message, which covered neither identity.
-                let message = test == "v1"
-                    ? Data("PackFixtureReadiness/v1|\(request.nonce)|\(hex(ledger))|\(hex(pin))".utf8)
-                    : Check.proofMessage(
+                let message: Data
+                if test == "v1" {
+                    message = Data("PackFixtureReadiness/v1|\(request.nonce)|\(hex(ledger))|\(hex(pin))".utf8)
+                } else {
+                    message = Check.proofMessage(
                         nonce: test == "nonce" ? UUID().uuidString : request.nonce,
                         ledger: test == "ledger" ? pin : ledger, certificate: pin,
                         device: test == "device" ? Data(repeating: 0x5b, count: 32) : device,
                         workspace: test == "workspace" ? Data(repeating: 0xa6, count: 32) : workspace)
+                }
                 let signature = try key.signature(for: message)
                 let body = try JSONSerialization.data(withJSONObject: ["signature": signature.base64EncodedString()])
                 if test == "stale" { current = UUID() }
@@ -62,16 +65,22 @@ final class SharedHubReadinessTests: XCTestCase {
         let key = Curve25519.Signing.PrivateKey()
         let ctx = UUID()
         let pin = Data(repeating: 0x92, count: 32)
+        let ledger = Data(repeating: 0x31, count: 32)
+        let whole = Data(repeating: 0x5a, count: 32)
+        // Either identity, short or empty, must be refused before any request.
         for short in [Data(repeating: 0x5a, count: 31), Data()] {
-            let config = Check.Provisioning(port: 12345, tlsFingerprint: pin,
-                ledgerIdentity: Data(repeating: 0x31, count: 32), deviceIdentity: short,
-                workspaceIdentity: Data(repeating: 0xa5, count: 32),
-                signingKey: key.publicKey.rawRepresentation)
-            let result = await Check.check(provisioning: config, context: ctx, currentContext: { ctx }) { _ in
-                XCTFail("malformed identity made an exchange")
-                return .init(verifiedTLSFingerprint: Data(), body: Data())
+            for which in ["device", "workspace"] {
+                let config = Check.Provisioning(port: 12345, tlsFingerprint: pin,
+                    ledgerIdentity: ledger,
+                    deviceIdentity: which == "device" ? short : whole,
+                    workspaceIdentity: which == "workspace" ? short : whole,
+                    signingKey: key.publicKey.rawRepresentation)
+                let result = await Check.check(provisioning: config, context: ctx, currentContext: { ctx }) { _ in
+                    XCTFail("malformed identity made an exchange")
+                    return .init(verifiedTLSFingerprint: Data(), body: Data())
+                }
+                XCTAssertEqual(result, .unavailable, "\(which) identity of \(short.count) bytes")
             }
-            XCTAssertEqual(result, .unavailable)
         }
     }
 

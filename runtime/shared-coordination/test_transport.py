@@ -179,6 +179,8 @@ class TransportTests(unittest.TestCase):
         key = ed25519.Ed25519PrivateKey.generate()
         device, workspace = self.devices[0], secrets.token_hex(32)
         other_device, other_workspace = self.devices[1], secrets.token_hex(32)
+        self.assertNotEqual(other_device, device)
+        self.assertNotEqual(other_workspace, workspace)
         readiness = FixtureReadiness(self.pin, self.fingerprint, key, device, workspace)
         nonce = "9FE46436-A63A-40B4-B7BF-747B9201458E"
         before = self.db.read_bytes()
@@ -190,7 +192,21 @@ class TransportTests(unittest.TestCase):
                              {"Content-Type": "application/json"})
                 response = conn.getresponse()
                 self.assertEqual(response.status, 200)
-                signature = base64.b64decode(json.loads(response.read())["signature"])
+                body = json.loads(response.read())
+                # Neither identity travels in the answer.
+                self.assertEqual(set(body), {"signature"})
+                signature = base64.b64decode(body["signature"])
+
+        # An identity sent in the request is refused: neither travels on the wire.
+        for extra in ({"device": other_device}, {"workspace": other_workspace}):
+            with self.listening(readiness=readiness) as hub:
+                with closing(HTTPSConnection("127.0.0.1", hub.server_port, timeout=3,
+                             context=ssl.create_default_context(cafile=self.ca))) as conn:
+                    conn.request("POST", "/fixture/readiness/v1", json.dumps({"nonce": nonce, **extra}),
+                                 {"Content-Type": "application/json"})
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, 403)
+                    response.read()
 
         public = key.public_key()
         public.verify(signature, readiness_message(nonce, self.pin, self.fingerprint, device, workspace))
