@@ -90,7 +90,7 @@
 | #197 文档 | `3084d0e` | [51005321493](https://github.com/cyou1314/Pack/actions/runs/51005321493)（1） | — | success | success | success | **cancelled** | 任务取消：Chromium 排队 20 分钟未获 runner |
 | #198 CI | `6498509` | [51005987881](https://github.com/cyou1314/Pack/actions/runs/51005987881)（1） | success | success | success | success | success | 实跑通过（5 个作业） |
 | #197 文档 | `a702501` | [51011903228](https://github.com/cyou1314/Pack/actions/runs/51011903228)（1） | — | success | success | **cancelled** | **cancelled** | 任务取消：macOS 排队约 19.5 分钟、Chromium 排队 15 分钟，均未获 runner |
-| #198 CI | `0a5d251` | [51011715144](https://github.com/cyou1314/Pack/actions/runs/51011715144)（2） | success | success | success | success | **cancelled** | 任务取消：Chromium 的 attempt 1 与 attempt 2（逐作业重跑）都未获 runner；其余四个作业实跑通过 |
+| #198 CI | `0a5d251` | [51011715144](https://github.com/cyou1314/Pack/actions/runs/51011715144)（3） | success | success | success | success | success（attempt 3） | 实跑通过：五个作业全绿。Chromium 的 attempt 1 与 attempt 2 排队中未获 runner 被取消（任务取消，不是代码失败），attempt 3 拿到 runner |
 | #199 签名 | `96ad9c9` | [51015365473](https://github.com/cyou1314/Pack/actions/runs/51015365473)（3） | — | success | success | success（attempt 3） | success | 实跑通过：四组全绿。macOS 作业 attempt 1、2 排队被取消，attempt 3 拿到 runner（09:51:00–09:58:13 UTC） |
 | #200 幂等键 | `c472611` | [51015949224](https://github.com/cyou1314/Pack/actions/runs/51015949224)（2） | — | success | success | **cancelled**（未重跑：本 PR 不改 Swift） | success（attempt 2） | 任务取消：macOS 未获 runner；Node 测试（含新增的响应丢失用例）已在 Chromium 作业通过 |
 
