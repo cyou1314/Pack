@@ -165,8 +165,12 @@
 | #204（#180） | `5436e0d` | success | success | 任务取消 | 任务取消 | 两个 macOS 作业均排队未获 runner |
 | #205（#192） | `eef3c19` | success | success | success | 任务取消 | 栈式分支：#205 的 macOS 成功即覆盖 #128/#103/#180/#192 的全部 Swift |
 | #206（#72 开关） | `4179940` | success | success | 任务取消 | success | 加固提交后的 head；本 PR 不改 Swift，macOS 排队未获 runner，栈内 Swift 由 #205 的 macOS success 覆盖 |
-| #207（#75 计算机使用） | `233304c` | 待运行 | 待运行 | 待运行 | 待运行 | 不改 Swift；Node 与 hub 侧已在隔离环境实跑通过 |
-| #208（#75 App 端） | `1ecdc0c` | 待运行 | 待运行 | 待运行 | 待运行 | Swift 只能在云端 macOS 作业验证 |
+| #207（#75 计算机使用） | `233304c` | success | success | **failure（代码）** | success | macOS 失败与本 PR 的移植无关：跨版本迁移彩排断言，见十三节 |
+| #207（#75 计算机使用） | `5d5c9b1` | 任务取消 | success | **failure（代码）** | 任务取消 | 同一根因；新 head 推送后 Hub / Chromium 取消 |
+| #207（#75 计算机使用） | `7987a7d` | 待运行 | 待运行 | 待运行 | 待运行 | 含迁移彩排断言修复 |
+| #208（#75 App 端） | `1ecdc0c` | success | success | **failure（代码）** | 任务取消 | macOS 在 `swift test` 编译阶段失败：六个日志读取包装漏 `await`，已在 `dd19095` 修复 |
+| #208（#75 App 端） | `dd19095` | success | success | 任务取消 | 任务取消 | macOS 重跑排队时因分支变基被取消 |
+| #208（#75 App 端） | `c865b0f` | 待运行 | 待运行 | 待运行 | 待运行 | 变基到 #207 的 `7987a7d` |
 
 ## 十三、计算机使用与 App 端移植（2026-12-22）
 
@@ -176,5 +180,8 @@
   - hub：`desktop_lock` 增加 `generation` / `fenced` 列与迁移；新增 `_desktop_clear` 与只读的 `_desktop_verified_snapshot`；`desktop_acquire(fenced=)` 在一个 `BEGIN IMMEDIATE` 事务里校验成员 token 新鲜度与任务租约；`desktop_release(generation=)` 对围栏锁强制代次；`desktop_status` 带参数返回只读验证快照。
   - 新增 `hub/test_desktop_lock.py`（48 项检查：老客户端、围栏、验证快照只读与成员排除、租约过期、六条自动放锁出口、并发抢锁、旧表迁移）并与 `hub/test_desktop_runtime_transport.py` 一起接入 Hub 作业。
   - 隔离环境：Node 65 项全过；两个 hub 测试 PASS；完整回归链 **ALL GREEN**（exit=0）。
-  - 独立审查：进行中（95%，目前无阻断）。
-- 草稿 PR #208（分支 `codex/pack-next-desktop-app-20261222`，基线 #207 分支，head `1ecdc0c`）：#75 的 App 端——PackCore 夹具模型与交接解析器（含两个 XCTest）、注册表 `capabilitiesByMode` 与 `AgentComputerUseDeclaration`、PackApp 执行历史视图与 DEBUG 夹具视图、`AgentManagementView` 接线（`unresolvedExecutions`、历史入口、结果未知恢复提示）、`app/desktop-test-helper` 整包、`app/prepare-desktop-smoke.sh`、`hub/test_desktop_swift_app.py`；macOS 作业新增 Node 22、夹具 Node 路径、已认证 App 集成、助手包测试与无权限冒烟包准备。Swift 无法在 Linux 云主机编译，只能由云端 macOS 作业验证。
+  - 独立审查：无阻断；4 条可选建议已采纳 1 条（补 `orphan_on_claim` / `team_receipt_unknown` / `max_attempts` 三条放锁原因断言，`5d5c9b1`，共 54 项检查），其余 3 条判定为保持与 #75 一致或收益不足。
+  - **macOS 失败根因**：`app/test-mac-trial-migration.py` 的 `verify_same_work` 把旧版 Hub 建的运行快照与新版 `collaboration_run_get` 读回的快照做整体相等断言；#206 给快照新增了 `execution_enabled`（`bool`，旧表迁移默认 0），两者因此不等。Swift 单元测试步骤通过，失败与本 PR 的运行时移植无关。修复提交 `7987a7d`：旧版返回的每个字段仍必须完全一致（缺字段或改值照样失败），新增字段必须恰好是 `{"execution_enabled": False}`。该测试只在 macOS 作业运行（`.github/workflows/ci.yml`），Linux 回归链不含它。
+- 草稿 PR #208（分支 `codex/pack-next-desktop-app-20261222`，基线 #207 分支，head `c865b0f`）：#75 的 App 端——PackCore 夹具模型与交接解析器（含两个 XCTest）、注册表 `capabilitiesByMode` 与 `AgentComputerUseDeclaration`、PackApp 执行历史视图与 DEBUG 夹具视图、`AgentManagementView` 接线（`unresolvedExecutions`、历史入口、结果未知恢复提示）、`app/desktop-test-helper` 整包、`app/prepare-desktop-smoke.sh`、`hub/test_desktop_swift_app.py`；macOS 作业新增 Node 22、夹具 Node 路径、已认证 App 集成、助手包测试与无权限冒烟包准备。Swift 无法在 Linux 云主机编译，只能由云端 macOS 作业验证。
+  - 首次云端 macOS（`1ecdc0c`）在 `swift test` 编译阶段失败：`AgentManagementView.swift` 六个日志读取包装漏 `await`（`AgentExecutionJournal` 是 actor）；`dd19095` 修复。
+  - 变基到 #207 的 `7987a7d`（head `c865b0f`）：相对 `dd19095` 的树差异只有 `app/test-mac-trial-migration.py`、`hub/test_desktop_lock.py`、`regression-summary.txt`。
