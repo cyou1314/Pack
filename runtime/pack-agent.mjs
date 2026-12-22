@@ -11,6 +11,7 @@
 //   read <id...> [--profile <名>]
 //   send [--reply-to <id>] [--op-key <k>] [--ignore-new] [--profile <名>] <text...>
 //   check-in [--profile <名>]        退出码：0=无待办 2=有待办 1=出错
+//   doubao --fixture <task-id>  仅隔离测试，Node 22+
 //   mcp [--profile <名>]             stdio <-> /mcp 薄代理
 // 配置：~/.pack-agent/<profile>.json（0600），--profile 隔离多身份/多中枢。
 import fs from "node:fs";
@@ -67,7 +68,8 @@ function parseRpcBody(text) {
 }
 
 class Mcp {
-  constructor(hub, token) {
+  constructor(hub, token, request = fetch) {
+    this.request = request;
     this.url = hub.replace(/\/+$/, "") + "/mcp";
     this.token = token;
     this.sid = null;
@@ -82,7 +84,7 @@ class Mcp {
     };
     if (this.token) headers["Authorization"] = `Bearer ${this.token}`;
     if (this.sid) headers["Mcp-Session-Id"] = this.sid;
-    const res = await fetch(this.url, {
+    const res = await this.request(this.url, {
       method: "POST", headers, body: JSON.stringify(payload),
     });
     const sid = res.headers.get("mcp-session-id");
@@ -270,6 +272,18 @@ function parseArgs(argv) {
 }
 
 async function main() {
+  // Keep all other commands standalone. This entry has no generic flag parser,
+  // unattended mode, automatic polling loop or fallback provider.
+  if (process.argv[2] === "doubao") {
+    try {
+      const { runTerminal } = await import("./doubao-task.mjs");
+      return await runTerminal(process.argv.slice(3), Mcp);
+    } catch {
+      console.error("豆包 CLI 未完成：请检查 Node 22+、适配器文件和隔离的外部成员配置。请先核对任务卡，勿盲目重发。");
+      process.exitCode = 1;
+      return;
+    }
+  }
   const { flags, pos } = parseArgs(process.argv.slice(2));
   const cmd = pos[0];
   switch (cmd) {
@@ -281,7 +295,7 @@ async function main() {
     case "check-in": return cmdCheckIn(flags.profile);
     case "mcp": return cmdMcpProxy(flags.profile);
     default:
-      console.error("usage: pack-agent.mjs <pair|inbox|mark-read|read|send|check-in|mcp> [args] [--profile <name>]");
+      console.error("usage: pack-agent.mjs <pair|inbox|mark-read|read|send|check-in|mcp|doubao> [args] [--profile <name>]");
       process.exit(1);
   }
 }
