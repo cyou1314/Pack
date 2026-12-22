@@ -52,8 +52,8 @@ jobs:
             while IFS= read -r path; do
               [ -n "$path" ] || continue
               case "$path" in
-                docs/* | *.md) ;;
                 runtime/browser-driver/*) browser=true ;;
+                docs/* | *.md) ;;
                 *) other=true ;;
               esac
             done < <(git diff --name-only "$BEFORE_SHA" "$HEAD_SHA")
@@ -84,7 +84,6 @@ jobs:
 
   hub:
     name: Hub / regression
-    needs: scope
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -137,7 +136,6 @@ jobs:
 
   runtime:
     name: Runtime / tests
-    needs: scope
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
