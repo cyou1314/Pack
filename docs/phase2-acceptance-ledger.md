@@ -145,3 +145,22 @@
 | #48 / #51 | 候选的 hub 里没有 inbox / outbox / 会话投影模块 | 真缺（M2：Hub 事件投影、收件箱/发件箱、会话绑定） |
 
 注意：#48 / #51 / #88 / #75 的“候选没有的文件”多数是旧版 App 架构（`AppState+*.swift` 拆分、`Networking/HubTransport.swift`、`Components.swift` 等），候选已重构为另一套结构；原样合并等于把 App 改回旧架构。
+
+## 十一、执行开启开关与显式步骤工具（2026-12-22）
+
+- 用户决定：其余 6 条按“只补真缺的”处理；#72 独有的“负责人手动开启执行”开关**加回**。
+- #73 判定为已被候选覆盖：候选的 `AgentExecutionJournal.swift` 与 14 个测试已含“完成结果不重复派发”“中断结果可查看但不可重放”“结果缺失不得解释为可重试”。
+- 草稿 PR #206（分支 `codex/pack-next-collab-enable-20261222`，head `66cd4e5`，基线为 #205 的分支）：新增 `execution_enabled` 列与迁移、`enable_run()`、`claim_explicit_step()` / `finish_explicit_step()`、适配器 `claim_linked_step()` / `finish_linked_step()`、三个 MCP 工具 `collaboration_run_enable` / `collaboration_step_claim` / `collaboration_step_finish`；默认关闭，绑定执行器路径不受影响且拒绝显式领取。
+- 隔离环境验证：`hub/test_collaboration_tools.py` PASS（含新增用例与旧库迁移）、`hub/test_collaboration_task_adapter.py` 7 项 OK、`hub/test_room_team_tools.py` PASS、`hub/test_resolve_mention.py` 15 项全过；完整回归链 `PY=/home/user/pack-work/venv/bin/python ./run-all-suites.sh` **ALL GREEN**（exit=0）。
+- 云端 CI 结论待运行结束后补记。
+- 候选能力缺口清单见 `docs/phase2-capability-gaps.md`。
+
+## 十二、集成线云端 CI 结论（2026-12-22）
+
+| PR | head | Hub | Runtime | macOS App | Chromium | 说明 |
+|---|---|---|---|---|---|---|
+| #202（#128） | `b530ada` | success | success | success | 任务取消 | Chromium 排队未获 runner；该作业只跑 browser-driver smoke，#203 的同一作业已 success |
+| #203（#103） | `f055de9` | success | success | 任务取消 | success | macOS 排队未获 runner |
+| #204（#180） | `5436e0d` | success | success | 任务取消 | 任务取消 | 两个 macOS 作业均排队未获 runner |
+| #205（#192） | `eef3c19` | success | success | success | 任务取消 | 栈式分支：#205 的 macOS 成功即覆盖 #128/#103/#180/#192 的全部 Swift |
+| #206（#72 开关） | `66cd4e5` | 待运行 | 待运行 | 待运行 | 待运行 | 本 PR 不改 Swift |
