@@ -11,8 +11,80 @@ permissions:
   contents: read
 
 jobs:
+  scope:
+    name: CI scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      full: ${{ steps.scope.outputs.full }}
+      browser: ${{ steps.scope.outputs.browser }}
+      docs_only: ${{ steps.scope.outputs.docs_only }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Classify changed paths
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+          HEAD_REF: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          # Conservative default: run everything.
+          full=true
+          browser=false
+          docs_only=false
+
+          case "$HEAD_REF" in
+            main | codex/pack-integrated-candidate*) force_full=true ;;
+            *) force_full=false ;;
+          esac
+
+          if [ "$EVENT_NAME" = "push" ] && [ "$force_full" = false ] &&
+             [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] &&
+             git fetch --no-tags --depth=1 origin "$BEFORE_SHA" 2>/dev/null &&
+             git cat-file -e "$BEFORE_SHA^{commit}" 2>/dev/null; then
+            docs_only=true
+            browser=false
+            other=false
+            while IFS= read -r path; do
+              [ -n "$path" ] || continue
+              case "$path" in
+                docs/* | *.md) ;;
+                runtime/browser-driver/*) browser=true ;;
+                *) other=true ;;
+              esac
+            done < <(git diff --name-only "$BEFORE_SHA" "$HEAD_SHA")
+            if [ "$other" = true ]; then
+              full=true
+              docs_only=false
+            elif [ "$browser" = true ]; then
+              full=false
+              docs_only=false
+            else
+              full=false
+            fi
+          fi
+
+          {
+            echo "full=$full"
+            echo "browser=$browser"
+            echo "docs_only=$docs_only"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### CI scope"
+            echo
+            echo "- full: \`$full\`"
+            echo "- browser: \`$browser\`"
+            echo "- docs_only: \`$docs_only\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
   hub:
     name: Hub / regression
+    needs: scope
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -65,6 +137,7 @@ jobs:
 
   runtime:
     name: Runtime / tests
+    needs: scope
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -84,6 +157,8 @@ jobs:
 
   app:
     name: macOS App / build
+    needs: scope
+    if: needs.scope.outputs.docs_only != 'true'
     runs-on: macos-latest
     steps:
       - name: Checkout
@@ -103,6 +178,7 @@ jobs:
       - name: Swift unit tests
         run: swift test --package-path app
       - name: Build and verify the first-use candidate
+        if: needs.scope.outputs.full == 'true'
         run: |
           STAGE="$(mktemp -d "${TMPDIR:-/tmp}/pack-app-ci.XXXXXX")"
           trap 'rm -rf "$STAGE"' EXIT
@@ -176,6 +252,7 @@ jobs:
 
       - name: Upload first-use candidate
         id: trial
+        if: needs.scope.outputs.full == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: pack-first-try-${{ runner.arch }}-${{ github.sha }}
@@ -184,14 +261,23 @@ jobs:
           retention-days: 30
 
       - name: Link the verified build
+        if: needs.scope.outputs.full == 'true'
         env:
           CANDIDATE_URL: ${{ steps.trial.outputs.artifact-url }}
         run: |
           printf '### Pack Apple 芯片试用包\n\n[下载本次验收的试用包](%s) · 提交 `%s`\n' \
             "$CANDIDATE_URL" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Note the skipped trial build
+        if: needs.scope.outputs.full != 'true'
+        run: |
+          printf '### Pack Apple 芯片试用包\n\n本次变更不涉及试用包，已跳过打包与上传（提交 `%s`）。\n' \
+            "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+
   browser:
     name: Browser / Chromium isolation
+    needs: scope
+    if: needs.scope.outputs.full == 'true' || needs.scope.outputs.browser == 'true'
     runs-on: macos-latest
     timeout-minutes: 15
     defaults:

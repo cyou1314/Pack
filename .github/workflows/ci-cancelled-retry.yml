@@ -1,0 +1,119 @@
+name: Pack CI cancelled retry
+
+# Re-runs Pack CI jobs that were cancelled while they were still queued and
+# never got a runner. A cancelled job is neither a pass nor a failure, so the
+# evidence for that commit stays incomplete until it actually runs.
+#
+# This workflow never re-runs code failures and never re-runs a job that had
+# already started (that is a timeout or a deliberate cancel, which needs a
+# human).
+#
+# The automatic trigger only works once this file is on the default branch,
+# because GitHub reads `workflow_run` workflows from there. Until then the
+# `workflow_dispatch` input is the supported way to use it.
+
+on:
+  workflow_run:
+    workflows: ["Pack CI"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Pack CI run id whose queued-cancelled jobs should be re-run"
+        required: true
+        type: string
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: pack-ci-cancelled-retry-${{ github.event.workflow_run.id || inputs.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  rerun:
+    name: Re-run queued-cancelled jobs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'cancelled'
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+      ATTEMPT: ${{ github.event.workflow_run.run_attempt || '1' }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha || '' }}
+      AUTOMATIC: ${{ github.event_name == 'workflow_run' }}
+      MAX_ATTEMPTS: "3"
+    steps:
+      - name: Re-run jobs that were cancelled before they ran
+        run: |
+          set -euo pipefail
+
+          mapfile -t rows < <(
+            gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" --paginate \
+              --jq '.jobs[] | [.id, .name, (if (.conclusion // "") == "" then "-" else .conclusion end), (if (.runner_name // "") == "" then "-" else .runner_name end), (.steps | length)] | @tsv'
+          )
+
+          code_failure=0
+          cancelled_queued=()
+          cancelled_started=()
+
+          for row in "${rows[@]}"; do
+            [ -n "$row" ] || continue
+            IFS=$'\t' read -r id name conclusion runner step_count <<< "$row"
+            case "$conclusion" in
+              failure)
+                code_failure=1
+                ;;
+              cancelled)
+                # A job that never reached a runner has no runner name and no
+                # steps. The "-" placeholder keeps the tab-separated fields
+                # from collapsing when bash reads them.
+                if [ "$runner" != "-" ] || [ "${step_count:-0}" != "0" ]; then
+                  cancelled_started+=("$id|$name")
+                else
+                  cancelled_queued+=("$id|$name")
+                fi
+                ;;
+            esac
+          done
+
+          note() {
+            printf '%s\n' "$1" | tee -a "$GITHUB_STEP_SUMMARY"
+          }
+
+          if [ "$code_failure" = 1 ]; then
+            note "Run $RUN_ID has a failed job: this is a code failure, so nothing is re-run."
+            exit 0
+          fi
+
+          if [ "${#cancelled_started[@]}" -gt 0 ]; then
+            note "Run $RUN_ID has a cancelled job that had already started: leaving it for a human."
+            exit 0
+          fi
+
+          if [ "${#cancelled_queued[@]}" -eq 0 ]; then
+            note "Run $RUN_ID has no queued-cancelled job to re-run."
+            exit 0
+          fi
+
+          if [ "$AUTOMATIC" = "true" ]; then
+            if [ "$ATTEMPT" -ge "$MAX_ATTEMPTS" ]; then
+              note "Run $RUN_ID is already at attempt $ATTEMPT; not re-running it again."
+              exit 0
+            fi
+            newer="$(gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&per_page=30" \
+              --jq "[.workflow_runs[] | select(.name == \"Pack CI\" and .id > $RUN_ID)] | length")"
+            if [ "$newer" != "0" ]; then
+              note "A newer Pack CI run already exists for $HEAD_SHA; not re-running $RUN_ID."
+              exit 0
+            fi
+          fi
+
+          for entry in "${cancelled_queued[@]}"; do
+            id="${entry%%|*}"
+            name="${entry#*|}"
+            note "Re-running queued-cancelled job: $name ($id)"
+            gh api --method POST --silent "repos/$REPO/actions/jobs/$id/rerun"
+          done
