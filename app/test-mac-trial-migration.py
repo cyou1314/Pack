@@ -45,7 +45,13 @@ async def verify_same_work(trial, workspace, original, message_id):
             readback = await trial["call"](owner, "collaboration_run_get", {
                 "task_id": step["task_id"], "room_id": original["room_id"],
             })
-            assert readback["run"] == original
+            # A successor may add snapshot fields. Every field the previous
+            # version returned must still match exactly, and a run created
+            # before the switch must stay disabled for explicit execution.
+            current = readback["run"]
+            added = {key: value for key, value in current.items() if key not in original}
+            assert {key: value for key, value in current.items() if key in original} == original
+            assert added == {"execution_enabled": False}, added
         receipt = await trial["call"](owner, "collaboration_extension_submissions", {
             "room_id": original["room_id"], "lookup_operation_id": OPERATION,
         })

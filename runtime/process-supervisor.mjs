@@ -20,6 +20,7 @@ export function runBoundedProcess(command, args = [], options = {}) {
     maxInputBytes = 8 * 1024 * 1024,
     cwd,
     env,
+    requireProcessGroupExit = false,
   } = options;
 
   if (typeof command !== 'string' || !command || !Array.isArray(args)
@@ -47,6 +48,7 @@ export function runBoundedProcess(command, args = [], options = {}) {
     try {
       child = spawn(command, args, {
         stdio: ['pipe', 'pipe', 'pipe'],
+        ...(requireProcessGroupExit ? { detached: true } : {}),
         windowsHide: true,
         ...(cwd ? { cwd } : {}),
         ...(env ? { env } : {}),
@@ -103,8 +105,25 @@ export function runBoundedProcess(command, args = [], options = {}) {
     child.stdin.on('error', error => {
       if (error.code !== 'EPIPE') terminate(codedError('driver_stdin_error'));
     });
-    child.once('error', error => finish(error));
+    child.once('error', error => {
+      if (requireProcessGroupExit && child.pid) {
+        terminate(codedError('driver_process_state_unknown'));
+        return;
+      }
+      finish(error);
+    });
     child.once('close', (code, signalCode) => {
+      if (requireProcessGroupExit && child.pid) {
+        // A successful signal-0 probe means that closing the leader and its
+        // pipes did not establish group quiescence. Never signal a group ID
+        // after the leader exits; it can have been reused.
+        try {
+          process.kill(-child.pid, 0);
+          return finish(codedError('driver_process_state_unknown'));
+        } catch (error) {
+          if (error.code !== 'ESRCH') return finish(codedError('driver_process_state_unknown'));
+        }
+      }
       if (failure) return finish(failure);
       if (signal?.aborted) return finish(codedError('driver_aborted'));
       finish(null, {
