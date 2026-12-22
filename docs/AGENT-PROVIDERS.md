@@ -4,7 +4,7 @@
 
 - ChatGPT / OpenAI API：独立 nativeAccount 与 officialAPI Profile。
 - Gemini / Gemini API：分别使用 gemini 与 gemini-api ID。原生模式由用户在服务商允许的界面自行登录 Google 账号；官方 API 模式使用 Google AI Studio / Gemini Developer API 的 API key，不以个人网页登录态替代 API 凭证。
-- 豆包 / 火山引擎 API：独立 Profile。
+- 豆包 / 火山引擎 API：独立 Profile。另有[豆包 CLI 单卡演练](external-agent/doubao-cli.md)，仅使用隔离 Hub 和模拟程序，真实 CLI 仍关闭。
 - Muse：保留现有 Engine。
 
 Google 文档：[Gemini Apps](https://support.google.com/gemini/answer/13275745)、[Gemini 记忆](https://support.google.com/gemini/answer/16598469)、[Gemini API](https://ai.google.dev/gemini-api/docs)。个人历史、Gems、工具及关联应用的能力由服务商及账号资格决定，不承诺第三方自动化或 API 可访问这些能力。不得绕过登录、账号安全检查或访问限制。
