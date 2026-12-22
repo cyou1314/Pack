@@ -5,6 +5,7 @@ init 应补出 access_mode 列、存量成员读作 full 且行为不变、新�
 自带双服务（18795 旧 / 18796 新）、自清理。"""
 import asyncio, json, os, shutil, socket, sqlite3, subprocess, sys, time
 import urllib.request, urllib.error
+from stage56_candidate_inputs import copy_candidate_modules
 sys.path.insert(0, ".")
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
@@ -24,32 +25,36 @@ def note(name, ok, extra=""):
     print(("PASS " if ok else "FAIL ") + name + (f"  {extra}" if extra else ""), flush=True)
 
 
-def wait_port(port, timeout=30):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=2):
-                return True
-        except OSError:
-            time.sleep(0.3)
-    return False
-
-
 def start_server(cwd, port):
-    log = open(os.path.join(cwd, "server.log"), "w")
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", port))
     env = dict(os.environ, PACK_HUB_PORT=str(port))
-    p = subprocess.Popen([VENV_PY, "hub.py", "serve"], cwd=cwd, env=env,
-                         stdout=log, stderr=subprocess.STDOUT)
-    assert wait_port(port), f"server on {port} did not start"
-    return p
+    with open(os.path.join(cwd, "server.log"), "w") as log:
+        p = subprocess.Popen([VENV_PY, "hub.py", "serve"], cwd=cwd, env=env,
+                             stdout=log, stderr=subprocess.STDOUT)
+    try:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and p.poll() is None:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=2):
+                    if p.poll() is None:
+                        return p
+            except OSError:
+                time.sleep(0.3)
+        raise RuntimeError(f"server on {port} did not start")
+    except BaseException:
+        stop_server(p)
+        raise
 
 
 def stop_server(p):
-    p.terminate()
+    if p.poll() is None:
+        p.terminate()
     try:
         p.wait(timeout=10)
-    except Exception:
+    except subprocess.TimeoutExpired:
         p.kill()
+        p.wait()
 
 
 def client(port, tok):
@@ -112,7 +117,7 @@ async def main():
     finally:
         stop_server(p)
     # 2. 旧库交给 staging56：init 迁移 + 起服务
-    shutil.copy(os.path.join(HERE, "hub.py"), os.path.join(NEW, "hub.py"))
+    copy_candidate_modules(HERE, NEW)
     for suf in ("", "-wal", "-shm"):
         src = os.path.join(OLD, "pack.db" + suf)
         if os.path.exists(src):

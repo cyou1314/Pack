@@ -1,0 +1,133 @@
+name: Pack integrated native acceptance (once)
+on: [create]
+permissions:
+  contents: read
+
+jobs:
+  native:
+    if: github.repository == 'cyou1314/Pack' && github.event.ref_type == 'branch' && github.ref == 'refs/heads/draft/pack-native-0026f5b-once' && github.run_attempt == 1
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Check exact source, Xcode, and run isolated XCTest
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT:$(uname -s):$(uname -m)" = github-hosted:Darwin:arm64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = cbe5edf7c864febc30f903ec2a7387fdf0f8a386
+          scratch="$(mktemp -d "$RUNNER_TEMP/pack-0026f5b.XXXXXXXX")"
+          trap 'rm -rf "$scratch"' EXIT
+          export GIT_INDEX_FILE="$scratch/content-index"
+          git read-tree HEAD
+          git update-index --force-remove -- .github/workflows/pack-native-0026f5b-once.yml
+          tree="$(git write-tree)"
+          unset GIT_INDEX_FILE
+          test "$tree" = 0026f5b63e34b289e6c729b24ec10f4a193f6289
+          git diff --quiet HEAD --
+          printf 'PACK_CONTENT=%s HEAD=%s HOST=Darwin:arm64\n' "$tree" "$GITHUB_SHA"
+          /usr/bin/xcodebuild -version
+          /usr/bin/xcrun --sdk macosx --show-sdk-version
+          /usr/bin/xcrun swift --version
+          python="$(command -v python3)"
+          "$python" -I -B - "$scratch" "$PWD/app" "$(/usr/bin/xcrun --find xctest)" <<'PY'
+          import json
+          import re
+          import socket
+          import subprocess
+          import sys
+          from collections import Counter
+          from pathlib import Path
+
+          root, package, xctest = map(Path, sys.argv[1:])
+          groups = json.loads(r'''{"debug":{"AgentCodexMentionDispatchTests":["testDefaultOffSendRetainsReservedDraftWithoutFallback","testDisablingCancelsPreparedReplyAndPreservesDraft","testDismissalOfOlderSheetDoesNotCancelCurrentReview","testFixtureOptInRequiresLaunchedSessionLoopbackAndPrivateMarker","testLaunchFlagCannotEnableSimulationOutsideTrial","testOnlyLeadingExplicitRecipientIsReserved","testPersistedArchiveFenceStopsMentionBeforeDispatch","testPreparationFailureIsObservableWithoutLosingDraft","testReadySheetCannotPublishAfterChangingRooms","testRoomSwitchWhileReplyPendingDropsLateReply","testSendDraftDispatchesOnceAndPublishesOnlyAfterReview","testSheetKeepsDifferentOutcomesAndNeverRetries"],"AgentCodexRoomTextRouteTests":["testDisabledWithoutInjectedRunner","testOwnedFixtureRepliesOnlyToReviewedOriginalRoom","testRoomChangeCancellationAndNonCodexBindingDoNotPublish"],"AgentLocalAccountCheckTests":["testCancelRetiresProbeAndDeadlineBeforeLateCallbackAndAllowsNewSelection","testCancelledCallbacksCannotOverwriteNewSelection","testCodexReportIsNotNamedIdentityAndAPIModeCannotUseProbe","testCurrentCallbackCannotEchoDifferentProviderOrReportCrossProviderEvidence","testExplicitTapAndDoubleTapUseExistingProfileExactlyOnce","testNoDefaultProbeOrWebFallback","testObservationExpiresEvenIfTimerDeliveryIsDelayed","testProfileReplacedOrRemovedInvalidatesPendingAndCompletedEvidence","testReceiptAtDeadlineIsRejectedBeforeTheWatchdogFires","testSynchronousFinishClosesHandleAndRequiresCurrentReceiptForRecheck","testTimeoutClosesExactlyOnceEvenWhenCloseInvokesItsOwnCallback"],"NativeDoubaoAccountDetectionTests":["testBindsExistingNativeDoubaoProfileOnly","testCancelAndNewObservationDoNotAcceptAStaleDecision","testConsentNeverMeansAnAccountIsVerifiedOrEnablesDispatch","testExactPathAndHashMustMatchEvenForARecognizedVersion","testNotFoundRejectedAndUnpinnedNeverOfferAConnection","testOnlyReviewedVersionMayOfferUserDecision","testRejectsUnsafeOrNoncanonicalPinSyntax"],"CodexAccountStatusReceiptTests":["testRecognizesOnlyFiniteStatusOutputs","testRejectsIdentityFreeFormAndUnrecognizedReadinessClaims","testRejectsWrongVersionMultilineOverflowAndByteMutations"],"PackTrialLaunchTests":["testCandidateRequiresAnOwnedPrivateMatchingWorkspace","testOrdinaryAppKeepsItsOriginalCredentialService","testTrialCredentialsCannotLeaveTheExpectedLoopbackHub","testTrialPreferencesStayScopedAcrossWorkspacesAndReopen","testTwoTrialWorkspacesHaveSeparateCredentialNamespaces"],"AgentCodexTaskProtocolTests":["testApprovalAndUnknownRequestsCannotGrantPermissions","testCancelAndAccountUpdateDiscardLateReplyAndRevokePreview","testChangedThreadConfigurationAndBooleanRequestIDPreventTurnStart","testConnectionAndTurnOwnershipAndDeadline","testDisconnectBeforeTurnAcknowledgmentIsUnknownAndDoesNotRetry","testExplicitAuthorizationAndConfirmedReviewAreSingleUse","testProviderFailureAndUnexpectedToolNeverProducePreview","testRoomWorkspaceAndConnectionChangeRevoke","testVerifiedRoomAndRunningStepAreRequired"],"AgentCollaborationCodexFixtureTests":["testChangedRoomAndDismissalDiscardReview","testMissingFixtureScopePreventsSelectionAndExecution","testUncertainSimulatedPublicationDoesNotRetry","testUserSelectionExecutionPreviewAndSingleOriginalRoomConfirmation"],"AgentLongTaskPresentationTests":["testDistinguishesRunningWaitingAndApproval","testDoesNotEquateUnknownOrOmittedWithDelivered","testFinishedStatusNeedsACurrentCheckOfEveryResult","testFinishedStatusWording","testOnlyAnUnreadableResultAsksForADeliveryRecheck","testSelectionGateKeepsOutcomesFromAnotherTaskOrGeneration"],"AgentLongTaskQueueTests":["testBudgetPausesBeforeDispatchAndSameTaskResumesAfterExplicitIncrease","testDeletedResultIsNotCountedAsSavedAndBlocksCompleteExportUntilRestored","testDeliveryFinishesWithoutSkippingAndRetainsUnconfirmedHoldAcrossReopen","testDeliverySeparatesCancellationFromForeignCheckpointWithoutDispatch","testDeliveryWithNoResultsDoesNotTreatRejectionAsPaymentOrSuccess","testFiftyItemsOverEightSimulatedHoursResumeAfterOfflineAndReopen","testFinishedStatusFollowsTheSheetTheQueueReturns","testImportedPaidQueueCannotResumeEvenWithCredentialsOrAnEmptyCheckpoint","testPackagedUncertainDispatchCopy","testPauseDrainsCurrentItemAndStaysPausedAcrossReopen","testPortableJournalJob","testPreDispatchKeychainBackoffSurvivesReopen","testReplacedResultBodyFailsIntegrityAndIsNotCountedAsSaved","testSavedResponseRepairsMissingCheckpointWhileOfflineAndExpiryNeedsApproval","testUncertainDispatchIsNeverRepeatedAndCanBeListedAsMissing"],"WorkspaceAuthorityDispatchTests":["testActualQueueUsesSingleStagedEgressAndReopenCannotPromoteUnknown"]},"release":{"AgentCodexMentionReleaseTests":["testLeadingCodexMentionReachesOrdinarySendGateInRelease"]}}''')
+          home, temp = root / "home", root / "tmp"
+          home.mkdir(mode=0o700)
+          temp.mkdir(mode=0o700)
+          env = {"HOME": str(home), "CFFIXED_USER_HOME": str(home), "TMPDIR": str(temp),
+                 "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_CTYPE": "UTF-8"}
+          fence = ["/usr/bin/sandbox-exec", "-p", "(version 1) (allow default) (deny network*)"]
+          witness = """import errno, socket, sys
+          family, host, port = int(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+          try:
+              with socket.socket(family) as s:
+                  s.settimeout(2)
+                  s.connect((host, port))
+          except OSError as failure:
+              if failure.errno not in {errno.EPERM, errno.EACCES}:
+                  raise
+          else:
+              raise RuntimeError("network unexpectedly permitted")
+          """
+          for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+              with socket.socket(family) as listener:
+                  listener.bind((host, 0))
+                  listener.listen()
+                  port = listener.getsockname()[1]
+                  with socket.socket(family) as control:
+                      control.settimeout(2)
+                      control.connect((host, port))
+                      accepted, _ = listener.accept()
+                      accepted.close()
+                  subprocess.run([*fence, sys.executable, "-I", "-B", "-c", witness,
+                                  str(int(family)), host, str(port)], check=True, cwd=root,
+                                 env=env, timeout=10)
+          print("PACK_XCTEST_NETWORK_DENIED IPv4 IPv6", flush=True)
+
+          packaged = "PackCoreTests.AgentLongTaskQueueTests/testPackagedUncertainDispatchCopy"
+          totals = Counter()
+          for config, suites in groups.items():
+              build = root / config
+              swift = ["/usr/bin/xcrun", "swift"]
+              args = ["--package-path", str(package), "-c", config, "--scratch-path", str(build)]
+              # There are no third-party package dependencies in the pinned Package.swift.
+              subprocess.run([*swift, "build", *args, "--build-tests"],
+                             check=True, cwd=root, env=env, timeout=900)
+              bin_path = subprocess.check_output([*swift, "build", *args, "--show-bin-path"],
+                                                 text=True, cwd=root, env=env, timeout=60).strip()
+              bundle = Path(bin_path) / "PackAppPackageTests.xctest"
+              if not bundle.is_dir():
+                  raise SystemExit(f"Missing XCTest bundle for {config}")
+              expected = {f"PackCoreTests.{suite}/{case}" for suite, cases in suites.items() for case in cases}
+              discovery = subprocess.check_output([*fence, *swift, "test", "list", *args, "--skip-build"],
+                                                  text=True, cwd=root, env=env, timeout=120)
+              prefixes = tuple(f"PackCoreTests.{suite}/" for suite in suites)
+              names = [line.strip() for line in discovery.splitlines() if line.strip().startswith(prefixes)]
+              if set(names) != expected or len(names) != len(expected):
+                  raise SystemExit(f"Discovery mismatch for {config}: missing={sorted(expected-set(names))}, extra={sorted(set(names)-expected)}")
+              selected = expected - {packaged}
+              if config == "debug":
+                  if packaged not in expected:
+                      raise SystemExit("Expected packaged case missing from discovery")
+                  print(f"PACK_DEFERRED_CASE={packaged} reason=two-packaged-workspaces", flush=True)
+              print(f"PACK_DISCOVERY config={config} discovered={len(names)} selected={len(selected)}", flush=True)
+              totals["discovered"] += len(selected)
+              for selector in sorted(selected):
+                  suite, case = selector.split("/")
+                  run = subprocess.run([*fence, str(xctest), "-XCTest", selector, str(bundle)],
+                                       env=env, cwd=root, capture_output=True, text=True,
+                                       errors="replace", timeout=120)
+                  log = run.stdout + "\n" + run.stderr
+                  outcomes = re.findall(r"(?m)^Test Case '-\[([^ ]+) ([^]]+)\]' (started\.|passed \([^\n]+\)\.|failed\b[^\n]*|skipped\b[^\n]*)$", log)
+                  counts = re.findall(r"(?m)^\s*Executed (\d+) tests?, with (?:(\d+) tests? skipped and )?(\d+) failures? \(\d+ unexpected\)", log)
+                  case_started = outcomes.count((suite, case, "started."))
+                  case_passed = sum(name == suite and method == case and result.startswith("passed (")
+                                    for name, method, result in outcomes)
+                  valid = (run.returncode == 0 and len(outcomes) == 2 and case_started == case_passed == 1
+                           and len(counts) == 2
+                           and all((int(n), int(s or 0), int(f)) == (1, 0, 0) for n, s, f in counts))
+                  if not valid:
+                      print(f"PACK_NATIVE_REJECT config={config} case={selector} exit={run.returncode} summaries={counts} starts={case_started} passes={case_passed}", flush=True)
+                      raise SystemExit("Missing, failed, skipped or repeated XCTest")
+                  print(f"PACK_NATIVE_CASE config={config} case={selector} executed=1 passed=1 failed=0 skipped=0", flush=True)
+                  totals["passed"] += 1
+              if len(selected) != {"debug": 75, "release": 1}[config]:
+                  raise SystemExit(f"Unexpected matrix size for {config}")
+          if totals != Counter(discovered=76, passed=76):
+              raise SystemExit(f"Unexpected totals: {totals}")
+          print("PACK_NATIVE_TOTAL discovered=76 executed=76 passed=76 failed=0 skipped=0; packaged_deferred=1")
+          PY

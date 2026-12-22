@@ -27,7 +27,7 @@ start_server; run test_skills.py; stop_server
 # B: S1 复检套件 45
 start_server; run test_review.py; stop_server
 # C: staging14 功能 78（functional+more）+ 并发 C 系列
-start_server; run test_functional.py; run test_more.py; run test_concurrency.py; stop_server
+start_server; run test_functional.py; PACK_STAGING15_HUB_PID="$SRV" run test_more.py; run test_concurrency.py; stop_server
 # D: 本轮专测
 start_server; run test_decision_kind.py; stop_server
 echo "ALL DONE" >> $OUT

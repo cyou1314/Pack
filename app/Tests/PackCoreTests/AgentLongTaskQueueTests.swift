@@ -685,4 +685,250 @@ final class AgentLongTaskQueueTests: XCTestCase {
         XCTAssertEqual(later.count, 2)
         XCTAssertFalse(later.contains { $0.contains("SYNTHETIC-ITEM-01") })
     }
+
+    private func resultFile(_ root: URL, _ step: UUID) -> URL {
+        root.appendingPathComponent("ExecutionResults", isDirectory: true)
+            .appendingPathComponent(step.uuidString.lowercased() + ".json")
+    }
+
+    /// The result store only reads private, owner-owned regular files.
+    private func writeResult(_ data: Data, to url: URL) throws {
+        if FileManager.default.fileExists(atPath: url.path) {
+            try FileManager.default.removeItem(at: url)
+        }
+        guard FileManager.default.createFile(atPath: url.path, contents: data,
+                                             attributes: [.posixPermissions: 0o600]) else {
+            throw AgentLongTaskError.storage
+        }
+    }
+
+    /// Result integrity: a completed step counts as saved only while its
+    /// stored body still reads back and verifies for this task. Deleting one
+    /// synthetic result downgrades that item alone, refuses a complete export
+    /// and recovers once the original bytes return — without any new
+    /// dispatch, charge or write to the original records.
+    func testDeletedResultIsNotCountedAsSavedAndBlocksCompleteExportUntilRestored() async throws {
+        let fixture = try await fixture()
+        let queue = try fixture.workspace().queue
+        await queue.restore()
+        let id = try await queue.approve(fixture.review(queue, count: 2))
+        await queue.setOnline(true)
+        await queue.waitForWorker()
+
+        // A. Two intact results: saved 2/2 and a normal export.
+        let intact = try await queue.delivery(id)
+        XCTAssertEqual(intact.items.map(\.evidence), [.saved, .saved])
+        XCTAssertEqual(intact.summary, "已保存 2 / 2")
+        XCTAssertTrue(intact.next.contains("全部结果已记录"))
+        let complete = try await queue.report(id)
+        XCTAssertTrue(complete.contains("## 1. Source-01.md\n\nResult 1"))
+        XCTAssertTrue(complete.contains("## 2. Source-02.md\n\nResult 2"))
+        XCTAssertFalse(complete.contains("## 缺项"))
+
+        let first = intact.items[0].id
+        let second = intact.items[1].id
+        let firstFile = resultFile(fixture.root, first)
+        let secondFile = resultFile(fixture.root, second)
+        let originalSecond = try Data(contentsOf: secondFile)
+        let firstBytes = try Data(contentsOf: firstFile)
+        let journal = fixture.root.appendingPathComponent("agent-execution-journal.json")
+        let jobFile = fixture.root.appendingPathComponent("LongTasks", isDirectory: true)
+            .appendingPathComponent(id.uuidString.lowercased() + ".json")
+        let ledger = fixture.root.appendingPathComponent("agent-cost-ledger.json")
+        let journalBytes = try Data(contentsOf: journal)
+        let jobBytes = try Data(contentsOf: jobFile)
+        let ledgerBytes = try Data(contentsOf: ledger)
+        let costsBefore = await queue.costs(jobID: id)
+        let callsBefore = await fixture.provider.calls
+        let readsBefore = await fixture.secrets.readCount
+        XCTAssertEqual(callsBefore.count, 2)
+
+        // B. Delete one synthetic result: a live re-read already sees it, and
+        // the same judgement must survive a restart and a fresh read.
+        try FileManager.default.removeItem(at: secondFile)
+        let live = try await queue.delivery(id)
+        XCTAssertEqual(live.items.map(\.evidence), [.saved, .resultUnavailable])
+        let reopened = try fixture.workspace().queue
+        await reopened.restore()
+        await reopened.setOnline(true)
+        await reopened.waitForWorker()
+        let deleted = try await reopened.delivery(id)
+        XCTAssertEqual(deleted.items.map(\.evidence), [.saved, .resultUnavailable])
+        XCTAssertEqual(deleted.summary, "已保存 1 / 2 · 成果缺失 1")
+        XCTAssertFalse(deleted.next.contains("全部结果已记录"))
+        XCTAssertTrue(deleted.next.contains("第 2 项") && deleted.next.contains("成果缺失或损坏"))
+        XCTAssertTrue(deleted.items[1].detail.contains("成果缺失或损坏"))
+        XCTAssertEqual(deleted.snapshot.completed, 2) // The queue record itself is untouched.
+
+        // D. The intact result stays independently viewable.
+        let readable = try await reopened.result(jobID: id, stepID: first)
+        XCTAssertEqual(readable.text, "Result 1")
+        do {
+            _ = try await reopened.result(jobID: id, stepID: second)
+            XCTFail("A deleted result must not be readable")
+        } catch AgentLongTaskError.checkpointUnavailable {}
+
+        // E. A missing result refuses the complete report.
+        do {
+            _ = try await reopened.report(id)
+            XCTFail("A missing result must block the complete report")
+        } catch AgentLongTaskError.checkpointUnavailable {}
+
+        // F. Restore the original synthetic bytes.
+        try writeResult(originalSecond, to: secondFile)
+        let repaired = try fixture.workspace().queue
+        await repaired.restore()
+        await repaired.setOnline(true)
+        await repaired.waitForWorker()
+        let restored = try await repaired.delivery(id)
+        XCTAssertEqual(restored.items.map(\.evidence), [.saved, .saved])
+        XCTAssertEqual(restored.summary, "已保存 2 / 2")
+        XCTAssertTrue(restored.next.contains("全部结果已记录"))
+        let repairedReport = try await repaired.report(id)
+        XCTAssertEqual(repairedReport, complete)
+        XCTAssertEqual(try Data(contentsOf: secondFile), originalSecond) // Never rewritten by a read.
+
+        // G. No new call, credential read, charge or record write happened.
+        let callsAfter = await fixture.provider.calls
+        let readsAfter = await fixture.secrets.readCount
+        let costsAfter = await repaired.costs(jobID: id)
+        XCTAssertEqual(callsAfter, callsBefore)
+        XCTAssertEqual(readsAfter, readsBefore)
+        XCTAssertEqual(costsAfter.sorted { $0.executionID.uuidString < $1.executionID.uuidString },
+                       costsBefore.sorted { $0.executionID.uuidString < $1.executionID.uuidString })
+        XCTAssertEqual(try Data(contentsOf: journal), journalBytes)
+        XCTAssertEqual(try Data(contentsOf: jobFile), jobBytes)
+        XCTAssertEqual(try Data(contentsOf: ledger), ledgerBytes)
+        XCTAssertEqual(try Data(contentsOf: firstFile), firstBytes)
+    }
+
+    /// A replaced or corrupt body fails the existing integrity check, so the
+    /// item is not counted as saved, the intact sibling stays viewable and a
+    /// complete export is refused until the original bytes are back.
+    func testReplacedResultBodyFailsIntegrityAndIsNotCountedAsSaved() async throws {
+        let fixture = try await fixture()
+        let queue = try fixture.workspace().queue
+        await queue.restore()
+        let id = try await queue.approve(fixture.review(queue, count: 2))
+        await queue.setOnline(true)
+        await queue.waitForWorker()
+        let intact = try await queue.delivery(id)
+        XCTAssertEqual(intact.summary, "已保存 2 / 2")
+        let complete = try await queue.report(id)
+
+        let first = intact.items[0].id
+        let second = intact.items[1].id
+        let firstFile = resultFile(fixture.root, first)
+        let secondFile = resultFile(fixture.root, second)
+        let originalSecond = try Data(contentsOf: secondFile)
+        let stored = try JSONDecoder().decode(AgentExecutionStoredResponse.self, from: originalSecond)
+        let firstBytes = try Data(contentsOf: firstFile)
+        let journal = fixture.root.appendingPathComponent("agent-execution-journal.json")
+        let jobFile = fixture.root.appendingPathComponent("LongTasks", isDirectory: true)
+            .appendingPathComponent(id.uuidString.lowercased() + ".json")
+        let ledger = fixture.root.appendingPathComponent("agent-cost-ledger.json")
+        let journalBytes = try Data(contentsOf: journal)
+        let jobBytes = try Data(contentsOf: jobFile)
+        let ledgerBytes = try Data(contentsOf: ledger)
+        let costsBefore = await queue.costs(jobID: id)
+        let callsBefore = await fixture.provider.calls
+        let readsBefore = await fixture.secrets.readCount
+        XCTAssertEqual(callsBefore.count, 2)
+
+        // C. Same shape and identifiers, different body text.
+        let tampered = try JSONEncoder().encode(AgentExecutionStoredResponse(
+            providerID: stored.providerID, modelID: stored.modelID, text: "TAMPERED RESULT",
+            inputTokens: stored.inputTokens, outputTokens: stored.outputTokens,
+            requestID: stored.requestID, reportedModelID: stored.reportedModelID))
+        try writeResult(tampered, to: secondFile)
+        let reopened = try fixture.workspace().queue
+        await reopened.restore()
+        await reopened.setOnline(true)
+        await reopened.waitForWorker()
+        let replaced = try await reopened.delivery(id)
+        XCTAssertEqual(replaced.items.map(\.evidence), [.saved, .resultUnavailable])
+        XCTAssertEqual(replaced.summary, "已保存 1 / 2 · 成果缺失 1")
+        XCTAssertFalse(replaced.next.contains("全部结果已记录"))
+        XCTAssertTrue(replaced.items[1].detail.contains("成果缺失或损坏"))
+
+        // D. The other result is still viewable on its own.
+        let readable = try await reopened.result(jobID: id, stepID: first)
+        XCTAssertEqual(readable.text, "Result 1")
+        do {
+            _ = try await reopened.result(jobID: id, stepID: second)
+            XCTFail("A replaced result must not be readable")
+        } catch AgentLongTaskError.checkpointUnavailable {}
+
+        // E. No complete export while a result fails verification.
+        do {
+            _ = try await reopened.report(id)
+            XCTFail("A replaced result must block the complete report")
+        } catch AgentLongTaskError.checkpointUnavailable {}
+
+        // Truncated bytes are equally not a saved result.
+        try writeResult(Data("{\"text\":".utf8), to: secondFile)
+        let corrupt = try await reopened.delivery(id)
+        XCTAssertEqual(corrupt.items.map(\.evidence), [.saved, .resultUnavailable])
+        XCTAssertEqual(corrupt.summary, "已保存 1 / 2 · 成果缺失 1")
+        do {
+            _ = try await reopened.report(id)
+            XCTFail("A corrupt result must block the complete report")
+        } catch AgentLongTaskError.checkpointUnavailable {}
+
+        // F. The original synthetic bytes restore the complete state.
+        try writeResult(originalSecond, to: secondFile)
+        let repaired = try fixture.workspace().queue
+        await repaired.restore()
+        await repaired.setOnline(true)
+        await repaired.waitForWorker()
+        let restored = try await repaired.delivery(id)
+        XCTAssertEqual(restored.items.map(\.evidence), [.saved, .saved])
+        XCTAssertEqual(restored.summary, "已保存 2 / 2")
+        let repairedReport = try await repaired.report(id)
+        XCTAssertEqual(repairedReport, complete)
+        XCTAssertEqual(try Data(contentsOf: secondFile), originalSecond) // Never rewritten by a read.
+
+        // G. No new call, credential read, charge or record write happened.
+        let callsAfter = await fixture.provider.calls
+        let readsAfter = await fixture.secrets.readCount
+        let costsAfter = await repaired.costs(jobID: id)
+        XCTAssertEqual(callsAfter, callsBefore)
+        XCTAssertEqual(readsAfter, readsBefore)
+        XCTAssertEqual(costsAfter.sorted { $0.executionID.uuidString < $1.executionID.uuidString },
+                       costsBefore.sorted { $0.executionID.uuidString < $1.executionID.uuidString })
+        XCTAssertEqual(try Data(contentsOf: journal), journalBytes)
+        XCTAssertEqual(try Data(contentsOf: jobFile), jobBytes)
+        XCTAssertEqual(try Data(contentsOf: ledger), ledgerBytes)
+        XCTAssertEqual(try Data(contentsOf: firstFile), firstBytes)
+    }
+
+    /// The finished wording follows the sheet the queue really returns: only a
+    /// current sheet in which every item is verified may be shown as
+    /// completed, and an unchecked task or a missing result never may.
+    func testFinishedStatusFollowsTheSheetTheQueueReturns() async throws {
+        let fixture = try await fixture()
+        let queue = try fixture.workspace().queue
+        await queue.restore()
+        let id = try await queue.approve(fixture.review(queue, count: 2))
+        await queue.setOnline(true)
+        await queue.waitForWorker()
+
+        let job = try await snapshot(queue)
+        XCTAssertEqual(job.id, id)
+        // 未核对：nothing has been read for this task yet.
+        XCTAssertEqual(job.finishedStatus(sheet: nil), .resultsNeedCheck)
+        let intact = try await queue.delivery(id)
+        XCTAssertEqual(intact.items.map(\.evidence), [.saved, .saved])
+        // 正常：a current sheet in which every result is verified.
+        XCTAssertEqual(job.finishedStatus(sheet: intact), .verified)
+
+        // 缺失：one stored result is gone, so the same task stops being
+        // verified as soon as the sheet has been read again.
+        try FileManager.default.removeItem(at: resultFile(fixture.root, intact.items[1].id))
+        let missing = try await queue.delivery(id)
+        XCTAssertEqual(missing.items.map(\.evidence), [.saved, .resultUnavailable])
+        XCTAssertEqual(job.finishedStatus(sheet: missing), .resultsNeedCheck)
+        // The queue record itself is untouched: only the wording differs.
+        XCTAssertEqual(job.completed, job.items.count)
+    }
 }

@@ -610,7 +610,20 @@ struct AgentCollaborationSheet: View {
         }
     }
 
+    @ViewBuilder
     var body: some View {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains(AgentCollaborationCodexFixture.flag) {
+            AgentCollaborationCodexFixtureView(state: state, room: model.target)
+        } else {
+            normalBody
+        }
+        #else
+        normalBody
+        #endif
+    }
+
+    private var normalBody: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("Agent 协作").font(.headline)

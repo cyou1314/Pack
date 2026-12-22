@@ -19,6 +19,13 @@ public struct AgentReplyPublication: Identifiable, Equatable, Sendable {
             model: profile.mode == .officialAPI ? actualModelID : nil, reply: reply)
     }
 
+    #if DEBUG
+    package init(codexFixtureReply: String, model: String) throws {
+        try self.init(label: "Codex 协作合成", provider: "codex", mode: "本机模拟",
+                      model: model, reply: codexFixtureReply)
+    }
+    #endif
+
     /// Use the recorded provider/model and stable step key, not a mutable
     /// display name, account label or credential from a current profile.
     package init(collaborationStepKey: String, response: AgentExecutionStoredResponse,

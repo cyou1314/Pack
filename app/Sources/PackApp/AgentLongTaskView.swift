@@ -64,6 +64,13 @@ struct AgentLongTaskView: View {
     @State private var jobs: [AgentLongTaskSnapshot] = []
     @State private var selection: UUID?
     @State private var delivery: AgentLongTaskDelivery?
+    // Which task the interface shows and how often the selection changed.
+    // Every asynchronous operation captures this when it starts, so an
+    // outcome from another task or from before a switch never lands here.
+    @State private var selectionGate = AgentLongTaskSelectionGate()
+    // The context of the export whose save panel is open, so its failure
+    // message belongs to the task the export was started for.
+    @State private var exportContext: AgentLongTaskOperationContext?
     @State private var showCreate = false
     @State private var error = ""
     @State private var newBudget = ""
@@ -122,7 +129,10 @@ struct AgentLongTaskView: View {
                     List(jobs, selection: $selection) { job in
                         VStack(alignment: .leading, spacing: 4) {
                             Text(job.title).lineLimit(1)
-                            Text(status(job)).font(.caption).foregroundStyle(.secondary)
+                            // No row reads the disk on its own: it only uses
+                            // the sheet already loaded for the selected task.
+                            Text(status(job, sheet: sheet(for: job)))
+                                .font(.caption).foregroundStyle(.secondary)
                         }
                         .tag(job.id)
                     }
@@ -145,7 +155,8 @@ struct AgentLongTaskView: View {
                 if selection == nil { selection = jobs.first?.id }
             }
         }
-        .onChange(of: selection) { _, _ in
+        .onChange(of: selection) { _, newValue in
+            selectionGate.select(newValue)
             newBudget = ""
             confirmation = nil
             error = ""
@@ -182,15 +193,39 @@ struct AgentLongTaskView: View {
         }
         .fileExporter(isPresented: $showExport, document: report,
                       contentType: AgentLongTaskReportDocument.type, defaultFilename: "Pack-任务交付单.md") { result in
-            if case .failure = result { error = "交付单导出失败。请检查保存位置后重试。" }
+            if case .failure = result, let context = exportContext, selectionGate.accepts(context) {
+                error = "交付单导出失败。请检查保存位置后重试。"
+            }
+        }
+    }
+
+    /// The loaded sheet only counts for the exact snapshot it was read for.
+    private func sheet(for job: AgentLongTaskSnapshot) -> AgentLongTaskDelivery? {
+        delivery?.snapshot == job ? delivery : nil
+    }
+
+    /// Re-reads the delivery state of `jobID` after a result turned out to be
+    /// missing, corrupt or unreadable. It replaces the sheet on screen only
+    /// while the task and the selection generation that asked for it are
+    /// still current, and it never retries the failed operation.
+    @MainActor
+    private func reloadDelivery(_ jobID: UUID, queue: AgentLongTaskQueue) async {
+        let context = selectionGate.context(for: jobID)
+        do {
+            let sheet = try await queue.delivery(jobID)
+            guard selectionGate.accepts(context) else { return }
+            delivery = sheet
+        } catch {
+            guard selectionGate.accepts(context) else { return }
+            delivery = nil // Nothing could be checked: show the task unchecked.
         }
     }
 
     private func detail(_ job: AgentLongTaskSnapshot, queue: AgentLongTaskQueue) -> some View {
-        let sheet = delivery?.snapshot == job ? delivery : nil
+        let sheet = sheet(for: job)
         return VStack(alignment: .leading, spacing: 10) {
             Text(job.title).font(.title2).lineLimit(2)
-            Text(job.profileName + " · " + status(job)).foregroundStyle(.secondary)
+            Text(job.profileName + " · " + status(job, sheet: sheet)).foregroundStyle(.secondary)
             ProgressView(value: Double(job.completed), total: Double(job.items.count))
                 .accessibilityLabel("已完成 \(job.completed) 项，共 \(job.items.count) 项")
             if let sheet {
@@ -205,15 +240,15 @@ struct AgentLongTaskView: View {
             controls(job, queue: queue)
             if let sheet {
                 List(sheet.items) { item in
-                    deliveryRow(item, jobID: job.id, queue: queue)
+                    deliveryRow(item, job: job, sheet: sheet, queue: queue)
                 }
             }
         }
         .padding(.leading, 12)
     }
 
-    private func deliveryRow(_ item: AgentLongTaskDelivery.Item, jobID: UUID,
-                             queue: AgentLongTaskQueue) -> some View {
+    private func deliveryRow(_ item: AgentLongTaskDelivery.Item, job: AgentLongTaskSnapshot,
+                             sheet: AgentLongTaskDelivery, queue: AgentLongTaskQueue) -> some View {
         HStack {
             VStack(alignment: .leading, spacing: 3) {
                 Text("\(item.number). \(item.source)").lineLimit(2)
@@ -223,11 +258,14 @@ struct AgentLongTaskView: View {
             Spacer()
             if item.state == .completed {
                 Button("查看结果") {
-                    run {
-                        let result = try await queue.result(jobID: jobID, stepID: item.id)
-                        guard selection == jobID else { return }
+                    let context = selectionGate.context(for: job.id)
+                    run({
+                        let result = try await queue.result(jobID: job.id, stepID: item.id)
+                        guard selectionGate.accepts(context) else { return }
                         preview = .init(id: item.id, source: item.source, text: result.text)
-                    }
+                    }, describe: { failure in
+                        Self.describe(failure, item: item, sheet: sheet)
+                    }, context: context, recheck: { await reloadDelivery(job.id, queue: queue) })
                 }
             } else if item.evidence == .active {
                 ProgressView().controlSize(.small).accessibilityLabel("处理中")
@@ -242,12 +280,15 @@ struct AgentLongTaskView: View {
                     switch job.phase {
                     case .queued:
                         Button(job.inFlight == nil ? "暂停" : "完成当前项后暂停") {
-                            run { try await queue.pause(job.id) }
+                            run({ try await queue.pause(job.id) }, context: selectionGate.context(for: job.id))
                         }
                     case .paused, .blocked, .expired:
                         Button(job.deadline <= Date() ? "续期…" : "继续") {
                             if job.deadline <= Date() { confirmation = .renew }
-                            else { run { try await queue.resume(job.id) } }
+                            else {
+                                run({ try await queue.resume(job.id) },
+                                    context: selectionGate.context(for: job.id))
+                            }
                         }
                         .disabled(job.inFlight != nil)
                     case .budget:
@@ -266,12 +307,17 @@ struct AgentLongTaskView: View {
                 }
                 Spacer()
                 Button("导出交付单…") {
-                    run {
+                    let context = selectionGate.context(for: job.id)
+                    let started = sheet(for: job)
+                    run({
                         let text = try await queue.report(job.id)
-                        guard selection == job.id else { return }
+                        guard selectionGate.accepts(context) else { return }
+                        exportContext = context
                         report = .init(text: text)
                         showExport = true
-                    }
+                    }, describe: { failure in
+                        Self.describe(failure, item: nil, sheet: started)
+                    }, context: context, recheck: { await reloadDelivery(job.id, queue: queue) })
                 }
             }
             if job.restoredReadOnly && job.phase != .finished {
@@ -289,17 +335,18 @@ struct AgentLongTaskView: View {
             titleVisibility: .visible, presenting: confirmation) { action in
             Button(action.label, role: action == .finish ? .destructive : nil) {
                 let budget = Self.parseBudget(newBudget)
-                run {
+                let context = selectionGate.context(for: job.id)
+                run({
                     switch action {
                     case .skip: try await queue.skipUncertain(job.id)
                     case .finish: try await queue.finishPartial(job.id)
                     case .increase:
                         guard let budget else { throw AgentLongTaskError.budgetOutsideProfile }
                         try await queue.resume(job.id, newBudget: budget, renewDeadline: job.deadline <= Date())
-                        newBudget = ""
+                        if selectionGate.accepts(context) { newBudget = "" }
                     case .renew: try await queue.resume(job.id, renewDeadline: true)
                     }
-                }
+                }, context: context)
             }
             Button("返回", role: .cancel) {}
         } message: { action in
@@ -310,15 +357,29 @@ struct AgentLongTaskView: View {
         }
     }
 
-    private func run(_ work: @escaping @MainActor () async throws -> Void) {
-        Task {
-            error = ""
+    /// Runs one operation. `context` is the task and the selection generation
+    /// the operation started in: an outcome from another task, or from before
+    /// a selection change, never reaches the interface. `recheck` re-reads
+    /// the delivery state when a stored result could not be read or verified;
+    /// it never retries the operation itself.
+    private func run(_ work: @escaping @MainActor () async throws -> Void,
+                     describe: @escaping @MainActor (Error) -> String = { AgentLongTaskView.describe($0) },
+                     context: AgentLongTaskOperationContext? = nil,
+                     recheck: (@MainActor () async -> Void)? = nil) {
+        Task { @MainActor in
+            if context.map({ selectionGate.accepts($0) }) ?? true { error = "" }
             do { try await work() }
-            catch { self.error = Self.describe(error) }
+            catch {
+                if let context, !selectionGate.accepts(context) { return }
+                self.error = describe(error)
+                if (error as? AgentLongTaskError)?.requiresDeliveryRecheck == true, let recheck {
+                    await recheck()
+                }
+            }
         }
     }
 
-    private func status(_ job: AgentLongTaskSnapshot) -> String {
+    private func status(_ job: AgentLongTaskSnapshot, sheet: AgentLongTaskDelivery? = nil) -> String {
         if job.waitingForNetwork { return "等待联网" }
         if let retry = job.retryAfter { return "等待钥匙串 · \(retry.formatted(date: .omitted, time: .standard)) 重试" }
         switch job.phase {
@@ -328,7 +389,10 @@ struct AgentLongTaskView: View {
         case .needsReview: return "等待手动处理"
         case .blocked: return "等待配置或存储恢复"
         case .expired: return "等待重新授权时间"
-        case .finished: return job.completed == job.items.count ? "已完成" : "已结束 · 有缺项"
+        case .finished:
+            // Completion is never claimed from the queue record alone: a
+            // sheet loaded for this exact snapshot has to prove every result.
+            return (job.finishedStatus(sheet: sheet) ?? .resultsNeedCheck).text
         }
     }
 
@@ -361,6 +425,22 @@ struct AgentLongTaskView: View {
         case AgentLongTaskError.stateChanged: return "任务状态或 Agent 配置已变化。请回到任务板核对后重试。"
         default: return AgentManagementModel.describe(error)
         }
+    }
+
+    /// Wording for a failed read or export, built only from the task context
+    /// captured when the operation started, never from whatever the interface
+    /// shows by the time it fails.
+    fileprivate static func describe(_ error: Error, item: AgentLongTaskDelivery.Item?,
+                                     sheet: AgentLongTaskDelivery?) -> String {
+        if case AgentLongTaskError.checkpointUnavailable = error {
+            if let item, sheet?.items.first(where: { $0.id == item.id })?.evidence == .resultUnavailable {
+                return "第 \(item.number) 项成果缺失或损坏，无法读取或校验；不会重发，请人工核对。"
+            }
+            if sheet?.items.contains(where: { $0.evidence == .resultUnavailable }) == true {
+                return "有成果缺失或损坏，不能导出完整交付单。请核对工作区后重新打开 Pack。"
+            }
+        }
+        return describe(error)
     }
 }
 

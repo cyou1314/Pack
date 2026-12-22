@@ -1,6 +1,6 @@
 """staging14 复检·补充：正向对照（原子性本就达标处）/ 剩余功能点 / FD 泄漏抽测 /
 sweeper 语句级交错 / egress owner 点名（SQL 造数 + API 判定）。"""
-import asyncio, glob, json, os, sqlite3, sys, threading, time
+import asyncio, json, os, sqlite3, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from harness import call, client, DISP
 
@@ -13,6 +13,24 @@ def log(s): OUT.append(s); print(s)
 def sq(q, args=()):
     c = sqlite3.connect(DB); c.row_factory = sqlite3.Row
     rows = c.execute(q, args).fetchall(); c.close(); return rows
+
+def staged_hub_fd_counter():
+    if sys.platform != "linux":
+        return None
+    value = os.environ.get("PACK_STAGING15_HUB_PID", "")
+    if not value.isascii() or not value.isdecimal() or int(value) <= 1:
+        raise RuntimeError("FD diagnostic requires the Hub PID from staging15/run_all.sh")
+    pid = int(value)
+    path = f"/proc/{pid}/fd"
+
+    def count():
+        try:
+            return len(os.listdir(path))
+        except OSError as exc:
+            raise RuntimeError("staging15 Hub FD count unavailable") from exc
+
+    return pid, count
+
 
 async def main():
     # ---- 正向对照 1：task_claim 双抢（原子 UPDATE 应恰好一个赢家）----
@@ -101,18 +119,20 @@ async def main():
     ok, out = await call(B, "egress_check", url="https://member-named.example.com/y", task_id=t_mem)
     log(f"EG-MEM RESULT: 普通成员建的任务点名 -> {out.get('decision')}（期望 ask，防自授）")
 
-    # ---- FD 泄漏抽测：120 次失败调用前后数 server 的 fd ----
-    pid = int(open("/proc/net/tcp").read() and os.popen(
-        "ss -ltnp | grep 8813 | grep -oP 'pid=\\K[0-9]+' | head -1").read().strip())
-    def nfds(): return len(glob.glob(f"/proc/{pid}/fd/*"))
-    n0 = nfds()
-    for i in range(40):
-        await call("bad-token", "task_list")
-        await call(A, "task_complete", task_id=1, claim_token="nope", result="x")
-        await call(B, "memory_read", scope="private-core", member="alice")
-    n1 = nfds()
-    log(f"FD RESULT: server pid={pid} 失败调用 120 次 fd {n0} -> {n1}"
-        f"（{'无增长' if n1 <= n0 + 2 else '疑似泄漏'}）")
+    # ---- FD 泄漏抽测：仅在 Linux 上统计本套件启动的 Hub ----
+    counter = staged_hub_fd_counter()
+    if counter is None:
+        log("FD SKIP: Linux /proc process descriptor counts unavailable on this platform")
+    else:
+        pid, nfds = counter
+        n0 = nfds()
+        for i in range(40):
+            await call("bad-token", "task_list")
+            await call(A, "task_complete", task_id=1, claim_token="nope", result="x")
+            await call(B, "memory_read", scope="private-core", member="alice")
+        n1 = nfds()
+        log(f"FD RESULT: server pid={pid} 失败调用 120 次 fd {n0} -> {n1}"
+            f"（{'无增长' if n1 <= n0 + 2 else '疑似泄漏'}）")
 
 asyncio.run(main())
 

@@ -1245,6 +1245,7 @@ def _auto_relay(conn, t, from_name, reason_label, *, team_quota=False):
     else:
         cand = conn.execute(
             """SELECT * FROM members WHERE role='member' AND removed_at IS NULL AND (kind IS NULL OR kind<>'external') AND name<>? AND name<>'owner'
+                 AND COALESCE(access_mode,'full')<>'readonly'
                  AND last_heartbeat IS NOT NULL AND last_heartbeat>=?
                  AND quota_updated_at IS NOT NULL AND quota_updated_at>=?
                  AND quota_week_used_pct IS NOT NULL AND quota_week_used_pct<?
@@ -2761,11 +2762,11 @@ def build_server():
                 conn.close()
                 raise ValueError(f"kind not allowed for external members: {kind}")
         if kind == "approval_request":
-            m = TASK_REF_RE.search(body or "")
+            approval_task_id = _bounded_task_id(TASK_REF_RE.search(body or ""))
             t = None
-            if m:
+            if approval_task_id is not None:
                 t = conn.execute("SELECT assignee, status, room_id FROM tasks WHERE id=?",
-                                 (int(m.group(1)),)).fetchone()
+                                 (approval_task_id,)).fetchone()
             if not t:
                 conn.close()
                 raise ValueError("approval_request must reference an existing task")
@@ -2780,11 +2781,11 @@ def build_server():
         msg_task_id = None
         msg_payload = None
         if kind == "question":
-            m = TASK_REF_RE.search(body or "")
+            question_task_id = _bounded_task_id(TASK_REF_RE.search(body or ""))
             t = None
-            if m:
+            if question_task_id is not None:
                 t = conn.execute("SELECT id, assignee, status, room_id FROM tasks WHERE id=?",
-                                 (int(m.group(1)),)).fetchone()
+                                 (question_task_id,)).fetchone()
             if not t:
                 conn.close()
                 raise ValueError("question must reference an existing task")
@@ -2831,14 +2832,16 @@ def build_server():
             msg_task_id = tgt["task_id"]
             if msg_task_id is None:
                 mq = TASK_REF_RE.search(tgt["body"] or "")
-                msg_task_id = int(mq.group(1)) if mq else None
+                msg_task_id = _bounded_task_id(mq)
+                if mq is not None and msg_task_id is None:
+                    conn.close()
+                    raise ValueError("question must reference an existing task")
         if ext:
             # 频控在落库前判定：普通消息走三窗口（approval_request 不
             # 计入），approval_request 走独立硬顶（单任务 + 单成员每小时）。
             nowx = time.time()
             if kind == "approval_request":
-                m2 = TASK_REF_RE.search(body or "")
-                tid2 = int(m2.group(1)) if m2 else None
+                tid2 = approval_task_id
                 per_task = conn.execute(
                     "SELECT COUNT(*) AS n FROM messages WHERE author_id=?"
                     " AND kind='approval_request' AND task_id=?",

@@ -82,8 +82,77 @@ final class AppState: ObservableObject {
     @Published var showSearch = false
     @Published var notificationStatus = "正在检查系统通知状态"
     @Published var selection: String? = "room" {
-        didSet { if oldValue != selection && selection != "room" { stopLocalExtensionComposer() } }
+        didSet {
+            if oldValue != selection && selection != "room" {
+                stopLocalExtensionComposer()
+                #if DEBUG
+                cancelCodexMentionReview()
+                #endif
+            }
+        }
     }
+    #if DEBUG
+    @Published private(set) var codexMentionPreparation: AgentCodexMentionDispatch.Preparation = .idle
+    @Published private(set) var codexMentionReview: AgentCodexRoomTextRoute.Preview?
+    var codexMentionDispatch: AgentCodexMentionDispatch? {
+        didSet {
+            guard oldValue !== codexMentionDispatch else { return }
+            let hadReview = oldValue?.preparation == .preparing || oldValue?.preparation == .ready
+            oldValue?.onPreparationChange = nil
+            oldValue?.cancel()
+            codexMentionReview = nil
+            setCodexMentionPreparation(hadReview ? .cancelled : .idle)
+            if let dispatch = codexMentionDispatch {
+                dispatch.onPreparationChange = { [weak self, weak dispatch] phase in
+                    guard let self, let dispatch, self.codexMentionDispatch === dispatch else { return }
+                    self.setCodexMentionPreparation(phase)
+                }
+            }
+        }
+    }
+
+    private func setCodexMentionPreparation(_ phase: AgentCodexMentionDispatch.Preparation) {
+        codexMentionPreparation = phase
+        switch phase {
+        case .idle: break
+        case .preparing: lastActionNote = "正在准备本机 Codex 回复。"
+        case .ready:
+            codexMentionReview = codexMentionDispatch?.preview
+            lastActionNote = "本机回复已准备，等待确认。"
+        case .notPrepared:
+            codexMentionReview = nil
+            lastActionNote = "本机 Codex 回复未准备完成。草稿已保留。"
+        case .cancelled:
+            codexMentionReview = nil
+            lastActionNote = "已取消本机 Codex 检查。原群聊草稿已保留。"
+        }
+    }
+
+    func canConfirmCodexMentionReview(_ id: UUID) -> Bool {
+        guard let review = codexMentionReview, review.id == id, currentRoom == review.target.room,
+              selection == "room", !composerArchiveFenced else { return false }
+        return codexMentionDispatch?.canConfirm(previewID: id) == true
+    }
+
+    func confirmCodexMentionReview(_ id: UUID) async -> AgentRoomReplyOutcome {
+        guard canConfirmCodexMentionReview(id), let dispatch = codexMentionDispatch else {
+            return .notSent("回复已失效或已确认，未发布。")
+        }
+        // Keep the sheet item until dismissal so it can show the final receipt.
+        // The dispatch consumes its approval before awaiting any send.
+        return await dispatch.confirm(previewID: id)
+    }
+
+    func dismissCodexMentionReview(_ id: UUID) {
+        guard codexMentionReview?.id == id else { return }
+        cancelCodexMentionReview()
+    }
+
+    private func cancelCodexMentionReview() {
+        codexMentionReview = nil
+        codexMentionDispatch?.cancel()
+    }
+    #endif
     @Published var extensionChatComposer: AgentExtensionChatComposer?
     @Published var extensionChatPreview: AgentExtensionChatPreview?
     @Published var selectedTaskId: Int?
@@ -107,6 +176,9 @@ final class AppState: ObservableObject {
         didSet {
             if oldValue != currentRoom {
                 stopLocalExtensionComposer()
+                #if DEBUG
+                cancelCodexMentionReview()
+                #endif
                 chatMedia?.forgetCharacter()
                 if privateDrafts[oldValue] != nil || privateDrafts[currentRoom] != nil { showCurrentDraft() }
             }
@@ -153,11 +225,15 @@ final class AppState: ObservableObject {
     @Published var questionResponderName: String?
     @Published var localQuestionAnswers: [Int: (author: String, body: String)] = [:]
     @Published var alwaysRuleInFlight: Set<Int> = []
-    @Published var alwaysRuleErrors: [Int: String] = Dictionary(uniqueKeysWithValues:
-        (PackPreferences.current.dictionary(forKey: "pack.alwaysRuleErrors") ?? [:]).compactMap { key, value in
-            guard let id = Int(key), let text = value as? String else { return nil }
-            return (id, text)
-        }) {
+    @Published var alwaysRuleErrors: [Int: String] = { (stored: [String: Any]) -> [Int: String] in
+        var decoded: [Int: String] = [:]
+        for key in stored.keys.sorted() {
+            guard let id = Int(key), let text = stored[key] as? String else { continue }
+            // Prefer the canonical key written by the current app.
+            if key == String(id) || decoded[id] == nil { decoded[id] = text }
+        }
+        return decoded
+    }(PackPreferences.current.dictionary(forKey: "pack.alwaysRuleErrors") ?? [:]) {
         didSet { PackPreferences.current.set(Dictionary(uniqueKeysWithValues: alwaysRuleErrors.map { (String($0.key), $0.value) }), forKey: "pack.alwaysRuleErrors") }
     }
     @Published var alwaysRuleSucceeded = Set(PackPreferences.current.array(forKey: "pack.alwaysRuleSucceeded") as? [Int] ?? []) {
@@ -351,6 +427,8 @@ final class AppState: ObservableObject {
     private var discoveryInProgress = false
     @Published private(set) var clientGeneration = 0
     private var roomCatalogClientGeneration: Int?
+    private var memberSnapshotRequest = 0
+    private var lastAppliedMemberSnapshotRequest = 0
     private var consecutiveRefreshFailures = 0
     private let hubDiscoveryInterval: TimeInterval = 60
     private let hubDiscoveryTimeout: TimeInterval = 5
@@ -366,6 +444,9 @@ final class AppState: ObservableObject {
     /// synced deletion into an empty string on receipt or the next app launch.
     func loadWorkspaceDrafts(from preferences: PackPreferences = .current) {
         stopLocalExtensionComposer()
+        #if DEBUG
+        cancelCodexMentionReview()
+        #endif
         chatMedia?.forgetCharacter()
         if chatMedia?.store.session != preferences.launch.session { chatMedia = nil }
         if draftPreferences.launch.session != preferences.launch.session { archiving = [:] }
@@ -449,6 +530,8 @@ final class AppState: ObservableObject {
             let msgRes = try await client.call(name: "room_read_new",
                                                args: ["room": room, "since_id": 0, "limit": 200, "tail": true])
             let taskRows = try await loadTaskPages(client, room: room)
+            memberSnapshotRequest += 1
+            let memberRequest = memberSnapshotRequest
             let memRes = try await client.call(name: "member_list")
             let summaryRes = try? await client.call(name: "room_summary_get", args: ["room": room])
             guard room == currentRoom, generation == roomGeneration, currentClientGeneration == clientGeneration else { return }
@@ -517,7 +600,9 @@ final class AppState: ObservableObject {
                     withAnimation(DesignTokens.animStd) { tasks = updatedTasks }
                 } else { tasks = updatedTasks }
             }
-            if let arr = memRes["members"] as? [[String: Any]] {
+            if memberRequest > lastAppliedMemberSnapshotRequest,
+               let arr = memRes["members"] as? [[String: Any]] {
+                lastAppliedMemberSnapshotRequest = memberRequest
                 members = arr.map {
                     MemberInfo(name: ($0["name"] as? String) ?? "?", role: ($0["role"] as? String) ?? "",
                                profile: optStringVal($0["profile"]),
@@ -1939,6 +2024,26 @@ final class AppState: ObservableObject {
         let room = currentRoom
         let selected = attachmentsByRoom[room] ?? []
         guard sendingMessage == nil, attachmentPostReview == nil else { return }
+        #if DEBUG
+        if let text = AgentCodexMention.text(in: draftMessage) {
+            guard codexMentionReview == nil else { return }
+            enableCodexMentionSimulationIfRequested(arguments: Array(CommandLine.arguments.dropFirst()))
+            if let dispatch = codexMentionDispatch {
+                guard selection == "room", selected.isEmpty, replyByRoom[room] == nil,
+                      !showInlineTask, !characterModeActive else {
+                    lastActionNote = "Codex 本机入口只接收当前群聊的独立纯文本。未发送。"
+                    return
+                }
+                if !dispatch.start(text: text, room: room),
+                   dispatch.preparation != .preparing, dispatch.preparation != .ready {
+                    lastActionNote = "当前群聊或文本不可核对。未发送。"
+                }
+                return
+            }
+            lastActionNote = "Codex 本机入口未启用。草稿已保留。"
+            return
+        }
+        #endif
         guard selected.allSatisfy({ !$0.uploading && $0.error == nil && (localAttachmentReviewRequired ? $0.preparedBytes != nil : $0.uploadedID != nil) }) else {
             attachmentNoticeByRoom[room] = "请等待图片就绪，或移除／重试处理失败的图片。"; return
         }
@@ -2010,6 +2115,13 @@ final class AppState: ObservableObject {
         // Also guard the retry and pre-existing approval paths, which bypass
         // the current composer's parser. Adoption is never a room permission.
         guard !composerArchiveFenced, !archiveFenced(message.room) else { return }
+        #if DEBUG
+        guard AgentCodexMention.text(in: message.body) == nil else {
+            lastActionNote = "Codex 本机指令不能通过群聊重发。"
+            if retry { failedMessageNotices[message.id] = lastActionNote }
+            return
+        }
+        #endif
         guard !characterModeActive, privateDrafts[message.room] == nil else {
             attachmentNoticeByRoom[currentRoom] = CharacterChat.modeNotice
             if retry { failedMessageNotices[message.id] = CharacterChat.modeNotice }

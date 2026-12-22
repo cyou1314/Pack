@@ -5,6 +5,10 @@ import Foundation
 package struct AgentLongTaskDelivery: Sendable {
     package enum Evidence: Equatable, Sendable {
         case saved, notSent, active, uncertain, rejected, cancelled, unverified
+        /// Queue and journal both record this item as completed, but its
+        /// stored result body is missing, corrupt or otherwise unreadable.
+        /// It is never presented as saved and never silently skipped.
+        case resultUnavailable
     }
 
     package struct Item: Identifiable, Sendable {
@@ -16,8 +20,13 @@ package struct AgentLongTaskDelivery: Sendable {
         package let heldMicrosUSD: Int64?
         let estimatedMicrosUSD: Int64?
 
+        /// `resultReadable` is the caller's read-only integrity probe for a
+        /// completed step: the stored body was read back and passed the
+        /// existing verification. It is required so no call site can claim a
+        /// saved result without having checked the body.
         init(number: Int, step: AgentLongTaskStep, record: AgentExecutionRecord?,
-             charge: AgentCostReservation?, compatible: Bool, active: Bool, needsReview: Bool) {
+             charge: AgentCostReservation?, compatible: Bool, active: Bool, needsReview: Bool,
+             resultReadable: Bool) {
             self.number = number
             id = step.id
             source = step.source
@@ -27,7 +36,13 @@ package struct AgentLongTaskDelivery: Sendable {
             if !compatible {
                 evidence = .unverified
             } else if step.state == .completed {
-                evidence = record?.state == .completed ? .saved : .unverified
+                if record?.state == .completed {
+                    // A completed record alone is not proof: the body must
+                    // still read back. Otherwise this item is missing.
+                    evidence = resultReadable ? .saved : .resultUnavailable
+                } else {
+                    evidence = .unverified // No matching completed queue checkpoint.
+                }
             } else if active {
                 evidence = .active
             } else {
@@ -52,6 +67,7 @@ package struct AgentLongTaskDelivery: Sendable {
             case .rejected: label = "请求或响应被拒绝；不会重发，请核对账单"
             case .cancelled: label = "发送前已取消"
             case .unverified: label = "记录缺失或不符，请人工核对"
+            case .resultUnavailable: label = "成果缺失或损坏，无法读取或校验；不会重发，请人工核对"
             }
             guard let heldMicrosUSD else { return label }
             return label + " · 本机预留 " + AgentLongTaskDelivery.dollars(heldMicrosUSD)
@@ -59,7 +75,14 @@ package struct AgentLongTaskDelivery: Sendable {
 
         var missingLine: String {
             let skipped = evidence == .cancelled && heldMicrosUSD == nil ? "已跳过" : "需人工核对，已跳过"
-            let tag = state == .omitted ? skipped : "尚无交付"
+            let tag: String
+            if state == .omitted {
+                tag = skipped
+            } else if evidence == .resultUnavailable {
+                tag = "成果缺失或损坏"
+            } else {
+                tag = "尚无交付"
+            }
             return "- \(number). \(source)（\(tag)） · \(detail)"
         }
     }
@@ -83,6 +106,7 @@ package struct AgentLongTaskDelivery: Sendable {
 
     package var summary: String {
         let saved = items.filter { $0.evidence == .saved }.count
+        let lost = items.filter { $0.evidence == .resultUnavailable }.count
         let unsent = items.filter { $0.evidence == .notSent }.count
         let cancelled = items.filter { $0.evidence == .cancelled }.count
         let checking = items.filter {
@@ -90,6 +114,7 @@ package struct AgentLongTaskDelivery: Sendable {
                 || ($0.heldMicrosUSD != nil && $0.evidence != .active)
         }.count
         var fields = ["已保存 \(saved) / \(items.count)"]
+        if lost > 0 { fields.append("成果缺失 \(lost)") }
         if checking > 0 { fields.append("待核对 \(checking)") }
         if unsent > 0 { fields.append("尚未发送 \(unsent)") }
         if cancelled > 0 { fields.append("发送前取消 \(cancelled)") }
@@ -114,6 +139,11 @@ package struct AgentLongTaskDelivery: Sendable {
             return "第 \(active.number) 项正在处理，尚未确认结果。"
         }
         if snapshot.phase == .finished {
+            // A missing or corrupt result is reported before anything else:
+            // it is not a saved result and it blocks a complete export.
+            if let lost = items.first(where: { $0.evidence == .resultUnavailable }) {
+                return "任务已结束，不会续跑。第 \(lost.number) 项成果缺失或损坏，无法读取或校验，不能导出完整交付单；请核对工作区后重新打开 Pack。"
+            }
             if let check = items.first(where: {
                 $0.heldMicrosUSD != nil || [.uncertain, .rejected, .unverified].contains($0.evidence)
             }) {
@@ -162,9 +192,15 @@ package struct AgentLongTaskDelivery: Sendable {
     var header: [String] {
         var fields = ["# 任务交付单 · " + snapshot.title, summary, next, budget,
                       "任务编号：" + snapshot.id.uuidString + " · " + model + " · 计价 " + pricing]
-        let missing = items.filter { $0.state != .completed }.map(\.missingLine)
+        // A completed step whose body cannot be read is a missing item, not a
+        // pending-fee note: it is listed here so an export never hides it.
+        let missing = items.filter { $0.state != .completed || $0.evidence == .resultUnavailable }
+            .map(\.missingLine)
         if !missing.isEmpty { fields.append("## 缺项\n\n" + missing.joined(separator: "\n")) }
-        let pendingFees = items.filter { $0.state == .completed && ($0.heldMicrosUSD != nil || $0.evidence == .unverified) }
+        let pendingFees = items.filter {
+            $0.state == .completed && $0.evidence != .resultUnavailable
+                && ($0.heldMicrosUSD != nil || $0.evidence == .unverified)
+        }
         if !pendingFees.isEmpty {
             fields.append("## 已有结果的待核记录\n\n" + pendingFees.map {
                 "- \($0.number). \($0.source) · \($0.detail)"

@@ -54,10 +54,15 @@ final class AgentCodexRoomTextRoute {
         return profile
     }
 
-    func prepare(profileID: UUID, text: String) async throws -> Preview {
+    func captureTarget() -> AgentRoomReplyTarget? {
+        currentRoom()
+    }
+
+    func prepare(profileID: UUID, text: String, expectedTarget: AgentRoomReplyTarget? = nil) async throws -> Preview {
         guard !busy, pending == nil else { throw Refusal.busy }
         guard let profile = boundProfile(profileID), let target = currentRoom(),
               target.roomID > 0, target.hubURL == PackTrialLaunch.hubURL else { throw Refusal.invalidBinding }
+        guard expectedTarget == nil || expectedTarget == target else { throw Refusal.contextChanged }
         guard Self.validText(text) else { throw Refusal.invalidText }
         let revision = self.revision
         busy = true

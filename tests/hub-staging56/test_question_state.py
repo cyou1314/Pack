@@ -3,6 +3,7 @@ _question_state 口径本体（不经 HTTP，直接导入 hub.py 在隔离目录
 _question_state 没有工具面出口（本片只落函数），只能这样验本体；
 顺带验 payload 列迁移在 init 后存在。"""
 import importlib.util, json, os, shutil, sys, time
+from stage56_candidate_inputs import copy_candidate_modules
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ENV = os.path.join(HERE, "direct_env53")
@@ -26,7 +27,7 @@ def expect_bad(fn, label):
 def main():
     shutil.rmtree(ENV, ignore_errors=True)
     os.makedirs(ENV)
-    shutil.copy(os.path.join(HERE, "hub.py"), os.path.join(ENV, "hub.py"))
+    copy_candidate_modules(HERE, ENV)
     spec = importlib.util.spec_from_file_location("hub53", os.path.join(ENV, "hub.py"))
     hub = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(hub)

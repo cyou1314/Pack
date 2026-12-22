@@ -365,10 +365,21 @@ package actor AgentLongTaskQueue {
     package func result(jobID: UUID, stepID: UUID) async throws -> AgentExecutionStoredResponse {
         let job = try job(jobID)
         guard let step = job.steps.first(where: { $0.id == stepID && $0.state == .completed }),
-              let record = await journal.record(step.id), matches(record, jobID: jobID, step: step),
-              record.state == .completed, let response = record.response else {
+              let response = await verifiedResult(jobID: jobID, step: step) else {
             throw AgentLongTaskError.checkpointUnavailable
         }
+        return response
+    }
+
+    /// Read-only integrity read of one completed step. The journal record must
+    /// match this task and its stored body must pass the existing verified
+    /// read. Returns nil for a missing, mismatched, unreadable or corrupt
+    /// result. It never dispatches, releases a hold, settles a reservation,
+    /// changes the job or rewrites the stored result.
+    private func verifiedResult(jobID: UUID, step: AgentLongTaskStep) async -> AgentExecutionStoredResponse? {
+        guard step.state == .completed, let record = await journal.record(step.id),
+              matches(record, jobID: jobID, step: step), record.state == .completed,
+              let response = record.response else { return nil }
         return response
     }
 
@@ -379,6 +390,13 @@ package actor AgentLongTaskQueue {
         let state = snapshot(task)
         let records = await journal.deliveryMetadata(task.steps.map(\.id))
         let rows = await costs(jobID: id)
+        // A completed step is saved only while its body still reads back and
+        // verifies for this task. Each body is probed and released one at a
+        // time, so the sheet itself never retains result text.
+        var readable = Set<UUID>()
+        for step in task.steps where step.state == .completed {
+            if await verifiedResult(jobID: id, step: step) != nil { readable.insert(step.id) }
+        }
         guard state == snapshot(try job(id)) else { throw AgentLongTaskError.stateChanged }
 
         let firstPending = task.steps.first { $0.state == .pending }?.id
@@ -393,7 +411,8 @@ package actor AgentLongTaskQueue {
             return .init(number: index + 1, step: step, record: record, charge: charge,
                          compatible: validRecord && validCharge, active: state.inFlight == step.id,
                          needsReview: task.requiresDispatchAuthority == true ||
-                            (state.phase == .needsReview && step.id == firstPending))
+                            (state.phase == .needsReview && step.id == firstPending),
+                         resultReadable: readable.contains(step.id))
         }
         return .init(snapshot: state, items: items, model: task.pricing.modelID, pricing: task.pricing.pricingVersion,
                      restored: task.requiresDispatchAuthority == true)
@@ -401,6 +420,11 @@ package actor AgentLongTaskQueue {
 
     package func report(_ id: UUID) async throws -> String {
         let sheet = try await delivery(id)
+        // A result that cannot be read or verified is never silently skipped
+        // in an export that would otherwise read as complete.
+        guard !sheet.items.contains(where: { $0.evidence == .resultUnavailable }) else {
+            throw AgentLongTaskError.checkpointUnavailable
+        }
         var sections = sheet.header
         for item in sheet.items where item.state == .completed {
             // Keep the existing strict result read: missing, unreadable or

@@ -14,6 +14,7 @@ import importlib.util
 import inspect
 import os
 import shutil
+from stage56_candidate_inputs import copy_candidate_modules
 import sqlite3
 import sys
 import time
@@ -35,7 +36,7 @@ def png(n):
 def main():
     shutil.rmtree(ENV, ignore_errors=True)
     os.makedirs(ENV)
-    shutil.copy(os.path.join(HERE, "hub.py"), os.path.join(ENV, "hub.py"))
+    copy_candidate_modules(HERE, ENV)
     spec = importlib.util.spec_from_file_location("hub_direct", os.path.join(ENV, "hub.py"))
     hub = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(hub)

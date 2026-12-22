@@ -18,7 +18,20 @@ if [[ -z "$PY" || ! -x "$PY" ]]; then
   echo "ERROR: no usable Python interpreter found; set PY=/path/to/python" >&2
   exit 2
 fi
-export PACK_TEST_PY="$PY"
+# Resolve the selected interpreter before changing to a disposable directory.
+if [[ "$PY" != /* ]]; then
+  PY="$PWD/$PY"
+fi
+export PY PACK_TEST_PY="$PY"
+
+if [[ "${1:-}" != --staged-worker ]]; then
+  exec "$PY" -B stage56_candidate_inputs.py
+fi
+if [[ "${PACK_STAGING56_WORK:-}" != "$PWD" || ! -f .pack-staging56-scratch ]]; then
+  printf '%s
+' "ERROR: refusing staging56 worker outside its disposable copy" >&2
+  exit 73
+fi
 
 port_ready() {
   "$PY" - "$1" <<'PY'
@@ -32,40 +45,41 @@ finally:
 PY
 }
 
-kill_port() {
-  local port="$1"
-  local pids=""
-  if command -v lsof >/dev/null 2>&1; then
-    pids="$(lsof -tiTCP:"$port" -sTCP:LISTEN 2>/dev/null || true)"
+hub_pid=
+stop_hub() {
+  if [[ -n "$hub_pid" ]]; then
+    local running
+    running="$(jobs -pr)"
+    if [[ $'\n'"$running"$'\n' == *$'\n'"$hub_pid"$'\n'* ]]; then
+      kill "$hub_pid" 2>/dev/null || true
+    fi
+    wait "$hub_pid" 2>/dev/null || true
+    hub_pid=
   fi
-  if [[ -z "$pids" ]] && command -v ss >/dev/null 2>&1; then
-    pids="$(ss -ltnp 2>/dev/null | grep ":$port " | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u || true)"
-  fi
-  for pid in $pids; do
-    kill "$pid" 2>/dev/null || true
-  done
-  for _ in $(seq 1 20); do
-    port_ready "$port" || return 0
-    sleep 0.1
-  done
-  echo "ERROR: listener on port $port did not stop (pids: ${pids:-unknown})" >&2
-  return 1
 }
+trap stop_hub EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 fresh_db() {
-  kill_port 18798 || exit 72
+  if port_ready 18798; then
+    echo "ERROR: port 18798 already has a listener" >&2
+    exit 72
+  fi
   rm -f pack.db pack.db-wal pack.db-shm .dispatcher_token .room_watch_state.json \
         test_fixtures.json
   rm -rf attachments __pycache__
 }
 
 start_hub() {
-  PACK_HUB_PORT=18798 nohup "$PY" hub.py serve > "server-$1.log" 2>&1 &
+  PACK_HUB_PORT=18798 "$PY" hub.py serve > "server-$1.log" 2>&1 &
+  hub_pid=$!
   for i in $(seq 1 60); do
+    kill -0 "$hub_pid" 2>/dev/null || break
     port_ready 18798 && break
     sleep 0.3
   done
-  if ! port_ready 18798; then
+  if ! kill -0 "$hub_pid" 2>/dev/null || ! port_ready 18798; then
     echo "SERVER_START_FAILED segment=$1 port=18798" >&2
     cat "server-$1.log" >&2 || true
     exit 70
@@ -85,7 +99,7 @@ start_hub() {
 fresh_db
 start_hub 56a
 "$PY" test_staging56.py; RC56=$?
-kill_port 18798
+stop_hub
 
 # ---- segment 2: migration (self-contained dual server) ----
 "$PY" test_migration56.py; RCMIG=$?
@@ -99,26 +113,26 @@ start_hub 56b
 "$PY" test_watcher.py; RC3=$?
 "$PY" test_staging52.py; RC7=$?
 "$PY" test_agent_script.py; RC8=$?
-kill_port 18798
+stop_hub
 
 # ---- segment 4: staging53 + question_state ----
 fresh_db
 start_hub 56c
 "$PY" test_staging53.py; RC53=$?
 "$PY" test_question_state.py; RCQS=$?
-kill_port 18798
+stop_hub
 
 # ---- segment 5: staging54 ----
 fresh_db
 start_hub 56d
 "$PY" test_staging54.py; RC54=$?
-kill_port 18798
+stop_hub
 
 # ---- segment 6: staging55 ----
 fresh_db
 start_hub 56e
 "$PY" test_staging55.py; RC55=$?
-kill_port 18798
+stop_hub
 
 # ---- segment 7: in-process direct suite ----
 "$PY" test_direct.py; RC5=$?
@@ -127,7 +141,7 @@ kill_port 18798
 fresh_db
 start_hub 56f
 "$PY" test_load53.py; RC9=$?
-kill_port 18798
+stop_hub
 
 echo "== staging56=$RC56 migration=$RCMIG | main51=$RC1 fixes=$RC6 concurrency=$RC2 watcher=$RC3 inbox52=$RC7 script=$RC8 | staging53=$RC53 qstate=$RCQS staging54=$RC54 staging55=$RC55 | direct=$RC5 load=$RC9"
 [ "$RC56" = 0 ] && [ "$RCMIG" = 0 ] && [ "$RC1" = 0 ] && [ "$RC6" = 0 ] && \

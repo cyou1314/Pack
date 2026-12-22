@@ -285,6 +285,9 @@ struct ContentView: View {
         .sheet(item: $collaborationTarget, onDismiss: { Task { await state.refresh() } }) { captured in
             AgentCollaborationSheet(state: state, target: captured.target, entry: captured.entry)
         }
+        #if DEBUG
+        .modifier(AgentCodexMentionReviewPresenter(state: state))
+        #endif
         .sheet(item: $state.extensionChatPreview) { preview in
             AgentExtensionChatReviewView(state: state, preview: preview)
         }
