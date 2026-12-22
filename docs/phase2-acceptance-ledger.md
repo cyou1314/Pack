@@ -99,3 +99,10 @@
 排队取消的根因（2026-12-22 实测）：`macOS App / build` 与 `Browser / Chromium isolation` 两个作业都是 `runs-on: macos-latest`。Chromium 作业带 `timeout-minutes: 15`，排队满 15 分钟即被取消；App 作业没有 timeout，排队 15–19.5 分钟被取消。两者被取消时 `runner_name` 为空、`steps` 为 0，即从未拿到 runner。ubuntu 的 Hub / Runtime / CI scope 作业不受影响。
 
 处理办法（已验证有效）：被取消的 macOS 作业立即逐作业重跑。#199 的 macOS 作业在 attempt 3 拿到 runner 并通过；#200 的 Chromium 作业在 attempt 2 通过。等待期间不向其它分支推送，避免自己的运行互相抢 runner。
+
+## 七、减法（2026-12-22）
+
+- 关闭 53 个 head 已在候选 `37c43ad` 中的草稿 PR，逐个复核后留评论关闭；#154 是候选 PR 本身，保留。线上开放 PR 由 126 个降为 73 个（见 `docs/phase2-pr-topology.md` 文末）。
+- 草稿 PR #201（分支 `codex/pack-subtraction-20261222`，head `bf031a0`）：删 `runtime/contract-acceptance.mjs` 与 `runtime/contracts-test/`（零引用、需真实 Hub 令牌），以及 24 个不被任何回归链引用的 `tests/hub-stagingNN` 目录（150 个文件，约 11.9 万行）；CI 实际使用的 18 个套件目录原样保留。
+- 隔离环境验证：`PY=python3 ./run-all-suites.sh` 在本分支与未删除的候选树上逐套件结果完全相同（14 PASS / 28 FAIL，需要起服务的套件在隔离环境起不来），因此失败与删除无关；云端 Hub 作业结论待 #201 的运行结束后补记。
+- 本节不改变任何验收结论：#142 / #143 / #147 / #149 / #159 的历史条目仍然有效，其 PR 只是被关闭，分支与运行记录都保留。
