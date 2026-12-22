@@ -36,6 +36,12 @@ export const tag = body => /\[M4A(?:-image)?\]/.test(body || '');
 export const kind = body => /\[M4A-image\]/.test(body || '') ? 'image' : 'chat';
 export const eligible = t => t.status === 'open' && t.assignee === 'absent' && tag(t.body);
 export function promptFor(t) { return `${t.title || ''}\n${(t.body || '').replace(/\[M4A(?:-image)?\]/g, '').trim()}`.trim(); }
+// One paid create per (task, attempt, fence). The bridge retries a lost
+// create inside the same persisted attempt and fence, so the key repeats and
+// the provider returns the job it already created instead of billing a second
+// one. A new attempt or fence is a deliberate rerun and must not be
+// deduplicated. The key carries ids only, never task content.
+export const createIdempotencyKey = (taskId, attempt, fence) => `pack-task-${taskId}-attempt-${attempt}-fence-${fence}`;
 function persist(value) {
   const tmp = STATE + '.tmp';
   writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 });
@@ -102,7 +108,7 @@ function envelopeFor(active) {
   }
   return { verdict:'done', summary:Array.from(result).slice(0,500).join(''), artifacts:active.artifacts || [], self_check:{ran:true,evidence:'Muse4AI 返回完成结果'}, known_issues:['Muse4AI 会话自主浏览无法逐次执行出口检查',...(active.memorySettlement?.issue?[active.memorySettlement.issue]:[])], followups:[] };
 }
-class Muse {
+export class Muse {
   constructor(key) { this.key = key; }
   async request(endpoint, method='GET', body, idem) {
     const r = await fetch(LOCAL + endpoint, { method, signal:AbortSignal.timeout(30000), headers: {
@@ -288,7 +294,7 @@ async function run() {
             }
           } else if (active.phase === 'claimed') {
             const body = {kind:kind(active.task.body), prompt:memoryBlock(active.memory || []) + '\n\n' + promptFor(active.task) + transferInstructions(active.task) + teamInstructions(active.teamContext), account:'absent'};
-            const result = await muse.request('/v1/jobs','POST',body,`pack-task-${task.id}-attempt-${active.attempt}-fence-${active.fence}`);
+            const result = await muse.request('/v1/jobs','POST',body, createIdempotencyKey(task.id, active.attempt, active.fence));
             if (!result.jobs?.[0]?.id) throw Error('missing_muse_job');
             active.jobId = result.jobs[0].id; active.phase = 'running'; persist(active); log(`task ${task.id} submitted to Muse4AI`);
           } else if (active.phase === 'running') {
