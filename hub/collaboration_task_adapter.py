@@ -13,6 +13,16 @@ import re
 import collaboration_store
 
 
+# Shared by the generated placeholder body and the link guard's drift check, so
+# the two cannot drift apart silently.
+_PLACEHOLDER_PREFIX = (
+    "Metadata-only placeholder for a Pack collaboration run. "
+    "Execution is disabled until the run owner explicitly enables the run; "
+    "do not claim or execute this task through legacy task APIs. "
+)
+_PLACEHOLDER_MARKER = "until the run owner explicitly enables the run"
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS collaboration_task_links (
     run_id TEXT NOT NULL,
@@ -219,13 +229,20 @@ def initialize(conn):
     }
     if not required <= present:
         raise RuntimeError("base Hub and collaboration schemas must be initialized first")
+    # The link guard pins the exact placeholder wording. A ledger created before
+    # the wording changed still carries the old guard; rebuild it once, inside
+    # the schema transaction, so new links validate against the current text.
+    # Earlier links and task rows are never touched, and an already current
+    # ledger takes no extra schema write.
+    stored = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='trigger' "
+        "AND name='collaboration_task_link_validate'"
+    ).fetchone()
+    stale = stored is not None and _PLACEHOLDER_MARKER not in stored[0]
     try:
-        # The link guard pins the exact placeholder wording. Recreate it inside
-        # the same transaction so an upgraded ledger validates new links against
-        # the current text; earlier links and task rows are left untouched.
         conn.executescript(
             "BEGIN IMMEDIATE;\n"
-            "DROP TRIGGER IF EXISTS collaboration_task_link_validate;\n"
+            + ("DROP TRIGGER IF EXISTS collaboration_task_link_validate;\n" if stale else "")
             + SCHEMA + EXECUTION_SCHEMA + "\nCOMMIT;")
     except BaseException:
         conn.rollback()
@@ -282,10 +299,8 @@ def create_run_with_tasks(conn, *, now, **run_args):
         role = step["role"]
         title = f"[Collaboration reservation] {role} / {key}"
         body = (
-            "Metadata-only placeholder for a Pack collaboration run. "
-            "Execution is disabled until the run owner explicitly enables the run; "
-            "do not claim or execute this task through legacy task APIs. "
-            f"Run ID: {run_id}; Step: {key}; Role: {role}."
+            _PLACEHOLDER_PREFIX
+            + f"Run ID: {run_id}; Step: {key}; Role: {role}."
         )
         cur = conn.execute(
             "INSERT INTO tasks(room_id,title,body,created_by,assignee,status,"

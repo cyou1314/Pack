@@ -446,11 +446,20 @@ def main():
             assert claimed["fence"] == claim_key, claimed
             assert claimed["task_id"] == explicit_task, claimed
             assert claimed["step"]["status"] == "running", claimed
+            with sqlite3.connect(hub.DB_PATH) as conn:
+                budget_after_claim = conn.execute(
+                    "SELECT calls_used FROM collaboration_runs WHERE id=?",
+                    (explicit_id,)).fetchone()[0]
+            assert budget_after_claim == 1, budget_after_claim
             replayed = await call(port, agent["token"], "collaboration_step_claim", {
                 "run_id": explicit_id, "step_key": "answer",
                 "claim_request_id": claim_key})
             assert replayed.get("claimed") is True, replayed
             assert replayed["fence"] == claim_key, replayed
+            with sqlite3.connect(hub.DB_PATH) as conn:
+                assert conn.execute(
+                    "SELECT calls_used FROM collaboration_runs WHERE id=?",
+                    (explicit_id,)).fetchone()[0] == budget_after_claim
             other_key = await call(port, agent["token"], "collaboration_step_claim", {
                 "run_id": explicit_id, "step_key": "answer",
                 "claim_request_id": uuid.uuid4().hex})

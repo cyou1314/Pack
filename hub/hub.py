@@ -3226,7 +3226,8 @@ def build_server():
         """
         me = authenticate()
         require(me)
-        if me["role"] != "member" or _is_external(me):
+        if (me["role"] != "member" or _is_external(me)
+                or (me.get("access_mode") or "full") == "readonly"):
             raise ValueError("forbidden: active internal Agent member required")
         if (not isinstance(run_id, str) or len(run_id) != 32
                 or any(char not in "0123456789abcdef" for char in run_id)
@@ -3291,7 +3292,8 @@ def build_server():
         """Assigned Agent member closes its step with the current internal fence."""
         me = authenticate()
         require(me)
-        if me["role"] != "member" or _is_external(me):
+        if (me["role"] != "member" or _is_external(me)
+                or (me.get("access_mode") or "full") == "readonly"):
             raise ValueError("forbidden: active internal Agent member required")
         if (not isinstance(run_id, str) or len(run_id) != 32
                 or any(char not in "0123456789abcdef" for char in run_id)

@@ -237,6 +237,20 @@ def _has_task_link(conn, run_id, step_key):
     ).fetchone() is not None
 
 
+def _has_execution_binding(conn, run_id, step_key):
+    """True when a paired executor already owns this step's protocol."""
+    table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' "
+        "AND name='collaboration_execution_bindings'"
+    ).fetchone()
+    if not table:
+        return False
+    return conn.execute(
+        "SELECT 1 FROM collaboration_execution_bindings WHERE run_id=? AND step_key=?",
+        (run_id, step_key),
+    ).fetchone() is not None
+
+
 def _sync_linked_task_cancellation(conn, run_id, now):
     table = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' "
@@ -519,6 +533,8 @@ def claim_explicit_step(conn, run_id, step_key, *, member_id,
         return claim_id if step[2] == claim_id else None
     if step[0] != "pending":
         return None
+    if _has_execution_binding(conn, run_id, step_key):
+        return None
     fence = _claim_step(conn, run_id, step_key, member_id=member_id,
                         eligible_member_ids=eligible, now=now, linked=True,
                         fence=claim_id)
@@ -607,6 +623,8 @@ def finish_explicit_step(conn, run_id, step_key, *, member_id, fence,
         (run_id, step_key),
     ).fetchone()
     if not row or not row[2] or row[1] != member_id:
+        return False
+    if _has_execution_binding(conn, run_id, step_key):
         return False
     return _finish_step(conn, run_id, step_key, fence=fence,
                         succeeded=succeeded, now=now, linked=True)
