@@ -55,6 +55,7 @@ jobs:
           python hub/test_collaboration_task_adapter.py
           python hub/test_collaboration_tools.py
           python hub/test_room_team_tools.py
+          python hub/test_desktop_runtime_transport.py
           python hub/test_doubao_task.py
           python installer/test_manager_paths.py
           python installer/test_engine_lock.py
