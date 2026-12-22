@@ -10,6 +10,7 @@
 | 代码失败 | 至少一组作业以非零退出码结束 |
 | 任务取消 | 作业被取消（常见于 macOS arm64 排队），**不算通过也不算失败** |
 | 未运行 | 该 head 没有任何 check run |
+| 范围跳过 | 作业因变更范围被 `skipped`，既不是通过也不是失败；只有 #198 的 `CI scope` 合入后才会出现 |
 
 作业级结论由 GitHub API 核对。PR 描述里的测试计数（如“279 条 Swift 记录零失败”）除非注明“已复核日志”，否则只作为**声明**记录，不作为已核实结论。
 
@@ -26,26 +27,34 @@
 
 要点：
 
-- #143 的失败是**代码失败**，不是取消：macOS 组在 `Swift unit tests` 步骤退出码 1，原因是 fixture 的 `provision.json` 在 15 秒内不可用，6 个 Swift 测试在任何 TLS 结果之前失败。
+- #143 的失败是**代码失败**，不是取消：macOS 组在 `Swift unit tests` 步骤退出码 1，原因是 fixture 的 `provision.json` 在 15 秒内不可用，6 个 Swift 测试在任何 TLS 结果之前失败。该细节来自当时的作业日志；日志现已过期（公开端点返回 404），**未复核**，可核实的只有“macOS 组以失败结束、退出码 1”。
 - “Swift 只读诊断连接隔离回环 HTTPS”这一能力由 **#147 的 `7179a1f`** 完成并验收，不是 #143。
 - #143 的 head 提交本身已被综合候选 `37c43ad` 包含（其上叠了 #147 的修复），因此**不要**因为候选里存在该提交就认为 #143 可单独合并。
 - 2026-12-22 已在 #143 页面留下验收说明评论（账号 `cyou1314`），写明其 head 为代码失败、修复与验收在 #147，并声明云端 CI 不代表双 Mac 真机验收。
 
-## 二、直接基于综合候选的草稿（未并入 `37c43ad`）
+## 二、base 为综合候选分支的草稿（未并入 `37c43ad`）
 
-| PR | head SHA | Hub | Runtime | macOS | Chromium | 分类 |
-|---|---|---|---|---|---|---|
-| #164 | `0fa3dd1` | success | success | success | success | 实跑通过 |
-| #193 | `44993a3` | success | success | success | success | 实跑通过 |
-| #190 | `8751283` | success | success | success | **cancelled** | 任务取消（需重跑 Chromium 才能称通过） |
-| #191 | `b2cab34` | success | success | success | **cancelled** | 任务取消（同上） |
-| #194 | `9ec3d1d` | success | success | success | **cancelled** | 任务取消（同上） |
-| #195 | `4bb2f70` | success | success | success | **cancelled** | 任务取消（同上） |
-| #196 | `6e74c49` | — | — | — | — | 未运行 |
+| PR | head SHA | run（attempt） | Hub | Runtime | macOS | Chromium | 分类 |
+|---|---|---|---|---|---|---|---|
+| #164 | `0fa3dd1` | [49714797930](https://github.com/cyou1314/Pack/actions/runs/49714797930)（1） | success | success | success | success | 实跑通过；但 merge-base 为 `e1f8feeb`，落后候选 tip 67 个提交，需 rebase/merge 后证据才有当前意义 |
+| #193 | `44993a3` | [49836238488](https://github.com/cyou1314/Pack/actions/runs/49836238488)（1） | success | success | success | success | 实跑通过 |
+| #190 | `8751283` | [49835877739](https://github.com/cyou1314/Pack/actions/runs/49835877739)（2；attempt 3 已重跑） | success | success | success | **cancelled** | 任务取消：attempt 3 重跑后 Chromium 仍排队 18 分钟未获 runner 被取消 |
+| #191 | `b2cab34` | [49836246944](https://github.com/cyou1314/Pack/actions/runs/49836246944)（2；attempt 3 已重跑） | success | success | success | **cancelled** | 任务取消（同上） |
+| #194 | `9ec3d1d` | [49848031497](https://github.com/cyou1314/Pack/actions/runs/49848031497)（1；attempt 2 已重跑） | success | success | success | **cancelled** | 任务取消（同上） |
+| #195 | `4bb2f70` | [49846438707](https://github.com/cyou1314/Pack/actions/runs/49846438707)（3） | success | success | success | success | 实跑通过（attempt 3 四组全绿） |
+| #196 | `6e74c49` | 无 | — | — | — | — | 未运行 |
+
+要点：
+
+- #190 的 attempt 1 里 macOS 与 Chromium 都被取消（未获 runner），表中记录的是 attempt 2。
+- 这些被取消的 Chromium 作业都是「排队约 18–20 分钟未获 runner → GitHub 取消」，`runner_name` 为空、`steps` 为 0；**run 级结论显示为 failure 而不是 cancelled**。
+- 2026-12-22 08:02 UTC 由账号 `cyou1314` 逐作业重跑了 #190 / #191 / #194 / #195 的 Chromium 作业：只有 #195 通过，其余三个再次被取消。逐作业重跑会把整条运行的 attempt 加一。
 
 ## 三、拓扑体检
 
 完整 122 行见 `docs/phase2-pr-topology.md`。汇总：
+
+- 快照口径：取数于提交 `3084d0e`（约 07:53 UTC）之前，不含 #197 与 #198；线上开放 PR 现为 124 个、草稿 120 个，直接基于候选分支的为 9 个。
 
 - 开放 PR 122 个，其中草稿 118 个。
 - 54 个 PR 的 head 已在候选 `37c43ad` 中，内容已包含但 PR 仍开着。
@@ -61,6 +70,8 @@
 - 真实连接器、正式签名与公证、升级与卸载
 - 一键安装（#186 未纳入当前候选）
 - 真实共享 Hub（当前所有诊断都指向隔离回环 fixture）
+- 仓库分支保护与必需检查配置（令牌没有 Administration 读权限，未核实；#198 合入后 docs-only 推送会跳过 macOS 与 Chromium 两组，是否影响必需检查需在 Settings → Branches 核对）
+- `ci-cancelled-retry.yml` 的自动触发与 `workflow_dispatch`（两者都只认默认分支上的 workflow 文件，需进入 `main` 才能生效）
 
 ## 五、维护规则
 
@@ -68,3 +79,12 @@
 2. 取消的作业只能记为“任务取消”，重跑并通过后才能改记为“实跑通过”。
 3. 代码失败不得用重跑掩盖；必须先修再跑。
 4. 本台账只增改条目，不删除历史条目；被取代的条目标注“已被 #N 取代”。
+
+## 六、本阶段自身的运行（2026-12-22）
+
+| 对象 | head SHA | run（attempt） | CI scope | Hub | Runtime | macOS | Chromium | 分类 |
+|---|---|---|---|---|---|---|---|---|
+| #197 文档 | `3084d0e` | [51005321493](https://github.com/cyou1314/Pack/actions/runs/51005321493)（1） | — | success | success | success | **cancelled** | 任务取消：Chromium 排队 20 分钟未获 runner |
+| #198 CI | `6498509` | [51005987881](https://github.com/cyou1314/Pack/actions/runs/51005987881)（1） | success | success | success | success | success | 实跑通过（5 个作业） |
+
+#197 是纯文档 PR，它的 Chromium 作业本不该排队：这正是 #198 的 `CI scope` 要解决的问题。
