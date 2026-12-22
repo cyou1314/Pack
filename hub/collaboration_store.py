@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS collaboration_runs (
     calls_used INTEGER NOT NULL DEFAULT 0 CHECK(calls_used BETWEEN 0 AND max_calls),
     deadline REAL NOT NULL,
     status TEXT NOT NULL CHECK(status IN ('active','succeeded','failed','cancelled','expired')),
+    execution_enabled INTEGER NOT NULL DEFAULT 0 CHECK(execution_enabled IN (0,1)),
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
     UNIQUE(room_id, source_message_id),
@@ -134,7 +135,19 @@ def initialize(conn):
     if not enabled or enabled[0] != 1:
         raise RuntimeError("SQLite foreign-key enforcement must be enabled")
     try:
-        conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nCOMMIT;")
+        conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
+        # Existing ledgers predate the explicit execution opt-in. The column
+        # defaults to disabled, so a migration never unlocks a live run.
+        columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(collaboration_runs)")
+        }
+        if "execution_enabled" not in columns:
+            conn.execute(
+                "ALTER TABLE collaboration_runs ADD COLUMN "
+                "execution_enabled INTEGER NOT NULL DEFAULT 0 "
+                "CHECK(execution_enabled IN (0,1))"
+            )
+        conn.commit()
     except BaseException:
         conn.rollback()
         raise
@@ -220,6 +233,20 @@ def _has_task_link(conn, run_id, step_key):
         return False
     return conn.execute(
         "SELECT 1 FROM collaboration_task_links WHERE run_id=? AND step_key=?",
+        (run_id, step_key),
+    ).fetchone() is not None
+
+
+def _has_execution_binding(conn, run_id, step_key):
+    """True when a paired executor already owns this step's protocol."""
+    table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' "
+        "AND name='collaboration_execution_bindings'"
+    ).fetchone()
+    if not table:
+        return False
+    return conn.execute(
+        "SELECT 1 FROM collaboration_execution_bindings WHERE run_id=? AND step_key=?",
         (run_id, step_key),
     ).fetchone() is not None
 
@@ -360,7 +387,7 @@ def create_run(conn, *, room_id, source_message_id, owner_id, now, deadline,
 
 def _stop(conn, run_id, status, now):
     changed = conn.execute(
-        "UPDATE collaboration_runs SET status=?,updated_at=? "
+        "UPDATE collaboration_runs SET status=?,execution_enabled=0,updated_at=? "
         "WHERE id=? AND status='active'",
         (status, now, run_id),
     ).rowcount
@@ -423,6 +450,40 @@ def expire_due(conn, *, now):
     return len(due)
 
 
+def enable_run(conn, run_id, *, actor_id, actor_role, now):
+    """Explicit owner opt-in; reservations stay inert until this transition.
+
+    This switch only unlocks the explicit step tools. Runs bound to a paired
+    executor keep their own signed-command protocol and never read this flag.
+    """
+    _require_write(conn)
+    actor_id = _positive_id(actor_id, "actor ID")
+    now = _timestamp(now)
+    if actor_role != "owner":
+        raise ValueError("owner authorization required")
+    if not _is_owner_member(conn, actor_id):
+        raise PermissionError("active owner member required")
+    row = conn.execute(
+        "SELECT owner_id,execution_enabled FROM collaboration_runs WHERE id=?",
+        (run_id,),
+    ).fetchone()
+    if not row:
+        return False
+    if row[0] != actor_id:
+        raise PermissionError("only the run owner may enable it")
+    if not _active(conn, run_id, now):
+        _sync_linked_task_cancellation(conn, run_id, now)
+        return False
+    if row[1]:
+        return False
+    changed = conn.execute(
+        "UPDATE collaboration_runs SET execution_enabled=1,updated_at=? "
+        "WHERE id=? AND status='active' AND execution_enabled=0",
+        (now, run_id),
+    ).rowcount
+    return changed == 1
+
+
 def claim_step(conn, run_id, step_key, *, member_id, eligible_member_ids, now):
     """Reserve one bounded attempt and return an internal fencing token.
 
@@ -434,7 +495,54 @@ def claim_step(conn, run_id, step_key, *, member_id, eligible_member_ids, now):
                        linked=False)
 
 
-def _claim_step(conn, run_id, step_key, *, member_id, eligible_member_ids, now, linked):
+def claim_explicit_step(conn, run_id, step_key, *, member_id,
+                        eligible_member_ids, now, claim_id):
+    """Owner-enabled reservation whose fence is the caller's idempotency key.
+
+    Repeating the same claim_id for the same assigned member returns the
+    original fence after a lost response. Every other caller loses.
+    """
+    _require_write(conn)
+    member_id = _positive_id(member_id, "member ID")
+    if (not isinstance(claim_id, str) or len(claim_id) != 32
+            or any(char not in "0123456789abcdef" for char in claim_id)):
+        raise ValueError("invalid claim ID")
+    if not isinstance(run_id, str) or not run_id or not isinstance(step_key, str) or not step_key:
+        raise ValueError("invalid run or step key")
+    now = _timestamp(now)
+    eligible = _id_set(eligible_member_ids, "eligible_member_ids")
+    if member_id not in eligible:
+        return None
+    if not _active(conn, run_id, now):
+        _sync_linked_task_cancellation(conn, run_id, now)
+        return None
+    run = conn.execute(
+        "SELECT room_id,execution_enabled FROM collaboration_runs WHERE id=?",
+        (run_id,),
+    ).fetchone()
+    if not run or not run[1] or not _member_is_eligible(conn, member_id, run[0]):
+        return None
+    step = conn.execute(
+        "SELECT status,member_id,fence FROM collaboration_steps "
+        "WHERE run_id=? AND step_key=?",
+        (run_id, step_key),
+    ).fetchone()
+    if not step or step[1] != member_id:
+        return None
+    if step[0] == "running":
+        return claim_id if step[2] == claim_id else None
+    if step[0] != "pending":
+        return None
+    if _has_execution_binding(conn, run_id, step_key):
+        return None
+    fence = _claim_step(conn, run_id, step_key, member_id=member_id,
+                        eligible_member_ids=eligible, now=now, linked=True,
+                        fence=claim_id)
+    return claim_id if fence is not None else None
+
+
+def _claim_step(conn, run_id, step_key, *, member_id, eligible_member_ids, now,
+                linked, fence=None):
     """Private transition shared with the explicitly bound execution adapter."""
     _require_write(conn)
     member_id = _positive_id(member_id, "member ID")
@@ -457,7 +565,7 @@ def _claim_step(conn, run_id, step_key, *, member_id, eligible_member_ids, now, 
     if not run or not _member_is_eligible(conn, member_id, run[0]):
         return None
 
-    fence = uuid.uuid4().hex
+    fence = fence or uuid.uuid4().hex
     changed = conn.execute(
         """
         UPDATE collaboration_steps SET status='running',fence=?,started_at=?,ended_at=NULL
@@ -492,6 +600,34 @@ def finish_step(conn, run_id, step_key, *, fence, succeeded, now):
     """Accept one matching completion; stale, duplicate and late results lose."""
     return _finish_step(conn, run_id, step_key, fence=fence,
                         succeeded=succeeded, now=now, linked=False)
+
+
+def finish_explicit_step(conn, run_id, step_key, *, member_id, fence,
+                         succeeded, now):
+    """Accept one matching member/fence completion on an owner-enabled run."""
+    _require_write(conn)
+    member_id = _positive_id(member_id, "member ID")
+    if (type(succeeded) is not bool or not isinstance(fence, str)
+            or len(fence) != 32
+            or any(char not in "0123456789abcdef" for char in fence)):
+        raise ValueError("invalid completion")
+    now = _timestamp(now)
+    if not _active(conn, run_id, now):
+        _sync_linked_task_cancellation(conn, run_id, now)
+        return False
+    row = conn.execute(
+        "SELECT r.room_id,s.member_id,r.execution_enabled "
+        "FROM collaboration_runs r "
+        "JOIN collaboration_steps s ON s.run_id=r.id "
+        "WHERE r.id=? AND s.step_key=?",
+        (run_id, step_key),
+    ).fetchone()
+    if not row or not row[2] or row[1] != member_id:
+        return False
+    if _has_execution_binding(conn, run_id, step_key):
+        return False
+    return _finish_step(conn, run_id, step_key, fence=fence,
+                        succeeded=succeeded, now=now, linked=True)
 
 
 def _finish_step(conn, run_id, step_key, *, fence, succeeded, now, linked):
@@ -531,7 +667,7 @@ def _finish_step(conn, run_id, step_key, *, fence, succeeded, now, linked):
     ).fetchone()
     if not remaining:
         conn.execute(
-            "UPDATE collaboration_runs SET status='succeeded',updated_at=? "
+            "UPDATE collaboration_runs SET status='succeeded',execution_enabled=0,updated_at=? "
             "WHERE id=? AND status='active'",
             (now, run_id),
         )
@@ -568,7 +704,8 @@ def snapshot(conn, run_id):
     """Return room-scoped metadata only; the caller must authorize room reads."""
     row = conn.execute(
         "SELECT id,room_id,source_message_id,owner_id,mode,status,"
-        "max_calls,calls_used,deadline FROM collaboration_runs WHERE id=?",
+        "max_calls,calls_used,deadline,execution_enabled "
+        "FROM collaboration_runs WHERE id=?",
         (run_id,),
     ).fetchone()
     if row is None:
@@ -595,6 +732,7 @@ def snapshot(conn, run_id):
         "max_calls": row[6],
         "calls_used": row[7],
         "deadline": row[8],
+        "execution_enabled": bool(row[9]),
         "steps": [
             {
                 "key": step[0],

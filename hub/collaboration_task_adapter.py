@@ -13,6 +13,16 @@ import re
 import collaboration_store
 
 
+# Shared by the generated placeholder body and the link guard's drift check, so
+# the two cannot drift apart silently.
+_PLACEHOLDER_PREFIX = (
+    "Metadata-only placeholder for a Pack collaboration run. "
+    "Execution is disabled until the run owner explicitly enables the run; "
+    "do not claim or execute this task through legacy task APIs. "
+)
+_PLACEHOLDER_MARKER = "until the run owner explicitly enables the run"
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS collaboration_task_links (
     run_id TEXT NOT NULL,
@@ -61,7 +71,8 @@ BEGIN
           AND t.urgent=0
           AND t.title=('[Collaboration reservation] ' || s.role || ' / ' || s.step_key)
           AND t.body=('Metadata-only placeholder for a Pack collaboration run. '
-              || 'Execution is disabled; do not claim or execute this task. '
+              || 'Execution is disabled until the run owner explicitly enables the run; '
+              || 'do not claim or execute this task through legacy task APIs. '
               || 'Run ID: ' || r.id || '; Step: ' || s.step_key || '; Role: ' || s.role || '.')
     ) THEN RAISE(ABORT, 'invalid collaboration task link') END;
 END;
@@ -218,8 +229,21 @@ def initialize(conn):
     }
     if not required <= present:
         raise RuntimeError("base Hub and collaboration schemas must be initialized first")
+    # The link guard pins the exact placeholder wording. A ledger created before
+    # the wording changed still carries the old guard; rebuild it once, inside
+    # the schema transaction, so new links validate against the current text.
+    # Earlier links and task rows are never touched, and an already current
+    # ledger takes no extra schema write.
+    stored = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='trigger' "
+        "AND name='collaboration_task_link_validate'"
+    ).fetchone()
+    stale = stored is not None and _PLACEHOLDER_MARKER not in stored[0]
     try:
-        conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + EXECUTION_SCHEMA + "\nCOMMIT;")
+        conn.executescript(
+            "BEGIN IMMEDIATE;\n"
+            + ("DROP TRIGGER IF EXISTS collaboration_task_link_validate;\n" if stale else "")
+            + SCHEMA + EXECUTION_SCHEMA + "\nCOMMIT;")
     except BaseException:
         conn.rollback()
         raise
@@ -275,9 +299,8 @@ def create_run_with_tasks(conn, *, now, **run_args):
         role = step["role"]
         title = f"[Collaboration reservation] {role} / {key}"
         body = (
-            "Metadata-only placeholder for a Pack collaboration run. "
-            "Execution is disabled; do not claim or execute this task. "
-            f"Run ID: {run_id}; Step: {key}; Role: {role}."
+            _PLACEHOLDER_PREFIX
+            + f"Run ID: {run_id}; Step: {key}; Role: {role}."
         )
         cur = conn.execute(
             "INSERT INTO tasks(room_id,title,body,created_by,assignee,status,"
@@ -365,6 +388,65 @@ def expire_due_with_tasks(conn, *, now):
     """Expire stale runs and synchronize their held tasks in one transaction."""
     _require_write(conn)
     return collaboration_store.expire_due(conn, now=now)
+
+
+def _has_execution_binding(conn, run_id, step_key):
+    table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' "
+        "AND name='collaboration_execution_bindings'"
+    ).fetchone()
+    if not table:
+        return False
+    return conn.execute(
+        "SELECT 1 FROM collaboration_execution_bindings WHERE run_id=? AND step_key=?",
+        (run_id, step_key),
+    ).fetchone() is not None
+
+
+def _held_task(conn, run_id, step_key):
+    task_id = _task_ids(conn, run_id).get(step_key)
+    if task_id is None:
+        return None
+    task = conn.execute(
+        "SELECT status,fail_class FROM tasks WHERE id=?", (task_id,)
+    ).fetchone()
+    if not task or task["status"] != "blocked" or task["fail_class"] != "collaboration_hold":
+        return None
+    return task_id
+
+
+def claim_linked_step(conn, run_id, step_key, *, member_id,
+                      eligible_member_ids, now, claim_id):
+    """Explicit owner-enabled claim of one held step; the claim ID is the fence.
+
+    Steps bound to a paired executor stay on the signed-command protocol and
+    are never claimable here.
+    """
+    _require_write(conn)
+    if _held_task(conn, run_id, step_key) is None:
+        return None
+    if _has_execution_binding(conn, run_id, step_key):
+        return None
+    return collaboration_store.claim_explicit_step(
+        conn, run_id, step_key, member_id=member_id,
+        eligible_member_ids=eligible_member_ids, now=now, claim_id=claim_id,
+    )
+
+
+def finish_linked_step(conn, run_id, step_key, *, member_id, fence,
+                       succeeded, now):
+    """Finish only the assigned member's held step using its current fence."""
+    _require_write(conn)
+    if _held_task(conn, run_id, step_key) is None:
+        return False
+    if _has_execution_binding(conn, run_id, step_key):
+        return False
+    accepted = collaboration_store.finish_explicit_step(
+        conn, run_id, step_key, member_id=member_id, fence=fence,
+        succeeded=succeeded, now=now,
+    )
+    sync_terminal_tasks(conn, run_id, now=now)
+    return accepted
 
 
 def task_links_snapshot(conn, run_id):

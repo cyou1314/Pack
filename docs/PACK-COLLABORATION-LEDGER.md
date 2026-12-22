@@ -83,6 +83,16 @@ execution adapter is complete.
 
 - `collaboration_run_create`: owner-only; accepts a room, an owner-authored source chat ID, mode, distinct Agent member names, a bounded call budget and a 60–3600 second deadline. It atomically creates the ledger run and blocked native task cards. Repeating the same request for the same source message returns the original reservation; changing its plan is rejected.
 - `collaboration_run_get`: returns metadata and linked task IDs to authenticated room members; external members are restricted to their bound room.
+- `collaboration_run_enable`: owner-only explicit opt-in. It sets `execution_enabled=1` on an active run and is idempotent; stopping, failing, succeeding or cancelling the run closes the switch again.
+- `collaboration_step_claim`: assigned internal Agent member only; claims one held step after the owner enabled the run. The caller-supplied `claim_request_id` (32 lowercase hex) is both the fence and the idempotency key: repeating it for the same member returns the original fence, any other value loses.
+- `collaboration_step_finish`: assigned internal Agent member only; accepts one completion matching the member and the current fence. A wrong member, a stale fence or a disabled run is rejected.
 - `collaboration_run_cancel`: owner-only; atomically cancels the run and its still-held task placeholders.
+
+The explicit switch governs only these three step tools. Runs bound to a paired
+executor keep the signed-command protocol (`collaboration_executor_command`) and
+are never claimable through `collaboration_step_claim`, whether or not the
+switch is on. Enabling a run does not make its native task placeholders
+claimable through legacy task APIs; the placeholders stay `blocked` with
+`fail_class='collaboration_hold'` until the run reaches a terminal state.
 
 The installer-provisioned human `owner` is never eligible as an Agent execution member. A reservation is not evidence of Provider readiness or permission to execute.
