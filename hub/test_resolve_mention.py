@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""hub-staging30：room_watch.resolve_mention 回归（第 2 轮深查 W1/W2）。
+"""room_watch.resolve_mention 回归（原 hub-staging30，第 2 轮深查 W1/W2）。
 跑法：/home/hatch/workspace/pack/hub/.venv/bin/python test_resolve_mention.py
 只测纯函数，不连 hub、不写库。"""
 import importlib.util
