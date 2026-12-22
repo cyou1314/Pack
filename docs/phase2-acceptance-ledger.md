@@ -150,9 +150,10 @@
 
 - 用户决定：其余 6 条按“只补真缺的”处理；#72 独有的“负责人手动开启执行”开关**加回**。
 - #73 判定为已被候选覆盖：候选的 `AgentExecutionJournal.swift` 与 14 个测试已含“完成结果不重复派发”“中断结果可查看但不可重放”“结果缺失不得解释为可重试”。
-- 草稿 PR #206（分支 `codex/pack-next-collab-enable-20261222`，head `66cd4e5`，基线为 #205 的分支）：新增 `execution_enabled` 列与迁移、`enable_run()`、`claim_explicit_step()` / `finish_explicit_step()`、适配器 `claim_linked_step()` / `finish_linked_step()`、三个 MCP 工具 `collaboration_run_enable` / `collaboration_step_claim` / `collaboration_step_finish`；默认关闭，绑定执行器路径不受影响且拒绝显式领取。
-- 隔离环境验证：`hub/test_collaboration_tools.py` PASS（含新增用例与旧库迁移）、`hub/test_collaboration_task_adapter.py` 7 项 OK、`hub/test_room_team_tools.py` PASS、`hub/test_resolve_mention.py` 15 项全过；完整回归链 `PY=/home/user/pack-work/venv/bin/python ./run-all-suites.sh` **ALL GREEN**（exit=0）。
-- 云端 CI 结论待运行结束后补记。
+- 草稿 PR #206（分支 `codex/pack-next-collab-enable-20261222`，基线为 #205 的分支）：新增 `execution_enabled` 列与迁移、`enable_run()`、`claim_explicit_step()` / `finish_explicit_step()`、适配器 `claim_linked_step()` / `finish_linked_step()`、三个 MCP 工具 `collaboration_run_enable` / `collaboration_step_claim` / `collaboration_step_finish`；默认关闭，绑定执行器路径不受影响且拒绝显式领取。
+- 独立只读审查：**无阻断**，六条不变量全部成立。按建议加固后推送 head `4179940`（触发器改为按需重建、绑定拒绝下沉到 store、两个工具自带 readonly 检查、补 `calls_used` 重放断言；建议里唯一未落实的一条是 `tests/hub-staging15/test_skills.py` import 缺文件，属 base 既有问题）。
+- 隔离环境验证：`hub/test_collaboration_tools.py` PASS（含新增用例与旧库迁移）、`hub/test_collaboration_task_adapter.py` 7 项 OK、`hub/test_room_team_tools.py` PASS、`hub/test_resolve_mention.py` 15 项全过；完整回归链 `PY=/home/user/pack-work/venv/bin/python ./run-all-suites.sh` **ALL GREEN**（exit=0），加固提交 `4179940` 之后重跑一次仍 **ALL GREEN**（exit=0）。
+- 云端 CI（head `4179940`，运行 [51065615044](https://github.com/cyou1314/Pack/actions/runs/51065615044)）：Hub success、Runtime success、Chromium success、macOS App 任务取消（本 PR 不改 Swift）。
 - 候选能力缺口清单见 `docs/phase2-capability-gaps.md`。
 
 ## 十二、集成线云端 CI 结论（2026-12-22）
@@ -163,4 +164,4 @@
 | #203（#103） | `f055de9` | success | success | 任务取消 | success | macOS 排队未获 runner |
 | #204（#180） | `5436e0d` | success | success | 任务取消 | 任务取消 | 两个 macOS 作业均排队未获 runner |
 | #205（#192） | `eef3c19` | success | success | success | 任务取消 | 栈式分支：#205 的 macOS 成功即覆盖 #128/#103/#180/#192 的全部 Swift |
-| #206（#72 开关） | `66cd4e5` | 待运行 | 待运行 | 待运行 | 待运行 | 本 PR 不改 Swift |
+| #206（#72 开关） | `4179940` | success | success | 任务取消 | success | 加固提交后的 head；本 PR 不改 Swift，macOS 排队未获 runner，栈内 Swift 由 #205 的 macOS success 覆盖 |
