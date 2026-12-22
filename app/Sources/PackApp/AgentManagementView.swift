@@ -16,6 +16,7 @@ final class AgentManagementModel: ObservableObject {
     @Published private(set) var pendingRecoveryState: AgentProvisioningRecoveryState?
     @Published private(set) var pendingRecoveryOperationID: UUID?
     @Published private(set) var pendingRecoveryIntent: AgentProvisioningIntent?
+    @Published private(set) var unresolvedExecutions: [AgentExecutionRecord] = []
     @Published private(set) var extensionLabCharges: [AgentCostReservation] = []
     @Published private(set) var activePricingRates = AgentModelPricingCatalog.standard
     @Published private(set) var activePricingRelease: AgentPricingRelease?
@@ -310,12 +311,41 @@ final class AgentManagementModel: ObservableObject {
         }
     }
 
+    func executionHistory() async throws -> [AgentExecutionRecord] {
+        try journalServices().completedRecords()
+    }
+
+    func executionStorageStatus() async throws -> AgentResultStorageStatus {
+        try journalServices().resultStorageStatus()
+    }
+
+    func uncommittedExecutionHistory() async throws -> [AgentExecutionRecord] {
+        try journalServices().uncommittedResultRecords()
+    }
+
+    func inspectUncommittedExecutionResult(_ id: UUID) async throws -> AgentExecutionStoredResponse {
+        try journalServices().inspectUncommittedResult(id)
+    }
+
+    func readExecutionResult(_ id: UUID) async throws -> AgentExecutionStoredResponse {
+        try journalServices().readCompletedResult(id)
+    }
+
+    func refreshExecutionJournal() async {
+        guard let journal = try? journalServices() else {
+            unresolvedExecutions = []
+            return
+        }
+        unresolvedExecutions = journal.unresolvedRecords()
+    }
+
     func refresh() async {
         errorMessage = ""
         await refreshPricingSelection()
         do {
             let store = try registryServices()
             profiles = await store.list()
+            await refreshExecutionJournal()
             do {
                 let bindingStore = try bindingServices()
                 hubBindings = await bindingStore.list()
@@ -708,9 +738,16 @@ final class AgentManagementModel: ObservableObject {
     func sendTestMessage(profileID: UUID,
                          messages: [AgentChatMessage]) async throws -> AgentChatResponse {
         let client = try manualProviderServices()
-        return try await client.send(
-            AgentChatRequest(messages: messages, maxOutputTokens: 1024),
-            profileID: profileID, executionID: UUID())
+        do {
+            let response = try await client.send(
+                AgentChatRequest(messages: messages, maxOutputTokens: 1024),
+                profileID: profileID, executionID: UUID())
+            await refreshExecutionJournal()
+            return response
+        } catch {
+            await refreshExecutionJournal()
+            throw error
+        }
     }
 
     var extensionLabProfiles: [AgentProfile] {
@@ -902,6 +939,8 @@ struct AgentManagementView: View {
     @State private var showUnbindAgentConfirmation = false
     @State private var isReconcilingHubRegistration = false
     @State private var showPendingHubRegistrationConfirmation = false
+    @State private var showExecutionHistory = false
+    @State private var showDesktopFixture = false
 
     private var selectedProfile: AgentProfile? {
         model.profiles.first(where: { $0.id == selectedProfileID })
@@ -920,9 +959,21 @@ struct AgentManagementView: View {
             addProfileSection
             AgentPricingCatalogView(model: model)
             addNativeProfileSection
+            Button("查看本机已完成结果…") { showExecutionHistory = true }
+            .sheet(isPresented: $showExecutionHistory) { AgentExecutionHistoryView() }
+#if DEBUG
+            if AgentDesktopFixtureModel.isEnabled {
+                Button("Computer Use 模拟会话测试…") { showDesktopFixture = true }
+                    .sheet(isPresented: $showDesktopFixture) { AgentDesktopFixtureView() }
+            }
+#endif
 
             if let recovery = model.pendingRecoveryState {
                 recoverySection(recovery)
+            }
+
+            if !model.unresolvedExecutions.isEmpty {
+                executionRecoverySection
             }
 
             if !model.errorMessage.isEmpty {
@@ -1578,6 +1629,45 @@ struct AgentManagementView: View {
         testMessages = []
         testError = ""
         testUsage = ""
+    }
+
+    private var executionRecoverySection: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text("待核对的本机 API 执行")
+                .font(.system(size: 12, weight: .semibold))
+            ForEach(model.unresolvedExecutions, id: \.executionID) { record in
+                HStack(alignment: .firstTextBaseline) {
+                    Text("\(record.providerID) · \(record.modelID)")
+                        .font(.system(size: 11))
+                    Spacer()
+                    Text(executionStateLabel(record.state))
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(record.state == .outcomeUnknown ? Color.orange : Color.gray)
+                }
+                Text(record.executionID.uuidString)
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+            Text("请求进入发送阶段后若 Pack 中断，结果未知的记录不会自动重发。核对服务商侧调用记录后，再决定是否新建请求。")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.07))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func executionStateLabel(_ state: AgentExecutionState) -> String {
+        switch state {
+        case .prepared: return "尚未发送"
+        case .dispatching: return "发送中"
+        case .completed: return "已完成"
+        case .rejected: return "已终止"
+        case .outcomeUnknown: return "结果未知"
+        case .cancelledBeforeDispatch: return "发送前取消"
+        }
     }
 
     private func providerName(_ id: String) -> String {
