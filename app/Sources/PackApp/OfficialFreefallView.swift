@@ -4,6 +4,8 @@ struct OfficialFreefallView: View {
     @State private var status: OfficialFreefallInstallation.Status?
     @State private var checkNumber = 0
     @State private var showsManualHandoff = false
+    @State private var deploymentCancellation: FreefallDeploymentCancellation?
+    @State private var deploymentResult: FreefallDeploymentOutcome?
 
     var body: some View {
         ScrollView {
@@ -14,6 +16,8 @@ struct OfficialFreefallView: View {
                 Text(statusDetail).foregroundStyle(.secondary)
                 Button("重新检测") { checkNumber += 1 }
                     .disabled(status == nil)
+                Divider()
+                deploymentSection
                 Divider()
                 Button("准备手动交接…") { showsManualHandoff = true }
                 Text("只复制你在交接面板亲手输入的短指令，由你在官方应用里粘贴。")
@@ -31,11 +35,74 @@ struct OfficialFreefallView: View {
         .sheet(isPresented: $showsManualHandoff) {
             FreefallManualHandoffView()
         }
+        .onDisappear { deploymentCancellation?.cancel() }
         .task(id: checkNumber) {
             status = nil
             let found = await Task.detached(priority: .utility) { OfficialFreefallInstallation.detect() }.value
             guard !Task.isCancelled else { return }
+            if deploymentCancellation == nil {
+                deploymentResult = FreefallDeploymentService.afterDetection(previous: deploymentResult)
+            }
             status = found
+        }
+    }
+
+    @ViewBuilder
+    private var deploymentSection: some View {
+        Text("安装官方版").font(.headline)
+        Text("固定下载官方 Freefall 0.2.0（Apple 芯片，约 151 MB），只安装到当前用户的 ~/Applications。不会覆盖、启动或替你授予权限；首次打开仍由 macOS 检查。")
+        HStack {
+            Button("下载安装 Freefall 0.2.0") { startDeployment() }
+                .disabled(!FreefallDeploymentPin.ReleaseGate.isEnabled || !FreefallDeploymentPin.ReleaseGate.supportsThisHost ||
+                          deploymentCancellation != nil || deploymentResult?.requiresRecheckOrReview == true ||
+                          status != .notFoundInStandardFolders)
+            if let cancellation = deploymentCancellation {
+                Button("取消") { cancellation.cancel() }
+            }
+        }
+        if !FreefallDeploymentPin.ReleaseGate.isEnabled {
+            Text(FreefallDeploymentPin.ReleaseGate.holdExplanation)
+                .foregroundStyle(.secondary)
+        }
+        if let text = deploymentMessage {
+            Text(text).foregroundStyle(.secondary)
+        }
+    }
+
+    private var deploymentMessage: String? {
+        if deploymentCancellation != nil { return "正在核对下载与安装状态…" }
+        switch deploymentResult {
+        case .none: return nil
+        case .some(.waitingForNativeAcceptance): return FreefallDeploymentPin.ReleaseGate.holdExplanation
+        case .some(.installed): return "已安装到当前用户的“应用程序”文件夹，未启动。"
+        case .some(.installedCleanupPending): return "应用已安装且未启动，临时项目清理未确认。请勿重试。"
+        case .some(.existingInstall): return "发现已有文件或应用，未覆盖。"
+        case .some(.cancelled): return "已取消，未安装。"
+        case .some(.notInstalled): return "未能完成核对，没有安装。"
+        case .some(.anotherWindowActive):
+            return "检测时另一个窗口正在处理安装。本窗口不会重复安装，请在它结束后点“重新检测”。"
+        case .some(.previousStageNeedsAttention):
+            return "发现仍在使用或待核对的安装暂存，未接管或删除。请勿重复安装。"
+        case .some(.cleanupPending): return "已停止，临时项目清理未确认。请勿重试。"
+        case .some(.unableToConfirmInstall): return "已尝试放入应用，最终状态未能核对。请在 Finder 检查，不会自动重试。"
+        }
+    }
+
+    private func startDeployment() {
+        guard FreefallDeploymentPin.ReleaseGate.isEnabled, FreefallDeploymentPin.ReleaseGate.supportsThisHost,
+              deploymentCancellation == nil, deploymentResult?.requiresRecheckOrReview != true,
+              status == .notFoundInStandardFolders else { return }
+        let cancellation = FreefallDeploymentCancellation()
+        deploymentCancellation = cancellation
+        deploymentResult = nil
+        Task { @MainActor in
+            let result = await Task.detached(priority: .utility) {
+                FreefallDeploymentService.afterExplicitClick(cancellation: cancellation)
+            }.value
+            guard deploymentCancellation === cancellation else { return }
+            deploymentCancellation = nil
+            deploymentResult = result
+            if result != .anotherWindowActive { checkNumber += 1 }
         }
     }
 
