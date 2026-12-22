@@ -165,3 +165,16 @@
 | #204（#180） | `5436e0d` | success | success | 任务取消 | 任务取消 | 两个 macOS 作业均排队未获 runner |
 | #205（#192） | `eef3c19` | success | success | success | 任务取消 | 栈式分支：#205 的 macOS 成功即覆盖 #128/#103/#180/#192 的全部 Swift |
 | #206（#72 开关） | `4179940` | success | success | 任务取消 | success | 加固提交后的 head；本 PR 不改 Swift，macOS 排队未获 runner，栈内 Swift 由 #205 的 macOS success 覆盖 |
+| #207（#75 计算机使用） | `233304c` | 待运行 | 待运行 | 待运行 | 待运行 | 不改 Swift；Node 与 hub 侧已在隔离环境实跑通过 |
+| #208（#75 App 端） | `1ecdc0c` | 待运行 | 待运行 | 待运行 | 待运行 | Swift 只能在云端 macOS 作业验证 |
+
+## 十三、计算机使用与 App 端移植（2026-12-22）
+
+- 草稿 PR #207（分支 `codex/pack-next-computer-use-20261222`，基线 #206 分支的 `4179940`，head `233304c`）：把 #75 里候选没有的「计算机使用」运行时与带围栏桌面锁补进集成线。
+  - `runtime/computer-use/*`（11 个文件）+ 8 个 Node 测试文件（58 个用例）。
+  - `runtime/process-supervisor.mjs` 新增可选 `requireProcessGroupExit`（默认 false，既有调用方零变化）+ 1 个用例——这是 computer-use 生命周期用例「子进程熬过 leader 退出保持 recovery_required」的前置条件。
+  - hub：`desktop_lock` 增加 `generation` / `fenced` 列与迁移；新增 `_desktop_clear` 与只读的 `_desktop_verified_snapshot`；`desktop_acquire(fenced=)` 在一个 `BEGIN IMMEDIATE` 事务里校验成员 token 新鲜度与任务租约；`desktop_release(generation=)` 对围栏锁强制代次；`desktop_status` 带参数返回只读验证快照。
+  - 新增 `hub/test_desktop_lock.py`（48 项检查：老客户端、围栏、验证快照只读与成员排除、租约过期、六条自动放锁出口、并发抢锁、旧表迁移）并与 `hub/test_desktop_runtime_transport.py` 一起接入 Hub 作业。
+  - 隔离环境：Node 65 项全过；两个 hub 测试 PASS；完整回归链 **ALL GREEN**（exit=0）。
+  - 独立审查：进行中（95%，目前无阻断）。
+- 草稿 PR #208（分支 `codex/pack-next-desktop-app-20261222`，基线 #207 分支，head `1ecdc0c`）：#75 的 App 端——PackCore 夹具模型与交接解析器（含两个 XCTest）、注册表 `capabilitiesByMode` 与 `AgentComputerUseDeclaration`、PackApp 执行历史视图与 DEBUG 夹具视图、`AgentManagementView` 接线（`unresolvedExecutions`、历史入口、结果未知恢复提示）、`app/desktop-test-helper` 整包、`app/prepare-desktop-smoke.sh`、`hub/test_desktop_swift_app.py`；macOS 作业新增 Node 22、夹具 Node 路径、已认证 App 集成、助手包测试与无权限冒烟包准备。Swift 无法在 Linux 云主机编译，只能由云端 macOS 作业验证。
