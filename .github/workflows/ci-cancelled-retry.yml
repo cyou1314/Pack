@@ -1,0 +1,182 @@
+name: Pack CI cancelled retry
+
+# Re-runs Pack CI jobs that were cancelled while they were still queued and
+# never got a runner. A cancelled job is neither a pass nor a failure, so the
+# evidence for that commit stays incomplete until it actually runs.
+#
+# A run whose macOS job was cancelled for lack of a runner ends with the run
+# level conclusion `failure`, not `cancelled`. Workflow-level cancellations are
+# ignored so an explicit user cancellation cannot start an automatic retry.
+#
+# It never re-runs a code failure and never re-runs a job that had already
+# started: timeouts and deliberate cancels need a human.
+#
+# The automatic trigger only works once this file is on the default branch,
+# because GitHub reads `workflow_run` and `workflow_dispatch` workflows from
+# there. Until then there is no supported way to run this file in the cloud.
+
+on:
+  workflow_run:
+    workflows: ["Pack CI"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Pack CI run id whose queued-cancelled jobs should be re-run"
+        required: true
+        type: string
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: pack-ci-cancelled-retry-${{ github.event.workflow_run.id || inputs.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  rerun:
+    name: Re-run queued-cancelled jobs
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'failure' }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+      ATTEMPT: ${{ github.event.workflow_run.run_attempt || '1' }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha || '' }}
+      AUTOMATIC: ${{ github.event_name == 'workflow_run' }}
+      MAX_ATTEMPTS: "3"
+      RETRY_DELAY_SECONDS: "1200"
+    steps:
+      - name: Re-run jobs that were cancelled before they ran
+        run: |
+          set -euo pipefail
+
+          note() {
+            printf '%s\n' "$1" | tee -a "$GITHUB_STEP_SUMMARY"
+          }
+
+          case "$RUN_ID" in
+            '' | *[!0-9]*)
+              note "run_id '$RUN_ID' is not a number; nothing was re-run."
+              exit 1
+              ;;
+          esac
+
+          if ! run_meta="$(
+            gh api "repos/$REPO/actions/runs/$RUN_ID" \
+              --jq '[.name, .path, (.conclusion // "-"), (.head_sha // "-"), (.run_attempt // 1 | tostring)] | @tsv'
+          )"; then
+            note "Could not verify run $RUN_ID; nothing was re-run."
+            exit 1
+          fi
+
+          IFS=$'\t' read -r target_name target_path target_conclusion target_sha target_attempt <<< "$run_meta"
+          if [ "$target_name" != "Pack CI" ] || [ "$target_path" != ".github/workflows/ci.yml" ]; then
+            note "Run $RUN_ID is not Pack CI (name/path mismatch); nothing was re-run."
+            exit 1
+          fi
+          if [ "$AUTOMATIC" = "true" ] && [ "$target_conclusion" != "failure" ]; then
+            note "Run $RUN_ID concluded as '$target_conclusion'; automatic retries only handle failed Pack CI runs."
+            exit 0
+          fi
+          HEAD_SHA="$target_sha"
+          ATTEMPT="$target_attempt"
+
+          if ! jobs_tsv="$(
+            gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" --paginate \
+              --jq '.jobs[] | [.id, .name, (if (.conclusion // "") == "" then "-" else .conclusion end), (if (.runner_name // "") == "" then "-" else .runner_name end), (.steps | length)] | @tsv'
+          )"; then
+            note "Could not read the jobs of run $RUN_ID; nothing was re-run."
+            exit 1
+          fi
+
+          if [ -z "$jobs_tsv" ]; then
+            note "Run $RUN_ID reported no jobs; nothing was re-run."
+            exit 1
+          fi
+
+          mapfile -t rows <<< "$jobs_tsv"
+
+          code_failure=()
+          needs_human=()
+          cancelled_queued=()
+
+          for row in "${rows[@]}"; do
+            [ -n "$row" ] || continue
+            IFS=$'\t' read -r id name conclusion runner step_count <<< "$row"
+            case "$conclusion" in
+              failure)
+                code_failure+=("$name")
+                ;;
+              cancelled)
+                # A job that never reached a runner has no runner name and no
+                # steps. The "-" placeholder keeps the tab separated fields
+                # from collapsing when bash reads them.
+                if [ "$runner" != "-" ] || [ "${step_count:-0}" != "0" ]; then
+                  needs_human+=("$name (cancelled after it started)")
+                else
+                  cancelled_queued+=("$id|$name")
+                fi
+                ;;
+              success | skipped | neutral)
+                ;;
+              *)
+                needs_human+=("$name ($conclusion)")
+                ;;
+            esac
+          done
+
+          if [ "${#code_failure[@]}" -gt 0 ]; then
+            note "Run $RUN_ID has a failed job (${code_failure[*]}): this is a code failure, so nothing is re-run."
+            exit 0
+          fi
+
+          if [ "${#needs_human[@]}" -gt 0 ]; then
+            note "Run $RUN_ID has jobs that need a human (${needs_human[*]}); nothing is re-run."
+            exit 0
+          fi
+
+          if [ "${#cancelled_queued[@]}" -eq 0 ]; then
+            note "Run $RUN_ID has no queued-cancelled job to re-run."
+            exit 0
+          fi
+
+          if [ "$AUTOMATIC" = "true" ]; then
+            if [ "$ATTEMPT" -ge "$MAX_ATTEMPTS" ]; then
+              note "Run $RUN_ID is already at attempt $ATTEMPT; not re-running it again."
+              exit 0
+            fi
+            if ! newer_ids="$(
+              gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&per_page=100" --paginate \
+                --jq "select(.name == \"Pack CI\" and .id > $RUN_ID) | .id"
+            )"; then
+              note "Could not check for newer runs of $HEAD_SHA; nothing was re-run."
+              exit 1
+            fi
+            if [ -n "$newer_ids" ]; then
+              note "A newer Pack CI run already exists for $HEAD_SHA; not re-running $RUN_ID."
+              exit 0
+            fi
+            note "Waiting $RETRY_DELAY_SECONDS seconds before re-running, because a queued macOS job is cancelled after about twenty minutes without a runner."
+            sleep "$RETRY_DELAY_SECONDS"
+          fi
+
+          failed=()
+          for entry in "${cancelled_queued[@]}"; do
+            id="${entry%%|*}"
+            name="${entry#*|}"
+            if gh api --method POST --silent "repos/$REPO/actions/jobs/$id/rerun"; then
+              note "Re-running queued-cancelled job: $name ($id)"
+            else
+              failed+=("$name ($id)")
+              note "Could not re-run $name ($id)."
+            fi
+          done
+
+          if [ "${#failed[@]}" -gt 0 ]; then
+            note "Failed to re-run: ${failed[*]}"
+            exit 1
+          fi
