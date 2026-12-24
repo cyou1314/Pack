@@ -111,13 +111,15 @@ jobs:
         run: python installer/test_engine_lock.py
       - name: App bundle output path safety
         run: bash app/test-make-bundle.sh
+      - name: Desktop fixture socket lifecycle regressions
+        run: python hub/test_desktop_swift_app_socket.py
+      - name: Swift App authenticated desktop integration
+        run: python hub/test_desktop_swift_app.py
       - name: Swift unit tests
         run: |
           export PACK_DESKTOP_FIXTURE_TEST_NODE="$(command -v node)"
           test -x "$PACK_DESKTOP_FIXTURE_TEST_NODE"
           swift test --package-path app
-      - name: Swift App authenticated desktop integration
-        run: python hub/test_desktop_swift_app.py
       - name: Independent macOS read-only helper tests
         run: swift test --package-path app/desktop-test-helper
       - name: Prepare and verify permission-free desktop smoke bundles

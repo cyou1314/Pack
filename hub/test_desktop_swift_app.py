@@ -9,31 +9,52 @@ import socket
 import subprocess
 import tempfile
 import threading
+import time
 
+import uvicorn
 import hub
-from test_collaboration_tools import call, wait_port
+from test_collaboration_tools import call
 
 PORT = 8794
+
+
+def bind_fixture_listener(port=PORT):
+    """Reserve the pinned endpoint; reuse TIME_WAIT but never a live listener."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", port))
+        listener.listen(socket.SOMAXCONN)
+        return listener
+    except BaseException:
+        listener.close()
+        raise
+
+
+def wait_for_fixture_server(server, thread, timeout=10):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if server.started:
+            return
+        if not thread.is_alive():
+            break
+        time.sleep(0.05)
+    raise RuntimeError("isolated test Hub unavailable")
 
 
 def main():
     if not shutil.which("node") or not shutil.which("swift"):
         raise RuntimeError("Node and Swift required for App integration")
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", PORT))
-    with tempfile.TemporaryDirectory(prefix="pack-swift-hub-") as temp:
+    with bind_fixture_listener() as listener, tempfile.TemporaryDirectory(prefix="pack-swift-hub-") as temp:
         hub.BASE = temp
         hub.DB_PATH = os.path.join(temp, "pack.db")
         hub.ATTACH_DIR = os.path.join(temp, "attachments")
         hub.init()
         dispatcher = Path(temp, ".dispatcher_token").read_text(encoding="utf-8").strip()
-        server = hub.build_server()
-        thread = threading.Thread(target=server.run, kwargs={
-            "transport": "http", "host": "127.0.0.1", "port": PORT, "path": "/mcp"
-        }, daemon=True)
+        app = hub.build_server().http_app(path="/mcp", transport="streamable-http")
+        server = uvicorn.Server(uvicorn.Config(app, log_level="warning", timeout_graceful_shutdown=2))
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
         thread.start()
-        if not wait_port(PORT):
-            raise RuntimeError("isolated test Hub unavailable")
 
         async def scenario():
             name = "swift-desktop-fixture"
@@ -60,7 +81,7 @@ def main():
             try:
                 result = await asyncio.to_thread(subprocess.run, [
                     "swift", "test", "--package-path", str(repo / "app"),
-                    "--skip-build", "--filter",
+                    "--filter",
                     "AgentDesktopHandoffTests/testAuthenticatedAppProcessAgainstIsolatedHub"
                 ], env=env, text=True, capture_output=True, timeout=90)
                 # Do not print child stdout/stderr: even synthetic credentials
@@ -84,7 +105,14 @@ def main():
                 await call(PORT, dispatcher, "task_cancel", {"task_id": tid})
                 receipt.unlink(missing_ok=True)
 
-        asyncio.run(scenario())
+        try:
+            wait_for_fixture_server(server, thread)
+            asyncio.run(scenario())
+        finally:
+            server.should_exit = True
+            thread.join(timeout=10)
+            if thread.is_alive():
+                raise RuntimeError("isolated test Hub did not stop")
     print("PASS Swift App authenticated desktop integration")
 
 
