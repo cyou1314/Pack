@@ -5,8 +5,8 @@ name: Pack CI cancelled retry
 # evidence for that commit stays incomplete until it actually runs.
 #
 # A run whose macOS job was cancelled for lack of a runner ends with the run
-# level conclusion `failure`, not `cancelled`, so this workflow is triggered by
-# every run that did not succeed and then decides from the job level results.
+# level conclusion `failure`, not `cancelled`. Workflow-level cancellations are
+# ignored so an explicit user cancellation cannot start an automatic retry.
 #
 # It never re-runs a code failure and never re-runs a job that had already
 # started: timeouts and deliberate cancels need a human.
@@ -39,7 +39,7 @@ jobs:
     name: Re-run queued-cancelled jobs
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion != 'success'
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'failure' }}
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
@@ -64,6 +64,26 @@ jobs:
               exit 1
               ;;
           esac
+
+          if ! run_meta="$(
+            gh api "repos/$REPO/actions/runs/$RUN_ID" \
+              --jq '[.name, .path, (.conclusion // "-"), (.head_sha // "-"), (.run_attempt // 1 | tostring)] | @tsv'
+          )"; then
+            note "Could not verify run $RUN_ID; nothing was re-run."
+            exit 1
+          fi
+
+          IFS=$'\t' read -r target_name target_path target_conclusion target_sha target_attempt <<< "$run_meta"
+          if [ "$target_name" != "Pack CI" ] || [ "$target_path" != ".github/workflows/ci.yml" ]; then
+            note "Run $RUN_ID is not Pack CI (name/path mismatch); nothing was re-run."
+            exit 1
+          fi
+          if [ "$AUTOMATIC" = "true" ] && [ "$target_conclusion" != "failure" ]; then
+            note "Run $RUN_ID concluded as '$target_conclusion'; automatic retries only handle failed Pack CI runs."
+            exit 0
+          fi
+          HEAD_SHA="$target_sha"
+          ATTEMPT="$target_attempt"
 
           if ! jobs_tsv="$(
             gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" --paginate \

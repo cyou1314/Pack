@@ -156,7 +156,7 @@ jobs:
   app:
     name: macOS App / build
     needs: scope
-    if: needs.scope.outputs.docs_only != 'true'
+    if: ${{ always() && !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.docs_only != 'true') }}
     runs-on: macos-latest
     steps:
       - name: Checkout
@@ -176,7 +176,7 @@ jobs:
       - name: Swift unit tests
         run: swift test --package-path app
       - name: Build and verify the first-use candidate
-        if: needs.scope.outputs.full == 'true'
+        if: ${{ needs.scope.result != 'success' || needs.scope.outputs.full == 'true' }}
         run: |
           STAGE="$(mktemp -d "${TMPDIR:-/tmp}/pack-app-ci.XXXXXX")"
           trap 'rm -rf "$STAGE"' EXIT
@@ -250,7 +250,7 @@ jobs:
 
       - name: Upload first-use candidate
         id: trial
-        if: needs.scope.outputs.full == 'true'
+        if: ${{ needs.scope.result != 'success' || needs.scope.outputs.full == 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: pack-first-try-${{ runner.arch }}-${{ github.sha }}
@@ -259,7 +259,7 @@ jobs:
           retention-days: 30
 
       - name: Link the verified build
-        if: needs.scope.outputs.full == 'true'
+        if: ${{ needs.scope.result != 'success' || needs.scope.outputs.full == 'true' }}
         env:
           CANDIDATE_URL: ${{ steps.trial.outputs.artifact-url }}
         run: |
@@ -267,7 +267,7 @@ jobs:
             "$CANDIDATE_URL" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Note the skipped trial build
-        if: needs.scope.outputs.full != 'true'
+        if: ${{ needs.scope.result == 'success' && needs.scope.outputs.full != 'true' }}
         run: |
           printf '### Pack Apple 芯片试用包\n\n本次变更不涉及试用包，已跳过打包与上传（提交 `%s`）。\n' \
             "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
@@ -275,7 +275,7 @@ jobs:
   browser:
     name: Browser / Chromium isolation
     needs: scope
-    if: needs.scope.outputs.full == 'true' || needs.scope.outputs.browser == 'true'
+    if: ${{ always() && !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.full == 'true' || needs.scope.outputs.browser == 'true') }}
     runs-on: macos-latest
     timeout-minutes: 15
     defaults:
