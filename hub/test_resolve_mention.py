@@ -25,6 +25,7 @@ try:
     spec.loader.exec_module(rw)
 finally:
     builtins.open = _real_open
+import hub as pack_hub
 
 CASES = [
     # (body, targets, expected_kind, expected_name)
@@ -42,7 +43,9 @@ CASES = [
     ("@al 帮我", ["alice", "albert"], "ambiguous", None),              # 歧义前缀仍报歧义
     ("没提任何人", ["absent", "scout"], "none", None),
     ("＠absent 全角", ["absent", "scout"], "hit", "absent"),           # 全角＠
-    ("foo＠absent.com 全角邮箱", ["absent", "scout"], "none", None),   # W2：全角邮箱也不触发
+    ("foo@absent.com 全角邮箱", ["absent", "scout"], "none", None),   # W2：全角邮箱也不触发
+    ("见 https://x.com/search?q=@absent", ["absent", "scout"], "none", None),  # URL 查询参数不触发
+    ("见 https://x.com/search?@absent", ["absent", "scout"], "none", None),   # URL 查询键不触发
 ]
 
 fails = 0
@@ -53,5 +56,16 @@ for body, targets, ek, en in CASES:
         fails += 1
     print(("PASS" if ok else "FAIL"), repr(body), "->", (kind, name),
           "" if ok else f"expected ({ek}, {en})")
-print(f"RESULT pass={len(CASES) - fails} fail={fails}")
+HUB_CASES = [
+    ("see https://x.com/search?q=@absent", False),
+    ("@absent please check", True),
+]
+for body, expected in HUB_CASES:
+    actual = pack_hub._mentions_member(body, "absent", ["absent", "scout"])
+    ok = actual == expected
+    if not ok:
+        fails += 1
+    print(("PASS" if ok else "FAIL"), "Hub", repr(body), "->", actual,
+          "" if ok else f"expected {expected}")
+print(f"RESULT pass={len(CASES) + len(HUB_CASES) - fails} fail={fails}")
 raise SystemExit(1 if fails else 0)

@@ -39,6 +39,7 @@ function loadConfig(profile) {
 
 function saveConfig(profile, cfg) {
   fs.mkdirSync(configDir(), { recursive: true, mode: 0o700 });
+  fs.chmodSync(configDir(), 0o700); // mkdir 的 mode 不会收紧已存在目录
   const p = configPath(profile);
   fs.writeFileSync(p, JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600 });
   fs.chmodSync(p, 0o600); // 已存在文件时 writeFile 的 mode 不生效，补一刀
@@ -189,10 +190,22 @@ async function cmdRead(ids, profile) {
   const cfg = requireConfig(profile);
   if (!cfg.room) throw new Error("config has no room (re-pair)");
   const want = ids.map((x) => parseInt(x, 10)).filter((n) => Number.isFinite(n));
-  const since = Math.min(...want) - 1;
-  const out = await new Mcp(cfg.hub, cfg.token).call(
-    "room_read_new", { room: cfg.room, since_id: since, limit: 200 });
-  const msgs = (out.messages ?? []).filter((m) => want.includes(m.id));
+  if (!want.length) throw new Error("usage: read <id...>");
+  const wanted = new Set(want);
+  const through = Math.max(...wanted);
+  let cursor = Math.min(...wanted) - 1;
+  const mcp = new Mcp(cfg.hub, cfg.token);
+  const msgs = [];
+  while (cursor < through) {
+    const out = await mcp.call(
+      "room_read_new", { room: cfg.room, since_id: cursor, limit: 200 });
+    const page = out.messages ?? [];
+    msgs.push(...page.filter((m) => wanted.has(m.id)));
+    if (page.length < 200) break;
+    const lastId = page.at(-1)?.id;
+    if (!Number.isSafeInteger(lastId) || lastId <= cursor) break;
+    cursor = lastId;
+  }
   console.log(JSON.stringify({ messages: msgs }, null, 2));
 }
 

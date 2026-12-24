@@ -102,4 +102,39 @@ grep -Fq "Output path appeared during build" "$TMP/race.log" || {
   exit 1
 }
 
-echo "PASS make-bundle output path safety"
+# Rebuild the default Pack.app with publication failure injected after the
+# previous bundle has been backed up. The old bundle must be restored intact.
+DEFAULT_TARGET="$FIXTURE/Pack.app"
+mkdir -p "$DEFAULT_TARGET"
+printf 'old-package-preserved\n' > "$DEFAULT_TARGET/sentinel.txt"
+cat > "$STUBS/mv" <<'SH'
+#!/bin/bash
+case "$1" in
+  */Pack.app/Contents)
+    echo "injected Contents publication failure" >&2
+    exit 42
+    ;;
+esac
+exec /bin/mv "$@"
+SH
+chmod +x "$STUBS/mv"
+if PATH="$STUBS:$PATH" PACK_TEST_RACE_TARGET="$RACE_TARGET" \
+  bash "$FIXTURE/make-bundle.sh" >"$TMP/replace-failure.log" 2>&1; then
+  echo "FAIL: injected default bundle publication failure was ignored" >&2
+  exit 1
+fi
+[ "$(cat "$DEFAULT_TARGET/sentinel.txt")" = "old-package-preserved" ] || {
+  echo "FAIL: previous Pack.app was not restored after publication failure" >&2
+  cat "$TMP/replace-failure.log" >&2
+  exit 1
+}
+[ ! -e "$DEFAULT_TARGET/Contents" ] || {
+  echo "FAIL: partial replacement contents remained after rollback" >&2
+  exit 1
+}
+[ -z "$(find "$FIXTURE" -maxdepth 1 -name '.pack-app-backup.*' -print -quit)" ] || {
+  echo "FAIL: temporary backup directory remained after successful rollback" >&2
+  exit 1
+}
+
+echo "PASS make-bundle output path safety and replacement rollback"

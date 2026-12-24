@@ -60,6 +60,57 @@ async def run_checks(port, dispatcher_token, a_token, b_token):
     member_a = lambda name, args: call(port, a_token, name, args)
     member_b = lambda name, args: call(port, b_token, name, args)
 
+    # Queue member removal and direct assignment behind an existing SQLite
+    # writer. The operations may serialize in either order, but removal must
+    # succeed and leave no task assigned to the removed member.
+    race_member = await dispatcher("member_register", {"name": "guard-member-race"})
+    assert "error" not in race_member, race_member
+    lock_conn = hub.db()
+    lock_conn.execute("BEGIN IMMEDIATE")
+    remove_pending = asyncio.create_task(dispatcher(
+        "member_remove", {"name": "guard-member-race"}))
+    await asyncio.sleep(0.05)
+    create_pending = asyncio.create_task(dispatcher("task_create", {
+        "room": "pack-main", "title": "remove versus assignment",
+        "body": "guard test", "assignee_name": "guard-member-race"}))
+    await asyncio.sleep(0.1)
+    lock_conn.commit()
+    lock_conn.close()
+    remove_result, create_result = await asyncio.gather(remove_pending, create_pending)
+    assert "error" not in remove_result, remove_result
+    with sqlite3.connect(hub.DB_PATH) as check_conn:
+        assigned_after_remove = check_conn.execute(
+            "SELECT COUNT(*) FROM tasks t JOIN members m ON m.id=t.assignee "
+            "WHERE m.name=? AND m.removed_at IS NOT NULL",
+            ("guard-member-race",)).fetchone()[0]
+    assert assigned_after_remove == 0, (create_result, assigned_after_remove)
+
+    stale_member = await dispatcher(
+        "member_register", {"name": "guard-member-stale-claim"})
+    assert "error" not in stale_member, stale_member
+    stale_task = await dispatcher("task_create", {
+        "room": "pack-main", "title": "removed member stale claim",
+        "body": "guard test", "assignee_name": "guard-member-stale-claim"})
+    lock_conn = hub.db()
+    lock_conn.execute("BEGIN IMMEDIATE")
+    remove_pending = asyncio.create_task(dispatcher(
+        "member_remove", {"name": "guard-member-stale-claim"}))
+    await asyncio.sleep(0.05)
+    claim_pending = asyncio.create_task(call(
+        port, stale_member["token"], "task_claim",
+        {"task_id": stale_task["task_id"]}))
+    await asyncio.sleep(0.1)
+    lock_conn.commit()
+    lock_conn.close()
+    remove_result, claim_result = await asyncio.gather(remove_pending, claim_pending)
+    assert "error" not in remove_result, remove_result
+    assert "error" in claim_result and "revoked or changed" in claim_result["error"], claim_result
+    with sqlite3.connect(hub.DB_PATH) as check_conn:
+        stale_state = check_conn.execute(
+            "SELECT status,assignee,claim_token FROM tasks WHERE id=?",
+            (stale_task["task_id"],)).fetchone()
+    assert tuple(stale_state) == ("open", None, None), tuple(stale_state)
+
     # Accepted transfer followed by cancellation must invalidate the receiver's
     # token and leave a consistent terminal task row.
     created = await dispatcher("task_create", {
@@ -187,6 +238,9 @@ def main():
             assert accepted["room_id"] == rid and accepted["message_id"] > 0, accepted
             renamed = await call(port, dispatcher_token, "room_rename", {"room": args["room"], "new_name": "agent-publication-renamed"})
             assert "error" not in renamed, renamed
+            listed = await call(port, owner["token"], "room_list", {})
+            renamed_info = next(r for r in listed["rooms"] if r["id"] == rid)
+            assert renamed_info["previous_names"] == [args["room"]], renamed_info
             # Reuse the old room name: still must not redirect the old target.
             recreated = await call(port, dispatcher_token, "room_create", {"name": args["room"]})
             assert recreated["room_id"] != rid, recreated
@@ -232,8 +286,8 @@ def main():
             "SELECT id FROM rooms WHERE name='pack-main'").fetchone()["id"]
         conn.execute(
             "UPDATE members SET last_heartbeat=?, quota_updated_at=?, "
-            "quota_week_used_pct=10 WHERE id=?",
-            (now, now, member_b_id))
+            "quota_week_used_at=?, quota_week_used_pct=10 WHERE id=?",
+            (now, now, now, member_b_id))
         cur = conn.execute(
             """INSERT INTO tasks(room_id,title,body,created_by,assignee,status,
                                  claim_token,lease_expires,attempts,created_at,updated_at)

@@ -92,7 +92,9 @@ async def main():
 
     print("== 接力：不合格候选 ==")
     # bob 额度数据过期 → 不合格
-    dbx("UPDATE members SET quota_updated_at=? WHERE name='bob'", (time.time() - 2000,))
+    stale_quota_at = time.time() - 2000
+    dbx("UPDATE members SET quota_updated_at=?, quota_week_used_at=? WHERE name='bob'",
+        (stale_quota_at, stale_quota_at))
     ok, out = await call(D, "task_create", room="pack-main", title="接力卡二号",
                          body="b", assignee_name="alice")
     tid2 = out["task_id"]

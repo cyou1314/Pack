@@ -174,6 +174,9 @@ def main():
 
         audit_cols = {r["name"] for r in conn.execute("PRAGMA table_info(audit)")}
         check("legacy audit table receives task_id column", "task_id" in audit_cols)
+        member_cols = {r["name"] for r in conn.execute("PRAGMA table_info(members)")}
+        check("members receive separate weekly usage timestamp",
+              "quota_week_used_at" in member_cols)
         legacy_audit = {
             r["id"]: r["task_id"]
             for r in conn.execute("SELECT id, task_id FROM audit WHERE id <= 6")
@@ -188,6 +191,36 @@ def main():
         check("legacy approval_request rows receive task_id",
               [(r["id"], r["task_id"]) for r in approval_rows] == [(1, 1), (2, 12), (3, 1)],
               str([(r["id"], r["task_id"]) for r in approval_rows]))
+        task_room_id = conn.execute(
+            "SELECT id FROM rooms WHERE name='pack-main'").fetchone()["id"]
+        dispatcher_id = conn.execute(
+            "SELECT id FROM members WHERE role='dispatcher'").fetchone()["id"]
+        original_now = hub._now
+        fake_times = iter((1000.0, 2000.0))
+        hub._now = lambda: next(fake_times)
+        try:
+            hub._apply_quota(conn, dispatcher_id, 50, None, None, "self")
+            first_quota = conn.execute(
+                "SELECT quota_week_used_at, quota_updated_at FROM members WHERE id=?",
+                (dispatcher_id,)).fetchone()
+            hub._apply_quota(conn, dispatcher_id, None, None, 500, "self")
+            second_quota = conn.execute(
+                "SELECT quota_week_used_at, quota_updated_at FROM members WHERE id=?",
+                (dispatcher_id,)).fetchone()
+        finally:
+            hub._now = original_now
+        check("extra-token update does not refresh weekly usage freshness",
+              first_quota["quota_week_used_at"] == second_quota["quota_week_used_at"] == 1000.0
+              and second_quota["quota_updated_at"] == 2000.0)
+        conn.commit()
+        now = time.time()
+        for synthetic_task_id in (1, 12, 77, 90):
+            conn.execute(
+                "INSERT INTO tasks(id,room_id,title,body,created_by,assignee,status,created_at,updated_at)"
+                " VALUES(?,?,?,?,?,NULL,'open',?,?)",
+                (synthetic_task_id, task_room_id, f"synthetic task {synthetic_task_id}",
+                 "approval-state index fixture", dispatcher_id, now, now))
+        conn.commit()
         req1, decided1 = hub._approval_state(conn, 1)
         req12, decided12 = hub._approval_state(conn, 12)
         check("approval lookup chooses latest request for task 1",
@@ -344,7 +377,7 @@ def main():
             ("unclaimed assigned-task sweeper",
              """SELECT t.*, m.name AS a_name, m.last_heartbeat AS a_hb,
                        m.quota_week_used_pct AS a_pct,
-                       m.quota_updated_at AS a_quota_at, m.kind AS a_kind
+                       m.quota_week_used_at AS a_quota_at, m.kind AS a_kind
                 FROM tasks t JOIN members m ON m.id=t.assignee
                 WHERE t.status='open' AND t.assignee IS NOT NULL
                   AND m.removed_at IS NULL
