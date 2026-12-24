@@ -32,25 +32,43 @@ finally:
 PY
 }
 
+HUB_PID=""
+
 kill_port() {
   local port="$1"
-  local pids=""
-  if command -v lsof >/dev/null 2>&1; then
-    pids="$(lsof -tiTCP:"$port" -sTCP:LISTEN 2>/dev/null || true)"
+  if [[ -n "$HUB_PID" ]] && kill -0 "$HUB_PID" 2>/dev/null; then
+    local args
+    args="$(ps -p "$HUB_PID" -o args= 2>/dev/null || true)"
+    if [[ "$args" != *"hub.py serve"* ]]; then
+      echo "ERROR: tracked PID $HUB_PID no longer identifies this runner's Hub; refusing to terminate it" >&2
+      return 1
+    fi
+    kill "$HUB_PID" 2>/dev/null || true
   fi
-  if [[ -z "$pids" ]] && command -v ss >/dev/null 2>&1; then
-    pids="$(ss -ltnp 2>/dev/null | grep ":$port " | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u || true)"
-  fi
-  for pid in $pids; do
-    kill "$pid" 2>/dev/null || true
-  done
   for _ in $(seq 1 20); do
-    port_ready "$port" || return 0
+    if ! port_ready "$port"; then
+      if [[ -n "$HUB_PID" ]]; then
+        wait "$HUB_PID" 2>/dev/null || true
+        HUB_PID=""
+      fi
+      return 0
+    fi
+    if [[ -z "$HUB_PID" ]] || ! kill -0 "$HUB_PID" 2>/dev/null; then
+      echo "ERROR: listener on port $port is not owned by this runner; refusing to terminate it" >&2
+      return 1
+    fi
     sleep 0.1
   done
-  echo "ERROR: listener on port $port did not stop (pids: ${pids:-unknown})" >&2
+  echo "ERROR: runner-owned Hub on port $port did not stop (pid: $HUB_PID)" >&2
   return 1
 }
+
+cleanup() {
+  if [[ -n "$HUB_PID" ]]; then
+    kill_port 18798 || true
+  fi
+}
+trap cleanup EXIT
 
 fresh_db() {
   kill_port 18798 || exit 72
@@ -60,7 +78,12 @@ fresh_db() {
 }
 
 start_hub() {
+  if port_ready 18798; then
+    echo "ERROR: port 18798 is already in use; refusing to attach to or terminate its listener" >&2
+    exit 73
+  fi
   PACK_HUB_PORT=18798 nohup "$PY" hub.py serve > "server-$1.log" 2>&1 &
+  HUB_PID=$!
   for i in $(seq 1 60); do
     port_ready 18798 && break
     sleep 0.3

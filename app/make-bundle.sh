@@ -17,6 +17,7 @@ if [ "$#" -eq 0 ]; then
   # Preserve the established developer workflow: rebuild only this known,
   # repository-local bundle when no custom output path is supplied.
   APP="$SCRIPT_DIR/Pack.app"
+  APP_PARENT="$SCRIPT_DIR"
   REPLACE_EXISTING=1
 else
   APP_INPUT="$1"
@@ -66,13 +67,33 @@ swift build
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/pack-app-bundle.XXXXXX")"
 TMP_APP="$TMP_ROOT/Pack.app"
 RESERVED_APP=0
+BACKUP_ROOT=""
+BACKUP_APP=""
+OLD_APP_MOVED=0
+PUBLISHED=0
 cleanup() {
   local rc=$?
   trap - EXIT
-  if [ "$RESERVED_APP" -eq 1 ]; then
-    rm -rf "$APP" || true
+  if [ "$rc" -ne 0 ] && [ "$PUBLISHED" -eq 0 ]; then
+    if [ "$RESERVED_APP" -eq 1 ]; then
+      rm -rf "$APP" || true
+    fi
+    if [ "$OLD_APP_MOVED" -eq 1 ]; then
+      if [ ! -e "$APP" ] && [ ! -L "$APP" ]; then
+        if mv "$BACKUP_APP" "$APP"; then
+          OLD_APP_MOVED=0
+        else
+          echo "Failed to restore previous app bundle; backup remains at $BACKUP_APP" >&2
+        fi
+      else
+        echo "Cannot restore previous app bundle because the destination is occupied; backup remains at $BACKUP_APP" >&2
+      fi
+    fi
   fi
   rm -rf "$TMP_ROOT" || true
+  if [ -n "$BACKUP_ROOT" ] && [ "$OLD_APP_MOVED" -eq 0 ]; then
+    rm -rf "$BACKUP_ROOT" || true
+  fi
   exit "$rc"
 }
 trap cleanup EXIT
@@ -95,7 +116,14 @@ fi
 codesign --force --sign - "$TMP_APP" 2>/dev/null || true
 
 if [ "$REPLACE_EXISTING" -eq 1 ]; then
-  rm -rf "$APP"
+  if [ -e "$APP" ] || [ -L "$APP" ]; then
+    # Keep the previous bundle on the destination filesystem so the move is
+    # reversible if reserving or publishing the replacement fails.
+    BACKUP_ROOT="$(mktemp -d "$APP_PARENT/.pack-app-backup.XXXXXX")"
+    BACKUP_APP="$BACKUP_ROOT/Pack.app"
+    mv "$APP" "$BACKUP_APP"
+    OLD_APP_MOVED=1
+  fi
 fi
 # mkdir is the atomic no-clobber reservation. Unlike mv -n, it refuses an
 # existing directory instead of silently moving the bundle inside it.
@@ -119,6 +147,14 @@ rmdir "$TMP_APP"
   exit 1
 }
 RESERVED_APP=0
+PUBLISHED=1
+if [ "$OLD_APP_MOVED" -eq 1 ]; then
+  if rm -rf "$BACKUP_ROOT"; then
+    OLD_APP_MOVED=0
+  else
+    echo "warning: new app was published; previous bundle backup remains at $BACKUP_APP" >&2
+  fi
+fi
 
 echo "built: $APP"
 echo "launch with: open $APP"

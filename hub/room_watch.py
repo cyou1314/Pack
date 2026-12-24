@@ -25,7 +25,8 @@
 多房间（2026-11-15）：遍历 rooms 表全部房间（每轮经 room_list 刷新，
 新房间自动纳入、从其当前最新消息开始）；转卡建在消息所在房间、
 调度员回帖也回该房间。状态文件按房间存进度
-{"rooms": {房间名: last_id}}；旧格式 {"last_id": N} 读到时把 N 当作
+{"rooms": {"id:<room_id>": last_id}}；旧格式按 room_list 中的当前房名迁移。
+旧格式 {"last_id": N} 读到时把 N 当作
 pack-main 的进度迁移，不重处理 pack-main 历史。
 """
 import anyio
@@ -59,6 +60,10 @@ def log(msg):
 
 
 def parse(r):
+    if getattr(r, "isError", False):
+        content = getattr(r, "content", None) or []
+        message = content[0].text if content else "MCP tool failed"
+        raise RuntimeError(message)
     if getattr(r, "content", None):
         return json.loads(r.content[0].text)
     return r
@@ -96,10 +101,10 @@ def resolve_mention(body, targets):
     staging30 修两处（第 2 轮深查 W1/W2，2026-11-17 合并入现行版）：
     - W1：旧实现先全量精确匹配（按 targets 列表顺序）再扫前缀，
       "@scout @absent" 会错派给 absent；现改为正文顺序单遍扫描；
-    - W2：@ 前须为行首或非 [A-Za-z0-9_.-/] 字符，邮箱/URL 里的
-      "foo@absent.com"、"x.com/@absent" 不再误触发（旧实现会命中）。"""
+    - W2：@ 前须为行首或非 [A-Za-z0-9_.-/=?&#%] 字符，邮箱/URL
+      路径与查询参数里的 "foo@absent.com"、"?q=@absent" 不误触发。"""
     lowered = {n.lower(): n for n in targets}
-    for tm in re.finditer(r"(?<![A-Za-z0-9_.\-/])[@\uFF20]([A-Za-z0-9_-]+)", body):
+    for tm in re.finditer(r"(?<![A-Za-z0-9_.\-/=?&#%])[@\uFF20]([A-Za-z0-9_-]+)", body):
         token = tm.group(1)
         low = token.lower()
         if low in lowered:
@@ -117,14 +122,37 @@ def parse_template_command(body, names):
     不是模板指令返回 None；命中返回 ("hit", name, arg)；前缀对上多个返回
     ("ambiguous", token, candidates)；查无此名返回 ("unknown", token, None)。
     名字匹配与 @ 提及同一宽容口径：精确优先，否则唯一前缀。"""
-    mm = re.match(r"^\s*模板[:：]\s*(\S+)(?:\s+(.*))?$", body.strip(), re.DOTALL)
+    mm = re.match(r"^\s*模板[:：]\s*(.*?)\s*$", body.strip(), re.DOTALL)
     if not mm:
         return None
-    token, arg = mm.group(1), (mm.group(2) or "").strip()
+    payload = mm.group(1).strip()
+    if not payload:
+        return None
+    # Prefer the longest registered full name at the start of the command;
+    # this lets names containing spaces stay distinct from their arguments.
+    full_matches = []
+    for name in names:
+        prefix = payload[:len(name)]
+        remainder = payload[len(name):]
+        if prefix.casefold() == name.casefold() and (
+                not remainder or remainder[0].isspace()):
+            full_matches.append((name, remainder.strip()))
+    if full_matches:
+        longest = max(len(name) for name, _ in full_matches)
+        full_matches = [(name, arg) for name, arg in full_matches
+                        if len(name) == longest]
+        exact = [item for item in full_matches if payload[:len(item[0])] == item[0]]
+        candidates = exact or full_matches
+        if len(candidates) == 1:
+            return ("hit", candidates[0][0], candidates[0][1])
+        return ("ambiguous", candidates[0][0], [name for name, _ in candidates])
+    parts = payload.split(None, 1)
+    token = parts[0]
+    arg = parts[1].strip() if len(parts) > 1 else ""
     if token in names:
         return ("hit", token, arg)
-    low = token.lower()
-    cands = [n for n in names if n.lower().startswith(low)]
+    low = token.casefold()
+    cands = [n for n in names if n.casefold().startswith(low)]
     if len(cands) == 1:
         return ("hit", cands[0], arg)
     if len(cands) > 1:
@@ -132,8 +160,33 @@ def parse_template_command(body, names):
     return ("unknown", token, None)
 
 
+def _room_cursor_key(since, room_info, rooms=None):
+    """Return a stable cursor key, whether this is a new room, and whether
+    a legacy name-keyed cursor was migrated. Historical names are accepted
+    only when they identify this room uniquely across the current room list."""
+    key = f"id:{room_info['id']}"
+    if key in since:
+        return key, False, False
+    rooms = rooms or [room_info]
+    legacy_names = [room_info["name"], *room_info.get("previous_names", [])]
+    legacy_names = list(dict.fromkeys(
+        name for name in legacy_names if name in since))
+    safe_names = []
+    for legacy_name in legacy_names:
+        owners = {r["id"] for r in rooms
+                  if legacy_name == r["name"]
+                  or legacy_name in r.get("previous_names", [])}
+        if owners == {room_info["id"]}:
+            safe_names.append(legacy_name)
+    if safe_names:
+        since[key] = max(since.pop(name) for name in safe_names)
+        return key, False, True
+    since[key] = room_info["last_message_id"]
+    return key, True, True
+
+
 def load_state():
-    """读状态并归一化为 {"rooms": {房间名: last_id}}。
+    """读状态并归一化为 {"rooms": {房间名或 id: last_id}}。
     旧格式 {"last_id": N}（多房间改造前）把 N 迁移为 pack-main 的进度；
     读不到/格式不对则从空状态开始（各房间首启从最新消息起，不追溯）。"""
     try:
@@ -177,6 +230,25 @@ def _permanent_reason(e):
     return "该指派不被允许（永久性拒绝）"
 
 
+def _template_failure_reason(e):
+    """Return a user-correctable template failure; leave unexpected errors to retry."""
+    s = str(e)
+    reason = _permanent_reason(e)
+    if reason is not None:
+        return reason
+    if "requires an arg" in s:
+        return "这个模板需要参数，请补上参数后重发"
+    if "has no {arg} placeholder" in s:
+        return "这个模板不接受参数，请删掉多余参数后重发"
+    if "arg too long:" in s:
+        return "模板参数超出长度限制"
+    if "no such template:" in s:
+        return "这个模板已不存在，请从当前模板列表选择"
+    if "no such room:" in s:
+        return "这个房间已不存在"
+    return None
+
+
 async def _post_best_effort(c, room, body, tag):
     """确认/提示回帖：尽力而为。回帖失败只记日志，不让外层把已提交的
     开卡动作整条重试（会重复开卡）。"""
@@ -200,9 +272,12 @@ async def _handle_message(c, room, m, targets, tpl_names):
                 r = parse(await c.call_tool("template_fire", {
                     "name": tname, "arg": arg, "room": room}))
             except Exception as e:
+                reason = _template_failure_reason(e)
+                if reason is None:
+                    raise
                 await _post_best_effort(c, room,
-                    f"模板「{tname}」没开成卡：{e}。补上参数再发一次。", "tpl-fail")
-                log(f"template fire failed msg {m['id']} ({room}) tpl={tname}: {e!r}")
+                    f"模板「{tname}」没开成卡：{reason}。", "tpl-fail")
+                log(f"template fire rejected msg {m['id']} ({room}) tpl={tname}: {reason}")
                 return
             await _post_best_effort(c, room,
                 f"已按模板「{tname}」开卡 #{r['task_id']} → @{r['assignee']}", "tpl-ok")
@@ -271,14 +346,16 @@ async def _watch_session(st, since, fail_counts):
                 targets = [n for n in members if n not in ("owner", "dispatcher")]
                 for rm in rooms:
                     room = rm["name"]
-                    if room not in since:
-                        # 新房间（含各房间首启）：从当前最新消息开始，不追溯历史
-                        since[room] = rm["last_message_id"]
+                    cursor_key, is_new, migrated = _room_cursor_key(since, rm, rooms)
+                    if migrated:
                         save_state(st)
-                        log(f"init room {room} last_id={since[room]}")
+                    if is_new:
+                        # 新房间（含各房间首启）：从当前最新消息开始，不追溯历史
+                        save_state(st)
+                        log(f"init room {room} last_id={since[cursor_key]}")
                         continue
                     msgs = parse(await c.call_tool(
-                        "room_read_new", {"room": room, "since_id": since[room], "limit": 50}))["messages"]
+                        "room_read_new", {"room": room, "since_id": since[cursor_key], "limit": 50}))["messages"]
                     for m in msgs:
                         # W4：游标只在消息处理成功（或本就不需处理）后才推进；
                         # 处理抛错时不推进、下一轮重试，同条连续失败
@@ -287,7 +364,7 @@ async def _watch_session(st, since, fail_counts):
                             if m["kind"] == "chat" and m["author"] == "owner":
                                 await _handle_message(c, room, m, targets, tpl_names)
                         except Exception as e:
-                            key = (room, m["id"])
+                            key = (cursor_key, m["id"])
                             fail_counts[key] = fail_counts.get(key, 0) + 1
                             if fail_counts[key] < MAX_MSG_FAILURES:
                                 log(f"msg {m['id']} ({room}) failed "
@@ -296,7 +373,7 @@ async def _watch_session(st, since, fail_counts):
                             log(f"msg {m['id']} ({room}) giving up after "
                                 f"{fail_counts[key]} failures: {e!r}")
                             fail_counts.pop(key, None)
-                        since[room] = max(since[room], m["id"])
+                        since[cursor_key] = max(since[cursor_key], m["id"])
                         save_state(st)
                 poll_errors = 0
             except Exception as e:

@@ -507,6 +507,9 @@ final class AppState: ObservableObject {
               let host = parts.host, !host.isEmpty, parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil else {
             return fail("地址格式无效，请使用不带凭证或查询参数的 HTTP(S) 地址。")
         }
+        guard PackHubURLPolicy.isAllowed(text) else {
+            return fail("地址不符合 Pack 中枢地址策略，请检查后重试。")
+        }
         let path = PackConfig.configurationURL
         do {
             let loaded = PackConfig.load()

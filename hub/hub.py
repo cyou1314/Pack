@@ -243,7 +243,11 @@ def _bounded_task_id(match):
 def _audit_task_id(detail):
     if not isinstance(detail, str):
         return None
-    return _bounded_task_id(AUDIT_TASK_RE.match(detail))
+    task_id = _bounded_task_id(AUDIT_TASK_RE.match(detail))
+    if task_id is not None:
+        return task_id
+    # Older template_fire rows put the task id at the end of the detail.
+    return _bounded_task_id(re.match(r"^template .+ -> task ([0-9]+)$", detail))
 
 
 def audit(conn, actor, action, detail=""):
@@ -374,10 +378,12 @@ def _approval_gate(conn, room_id, msg_id, body, poster=None):
     if tid is None:
         return {}
     t = conn.execute(
-        """SELECT t.title, t.assignee, mb.name AS assignee_name FROM tasks t
+        """SELECT t.room_id, t.title, t.assignee, mb.name AS assignee_name FROM tasks t
            LEFT JOIN members mb ON mb.id=t.assignee WHERE t.id=?""", (tid,)).fetchone()
     if not t:
         return {}
+    if t["room_id"] != room_id:
+        raise ValueError("approval_request task must be in the same room")
     conn.execute("UPDATE messages SET task_id=? WHERE id=?", (tid, msg_id))
     # 批准门只认持有人本人（或调度员代发）的请求：非持有人冒发
     # approval_request 不得触发规则自动决议（staging14 复检 C7 实证）。
@@ -537,20 +543,23 @@ def _egress_decide(conn, url, task_id):
 
 def _approval_state(conn, task_id):
     """定位某任务最近一轮待批状态：返回 (request_msg, decided_by)。
-    request_msg 为最近一条 approval_request 消息（task_id 已补写，或正文含「任务#N」），
+    request_msg 为任务所属房间中最近一条 approval_request 消息（task_id 已补写，或正文含「任务#N」），
     没有返回 None；decided_by 为其后已出现的决议来源
     （'message' = 调度员决议消息，kind='decision'（规则引擎/独立审查）或历史
     kind='chat' 决议均认；'review' = 先前审查留痕），未决议为 None。"""
+    task = conn.execute("SELECT room_id FROM tasks WHERE id=?", (task_id,)).fetchone()
+    if not task:
+        return None, None
     req = conn.execute(
         """SELECT * FROM messages
-           WHERE kind='approval_request' AND task_id=?
-           ORDER BY id DESC LIMIT 1""", (task_id,)).fetchone()
+           WHERE kind='approval_request' AND task_id=? AND room_id=?
+           ORDER BY id DESC LIMIT 1""", (task_id, task["room_id"])).fetchone()
     # 兼容迁移后新出现的旧式直写记录：只检查 task_id 为空且比已命中记录
     # 更新的候选；正常 room_post 已在 _approval_gate 中补写 task_id。
     for r in conn.execute(
             """SELECT * FROM messages
-               WHERE kind='approval_request' AND task_id IS NULL
-               ORDER BY id DESC"""):
+               WHERE kind='approval_request' AND task_id IS NULL AND room_id=?
+               ORDER BY id DESC""", (task["room_id"],)):
         if req is not None and r["id"] <= req["id"]:
             break
         matched_task_id = _bounded_task_id(TASK_REF_RE.search(r["body"] or ""))
@@ -564,8 +573,8 @@ def _approval_state(conn, task_id):
         pat = re.compile(r"^(批准|拒绝)\s*任务#%d(?!\d)" % task_id)
         after = conn.execute(
             "SELECT body FROM messages WHERE id>? AND kind IN ('chat','decision') "
-            "AND author_id=? ORDER BY id",
-            (req["id"], disp["id"])).fetchall()
+            "AND author_id=? AND room_id=? ORDER BY id",
+            (req["id"], disp["id"], task["room_id"])).fetchall()
         for r in after:
             if pat.match(r["body"] or ""):
                 return req, "message"
@@ -628,14 +637,18 @@ def _validate_question_payload(raw):
 
 def _question_state(conn, task_id):
     """定位某任务最近一张结构化提问卡及其答复状态：返回
-    (question_msg, answer_msg)。question_msg 为最近一条 kind='question'
+    (question_msg, answer_msg)。question_msg 为任务所属房间中最近一条 kind='question'
     消息（task_id 已补写，或正文含「任务#N」），没有返回 (None, None)；
     answer_msg 为 reply_to_id 指向该 question 的第一条
     kind='question_answer' 消息，未答为 None。仿 _approval_state 口径，
     供 App / 运行时后续消费（本片只落函数，不新增工具）。"""
+    task = conn.execute("SELECT room_id FROM tasks WHERE id=?", (task_id,)).fetchone()
+    if not task:
+        return None, None
     q = None
     rows = conn.execute(
-        "SELECT * FROM messages WHERE kind='question' ORDER BY id DESC").fetchall()
+        "SELECT * FROM messages WHERE kind='question' AND room_id=? ORDER BY id DESC",
+        (task["room_id"],)).fetchall()
     for r in rows:
         if r["task_id"] == task_id:
             q = r
@@ -648,7 +661,7 @@ def _question_state(conn, task_id):
         return None, None
     a = conn.execute(
         "SELECT * FROM messages WHERE kind='question_answer' AND reply_to_id=?"
-        " ORDER BY id LIMIT 1", (q["id"],)).fetchone()
+        " AND room_id=? ORDER BY id LIMIT 1", (q["id"], task["room_id"])).fetchone()
     return q, a
 
 
@@ -980,6 +993,8 @@ def init():
         """CREATE INDEX IF NOT EXISTS idx_task_transfers_pending_expiry
            ON task_transfers(expires_at, id)
            WHERE status='pending' AND expires_at IS NOT NULL""",
+        "CREATE INDEX IF NOT EXISTS idx_audit_room_rename_id ON audit(id) "
+        "WHERE action='room_rename'",
     ):
         conn.execute(index_sql)
     msgcols = [r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()]
@@ -994,6 +1009,13 @@ def init():
                      ("quota_extra_left", "INTEGER"), ("quota_updated_at", "REAL")):
         if col not in mcols2:
             conn.execute(f"ALTER TABLE members ADD COLUMN {col} {ddl}")
+    # A general quota write (for example extra tokens) must not make a stale
+    # weekly-usage percentage look freshly observed to the relay policy.
+    if "quota_week_used_at" not in mcols2:
+        conn.execute("ALTER TABLE members ADD COLUMN quota_week_used_at REAL")
+        conn.execute(
+            "UPDATE members SET quota_week_used_at=quota_updated_at "
+            "WHERE quota_week_used_pct IS NOT NULL AND quota_updated_at IS NOT NULL")
     # staging28 成员移除标记：removed_at 非空 = 已移除（软删：行保留备查、
     # token 作废、列表隐藏、头像组合释放、接力候选排除）。
     if "removed_at" not in mcols2:
@@ -1050,6 +1072,20 @@ def init():
         conn.execute(
             "INSERT OR REPLACE INTO hub_settings(key,value) "
             "VALUES('audit_task_id_backfill_v1','1')")
+    # staging29 follow-up: template_fire historically stored its task id at
+    # the end of detail, so migrate those rows after the standard-prefix pass.
+    if not conn.execute(
+            "SELECT 1 FROM hub_settings WHERE key='template_fire_task_id_backfill_v1'").fetchone():
+        for r in conn.execute(
+                "SELECT id, detail FROM audit WHERE action='template_fire'"
+                " AND task_id IS NULL").fetchall():
+            task_id = _audit_task_id(r["detail"])
+            if task_id is not None:
+                conn.execute("UPDATE audit SET task_id=? WHERE id=?",
+                             (task_id, r["id"]))
+        conn.execute(
+            "INSERT OR REPLACE INTO hub_settings(key,value) "
+            "VALUES('template_fire_task_id_backfill_v1','1')")
     # 历史 approval_request 由正文携带任务号；迁移时补 task_id 后，热路径
     # 可走 idx_messages_approval_task，不再每次倒扫整张 messages 表。
     if not conn.execute(
@@ -1188,13 +1224,16 @@ def _validate_quota_report(week_used_pct, week_reset_at, extra_tokens_left):
 
 def _apply_quota(conn, member_id, week_used_pct, week_reset_at, extra_tokens_left,
                  source):
-    """把额度字段写入 members 并刷新 quota_updated_at 与 quota_source
-    （member_quota_set 与 member_quota_report 共用；校验由各自调用方先行
+    """写入额度字段并刷新通用更新时间与来源。
+    只有实际更新 week_used_pct 才刷新 quota_week_used_at。
+    member_quota_set 与 member_quota_report 共用；校验由各自调用方先行
     完成）。source ∈ self/dispatcher/fact，记最近一次额度写入的来源。
-    返回更新了的字段名列表（不含 quota_updated_at/quota_source 本身）。"""
+    返回更新了的字段名列表（不含更新时间/来源本身）。"""
     sets, args, fields = [], [], []
+    now = _now()
     if week_used_pct is not None:
         sets.append("quota_week_used_pct=?"); args.append(float(week_used_pct))
+        sets.append("quota_week_used_at=?"); args.append(now)
         fields.append("quota_week_used_pct")
     if week_reset_at is not None:
         sets.append("quota_week_reset_at=?"); args.append(float(week_reset_at))
@@ -1202,7 +1241,7 @@ def _apply_quota(conn, member_id, week_used_pct, week_reset_at, extra_tokens_lef
     if extra_tokens_left is not None:
         sets.append("quota_extra_left=?"); args.append(int(extra_tokens_left))
         fields.append("quota_extra_left")
-    sets.append("quota_updated_at=?"); args.append(_now())
+    sets.append("quota_updated_at=?"); args.append(now)
     sets.append("quota_source=?"); args.append(source)
     args.append(member_id)
     conn.execute(f"UPDATE members SET {', '.join(sets)} WHERE id=?", args)
@@ -1235,7 +1274,7 @@ def _auto_relay(conn, t, from_name, reason_label):
     cand = conn.execute(
         """SELECT * FROM members WHERE role='member' AND removed_at IS NULL AND (kind IS NULL OR kind<>'external') AND name<>? AND name<>'owner'
              AND last_heartbeat IS NOT NULL AND last_heartbeat>=?
-             AND quota_updated_at IS NOT NULL AND quota_updated_at>=?
+             AND quota_week_used_at IS NOT NULL AND quota_week_used_at>=?
              AND quota_week_used_pct IS NOT NULL AND quota_week_used_pct<?
            ORDER BY quota_week_used_pct ASC LIMIT 1""",
         (from_name, now - RELAY_HEARTBEAT_FRESH, now - RELAY_QUOTA_FRESH,
@@ -1406,7 +1445,7 @@ def sweep_once():
         # 与已有 pending 转交（正在等人接受）的卡一律不碰。
         unclaimed = conn.execute(
             """SELECT t.*, m.name AS a_name, m.last_heartbeat AS a_hb,
-                      m.quota_week_used_pct AS a_pct, m.quota_updated_at AS a_quota_at,
+                      m.quota_week_used_pct AS a_pct, m.quota_week_used_at AS a_quota_at,
                       m.kind AS a_kind
                  FROM tasks t JOIN members m ON m.id=t.assignee
                 WHERE t.status='open' AND t.assignee IS NOT NULL AND m.removed_at IS NULL
@@ -1825,12 +1864,12 @@ def _agent_version_gate():
     return ua
 
 
-_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.\-/])[@\uFF20]([A-Za-z0-9_-]+)")
+_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.\-/=?&#%])[@\uFF20]([A-Za-z0-9_-]+)")
 
 
 def _mentions_member(body, my_name, all_names):
     """消息是否 @ 了 my_name：与 room_watch.resolve_mention 同口径的
-    token 扫描（@ 前须为行首或非 [A-Za-z0-9_.-/] 字符；精确匹配优先、
+    token 扫描（@ 前须为行首或非 [A-Za-z0-9_.-/=?&#%] 字符；精确匹配优先、
     唯一前缀匹配兜底、歧义 token 不算命中）。与 watcher 的差别仅在：
     watcher 取第一个命中做任务指派，这里扫全部 token 只回答「有没有
     @ 到我」这个布尔问题。"""
@@ -1887,6 +1926,16 @@ def _read_cursor(conn, member_id, room_id, floor):
     return max(row["cursor_id"], floor)
 
 
+def _visible_reply_to_id(me, reply_to_id, deleted=False):
+    """Do not expose associations to deleted or pre-join messages."""
+    if deleted or reply_to_id is None:
+        return None
+    if (_is_external(me)
+            and int(reply_to_id) <= (me["joined_msg_id"] or 0)):
+        return None
+    return reply_to_id
+
+
 def _inbox_items(conn, rows, me, all_names):
     """收件箱条目格式化（inbox_pull 与 inbox_send 防盲回附回共用）：
     每条带 author 的 role/kind 服务端标签（件三身份硬标签）、@ 本人
@@ -1921,7 +1970,8 @@ def _inbox_items(conn, rows, me, all_names):
             "task_id": x["task_id"],
             "task_status": t["status"] if t else None,
             "task_title": t["title"] if t else None,
-            "reply_to_id": x["reply_to_id"],
+            "reply_to_id": _visible_reply_to_id(
+                me, x["reply_to_id"], deleted),
             "payload": None if deleted else x["payload"],
             "mentions_me": (not deleted) and _mentions_member(
                 x["body"], me["name"], all_names),
@@ -1999,6 +2049,7 @@ def build_server():
         with _lock:
             conn = db()
             try:
+                conn.execute("BEGIN IMMEDIATE")
                 old = conn.execute("SELECT removed_at FROM members WHERE name=?",
                                    (name,)).fetchone()
                 if old is not None:
@@ -2014,6 +2065,12 @@ def build_server():
                         raise ValueError("avatar_combo: not valid JSON")
                     if not isinstance(want, dict):
                         raise ValueError("avatar_combo: must be a JSON object")
+                    unknown = set(want) - {
+                        "species", "palette", "accessory", "bg"}
+                    if unknown:
+                        raise ValueError(
+                            "avatar_combo: unknown field(s): "
+                            + ", ".join(sorted(unknown)))
                     pick = {}
                     for key, allowed in (("species", AVATAR_SPECIES),
                                          ("palette", AVATAR_PALETTES),
@@ -2067,6 +2124,7 @@ def build_server():
         with _lock:
             conn = db()
             try:
+                conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute("SELECT * FROM members WHERE name=?",
                                    (name,)).fetchone()
                 if not row:
@@ -2148,6 +2206,7 @@ def build_server():
         with _lock:
             conn = db()
             try:
+                conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute("SELECT * FROM members WHERE name=?",
                                    (name,)).fetchone()
                 if not row:
@@ -2207,6 +2266,7 @@ def build_server():
             raise ValueError(f"extra_tokens_left must be >= 0: {extra_tokens_left}")
         conn = db()
         try:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT id, removed_at FROM members WHERE name=?", (member_name,)).fetchone()
             if not row:
                 raise ValueError(f"no such member: {member_name}")
@@ -2257,8 +2317,11 @@ def build_server():
         conn = db()
         try:
             with _lock:
+                conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute("SELECT * FROM members WHERE id=?",
                                    (me["id"],)).fetchone()
+                if not row or row["removed_at"] is not None:
+                    raise ValueError("member is removed or unavailable")
                 now = _now()
                 blocked_drop = None
                 if week_used_pct is not None and row["quota_week_used_pct"] is not None \
@@ -2348,6 +2411,7 @@ def build_server():
         with _lock:
             conn = db()
             try:
+                conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
                     "SELECT id, removed_at, provider FROM members WHERE name=?",
                     (name,)).fetchone()
@@ -2391,6 +2455,7 @@ def build_server():
         with _lock:
             conn = db()
             try:
+                conn.execute("BEGIN IMMEDIATE")
                 if not _external_enabled(conn):
                     audit(conn, me["name"], "pair_code_gate_blocked",
                           f"member={name}")
@@ -2536,6 +2601,7 @@ def build_server():
         with _lock:
             conn = db()
             try:
+                conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
                     "SELECT id, removed_at, role FROM members WHERE name=?",
                     (name,)).fetchone()
@@ -2565,9 +2631,9 @@ def build_server():
         发布面等出圈写工具）/ readonly（只许只读工具 + heartbeat）。
         模式由 _gated_tool 的 _mode_check 在每次调用现查，set 后下一
         次调用即生效。防自锁：dispatcher 本人（role=dispatcher）与
-        owner 不进模式系统——给他们设模式会锁死调度链路、群主令牌
-        不受中枢模式管辖，一律拒绝（参照 member_token_rotate 不许
-        轮换 dispatcher 的教训）。成员须存在且未移除。写审计。"""
+        name=owner 的群主成员不进模式系统——给他们设模式会锁死调度
+        链路或群主令牌，一律拒绝（参照 member_token_rotate 不许轮换
+        dispatcher 的教训）。成员须存在且未移除。写审计。"""
         me = authenticate()
         require(me, "dispatcher")
         if mode not in ACCESS_MODES:
@@ -2576,8 +2642,9 @@ def build_server():
         with _lock:
             conn = db()
             try:
+                conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
-                    "SELECT id, removed_at, role, access_mode FROM members"
+                    "SELECT id, name, removed_at, role, access_mode FROM members"
                     " WHERE name=?", (name,)).fetchone()
                 if not row:
                     raise ValueError(f"no such member: {name}")
@@ -2586,7 +2653,7 @@ def build_server():
                 if row["role"] == "dispatcher":
                     raise ValueError(
                         "cannot set access mode for the dispatcher")
-                if row["role"] == "owner":
+                if row["name"] == "owner":
                     raise ValueError("cannot set access mode for the owner")
                 old = (row["access_mode"]
                        if row["access_mode"] in ACCESS_MODES else "full")
@@ -2640,6 +2707,7 @@ def build_server():
         with _lock:
             conn = db()
             try:
+                conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
                     "SELECT id, removed_at FROM members WHERE name=?",
                     (name,)).fetchone()
@@ -2657,7 +2725,7 @@ def build_server():
 
     def _room_post_impl(me, room: str, body: str, kind: str = "chat",
                         attachment_ids: str = "", reply_to_id: int = 0,
-                        payload: str = "") -> dict:
+                        payload: str = "", op_key: str = "") -> dict:
         """room_post 本体（身份已由 room_post 解析并传入）。完整性守卫：
         task_card 只能由 task_create 内部落库、decision 只能由
         规则引擎/审查内部落库或调度员客户端代发——成员经 room_post 伪造
@@ -2693,6 +2761,19 @@ def build_server():
             raise ValueError(
                 f"{kind} body too long: > {QUESTION_BODY_LIMIT} chars")
         conn = db()
+        if op_key or kind == "approval_request":
+            # Serialize competing Hub processes before the second key check;
+            # this transaction also owns approval authorization checks and the
+            # message/key inserts below.
+            conn.execute("BEGIN IMMEDIATE")
+        if op_key:
+            prev = conn.execute(
+                "SELECT message_id FROM message_op_keys"
+                " WHERE member_id=? AND op_key=?",
+                (me["id"], op_key)).fetchone()
+            if prev is not None and prev["message_id"] is not None:
+                conn.close()
+                return {"message_id": prev["message_id"], "deduplicated": True}
         r = conn.execute("SELECT id FROM rooms WHERE name=?", (room,)).fetchone()
         if not r:
             conn.close()
@@ -2715,11 +2796,16 @@ def build_server():
             m = TASK_REF_RE.search(body or "")
             t = None
             if m:
-                t = conn.execute("SELECT assignee, status FROM tasks WHERE id=?",
-                                 (int(m.group(1)),)).fetchone()
+                task_ref = _bounded_task_id(m)
+                if task_ref is not None:
+                    t = conn.execute("SELECT room_id, assignee, status FROM tasks WHERE id=?",
+                                     (task_ref,)).fetchone()
             if not t:
                 conn.close()
                 raise ValueError("approval_request must reference an existing task")
+            if t["room_id"] != r["id"]:
+                conn.close()
+                raise ValueError("approval_request task must be in the same room")
             if me["role"] != "dispatcher" and (
                     t["assignee"] != me["id"] or t["status"] not in ("claimed", "working")):
                 conn.close()
@@ -2730,11 +2816,16 @@ def build_server():
             m = TASK_REF_RE.search(body or "")
             t = None
             if m:
-                t = conn.execute("SELECT id, assignee, status FROM tasks WHERE id=?",
-                                 (int(m.group(1)),)).fetchone()
+                task_ref = _bounded_task_id(m)
+                if task_ref is not None:
+                    t = conn.execute("SELECT id, room_id, assignee, status FROM tasks WHERE id=?",
+                                     (task_ref,)).fetchone()
             if not t:
                 conn.close()
                 raise ValueError("question must reference an existing task")
+            if t["room_id"] != r["id"]:
+                conn.close()
+                raise ValueError("question task must be in the same room")
             if me["role"] != "dispatcher" and (
                     t["assignee"] != me["id"] or t["status"] not in ("claimed", "working")):
                 conn.close()
@@ -2774,7 +2865,7 @@ def build_server():
             msg_task_id = tgt["task_id"]
             if msg_task_id is None:
                 mq = TASK_REF_RE.search(tgt["body"] or "")
-                msg_task_id = int(mq.group(1)) if mq else None
+                msg_task_id = _bounded_task_id(mq)
         if ext:
             # 频控在落库前判定：普通消息走三窗口（approval_request 不
             # 计入），approval_request 走独立硬顶（单任务 + 单成员每小时）。
@@ -2842,9 +2933,21 @@ def build_server():
                     conn.close()
                     raise ValueError(f"attachment {aid} cannot be bound")
         extra = {}
-        if kind == "approval_request":
-            extra = _approval_gate(conn, r["id"], mid, body, poster=me)
-        conn.commit()
+        try:
+            if kind == "approval_request":
+                extra = _approval_gate(conn, r["id"], mid, body, poster=me)
+            if op_key:
+                conn.execute(
+                    "INSERT INTO message_op_keys"
+                    "(member_id,op_key,message_id,created_at) VALUES(?,?,?,?)",
+                    (me["id"], op_key, mid, time.time()))
+                audit(conn, me["name"], "inbox_send",
+                      f"room={room} msg={mid} op_key=1")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            conn.close()
+            raise
         conn.close()
         out = {"message_id": mid}
         out.update(extra)
@@ -3158,8 +3261,8 @@ def build_server():
 
     @mcp.tool
     def room_list(include_archived: bool = False) -> dict:
-        """列出房间（id、name、created_at、archived）及每房最新消息 id
-        （无消息为 0），按房间 id 升序。默认不含已归档房间，
+        """列出房间（id、name、previous_names、created_at、archived）及每房
+        最新消息 id（无消息为 0），按房间 id 升序。默认不含已归档房间，
         include_archived=True 才全列。任意成员可调。"""
         me = authenticate()
         require(me)
@@ -3171,11 +3274,27 @@ def build_server():
                FROM rooms r
                WHERE (? OR r.archived_at IS NULL)
                ORDER BY r.id ASC""", (1 if include_archived else 0,)).fetchall()
+        rename_rows = conn.execute(
+            "SELECT detail FROM audit WHERE action='room_rename' ORDER BY id"
+        ).fetchall()
         conn.close()
+        previous_names = {}
+        for rename in rename_rows:
+            head, sep, names = (rename["detail"] or "").partition(": ")
+            if not sep or not head.startswith("room "):
+                continue
+            try:
+                room_id = int(head[5:])
+            except ValueError:
+                continue
+            old_name, arrow, new_name = names.rpartition(" -> ")
+            if arrow and old_name and new_name:
+                previous_names.setdefault(room_id, []).append(old_name)
         out = []
         for x in rows:
             d = dict(x)
             d["archived"] = bool(d.pop("archived_at"))
+            d["previous_names"] = previous_names.get(d["id"], [])
             out.append(d)
         if _is_external(me):
             # 件二房间隔离：external 的房间列表只含绑定房间。
@@ -3280,7 +3399,11 @@ def build_server():
             mids = [x["id"] for x in rows]
             q = ("SELECT id, message_id, mime, size, original_name FROM attachments "
                  "WHERE message_id IN (%s) ORDER BY id" % ",".join("?" * len(mids)))
-            for a in conn.execute(q, mids).fetchall():
+            q_args = list(mids)
+            if _is_external(me):
+                q = q.replace(" ORDER BY id", " AND created_at>=? ORDER BY id")
+                q_args.append(me["created_at"])
+            for a in conn.execute(q, q_args).fetchall():
                 amap.setdefault(a["message_id"], []).append(
                     {"id": a["id"], "mime": a["mime"], "size": a["size"],
                      "filename": a["original_name"]})
@@ -3296,9 +3419,10 @@ def build_server():
                 "task_id": x["task_id"], "created_at": x["created_at"],
                 "deleted": deleted, "edited": bool(x["edited_at"]),
                 "payload": None if deleted else x["payload"],
-                # staging55: reply_to_id readback (staging53 missed it here;
-                # inbox_pull had it). Deleted rows report None like payload.
-                "reply_to_id": None if deleted else x["reply_to_id"],
+                # Keep reply references within the caller's visible message set;
+                # deleted and pre-join targets are omitted.
+                "reply_to_id": _visible_reply_to_id(
+                    me, x["reply_to_id"], deleted),
                 "attachments": amap.get(x["id"], []),
             })
         return {"messages": out}
@@ -3363,6 +3487,7 @@ def build_server():
         room_id, room_name = _inbox_resolve_room(me, room)
         conn = db()
         try:
+            conn.execute("BEGIN IMMEDIATE")
             floor = (me["joined_msg_id"] or 0) if _is_external(me) else 0
             cursor = _read_cursor(conn, me["id"], room_id, floor)
             room_max = conn.execute(
@@ -3371,9 +3496,14 @@ def build_server():
             target = int(up_to_id) if up_to_id else room_max
             new_cursor = max(cursor, min(target, room_max))
             conn.execute(
-                "INSERT OR REPLACE INTO member_read_cursors"
-                "(member_id,room_id,cursor_id) VALUES(?,?,?)",
+                "INSERT INTO member_read_cursors(member_id,room_id,cursor_id)"
+                " VALUES(?,?,?) ON CONFLICT(member_id,room_id) DO UPDATE"
+                " SET cursor_id=MAX(member_read_cursors.cursor_id,excluded.cursor_id)",
                 (me["id"], room_id, new_cursor))
+            new_cursor = conn.execute(
+                "SELECT cursor_id FROM member_read_cursors"
+                " WHERE member_id=? AND room_id=?",
+                (me["id"], room_id)).fetchone()["cursor_id"]
             audit(conn, me["name"], "inbox_mark_read",
                   f"room={room_name} cursor={new_cursor}")
             conn.commit()
@@ -3392,8 +3522,9 @@ def build_server():
         新消息摘要（sent=False），ignore_new=True 才强发。op_key 幂等：
         同 (member, op_key) 重发回原 message_id、不重复落库。落库走
         _room_post_impl，与 room_post 共用房间绑定/kind/频控/附件绑定
-        口径（external 的发消息三窗口限流同样计入本路径）。全程在
-        _lock 内，保证「幂等查 → 防盲回查 → 落库 → 记 op_key」串行。"""
+        口径（external 的发消息三窗口限流同样计入本路径）；消息、附件、
+        op_key 与发送审计在同一 SQLite 事务提交。全程在 _lock 内，保证
+        「幂等查 → 防盲回查 → 落库 → 记 op_key」串行。"""
         me = authenticate()
         require(me)
         _agent_version_gate()
@@ -3448,20 +3579,11 @@ def build_server():
         finally:
             conn.close()
         out = _room_post_impl(me, room_name, body, "chat", attachment_ids,
-                              reply_to_id=int(reply_to_id or 0))
-        if op_key:
-            conn = db()
-            try:
-                conn.execute(
-                    "INSERT OR IGNORE INTO message_op_keys"
-                    "(member_id,op_key,message_id,created_at) VALUES(?,?,?,?)",
-                    (me["id"], op_key, out["message_id"], time.time()))
-                audit(conn, me["name"], "inbox_send",
-                      f"room={room_name} msg={out['message_id']} op_key=1")
-                conn.commit()
-            finally:
-                conn.close()
-        return {"sent": True, "message_id": out["message_id"]}
+                              reply_to_id=int(reply_to_id or 0), op_key=op_key)
+        result = {"sent": True, "message_id": out["message_id"]}
+        if out.get("deduplicated"):
+            result["deduplicated"] = True
+        return result
 
     @mcp.tool
     def attachment_put(room: str, filename: str, mime: str, data_base64: str) -> dict:
@@ -3710,39 +3832,28 @@ def build_server():
         conn.close()
         return {"message_id": message_id, "edited": True}
 
-    @mcp.tool
-    def task_create(room: str, title: str, body: str, assignee_name: str = "", urgent: bool = False) -> dict:
-        """调度员建任务卡。assignee_name 非空 = 直接指派（仍需成员 claim 才算数）。
-        urgent=True 标加急（定稿 §15.3）：task_list 恒置顶，认领与派单优先。"""
-        me = authenticate()
-        require(me, "dispatcher")
-        conn = db()
+    def _create_task_in_conn(conn, me, room, title, body, assignee_name="",
+                             urgent=False, template_name=None):
+        """Create a task and its card/audit rows without committing the caller's transaction."""
         r = conn.execute("SELECT id FROM rooms WHERE name=?", (room,)).fetchone()
         if not r:
-            conn.close()
             raise ValueError(f"no such room: {room}")
         assignee = None
         if assignee_name:
-            a = conn.execute("SELECT id, removed_at, kind, bound_room_id FROM members WHERE name=?", (assignee_name,)).fetchone()
+            a = conn.execute(
+                "SELECT id, removed_at, kind, bound_room_id FROM members WHERE name=?",
+                (assignee_name,)).fetchone()
             if not a:
-                conn.close()
                 raise ValueError(f"no such member: {assignee_name}")
             if a["removed_at"] is not None:
-                # staging49：已移除成员不得再被指派（member_remove 已解除其
-                # 在途指派，但按名新建卡此前不查 removed_at，能把卡挂回死人）
-                conn.close()
+                # staging49: an assigned member removed after template creation
+                # must not be attached to a newly created task.
                 raise ValueError(f"member is removed: {assignee_name}")
             if (a["kind"] or "") == "external":
-                # staging51（watcher 两道防线的 hub 侧）：指派 external
-                # 的违规卡给可区分的永久性拒绝（"permanent:" 前缀）——
-                # 跨房指派与引擎标记卡重试一万次也不会成，watcher 据
-                # 前缀回帖拒因、不进重试循环。
                 if a["bound_room_id"] != r["id"]:
-                    conn.close()
                     raise ValueError(
                         f"permanent: external member {assignee_name} is bound to another room")
                 if _is_executor_pinned(title, body):
-                    conn.close()
                     raise ValueError(
                         f"permanent: executor-pinned tasks cannot be assigned"
                         f" to external member {assignee_name}")
@@ -3755,11 +3866,31 @@ def build_server():
         conn.execute(
             "INSERT INTO messages(room_id,author_id,kind,body,task_id,created_at) VALUES(?,?,'task_card',?,?,?)",
             (r["id"], me["id"], f"任务#{tid} {title}", tid, now))
-        audit(conn, me["name"], "task_create", f"task {tid}: {title}" + (" [urgent]" if urgent else ""))
-        conn.commit()
-        conn.close()
+        audit(conn, me["name"], "task_create",
+              f"task {tid}: {title}" + (" [urgent]" if urgent else ""))
+        if template_name is not None:
+            audit(conn, me["name"], "template_fire",
+                  f"template {template_name} -> task {tid}")
         return {"task_id": tid, "status": "open", "assignee": assignee_name or None,
                 "urgent": bool(urgent)}
+
+    @mcp.tool
+    def task_create(room: str, title: str, body: str, assignee_name: str = "", urgent: bool = False) -> dict:
+        """调度员建任务卡。assignee_name 非空 = 直接指派（仍需成员 claim 才算数）。
+        urgent=True 标加急（定稿 §15.3）：task_list 恒置顶，认领与派单优先。"""
+        me = authenticate()
+        require(me, "dispatcher")
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            out = _create_task_in_conn(conn, me, room, title, body, assignee_name, urgent)
+            conn.commit()
+            return out
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     @mcp.tool
     def task_set_urgent(task_id: int, urgent: bool) -> dict:
@@ -3769,19 +3900,25 @@ def build_server():
         me = authenticate()
         require(me, "dispatcher")
         conn = db()
-        t = conn.execute("SELECT status, urgent FROM tasks WHERE id=?", (task_id,)).fetchone()
-        if not t:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            t = conn.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if not t:
+                raise ValueError(f"no such task: {task_id}")
+            if t["status"] in ("done", "cancelled"):
+                raise ValueError(f"task {task_id} is {t['status']}, cannot set urgent")
+            cur = conn.execute(
+                "UPDATE tasks SET urgent=?, updated_at=? WHERE id=? "
+                "AND status NOT IN ('done','cancelled')",
+                (1 if urgent else 0, _now(), task_id))
+            if cur.rowcount != 1:
+                raise ValueError(f"task {task_id} changed while setting urgent; retry")
+            audit(conn, me["name"], "task_set_urgent",
+                  f"task {task_id} urgent={1 if urgent else 0}")
+            conn.commit()
+            return {"task_id": task_id, "urgent": bool(urgent)}
+        finally:
             conn.close()
-            raise ValueError(f"no such task: {task_id}")
-        if t["status"] in ("done", "cancelled"):
-            conn.close()
-            raise ValueError(f"task {task_id} is {t['status']}, cannot set urgent")
-        conn.execute("UPDATE tasks SET urgent=?, updated_at=? WHERE id=?",
-                     (1 if urgent else 0, _now(), task_id))
-        audit(conn, me["name"], "task_set_urgent", f"task {task_id} urgent={1 if urgent else 0}")
-        conn.commit()
-        conn.close()
-        return {"task_id": task_id, "urgent": bool(urgent)}
 
     @mcp.tool
     def task_schedule(room: str, title: str, body: str, member_name: str, at_epoch: float) -> dict:
@@ -3798,6 +3935,7 @@ def build_server():
             raise ValueError(f"at_epoch must be in the future: {at_epoch} <= {now:.0f}")
         conn = db()
         try:
+            conn.execute("BEGIN IMMEDIATE")
             r = conn.execute("SELECT id FROM rooms WHERE name=?", (room,)).fetchone()
             if not r:
                 raise ValueError(f"no such room: {room}")
@@ -3853,6 +3991,7 @@ def build_server():
             raise ValueError(f"body_tpl too long: {len(body_tpl)} > 4000")
         conn = db()
         try:
+            conn.execute("BEGIN IMMEDIATE")
             if assignee:
                 a = conn.execute("SELECT id, removed_at FROM members WHERE name=?", (assignee,)).fetchone()
                 if not a:
@@ -3917,43 +4056,29 @@ def build_server():
             raise ValueError(f"arg too long: {len(arg)} > 1000")
         conn = db()
         try:
+            conn.execute("BEGIN IMMEDIATE")
             t = conn.execute(
                 "SELECT title_tpl, body_tpl, assignee FROM task_templates WHERE name=?",
                 (name,)).fetchone()
-        finally:
-            conn.close()
-        if not t:
-            raise ValueError(f"no such template: {name}")
-        if arg and "{arg}" not in t["title_tpl"] and "{arg}" not in t["body_tpl"]:
-            raise ValueError(f"template '{name}' has no {{arg}} placeholder")
-        if not arg.strip() and ("{arg}" in t["title_tpl"] or "{arg}" in t["body_tpl"]):
-            raise ValueError(f"template '{name}' requires an arg")
-        title = t["title_tpl"].replace("{arg}", arg)
-        body = t["body_tpl"].replace("{arg}", arg)
-        # staging49：模板可能建于成员被移除之前，真正建卡前对生效指派再验
-        # 一次 removed_at（task_create 内部同口径兜底，此处提前拒、语义一致；
-        # 成员不存在时不在此报错，仍由 task_create 报 no such member）。
-        eff_assignee = assignee_override or t["assignee"]
-        if eff_assignee:
-            conn = db()
-            try:
-                a = conn.execute("SELECT removed_at FROM members WHERE name=?",
-                                 (eff_assignee,)).fetchone()
-            finally:
-                conn.close()
-            if a and a["removed_at"] is not None:
-                raise ValueError(f"member is removed: {eff_assignee}")
-        out = task_create(room=room, title=title, body=body,
-                          assignee_name=eff_assignee)
-        conn = db()
-        try:
-            audit(conn, me["name"], "template_fire",
-                  f"template {name} -> task {out['task_id']}")
+            if not t:
+                raise ValueError(f"no such template: {name}")
+            if arg and "{arg}" not in t["title_tpl"] and "{arg}" not in t["body_tpl"]:
+                raise ValueError(f"template '{name}' has no {{arg}} placeholder")
+            if not arg.strip() and ("{arg}" in t["title_tpl"] or "{arg}" in t["body_tpl"]):
+                raise ValueError(f"template '{name}' requires an arg")
+            title = t["title_tpl"].replace("{arg}", arg)
+            body = t["body_tpl"].replace("{arg}", arg)
+            eff_assignee = assignee_override or t["assignee"]
+            out = _create_task_in_conn(
+                conn, me, room, title, body, eff_assignee, template_name=name)
             conn.commit()
+            out["template"] = name
+            return out
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
-        out["template"] = name
-        return out
 
     @mcp.tool
     def task_claim(task_id: int) -> dict:
@@ -3966,6 +4091,16 @@ def build_server():
         tok = secrets.token_urlsafe(24)
         now = _now()
         with _lock:
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute(
+                "SELECT token_hash, removed_at FROM members WHERE id=?",
+                (me["id"],)).fetchone()
+            if not current or current["removed_at"] is not None \
+                    or not hmac.compare_digest(current["token_hash"],
+                                               me["token_hash"]):
+                conn.rollback()
+                conn.close()
+                raise ValueError("unauthorized: member credentials revoked or changed")
             if _is_external(me):
                 # 件二：external 只许认领绑定房内、指派给本人、非引擎
                 # 标记的卡（未指派卡不许抢）。staging51 红队修复：
@@ -4206,7 +4341,8 @@ def build_server():
                 # 如实自报均可覆盖纠偏；标记动作单独留审计。
                 conn.execute(
                     "UPDATE members SET quota_week_used_pct=100, quota_updated_at=?,"
-                    " quota_source='fact' WHERE id=?", (now, me["id"]))
+                    " quota_week_used_at=?,"
+                    " quota_source='fact' WHERE id=?", (now, now, me["id"]))
                 audit(conn, me["name"], "member_quota_exhausted",
                       f"task {task_id} via task_block quota source=fact")
                 # 自动接力（§14.3）：额度耗尽先试着转给有额度、在线的成员，
@@ -4488,29 +4624,36 @@ def build_server():
         me = authenticate()
         require(me, "dispatcher")
         conn = db()
-        t = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
-        if not t:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            t = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if not t:
+                raise ValueError(f"no such task: {task_id}")
+            if t["status"] != "blocked":
+                raise ValueError(f"task {task_id} not blocked (status={t['status']})")
+            if t["attempts"] >= MAX_ATTEMPTS:
+                raise ValueError(
+                    f"task {task_id} attempts exhausted ({t['attempts']}>={MAX_ATTEMPTS}); "
+                    "create a new task instead")
+            fc = t["fail_class"] or "unknown"
+            now = _now()
+            nca = None if clear_backoff else now + _backoff_seconds(fc, t["attempts"])
+            cur = conn.execute(
+                "UPDATE tasks SET status='open', assignee=CASE WHEN EXISTS("
+                "SELECT 1 FROM members WHERE id=tasks.assignee AND removed_at IS NULL) "
+                "THEN assignee ELSE NULL END, claim_token=NULL, lease_expires=NULL, "
+                "next_claim_at=?, updated_at=? WHERE id=? AND status='blocked' "
+                "AND attempts=? AND assignee IS ? AND claim_token IS ?",
+                (nca, now, task_id, t["attempts"], t["assignee"], t["claim_token"]))
+            if cur.rowcount != 1:
+                raise ValueError(f"task {task_id} changed while releasing; retry")
+            audit(conn, me["name"], "task_release",
+                  f"task {task_id} fail_class={fc} next_claim_at={nca if nca is None else round(nca)}")
+            conn.commit()
+            return {"task_id": task_id, "status": "open", "fail_class": fc,
+                    "next_claim_at": nca}
+        finally:
             conn.close()
-            raise ValueError(f"no such task: {task_id}")
-        if t["status"] != "blocked":
-            conn.close()
-            raise ValueError(f"task {task_id} not blocked (status={t['status']})")
-        if t["attempts"] >= MAX_ATTEMPTS:
-            conn.close()
-            raise ValueError(
-                f"task {task_id} attempts exhausted ({t['attempts']}>={MAX_ATTEMPTS}); "
-                "create a new task instead")
-        fc = t["fail_class"] or "unknown"
-        now = _now()
-        nca = None if clear_backoff else now + _backoff_seconds(fc, t["attempts"])
-        conn.execute(
-            "UPDATE tasks SET status='open', assignee=CASE WHEN EXISTS(SELECT 1 FROM members WHERE id=tasks.assignee AND removed_at IS NULL) THEN assignee ELSE NULL END, claim_token=NULL, lease_expires=NULL, next_claim_at=?, updated_at=? WHERE id=?",
-            (nca, now, task_id))
-        audit(conn, me["name"], "task_release",
-              f"task {task_id} fail_class={fc} next_claim_at={nca if nca is None else round(nca)}")
-        conn.commit()
-        conn.close()
-        return {"task_id": task_id, "status": "open", "fail_class": fc, "next_claim_at": nca}
 
     @mcp.tool
     def task_transfer(task_id: int, claim_token: str, to_member: str, reason: str = "") -> dict:
@@ -4754,6 +4897,7 @@ def build_server():
         me = authenticate()
         require(me, "dispatcher")
         conn = db()
+        conn.execute("BEGIN")
         t = conn.execute(
             """SELECT t.id, t.title, t.status, t.attempts, t.created_at, t.updated_at,
                       cb.name AS created_by, ab.name AS assignee, t.review_note
@@ -5000,8 +5144,19 @@ def build_server():
             # 审计只记去查询串/片段的 URL：查询串常带签名 token，成员提交的
             # URL 是不可信输入，不许把其查询串原样落进审计（staging14 复检 C8）。
             safe_url = (url or "").split("?")[0].split("#")[0][:200]
+            effective_task_id = task_id
+            if _is_external(me) and task_id:
+                task = conn.execute(
+                    "SELECT room_id, assignee, status FROM tasks WHERE id=?",
+                    (task_id,)).fetchone()
+                if (not task or task["room_id"] != me["bound_room_id"]
+                        or task["assignee"] != me["id"]
+                        or task["status"] not in ("claimed", "working")):
+                    # Invalid task references cannot be borrowed for a domain
+                    # allow; treat them as absent to avoid revealing task data.
+                    effective_task_id = 0
             try:
-                host, decision, source = _egress_decide(conn, url, task_id)
+                host, decision, source = _egress_decide(conn, url, effective_task_id)
             except ValueError as e:
                 audit(conn, "egress", "egress_check",
                       f"member={me['name']} decision=reject reason={e} url={safe_url}")
@@ -5012,7 +5167,7 @@ def build_server():
                   f"source={source} url={safe_url}")
             conn.commit()
             return {"decision": decision, "host": host, "source": source,
-                    "task_id": task_id}
+                    "task_id": effective_task_id}
         finally:
             conn.close()
 
@@ -5420,6 +5575,7 @@ def build_server():
         require(me, "dispatcher")
         conn = db()
         try:
+            conn.execute("BEGIN IMMEDIATE")
             s = _get_skill(conn, name)
             m = conn.execute("SELECT * FROM members WHERE name=?",
                              (member_name,)).fetchone()
@@ -5514,6 +5670,9 @@ def build_server():
         conn = db()
         try:
             with _lock:
+                # Serialize the holder check with task lifecycle updates across
+                # Hub processes sharing this SQLite database.
+                conn.execute("BEGIN IMMEDIATE")
                 _holder(conn, me, task_id, claim_token)
                 snap = _desktop_snapshot(conn)
                 if snap["held"]:
