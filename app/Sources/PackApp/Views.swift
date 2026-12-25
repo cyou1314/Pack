@@ -247,6 +247,9 @@ struct ContentView: View {
         .sheet(isPresented: $state.showCatalog) { CatalogView(state: state) }
         .sheet(isPresented: $state.showArtifactPreview) { ArtifactPreview(state: state) }
         .sheet(isPresented: $state.showOnboarding) { OnboardingView(state: state) }
+        .sheet(item: $state.pendingComputerUseApproval) { request in
+            ComputerUseApprovalSheet(state: state, request: request)
+        }
         .alert("移除成员", isPresented: $state.showRemoveMember) {
             Button("取消", role: .cancel) { }
             Button("确认移除", role: .destructive) { state.removeSelectedMember() }
@@ -1270,6 +1273,61 @@ private struct ApprovalsView: View {
     }
 }
 
+private struct ComputerUseApprovalSheet: View {
+    @ObservedObject var state: AppState
+    let request: LocalComputerUseApprovalPreview
+
+    private var expiresAtText: String {
+        Date(timeIntervalSince1970: Double(request.expiresAt) / 1000)
+            .formatted(date: .abbreviated, time: .standard)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Image(systemName: "hand.raised.fill").foregroundStyle(DesignTokens.amber)
+                Text("本机动作审阅").font(DesignTokens.fontTitle)
+                Spacer()
+                Text(request.isExpired ? "已过期" : "仅本次")
+                    .font(DesignTokens.fontSmall).foregroundStyle(request.isExpired ? DesignTokens.danger : DesignTokens.subText)
+            }
+            Text("请核对目标、动作内容和绑定信息。批准只适用于下面这一个冻结动作。")
+                .font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.subText)
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 7) {
+                GridRow { Text("目标").foregroundStyle(DesignTokens.subText); Text(request.targetIdentity).textSelection(.enabled) }
+                GridRow { Text("窗口").foregroundStyle(DesignTokens.subText); Text(request.windowID).textSelection(.enabled) }
+                GridRow { Text("运行").foregroundStyle(DesignTokens.subText); Text(request.runID).textSelection(.enabled) }
+                GridRow { Text("配置").foregroundStyle(DesignTokens.subText); Text("\(request.profileID) · \(request.policyRevision)").textSelection(.enabled) }
+                GridRow { Text("动作哈希").foregroundStyle(DesignTokens.subText); Text(request.actionHash).font(.system(.caption, design: .monospaced)).textSelection(.enabled) }
+                GridRow { Text("有效至").foregroundStyle(DesignTokens.subText); Text(expiresAtText) }
+            }.font(DesignTokens.fontSmall)
+            Text("冻结动作").font(DesignTokens.fontUI)
+            ScrollView {
+                Text(request.actionJSON)
+                    .font(.system(.body, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(DesignTokens.shellSurface, in: RoundedRectangle(cornerRadius: DesignTokens.radiusCard))
+            .overlay(RoundedRectangle(cornerRadius: DesignTokens.radiusCard).stroke(DesignTokens.hairline, lineWidth: DesignTokens.boardLine))
+            HStack {
+                Button("拒绝") { state.decideComputerUseApproval(requestID: request.requestID, approved: false) }
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("批准此动作") { state.decideComputerUseApproval(requestID: request.requestID, approved: true) }
+                    .buttonStyle(.borderedProminent).tint(DesignTokens.blue)
+                    .disabled(request.isExpired)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(22)
+        .frame(width: 680, height: 620)
+        .interactiveDismissDisabled(true)
+    }
+}
+
 private struct SettingsView: View {
     @ObservedObject var state: AppState
     var body: some View {
@@ -1277,6 +1335,13 @@ private struct SettingsView: View {
             VStack(alignment: .leading, spacing: DesignTokens.settingsGap) {
                 Text("设置").font(DesignTokens.fontTitle)
                 AgentManagementView(state: state)
+                GroupBox("本机 Computer Use") {
+                    VStack(alignment: .leading, spacing: DesignTokens.detailSpacing) {
+                        Text(state.computerUseApprovalStatus).font(DesignTokens.fontSmall)
+                        Text("这里只显示并处理发往本机的逐动作审阅请求；真实桌面后端未启用。Hub 协作任务仍保持 blocked，execution_enabled=false。")
+                            .font(DesignTokens.fontSmall).foregroundStyle(DesignTokens.subText)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
                 GroupBox("中枢地址") {
                     VStack(alignment: .leading, spacing: DesignTokens.settingsGap) {
                         HStack { TextField("中枢地址", text: $state.settingsHubURL).textFieldStyle(.roundedBorder); Button("保存") { state.saveHubURL() } }

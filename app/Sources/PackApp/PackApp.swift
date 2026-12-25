@@ -188,6 +188,8 @@ final class AppState: ObservableObject {
     @Published var addrTokenStatus = "地址源令牌未配置"
     @Published var credentialStatus = "正在检查凭证…"
     @Published var showOnboarding = false
+    @Published var computerUseApprovalStatus = "正在启动本机审批监听…"
+    @Published var pendingComputerUseApproval: LocalComputerUseApprovalPreview?
     @Published var approvalDefault: Bool = UserDefaults.standard.bool(forKey: "pack.approvalDefault") {
         didSet { UserDefaults.standard.set(approvalDefault, forKey: "pack.approvalDefault") }
     }
@@ -211,12 +213,15 @@ final class AppState: ObservableObject {
     private let taskListMaxPages = 10
     private var roomGeneration = 0
     private var unreadTask: Task<Void, Never>?
+    private var localComputerUseApprovalServer: LocalComputerUseApprovalServer?
+    private var computerUseApprovalResolver: ((Bool) -> Void)?
     private var notificationDiff = NotificationDiff()
     private var decisionRooms: [Int: String] = [:]
     private var pendingNotification: (kind: String, room: String, id: Int?, member: String?)?
 
     func start() {
         guard pollTask == nil else { return }
+        startLocalComputerUseApprovalServer()
         PackNotifications.shared.start(state: self)
         draftMessage = roomDrafts[currentRoom] ?? ""
         newNeedsApproval = approvalDefault
@@ -245,6 +250,39 @@ final class AppState: ObservableObject {
                 try? await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000)
             }
         }
+    }
+
+    private func startLocalComputerUseApprovalServer() {
+        let server = LocalComputerUseApprovalServer(
+            onApproval: { [weak self] preview, respond in
+                guard let self, self.pendingComputerUseApproval == nil else {
+                    respond(false)
+                    return
+                }
+                self.pendingComputerUseApproval = preview
+                self.computerUseApprovalResolver = respond
+            },
+            onFinished: { [weak self] requestID in
+                guard let self, self.pendingComputerUseApproval?.requestID == requestID else { return }
+                self.pendingComputerUseApproval = nil
+                self.computerUseApprovalResolver = nil
+            }
+        )
+        do {
+            try server.start()
+            localComputerUseApprovalServer = server
+            computerUseApprovalStatus = "本机监听已启动 · 仅本机逐动作审阅"
+        } catch {
+            computerUseApprovalStatus = "本机监听不可用 · 审批请求将失败关闭"
+        }
+    }
+
+    func decideComputerUseApproval(requestID: String, approved: Bool) {
+        guard pendingComputerUseApproval?.requestID == requestID,
+              let resolver = computerUseApprovalResolver else { return }
+        pendingComputerUseApproval = nil
+        computerUseApprovalResolver = nil
+        resolver(approved)
     }
 
     func refresh() async {
