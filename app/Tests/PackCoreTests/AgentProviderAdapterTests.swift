@@ -207,7 +207,8 @@ final class AgentProviderAdapterTests: XCTestCase {
               {"type": "text", "text": "Pack"}
             ]}
           ],
-          "usage": {"total_input_tokens": 20, "total_output_tokens": 9}
+          "usage": {"total_input_tokens": 20, "total_output_tokens": 9,
+                     "total_thought_tokens": 3}
         }
         """
         let (directory, profile, _, _, transport, client) = try await fixture(
@@ -227,7 +228,7 @@ final class AgentProviderAdapterTests: XCTestCase {
         XCTAssertEqual(result.providerID, "gemini-api")
         XCTAssertEqual(result.modelID, "gemini-test-model")
         XCTAssertEqual(result.text, "你好，Pack")
-        XCTAssertEqual(result.usage, AgentTokenUsage(inputTokens: 20, outputTokens: 9))
+        XCTAssertEqual(result.usage, AgentTokenUsage(inputTokens: 20, outputTokens: 12))
         XCTAssertEqual(result.requestID, "interaction_fixture_1")
 
         let recordedRequest = await transport.lastRequest()
