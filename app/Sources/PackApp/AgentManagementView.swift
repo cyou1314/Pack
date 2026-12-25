@@ -16,6 +16,8 @@ private final class AgentManagementModel: ObservableObject {
     @Published private(set) var pendingRecoveryState: AgentProvisioningRecoveryState?
     @Published private(set) var pendingRecoveryOperationID: UUID?
     @Published private(set) var pendingRecoveryIntent: AgentProvisioningIntent?
+    @Published private(set) var unresolvedExecutions: [AgentExecutionRecord] = []
+    @Published private(set) var completedExecutions: [AgentExecutionRecord] = []
     @Published var statusMessage = ""
     @Published var errorMessage = ""
 
@@ -23,6 +25,10 @@ private final class AgentManagementModel: ObservableObject {
     private var providerClient: AgentProviderClient?
     private var agentDirectory: URL?
     private var hubBindingStore: AgentHubMemberBindingStore?
+    private var workspaceLease: AgentWorkspaceLease?
+    private var executionJournal: AgentExecutionJournal?
+    private var costLedger: AgentCostLedger?
+    private var executionRequestStore: AgentExecutionRequestStore?
     private let vault = AgentCredentialVault()
     private let hubTokenVault = AgentHubMemberTokenVault()
 
@@ -68,9 +74,20 @@ private final class AgentManagementModel: ObservableObject {
             attributes: [.posixPermissions: 0o700])
         try validateDirectory(agentDirectory, requirePrivate: true)
 
+        // Acquire before reading registry, journal, or ledger snapshots.
+        let lease = try AgentWorkspaceLease(directory: agentDirectory)
         let store = try AgentRegistryStore(directory: agentDirectory)
-        let client = AgentProviderClient(registry: store, vault: vault)
+        let journal = try AgentExecutionJournal(directory: agentDirectory)
+        let ledger = try AgentCostLedger(directory: agentDirectory)
+        let requestStore = try AgentExecutionRequestStore(directory: agentDirectory)
+        let client = AgentProviderClient(registry: store, vault: vault,
+                                         journal: journal, requestStore: requestStore,
+                                         costLedger: ledger)
         self.agentDirectory = agentDirectory
+        workspaceLease = lease
+        executionJournal = journal
+        costLedger = ledger
+        executionRequestStore = requestStore
         registry = store
         providerClient = client
         return (store, client)
@@ -175,8 +192,34 @@ private final class AgentManagementModel: ObservableObject {
     func refresh() async {
         errorMessage = ""
         do {
-            let (store, _) = try services()
+            let (store, client) = try services()
             profiles = await store.list()
+            unresolvedExecutions = await executionJournal?.unresolvedRecords() ?? []
+            completedExecutions = await executionJournal?.completedRecords(limit: 20) ?? []
+            for record in completedExecutions {
+                await client.reconcileCompletedResultCost(executionID: record.executionID)
+            }
+            if let costLedger {
+                for record in unresolvedExecutions where record.state == .outcomeUnknown {
+                    let reservations = await costLedger.snapshot(scopeID: record.executionID)
+                    if reservations.contains(where: {
+                        $0.executionID == record.executionID && $0.state == .reserved
+                    }) {
+                        do {
+                            try await costLedger.markUnknown(executionID: record.executionID)
+                        } catch {
+                            errorMessage = "未知结果的本地费用预留更新失败：\(Self.describe(error))"
+                        }
+                    }
+                }
+            }
+            let preparedIDs = Set(unresolvedExecutions.filter { $0.state == .prepared }
+                .map(\.executionID))
+            do {
+                try executionRequestStore?.retainOnly(preparedIDs)
+            } catch {
+                errorMessage = "本机待继续请求清理失败：\(Self.describe(error))"
+            }
             do {
                 let bindingStore = try bindingServices()
                 hubBindings = await bindingStore.list()
@@ -403,6 +446,15 @@ private final class AgentManagementModel: ObservableObject {
                 errorMessage = "原生账号配置不能通过 API 管理界面修改"
                 return false
             }
+            let unresolved = await executionJournal?.unresolvedRecords() ?? []
+            let hasPreparedInvocation = unresolved.contains {
+                $0.profileID == id && $0.state == .prepared
+            }
+            if profile.modelID?.trimmingCharacters(in: .whitespacesAndNewlines) != model,
+               hasPreparedInvocation {
+                errorMessage = "存在尚未发送的原请求；请先明确继续或放弃，再更改模型。"
+                return false
+            }
             profile.displayName = name
             profile.modelID = model
             try await store.update(profile)
@@ -566,12 +618,58 @@ private final class AgentManagementModel: ObservableObject {
         }
     }
 
+    func preparedRequest(profileID: UUID, executionID: UUID) throws -> AgentChatRequest {
+        _ = try services()
+        guard let request = try executionRequestStore?.read(
+            executionID: executionID, profileID: profileID) else {
+            throw AgentExecutionRequestStoreError.corruptRequest
+        }
+        return request
+    }
+
+    func discardPreparedInvocation(profileID: UUID, executionID: UUID) async {
+        do {
+            _ = try services()
+            guard let journal = executionJournal, let requestStore = executionRequestStore,
+                  let record = await journal.record(executionID),
+                  record.profileID == profileID, record.state == .prepared else {
+                throw AgentExecutionJournalError.invalidTransition
+            }
+            try await journal.cancelBeforeDispatch(executionID)
+            try requestStore.remove(executionID: executionID)
+            await refresh()
+            statusMessage = "已放弃尚未发送的本机请求；没有调用服务商。"
+        } catch {
+            let message = Self.describe(error)
+            await refresh()
+            errorMessage = message
+        }
+    }
+
     func sendTestMessage(profileID: UUID,
-                         messages: [AgentChatMessage]) async throws -> AgentChatResponse {
+                         request: AgentChatRequest,
+                         executionID: UUID) async throws -> AgentChatResponse {
         let (_, client) = try services()
         return try await client.send(
-            AgentChatRequest(messages: messages, maxOutputTokens: 1024),
-            profileID: profileID)
+            request,
+            profileID: profileID, executionID: executionID)
+    }
+
+    func replayCompletedResult(profileID: UUID,
+                               executionID: UUID) async throws -> AgentChatResponse {
+        let (_, client) = try services()
+        guard let journal = executionJournal,
+              let record = await journal.record(executionID),
+              record.profileID == profileID, record.state == .completed else {
+            throw AgentExecutionJournalError.recordNotFound
+        }
+        await client.reconcileCompletedResultCost(executionID: executionID)
+        let saved = try await journal.readCompletedResult(executionID)
+        return AgentChatResponse(
+            providerID: saved.providerID, modelID: saved.modelID, text: saved.text,
+            usage: AgentTokenUsage(inputTokens: saved.inputTokens,
+                                   outputTokens: saved.outputTokens),
+            requestID: saved.requestID)
     }
 
     static func describe(_ error: Error) -> String {
@@ -636,12 +734,61 @@ private final class AgentManagementModel: ObservableObject {
             case .redirectRejected: return "服务商请求发生重定向，已出于凭证安全拒绝"
             case .remoteFailure(_, let status, _): return "服务商返回 HTTP \(status)"
             case .transportFailure: return "网络请求失败，请检查网络和服务商可用性"
+            case .requestTimedOut: return "请求超时；该次调用结果未知，费用预留仍保留，请核对服务商记录后再处理"
             case .invalidHTTPResponse: return "服务商返回了无效的 HTTP 响应"
             case .responseTooLarge: return "服务商响应超过大小限制"
             case .malformedResponse: return "服务商响应格式无法识别"
             case .emptyResponse: return "服务商没有返回可显示的文本"
             case .incompleteResponse(_, let status): return "服务商响应未完成（\(status)）"
             case .contentBlocked: return "服务商阻止了该内容"
+            case .executionBlocked(let state):
+                switch state {
+                case .prepared: return "请求尚未发送；请用同一请求明确继续"
+                case .dispatching, .outcomeUnknown: return "该次调用结果未知，已阻止自动重发；请先核对服务商记录"
+                case .completed: return "该次请求已完成，但本地结果暂不可用；请重新加载状态"
+                case .rejected, .cancelledBeforeDispatch: return "该次请求已终止；如需重新调用，请作为新请求发送"
+                }
+            }
+        }
+        if let error = error as? AgentExecutionJournalError {
+            switch error {
+            case .executionConflict: return "恢复请求与原请求不一致；请恢复完全相同的对话内容"
+            case .invalidTransition: return "该次请求当前不能继续；请刷新状态"
+            case .unsafeStorage, .corruptJournal, .unsupportedSchema:
+                return "本地调用恢复记录无法安全读取，已阻止 API 调用"
+            case .invalidRecord, .responseTooLarge, .recordNotFound, .resultStorageFull:
+                return "本地调用恢复记录无效或存储空间不足"
+            }
+        }
+        if let error = error as? AgentWorkspaceLeaseError {
+            switch error {
+            case .alreadyOpen: return "此 Agent 工作区已由另一个 Pack 进程打开"
+            case .unsafeStorage: return "Agent 工作区权限或文件状态不安全"
+            case .systemFailure: return "无法取得 Agent 工作区独占锁"
+            }
+        }
+        if let error = error as? AgentExecutionRequestStoreError {
+            switch error {
+            case .executionConflict: return "恢复请求与已保存请求不一致，已阻止继续"
+            case .requestTooLarge, .storageFull: return "本地待继续请求超出安全存储限制"
+            case .unsafeStorage, .corruptRequest: return "本地待继续请求无法安全读取，已阻止调用"
+            }
+        }
+        if let error = error as? AgentCostBudgetError {
+            switch error {
+            case .requestBudgetExceeded: return "费用预留超过单次 API 请求预算，已阻止调用"
+            case .runBudgetExceeded: return "费用预留超过本次调用预算，已阻止调用"
+            case .pricingUnavailable: return "当前模型没有可用的本地价格数据，已阻止 API 调用"
+            case .pricingContextUnsupported: return "当前模型的输入长度超出本地费用估算范围"
+            case .invalidPricing, .invalidPolicy, .invalidUsage, .arithmeticOverflow:
+                return "本地费用估算无法安全完成，已阻止 API 调用"
+            }
+        }
+        if let error = error as? AgentCostLedgerError {
+            switch error {
+            case .runBudgetExceeded: return "本地 API 费用预留已达到预算上限"
+            case .reservationConflict, .invalidTransition: return "本地费用预留状态冲突，已阻止请求"
+            default: return "本地费用记录无法安全读取或更新，已阻止请求"
             }
         }
         return "操作失败：\(String(describing: error))"
@@ -674,6 +821,8 @@ struct AgentManagementView: View {
     @State private var testReplyProfile: AgentProfile?
     @State private var testReplyModelID: String?
     @State private var testReplyRevision = UUID()
+    @State private var pendingResumeExecutionID: UUID?
+    @State private var pendingDiscardExecutionID: UUID?
     @State private var isAdding = false
     @State private var isSavingProfile = false
     @State private var isSavingKey = false
@@ -682,6 +831,7 @@ struct AgentManagementView: View {
     @State private var isSendingTest = false
     @State private var testConversationGeneration = 0
     @State private var showSendConfirmation = false
+    @State private var showDiscardConfirmation = false
     @State private var showDisconnectConfirmation = false
     @State private var showDeleteConfirmation = false
     @State private var isBindingAgent = false
@@ -1241,6 +1391,87 @@ struct AgentManagementView: View {
                 Text("测试消息默认只保留在当前窗口内存；经单独审阅确认的回复可转发到群聊并由 Hub 保存。每次发送都会真实调用 API，可能产生费用；这不等同于服务商零数据保留。")
                     .font(.system(size: 10)).foregroundStyle(.secondary)
 
+                let prepared = model.unresolvedExecutions.filter {
+                    $0.profileID == profile.id && $0.state == .prepared
+                }
+                if !prepared.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("尚未发送的请求")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("恢复不会自动发送。待处理请求内容仅保存在本机私有目录；点击继续后才会用原执行 ID 和原内容发送，完成或进入未知结果后清理。Hub 不接收请求内容。")
+                            .font(.system(size: 10)).foregroundStyle(.secondary)
+                        ForEach(prepared, id: \.executionID) { record in
+                            HStack {
+                                Button("继续原请求 · \(record.executionID.uuidString.prefix(8))") {
+                                    pendingResumeExecutionID = record.executionID
+                                    showSendConfirmation = true
+                                }
+                                .disabled(isSendingTest ||
+                                          model.credentialAvailability[profile.id] != .available)
+                                Button("放弃") {
+                                    pendingDiscardExecutionID = record.executionID
+                                    showDiscardConfirmation = true
+                                }
+                                .disabled(isSendingTest)
+                            }
+                        }
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
+                }
+
+                let uncertain = model.unresolvedExecutions.filter {
+                    $0.profileID == profile.id && $0.state != .prepared
+                }
+                if !uncertain.isEmpty {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("需要核对的调用结果")
+                            .font(.system(size: 11, weight: .semibold))
+                        ForEach(uncertain, id: \.executionID) { record in
+                            Text("\(record.executionID.uuidString.prefix(8)) · 结果未知。请核对服务商调用记录；此调用不会自动重发。")
+                                .font(.system(size: 10)).foregroundStyle(.orange)
+                        }
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
+                }
+
+                let completed = model.completedExecutions.filter { $0.profileID == profile.id }
+                if !completed.isEmpty {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("本机已保存的完成结果")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("恢复显示只读取本机已校验的完整结果，不会再次连接服务商。")
+                            .font(.system(size: 10)).foregroundStyle(.secondary)
+                        ForEach(Array(completed.prefix(5)), id: \.executionID) { record in
+                            Button("本机恢复显示 · \(record.executionID.uuidString.prefix(8))") {
+                                Task {
+                                    do {
+                                        let response = try await model.replayCompletedResult(
+                                            profileID: profile.id, executionID: record.executionID)
+                                        guard selectedProfileID == profile.id else { return }
+                                        testMessages = [AgentChatMessage(role: .assistant,
+                                                                        text: response.text)]
+                                        testReplyProfile = profile
+                                        testReplyModelID = response.modelID
+                                        testReplyRevision = UUID()
+                                        testUsage = "已从本机恢复 · \(response.modelID)"
+                                        testError = ""
+                                    } catch {
+                                        testError = AgentManagementModel.describe(error)
+                                    }
+                                }
+                            }
+                            .disabled(isSendingTest)
+                        }
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.green.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
+                }
+
                 if testMessages.isEmpty {
                     Text("尚无测试消息")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
@@ -1294,32 +1525,54 @@ struct AgentManagementView: View {
                 }
             }
         }
-        .confirmationDialog("发送真实 API 测试请求？", isPresented: $showSendConfirmation) {
-            Button("发送测试请求") {
+        .confirmationDialog(pendingResumeExecutionID == nil ? "发送真实 API 测试请求？" : "明确继续原 API 请求？",
+                            isPresented: $showSendConfirmation) {
+            Button(pendingResumeExecutionID == nil ? "发送测试请求" : "继续原请求") {
                 Task { await sendTestMessage(profile: profile) }
             }
-            Button("取消", role: .cancel) {}
+            Button("取消", role: .cancel) { pendingResumeExecutionID = nil }
         } message: {
-            Text("将把当前测试对话发送给 \(profile.displayName)（\(profile.modelID ?? "未设置模型")）。服务商可能按输入和输出 Token 计费。")
+            Text(pendingResumeExecutionID == nil
+                 ? "将把当前测试对话发送给 \(profile.displayName)（\(profile.modelID ?? "未设置模型")）。服务商可能按输入和输出 Token 计费。"
+                 : "将从本机私有目录读取并发送原始测试对话，继续同一个执行 ID。发送边界后的中断不会自动重试。服务商可能计费。")
+        }
+        .alert("放弃尚未发送的请求？", isPresented: $showDiscardConfirmation) {
+            Button("放弃请求", role: .destructive) {
+                guard let executionID = pendingDiscardExecutionID else { return }
+                pendingDiscardExecutionID = nil
+                Task {
+                    await model.discardPreparedInvocation(
+                        profileID: profile.id, executionID: executionID)
+                }
+            }
+            Button("取消", role: .cancel) { pendingDiscardExecutionID = nil }
+        } message: {
+            Text("只会删除本机保存的待发送内容；尚未调用服务商，也不会产生新的 API 请求。")
         }
     }
 
     private func sendTestMessage(profile: AgentProfile) async {
         let prompt = testInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty else { return }
+        guard pendingResumeExecutionID != nil || !prompt.isEmpty else { return }
         let requestGeneration = testConversationGeneration
         let requestProfileID = profile.id
+        let executionID = pendingResumeExecutionID ?? UUID()
         isSendingTest = true
         testError = ""
         let nextMessages = Array((testMessages + [
             AgentChatMessage(role: .user, text: prompt)
         ]).suffix(40))
         do {
+            let request = try pendingResumeExecutionID.map {
+                try model.preparedRequest(profileID: requestProfileID, executionID: $0)
+            } ?? AgentChatRequest(messages: nextMessages, maxOutputTokens: 1024)
             let response = try await model.sendTestMessage(
-                profileID: requestProfileID, messages: nextMessages)
+                profileID: requestProfileID, request: request,
+                executionID: executionID)
             guard selectedProfileID == requestProfileID,
                   testConversationGeneration == requestGeneration else { return }
-            testMessages = nextMessages + [
+            pendingResumeExecutionID = nil
+            testMessages = request.messages + [
                 AgentChatMessage(role: .assistant, text: response.text)
             ]
             testReplyProfile = profile
@@ -1334,6 +1587,7 @@ struct AgentManagementView: View {
                   testConversationGeneration == requestGeneration else { return }
             testError = AgentManagementModel.describe(error)
         }
+        await model.refresh()
         if selectedProfileID == requestProfileID,
            testConversationGeneration == requestGeneration {
             isSendingTest = false
@@ -1345,6 +1599,8 @@ struct AgentManagementView: View {
         testReplyProfile = nil
         testReplyModelID = nil
         isSendingTest = false
+        pendingResumeExecutionID = nil
+        pendingDiscardExecutionID = nil
         guard let profile = selectedProfile else {
             editDisplayName = ""
             editModelID = ""

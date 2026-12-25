@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+import Darwin
 @testable import PackCore
 
 private actor ProviderTestSecretBackend: AgentSecretBackend {
@@ -28,19 +29,31 @@ private actor ProviderTestSecretBackend: AgentSecretBackend {
 }
 
 private actor StubAgentHTTPTransport: AgentHTTPTransport {
-    private let response: AgentHTTPResponse
+    private let response: AgentHTTPResponse?
+    private let failure: AgentProviderError?
     private var recorded: AgentHTTPRequest?
+    private var calls = 0
 
     init(response: AgentHTTPResponse) {
         self.response = response
+        self.failure = nil
+    }
+
+    init(failure: AgentProviderError) {
+        self.response = nil
+        self.failure = failure
     }
 
     func send(_ request: AgentHTTPRequest) async throws -> AgentHTTPResponse {
+        calls += 1
         recorded = request
+        if let failure { throw failure }
+        guard let response else { throw AgentProviderError.invalidHTTPResponse }
         return response
     }
 
     func lastRequest() -> AgentHTTPRequest? { recorded }
+    func callCount() -> Int { calls }
 }
 
 final class AgentProviderAdapterTests: XCTestCase {
@@ -70,6 +83,48 @@ final class AgentProviderAdapterTests: XCTestCase {
             enabledCapabilities: [.chat])
     }
 
+    private func makeClient(registry: AgentRegistryStore, vault: AgentCredentialVault,
+                            transport: StubAgentHTTPTransport, directory: URL,
+                            costLedger: AgentCostLedger? = nil) throws
+        -> AgentProviderClient {
+        let journal = try AgentExecutionJournal(directory: directory)
+        let requestStore = try AgentExecutionRequestStore(directory: directory)
+        return AgentProviderClient(registry: registry, vault: vault, journal: journal,
+                                   requestStore: requestStore, costLedger: costLedger,
+                                   transport: transport)
+    }
+
+    private func killChildAfterPersisting(directory: URL, executionID: UUID,
+                                          profileID: UUID, providerID: String,
+                                          modelID: String, fingerprint: String,
+                                          state: String) throws {
+        let script = [
+            "import json, os, signal, sys",
+            "directory, execution_id, profile_id, provider_id, model_id, fingerprint, state = sys.argv[1:]",
+            "record = {\"executionID\": execution_id, \"profileID\": profile_id,",
+            "          \"providerID\": provider_id, \"modelID\": model_id,",
+            "          \"requestFingerprint\": fingerprint, \"createdAt\": 0.0,",
+            "          \"updatedAt\": 0.0, \"state\": state, \"response\": None,",
+            "          \"failureCode\": None}",
+            "path = os.path.join(directory, \"agent-execution-journal.json\")",
+            "with open(path, \"w\", encoding=\"utf-8\") as stream:",
+            "    json.dump({\"schemaVersion\": 2, \"records\": [record], \"resultDigests\": {}}, stream)",
+            "    stream.flush()",
+            "    os.fsync(stream.fileno())",
+            "os.chmod(path, 0o600)",
+            "os.kill(os.getpid(), signal.SIGKILL)"
+        ].joined(separator: "\n")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["python3", "-c", script, directory.path,
+                             executionID.uuidString, profileID.uuidString,
+                             providerID, modelID, fingerprint, state]
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationReason, .uncaughtSignal)
+        XCTAssertEqual(process.terminationStatus, Int32(SIGKILL))
+    }
+
     private func fixture(providerID: String, modelID: String,
                          response: AgentHTTPResponse) async throws
         -> (URL, AgentProfile, AgentRegistryStore, AgentCredentialVault, StubAgentHTTPTransport, AgentProviderClient) {
@@ -79,7 +134,8 @@ final class AgentProviderAdapterTests: XCTestCase {
         let registry = try AgentRegistryStore(directory: directory)
         try await registry.provisionAPIProfile(providerProfile, apiKey: fixtureKey, vault: vault)
         let transport = StubAgentHTTPTransport(response: response)
-        let client = AgentProviderClient(registry: registry, vault: vault, transport: transport)
+        let client = try makeClient(registry: registry, vault: vault,
+                                    transport: transport, directory: directory)
         return (directory, providerProfile, registry, vault, transport, client)
     }
 
@@ -111,7 +167,7 @@ final class AgentProviderAdapterTests: XCTestCase {
                 AgentChatMessage(role: .system, text: "Be concise."),
                 AgentChatMessage(role: .user, text: "Say hello.")
             ], maxOutputTokens: 256),
-            profileID: profile.id)
+            profileID: profile.id, executionID: UUID())
 
         XCTAssertEqual(result.providerID, "openai")
         XCTAssertEqual(result.modelID, "test-openai-model")
@@ -164,7 +220,7 @@ final class AgentProviderAdapterTests: XCTestCase {
                 AgentChatMessage(role: .assistant, text: "你好！"),
                 AgentChatMessage(role: .user, text: "继续")
             ], maxOutputTokens: 512),
-            profileID: profile.id)
+            profileID: profile.id, executionID: UUID())
 
         XCTAssertEqual(result.providerID, "gemini-api")
         XCTAssertEqual(result.modelID, "gemini-test-model")
@@ -206,12 +262,12 @@ final class AgentProviderAdapterTests: XCTestCase {
         let vault = AgentCredentialVault(backend: ProviderTestSecretBackend())
         let transport = StubAgentHTTPTransport(
             response: AgentHTTPResponse(statusCode: 200, headers: [:], body: Data()))
-        let client = AgentProviderClient(registry: registry, vault: vault, transport: transport)
+        let client = try makeClient(registry: registry, vault: vault, transport: transport, directory: directory)
 
         do {
             _ = try await client.send(
                 AgentChatRequest(messages: [AgentChatMessage(role: .user, text: "Hi")]),
-                profileID: id)
+                profileID: id, executionID: UUID())
             XCTFail("native account must not use API adapter")
         } catch {
             XCTAssertEqual(error as? AgentProviderError, .unsupportedMode)
@@ -240,12 +296,12 @@ final class AgentProviderAdapterTests: XCTestCase {
         let recoveredRegistry = try AgentRegistryStore(directory: directory)
         let transport = StubAgentHTTPTransport(
             response: AgentHTTPResponse(statusCode: 200, headers: [:], body: Data()))
-        let client = AgentProviderClient(registry: recoveredRegistry, vault: vault, transport: transport)
+        let client = try makeClient(registry: recoveredRegistry, vault: vault, transport: transport, directory: directory)
 
         do {
             _ = try await client.send(
                 AgentChatRequest(messages: [AgentChatMessage(role: .user, text: "Hi")]),
-                profileID: providerProfile.id)
+                profileID: providerProfile.id, executionID: UUID())
             XCTFail("pending recovery must block outbound API calls")
         } catch {
             XCTAssertEqual(error as? AgentProviderError, .recoveryPending)
@@ -262,7 +318,7 @@ final class AgentProviderAdapterTests: XCTestCase {
         do {
             _ = try await authFixture.5.send(
                 AgentChatRequest(messages: [AgentChatMessage(role: .user, text: "Hi")]),
-                profileID: authFixture.1.id)
+                profileID: authFixture.1.id, executionID: UUID())
             XCTFail("401 must fail")
         } catch {
             XCTAssertEqual(error as? AgentProviderError, .authenticationRejected("openai"))
@@ -277,7 +333,7 @@ final class AgentProviderAdapterTests: XCTestCase {
         do {
             _ = try await rateFixture.5.send(
                 AgentChatRequest(messages: [AgentChatMessage(role: .user, text: "Hi")]),
-                profileID: rateFixture.1.id)
+                profileID: rateFixture.1.id, executionID: UUID())
             XCTFail("429 must fail")
         } catch {
             XCTAssertEqual(error as? AgentProviderError,
@@ -294,12 +350,12 @@ final class AgentProviderAdapterTests: XCTestCase {
         try await registry.provisionAPIProfile(providerProfile, apiKey: fixtureKey, vault: vault)
         let transport = StubAgentHTTPTransport(
             response: AgentHTTPResponse(statusCode: 200, headers: [:], body: Data()))
-        let client = AgentProviderClient(registry: registry, vault: vault, transport: transport)
+        let client = try makeClient(registry: registry, vault: vault, transport: transport, directory: directory)
 
         do {
             _ = try await client.send(
                 AgentChatRequest(messages: [AgentChatMessage(role: .user, text: "Hi")]),
-                profileID: providerProfile.id)
+                profileID: providerProfile.id, executionID: UUID())
             XCTFail("provider without an adapter must be rejected")
         } catch {
             XCTAssertEqual(error as? AgentProviderError, .unsupportedProvider("volcengine"))
@@ -310,7 +366,7 @@ final class AgentProviderAdapterTests: XCTestCase {
         do {
             _ = try await client.send(
                 AgentChatRequest(messages: [AgentChatMessage(role: .assistant, text: "No user")]),
-                profileID: providerProfile.id)
+                profileID: providerProfile.id, executionID: UUID())
             XCTFail("request without user content must be rejected")
         } catch {
             XCTAssertEqual(error as? AgentProviderError, .invalidRequest)
@@ -336,7 +392,7 @@ final class AgentProviderAdapterTests: XCTestCase {
         do {
             _ = try await client.send(
                 AgentChatRequest(messages: [AgentChatMessage(role: .user, text: "Hi")]),
-                profileID: profile.id)
+                profileID: profile.id, executionID: UUID())
             XCTFail("incomplete output must not be reported as a complete answer")
         } catch {
             XCTAssertEqual(error as? AgentProviderError,
@@ -355,14 +411,190 @@ final class AgentProviderAdapterTests: XCTestCase {
             response: AgentHTTPResponse(statusCode: 307,
                                         headers: ["Location": "https://attacker.invalid/collect"],
                                         body: Data()))
-        let client = AgentProviderClient(registry: registry, vault: vault, transport: transport)
+        let client = try makeClient(registry: registry, vault: vault, transport: transport, directory: directory)
         do {
             _ = try await client.send(
                 AgentChatRequest(messages: [AgentChatMessage(role: .user, text: "Hi")]),
-                profileID: providerProfile.id)
+                profileID: providerProfile.id, executionID: UUID())
             XCTFail("redirect must be rejected")
         } catch {
             XCTAssertEqual(error as? AgentProviderError, .redirectRejected("openai"))
         }
+    }
+
+    func testCompletedInvocationReplaysOfflineAndRejectsFingerprintMismatch() async throws {
+        let payload = """
+        {"id":"resp_replay","status":"completed","model":"test-model",
+         "output":[{"type":"message","content":[{"type":"output_text","text":"saved answer"}]}],
+         "usage":{"input_tokens":3,"output_tokens":2}}
+        """
+        let (directory, profile, registry, vault, transport, client) = try await fixture(
+            providerID: "openai", modelID: "test-model",
+            response: AgentHTTPResponse(statusCode: 200, headers: [:], body: Data(payload.utf8)))
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let executionID = UUID()
+        let request = AgentChatRequest(messages: [AgentChatMessage(role: .user, text: "same request")],
+                                       maxOutputTokens: 128)
+        let first = try await client.send(request, profileID: profile.id, executionID: executionID)
+        let reopenedClient = try makeClient(registry: registry, vault: vault,
+                                            transport: transport, directory: directory)
+        let replay = try await reopenedClient.send(request, profileID: profile.id,
+                                                   executionID: executionID)
+        XCTAssertEqual(replay, first)
+        let callsAfterReplay = await transport.callCount()
+        XCTAssertEqual(callsAfterReplay, 1)
+
+        let changed = AgentChatRequest(messages: [AgentChatMessage(role: .user, text: "changed request")],
+                                       maxOutputTokens: 128)
+        do {
+            _ = try await reopenedClient.send(changed, profileID: profile.id, executionID: executionID)
+            XCTFail("a changed request must not reuse the completed execution ID")
+        } catch {
+            XCTAssertEqual(error as? AgentExecutionJournalError, .executionConflict)
+        }
+        let callsAfterConflict = await transport.callCount()
+        XCTAssertEqual(callsAfterConflict, 1)
+    }
+
+    func testCompletedResultAfterRestartSettlesReservationWithoutSecondTransportCall() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let providerProfile = profile(providerID: "openai", modelID: "gpt-6.2-sol")
+        let vault = AgentCredentialVault(backend: ProviderTestSecretBackend())
+        let registry = try AgentRegistryStore(directory: directory)
+        try await registry.provisionAPIProfile(providerProfile, apiKey: fixtureKey, vault: vault)
+        let transport = StubAgentHTTPTransport(response: AgentHTTPResponse(
+            statusCode: 200, headers: [:], body: Data()))
+        let executionID = UUID()
+        let request = AgentChatRequest(
+            messages: [AgentChatMessage(role: .user, text: "committed response")],
+            maxOutputTokens: 128)
+        let fingerprint = try AgentProviderClient.requestFingerprint(
+            request, providerID: providerProfile.providerID, modelID: "gpt-6.2-sol")
+        let requestStore = try AgentExecutionRequestStore(directory: directory)
+        try requestStore.save(request, executionID: executionID, profileID: providerProfile.id,
+            providerID: providerProfile.providerID, modelID: "gpt-6.2-sol",
+            fingerprint: fingerprint)
+        let journal = try AgentExecutionJournal(directory: directory)
+        _ = try await journal.prepare(executionID: executionID, profileID: providerProfile.id,
+            providerID: providerProfile.providerID, modelID: "gpt-6.2-sol",
+            requestFingerprint: fingerprint)
+        let ledger = try AgentCostLedger(directory: directory)
+        let policy = AgentBudgetPolicy.conservativeDefault
+        let pricing = try XCTUnwrap(AgentModelPricingCatalog.standard.first {
+            $0.providerID == "openai" && $0.modelID == "gpt-6.2-sol"
+        })
+        let estimate = try AgentCostCalculator.estimate(
+            inputTokenUpperBound: AgentCostCalculator.inputTokenUpperBound(messages: request.messages),
+            maxOutputTokens: Int64(request.maxOutputTokens), pricing: pricing, policy: policy)
+        try await ledger.reserve(executionID: executionID, scopeID: executionID,
+            profileID: providerProfile.id, estimate: estimate, policy: policy)
+        try await journal.markDispatching(executionID)
+        try await journal.markCompleted(executionID, response: AgentExecutionStoredResponse(
+            providerID: "openai", modelID: "gpt-6.2-sol", text: "saved result",
+            inputTokens: 12, outputTokens: 7, requestID: "resp_committed"))
+
+        let reopenedJournal = try AgentExecutionJournal(directory: directory)
+        let reopenedLedger = try AgentCostLedger(directory: directory)
+        let reopenedClient = AgentProviderClient(
+            registry: registry, vault: vault, journal: reopenedJournal,
+            requestStore: requestStore, costLedger: reopenedLedger, transport: transport)
+        let replay = try await reopenedClient.send(
+            request, profileID: providerProfile.id, executionID: executionID)
+        XCTAssertEqual(replay.text, "saved result")
+        let callCount = await transport.callCount()
+        XCTAssertEqual(callCount, 0)
+        let reservations = await reopenedLedger.snapshot(scopeID: executionID)
+        XCTAssertEqual(reservations.first?.state, .settled)
+        XCTAssertEqual(reservations.first?.actualMicrosUSD,
+                       try AgentCostCalculator.actualCost(
+                        inputTokens: 12, outputTokens: 7, pricing: pricing))
+    }
+
+    func testTimeoutAfterDispatchKeepsUnknownCostReservation() async throws {
+        let directory = try privateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let providerProfile = profile(providerID: "openai", modelID: "gpt-6.2-sol")
+        let vault = AgentCredentialVault(backend: ProviderTestSecretBackend())
+        let registry = try AgentRegistryStore(directory: directory)
+        try await registry.provisionAPIProfile(providerProfile, apiKey: fixtureKey, vault: vault)
+        let transport = StubAgentHTTPTransport(failure: .requestTimedOut)
+        let ledger = try AgentCostLedger(directory: directory)
+        let client = try makeClient(registry: registry, vault: vault, transport: transport,
+                                    directory: directory, costLedger: ledger)
+        let executionID = UUID()
+        do {
+            _ = try await client.send(
+                AgentChatRequest(messages: [AgentChatMessage(role: .user, text: "Hi")],
+                                 maxOutputTokens: 128),
+                profileID: providerProfile.id, executionID: executionID)
+            XCTFail("timeout after dispatch must not be treated as success")
+        } catch {
+            XCTAssertEqual(error as? AgentProviderError, .requestTimedOut)
+        }
+        let journal = try AgentExecutionJournal(directory: directory)
+        let record = await journal.record(executionID)
+        XCTAssertEqual(record?.state, .outcomeUnknown)
+        let reservation = await ledger.snapshot(scopeID: executionID).first
+        XCTAssertEqual(reservation?.state, .unknown)
+        XCTAssertGreaterThan(reservation?.reservedMicrosUSD ?? 0, 0)
+        let callCount = await transport.callCount()
+        XCTAssertEqual(callCount, 1)
+    }
+
+    func testSubprocessKillAfterPreparedWaitsForExplicitContinuation() async throws {
+        let payload = """
+        {"id":"resp_after_resume","status":"completed","model":"test-model",
+         "output":[{"type":"message","content":[{"type":"output_text","text":"resumed"}]}]}
+        """
+        let (directory, profile, registry, vault, transport, _) = try await fixture(
+            providerID: "openai", modelID: "test-model",
+            response: AgentHTTPResponse(statusCode: 200, headers: [:], body: Data(payload.utf8)))
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let executionID = UUID()
+        let request = AgentChatRequest(messages: [AgentChatMessage(role: .user, text: "prepared")],
+                                       maxOutputTokens: 128)
+        let fingerprint = try AgentProviderClient.requestFingerprint(
+            request, providerID: "openai", modelID: "test-model")
+        try killChildAfterPersisting(directory: directory, executionID: executionID,
+            profileID: profile.id, providerID: "openai", modelID: "test-model",
+            fingerprint: fingerprint, state: "prepared")
+
+        let recoveredClient = try makeClient(registry: registry, vault: vault,
+                                            transport: transport, directory: directory)
+        let callCountBeforeAction = await transport.callCount()
+        XCTAssertEqual(callCountBeforeAction, 0)
+        _ = try await recoveredClient.send(request, profileID: profile.id,
+                                           executionID: executionID)
+        let callCountAfterAction = await transport.callCount()
+        XCTAssertEqual(callCountAfterAction, 1)
+    }
+
+    func testSubprocessKillAfterDispatchBecomesUnknownAndNeverResends() async throws {
+        let (directory, profile, registry, vault, transport, _) = try await fixture(
+            providerID: "openai", modelID: "test-model",
+            response: AgentHTTPResponse(statusCode: 200, headers: [:], body: Data()))
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let executionID = UUID()
+        let request = AgentChatRequest(messages: [AgentChatMessage(role: .user, text: "dispatching")],
+                                       maxOutputTokens: 128)
+        let fingerprint = try AgentProviderClient.requestFingerprint(
+            request, providerID: "openai", modelID: "test-model")
+        try killChildAfterPersisting(directory: directory, executionID: executionID,
+            profileID: profile.id, providerID: "openai", modelID: "test-model",
+            fingerprint: fingerprint, state: "dispatching")
+
+        let recoveredClient = try makeClient(registry: registry, vault: vault,
+                                            transport: transport, directory: directory)
+        do {
+            _ = try await recoveredClient.send(request, profileID: profile.id,
+                                               executionID: executionID)
+            XCTFail("a dispatching invocation must become unknown and must not be resent")
+        } catch {
+            XCTAssertEqual(error as? AgentProviderError,
+                           .executionBlocked(.outcomeUnknown))
+        }
+        let callCount = await transport.callCount()
+        XCTAssertEqual(callCount, 0)
     }
 }
