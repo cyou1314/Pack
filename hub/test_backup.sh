@@ -6,9 +6,10 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/pack-backup-test.XXXXXX")"
 trap 'rm -rf "$TMP_ROOT"' EXIT
 
-mkdir -p "$TMP_ROOT/attachments" "$TMP_ROOT/backups"
+mkdir -p "$TMP_ROOT/attachments" "$TMP_ROOT/backups" "$TMP_ROOT/task-artifacts/ab"
 sqlite3 "$TMP_ROOT/pack.db" 'CREATE TABLE smoke(id INTEGER PRIMARY KEY, value TEXT); INSERT INTO smoke(value) VALUES ("ok");'
 printf 'attachment smoke test\n' > "$TMP_ROOT/attachments/sha256-smoke.txt"
+printf 'task artifact smoke test\n' > "$TMP_ROOT/task-artifacts/ab/abcdef0123456789"
 
 PACK_HUB_DIR="$TMP_ROOT" PACK_BACKUP_DIR="$TMP_ROOT/backups" "$SCRIPT_DIR/backup-db.sh"
 PACK_HUB_DIR="$TMP_ROOT" PACK_BACKUP_DIR="$TMP_ROOT/backups" "$SCRIPT_DIR/verify-backup.sh"
@@ -23,6 +24,7 @@ manifest="$TMP_ROOT/backups/manifest-$stamp.sha256"
 [ -f "$manifest" ]
 sqlite3 "$latest" 'SELECT value FROM smoke;' | grep -qx 'ok'
 tar -tzf "$archive" | grep -q 'attachments/sha256-smoke.txt'
+tar -tzf "$archive" | grep -q 'task-artifacts/ab/abcdef0123456789'
 if grep -Fq "$TMP_ROOT" "$manifest"; then
   echo "manifest must use relative paths" >&2
   exit 1

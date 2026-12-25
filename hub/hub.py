@@ -70,6 +70,10 @@ ATTACH_DIR = os.path.join(BASE, "attachments")
 ATTACH_MAX_BYTES = 10 * 1024 * 1024
 ATTACH_ROOM_QUOTA = 500 * 1024 * 1024
 ATTACH_MIME_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif"}
+TASK_ARTIFACT_DIR = os.path.join(BASE, "task-artifacts")
+TASK_ARTIFACT_MAX_BYTES = 25 * 1024 * 1024
+TASK_ARTIFACT_ROOM_QUOTA = ATTACH_ROOM_QUOTA
+TASK_ARTIFACT_MIME_RE = re.compile(r"^[A-Za-z0-9!#$&^_.+-]{1,64}/[A-Za-z0-9!#$&^_.+-]{1,64}$")
 LEASE_SECONDS = int(os.environ.get("PACK_LEASE_SECONDS", "1800"))
 MAX_ATTEMPTS = 3
 TRANSFER_CAP = 3  # 规格 §4.8/§4.7：同一任务转交链（接力）上限，含转交在内
@@ -202,6 +206,24 @@ CREATE TABLE IF NOT EXISTS attachments(
   message_id INTEGER, created_at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_attach_msg ON attachments(message_id);
 CREATE INDEX IF NOT EXISTS idx_attach_room ON attachments(room_id, id);
+CREATE TABLE IF NOT EXISTS task_artifacts(
+  id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL, room_id INTEGER NOT NULL,
+  run_id INTEGER NOT NULL, fence INTEGER NOT NULL, revision INTEGER NOT NULL,
+  name TEXT NOT NULL, sha256 TEXT NOT NULL, mime TEXT NOT NULL,
+  size INTEGER NOT NULL, uploader_id INTEGER NOT NULL,
+  idempotency_key TEXT NOT NULL, supersedes_id INTEGER, created_at REAL NOT NULL,
+  UNIQUE(task_id, name, revision),
+  UNIQUE(uploader_id, task_id, run_id, idempotency_key));
+CREATE INDEX IF NOT EXISTS idx_task_artifacts_task_revision
+  ON task_artifacts(task_id, name, revision);
+CREATE INDEX IF NOT EXISTS idx_task_artifacts_room_hash
+  ON task_artifacts(room_id, sha256);
+CREATE TRIGGER IF NOT EXISTS task_artifacts_immutable_update
+BEFORE UPDATE ON task_artifacts
+BEGIN SELECT RAISE(ABORT, 'task artifacts are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS task_artifacts_immutable_delete
+BEFORE DELETE ON task_artifacts
+BEGIN SELECT RAISE(ABORT, 'task artifacts are immutable'); END;
 CREATE TABLE IF NOT EXISTS pair_codes(
   id INTEGER PRIMARY KEY, code_hash TEXT UNIQUE NOT NULL,
   member_name TEXT NOT NULL, provider TEXT NOT NULL DEFAULT '',
@@ -332,6 +354,61 @@ def _close_run(conn, task_id, outcome, actor, detail=""):
           f"task {task_id} run {row['id']} fence={row['fence']} outcome={outcome}"
           + (f" {detail}" if detail else ""))
     return row
+
+
+def _task_artifact_path(sha256: str) -> str:
+    if not isinstance(sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", sha256):
+        raise ValueError("invalid task artifact hash")
+    return os.path.join(TASK_ARTIFACT_DIR, sha256[:2], sha256)
+
+
+def _task_artifact_name(filename: str) -> str:
+    if not isinstance(filename, str) or not filename.strip():
+        raise ValueError("filename is required")
+    name = filename.replace("\\", "/").split("/")[-1]
+    name = "".join("_" if ord(ch) < 32 or ord(ch) == 127 else ch for ch in name)
+    name = name.strip()[:255]
+    if name in ("", ".", ".."):
+        raise ValueError("filename is invalid")
+    return name
+
+
+def _ensure_task_artifact_blob(data: bytes, sha256: str) -> str:
+    path = _task_artifact_path(sha256)
+    if os.path.islink(TASK_ARTIFACT_DIR):
+        raise ValueError("task artifact storage root must not be a symlink")
+    os.makedirs(TASK_ARTIFACT_DIR, mode=0o700, exist_ok=True)
+    os.chmod(TASK_ARTIFACT_DIR, 0o700)
+    parent = os.path.dirname(path)
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    if os.path.islink(parent):
+        raise ValueError("task artifact shard directory must not be a symlink")
+    os.chmod(parent, 0o700)
+    valid_existing = False
+    if os.path.lexists(path) and not os.path.islink(path) and os.path.isfile(path):
+        with open(path, "rb") as stream:
+            existing = stream.read(TASK_ARTIFACT_MAX_BYTES + 1)
+        valid_existing = (len(existing) == len(data)
+                          and hashlib.sha256(existing).hexdigest() == sha256)
+    if valid_existing:
+        os.chmod(path, 0o600)
+    else:
+        _write_attachment_atomic(path, data)
+    return path
+
+
+def _read_task_artifact_blob(sha256: str, size: int) -> bytes:
+    path = _task_artifact_path(sha256)
+    parent = os.path.dirname(path)
+    if (os.path.islink(TASK_ARTIFACT_DIR) or os.path.islink(parent)
+            or os.path.islink(path) or not os.path.isfile(path)):
+        raise ValueError("task artifact file missing or unsafe")
+    with open(path, "rb") as stream:
+        data = stream.read(TASK_ARTIFACT_MAX_BYTES + 1)
+    if (len(data) != size or len(data) > TASK_ARTIFACT_MAX_BYTES
+            or hashlib.sha256(data).hexdigest() != sha256):
+        raise ValueError("task artifact integrity check failed")
+    return data
 
 
 # ---------------- 批准规则库（SPEC 附录 G.1 第 1 条） ----------------
@@ -1506,7 +1583,8 @@ def sweeper():
 ENVELOPE_VERDICTS = ("done", "partial", "failed")
 ENVELOPE_KEYS = ("verdict", "summary", "artifacts", "self_check",
                  "known_issues", "followups")
-ARTIFACT_KEYS = ("kind", "path", "url", "sha256", "note", "change")
+ARTIFACT_KEYS = ("kind", "path", "url", "sha256", "note", "change",
+                 "artifact_id", "run_id", "fence", "revision")
 ARTIFACT_CHANGES = ("created", "updated", "deleted")
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 ENVELOPE_MAX_CHARS = 16384
@@ -1566,8 +1644,22 @@ def _validate_envelope(raw):
                     problems.append(f"{p}.{f}: must be a string up to 2048 chars")
                 else:
                     has_ref = True
+        artifact_id = a.get("artifact_id")
+        if artifact_id is not None:
+            if not isinstance(artifact_id, int) or isinstance(artifact_id, bool) or artifact_id < 1:
+                problems.append(f"{p}.artifact_id: must be a positive integer")
+            else:
+                has_ref = True
+            for field in ("run_id", "fence", "revision"):
+                value = a.get(field)
+                if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+                    problems.append(f"{p}.{field}: required positive integer with artifact_id")
+            if not isinstance(a.get("sha256"), str) or not SHA256_RE.match(a.get("sha256", "")):
+                problems.append(f"{p}.sha256: required 64 hex chars with artifact_id")
+        elif any(field in a for field in ("run_id", "fence", "revision")):
+            problems.append(f"{p}: run_id/fence/revision require artifact_id")
         if not has_ref:
-            problems.append(f"{p}: needs at least one of path/url (reference only)")
+            problems.append(f"{p}: needs path/url or artifact_id (reference only)")
         sha = a.get("sha256")
         if sha is not None and (not isinstance(sha, str) or not SHA256_RE.match(sha)):
             problems.append(f"{p}.sha256: must be 64 hex chars")
@@ -1611,6 +1703,40 @@ def _validate_envelope(raw):
     env["known_issues"] = raw.get("known_issues", [])
     env["followups"] = raw.get("followups", [])
     return env, []
+
+
+def _validate_task_artifact_bindings(conn, task_id, room_id, member_id,
+                                     claim_token, artifacts):
+    refs = [(i, item) for i, item in enumerate(artifacts)
+            if isinstance(item, dict) and item.get("artifact_id") is not None]
+    if not refs:
+        return []
+    active = conn.execute(
+        "SELECT id, fence FROM runs WHERE task_id=? AND member_id=? "
+        "AND claim_token=? AND status='running' ORDER BY fence DESC LIMIT 1",
+        (task_id, member_id, claim_token)).fetchone()
+    if not active:
+        return ["artifacts: artifact_id references require the current running run"]
+    problems = []
+    seen = set()
+    for i, ref in refs:
+        aid = ref.get("artifact_id")
+        if aid in seen:
+            problems.append(f"artifacts[{i}].artifact_id: duplicate reference")
+            continue
+        seen.add(aid)
+        row = conn.execute("SELECT * FROM task_artifacts WHERE id=?", (aid,)).fetchone()
+        if not row:
+            problems.append(f"artifacts[{i}].artifact_id: unknown reference")
+            continue
+        if (row["task_id"] != task_id or row["room_id"] != room_id
+                or row["uploader_id"] != member_id or row["run_id"] != active["id"]
+                or row["fence"] != active["fence"] or row["fence"] != ref.get("fence")
+                or row["revision"] != ref.get("revision")
+                or row["sha256"] != (ref.get("sha256") or "").lower()
+                or row["run_id"] != ref.get("run_id")):
+            problems.append(f"artifacts[{i}].artifact_id: stale or mismatched run binding")
+    return problems
 
 
 # ---------------- 外部成员接入（staging51 / EXTERNAL-AGENT Phase A） ----------------
@@ -4107,6 +4233,10 @@ def build_server():
             stored = result
             if envelope is not None:
                 env, problems = _validate_envelope(envelope)
+                if not problems:
+                    problems.extend(_validate_task_artifact_bindings(
+                        conn, task_id, t0["room_id"], me["id"], claim_token,
+                        env["artifacts"]))
                 if problems:
                     conn.close()
                     raise ValueError(json.dumps(
@@ -5760,6 +5890,154 @@ def build_server():
                     "member_id": mid, "token": tok, "room": resp_room_name})
             finally:
                 conn.close()
+
+    @mcp.tool
+    def task_artifact_put(task_id: int, claim_token: str, run_id: int, fence: int,
+                          filename: str, data_base64: str,
+                          idempotency_key: str, mime: str = "application/octet-stream") -> dict:
+        """Store a generic file for the current task run; bytes are hash-addressed locally."""
+        me = authenticate()
+        require(me)
+        if _is_external(me):
+            raise ValueError("forbidden: generic task artifacts are not enabled for external members")
+        if (not isinstance(task_id, int) or isinstance(task_id, bool) or task_id < 1
+                or not isinstance(run_id, int) or isinstance(run_id, bool) or run_id < 1
+                or not isinstance(fence, int) or isinstance(fence, bool) or fence < 1):
+            raise ValueError("task_id, run_id, and fence must be positive integers")
+        if not isinstance(idempotency_key, str) or not re.fullmatch(
+                r"[A-Za-z0-9._:-]{1,128}", idempotency_key):
+            raise ValueError("idempotency_key must be 1-128 safe ASCII characters")
+        if not isinstance(mime, str) or not TASK_ARTIFACT_MIME_RE.fullmatch(mime):
+            raise ValueError("mime must be a valid type/subtype")
+        mime = mime.lower()
+        name = _task_artifact_name(filename)
+        if not isinstance(data_base64, str):
+            raise ValueError("data_base64 must be a string")
+        if len(data_base64) > (TASK_ARTIFACT_MAX_BYTES * 4 // 3) + 1024:
+            raise ValueError("task artifact too large")
+        try:
+            data = base64.b64decode(data_base64, validate=True)
+        except Exception:
+            raise ValueError("invalid base64")
+        if not data:
+            raise ValueError("empty task artifact")
+        if len(data) > TASK_ARTIFACT_MAX_BYTES:
+            raise ValueError("task artifact too large")
+        sha = hashlib.sha256(data).hexdigest()
+        conn = db()
+        try:
+            with _lock:
+                conn.execute("BEGIN IMMEDIATE")
+                task = _holder(conn, me, task_id, claim_token)
+                active = conn.execute(
+                    "SELECT id, fence FROM runs WHERE id=? AND task_id=? AND member_id=? "
+                    "AND claim_token=? AND status='running'",
+                    (run_id, task_id, me["id"], claim_token)).fetchone()
+                if not active or active["fence"] != fence:
+                    raise ValueError("stale or inactive run reference")
+                prior_key = conn.execute(
+                    "SELECT * FROM task_artifacts WHERE uploader_id=? AND task_id=? "
+                    "AND run_id=? AND idempotency_key=?",
+                    (me["id"], task_id, run_id, idempotency_key)).fetchone()
+                if prior_key:
+                    if (prior_key["sha256"] != sha or prior_key["name"] != name
+                            or prior_key["mime"] != mime or prior_key["size"] != len(data)):
+                        raise ValueError("idempotency_key conflicts with prior artifact upload")
+                    _ensure_task_artifact_blob(data, sha)
+                    conn.commit()
+                    return {"artifact_id": prior_key["id"], "task_id": task_id,
+                            "run_id": run_id, "fence": fence,
+                            "revision": prior_key["revision"],
+                            "supersedes_id": prior_key["supersedes_id"],
+                            "sha256": sha, "size": len(data), "mime": mime,
+                            "filename": name, "deduplicated": True}
+                room_has_hash = conn.execute(
+                    "SELECT 1 FROM task_artifacts WHERE room_id=? AND sha256=? LIMIT 1",
+                    (task["room_id"], sha)).fetchone()
+                if not room_has_hash:
+                    used = conn.execute(
+                        "SELECT COALESCE(SUM(size),0) FROM "
+                        "(SELECT sha256, MAX(size) AS size FROM task_artifacts "
+                        "WHERE room_id=? GROUP BY sha256)", (task["room_id"],)).fetchone()[0]
+                    if used + len(data) > TASK_ARTIFACT_ROOM_QUOTA:
+                        raise ValueError("task artifact room quota exceeded")
+                _ensure_task_artifact_blob(data, sha)
+                previous = conn.execute(
+                    "SELECT id, revision FROM task_artifacts WHERE task_id=? AND name=? "
+                    "ORDER BY revision DESC LIMIT 1", (task_id, name)).fetchone()
+                revision = (previous["revision"] + 1) if previous else 1
+                supersedes_id = previous["id"] if previous else None
+                now = time.time()
+                cur = conn.execute(
+                    "INSERT INTO task_artifacts(task_id,room_id,run_id,fence,revision,name,"
+                    "sha256,mime,size,uploader_id,idempotency_key,supersedes_id,created_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (task_id, task["room_id"], run_id, fence, revision, name, sha, mime,
+                     len(data), me["id"], idempotency_key, supersedes_id, now))
+                artifact_id = cur.lastrowid
+                audit(conn, me["name"], "task_artifact_put",
+                      f"task {task_id} artifact {artifact_id} fence={fence} size={len(data)}")
+                conn.commit()
+                return {"artifact_id": artifact_id, "task_id": task_id,
+                        "run_id": run_id, "fence": fence, "revision": revision,
+                        "supersedes_id": supersedes_id, "sha256": sha,
+                        "size": len(data), "mime": mime, "filename": name}
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    @mcp.tool
+    def task_artifact_list(task_id: int) -> dict:
+        """List immutable metadata and versions for one task; never returns file bodies."""
+        me = authenticate()
+        require(me)
+        if _is_external(me):
+            raise ValueError("forbidden: generic task artifacts are not enabled for external members")
+        conn = db()
+        try:
+            task = conn.execute("SELECT id FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if not task:
+                raise ValueError(f"no such task: {task_id}")
+            rows = conn.execute(
+                "SELECT id,run_id,fence,revision,name,sha256,mime,size,uploader_id,"
+                "supersedes_id,created_at FROM task_artifacts WHERE task_id=? "
+                "ORDER BY name ASC, revision ASC", (task_id,)).fetchall()
+            return {"task_id": task_id, "artifacts": [dict(row) for row in rows]}
+        finally:
+            conn.close()
+
+    @mcp.tool
+    def task_artifact_get(artifact_id: int) -> dict:
+        """Read one task artifact after verifying its content hash and length."""
+        me = authenticate()
+        require(me)
+        if _is_external(me):
+            raise ValueError("forbidden: generic task artifacts are not enabled for external members")
+        conn = db()
+        try:
+            row = conn.execute("SELECT * FROM task_artifacts WHERE id=?",
+                               (artifact_id,)).fetchone()
+            if not row:
+                raise ValueError(f"no such task artifact: {artifact_id}")
+            try:
+                data = _read_task_artifact_blob(row["sha256"], row["size"])
+            except ValueError:
+                audit(conn, me["name"], "task_artifact_integrity_failure",
+                      f"artifact {artifact_id} hash/size/missing")
+                conn.commit()
+                raise
+            audit(conn, me["name"], "task_artifact_get", f"artifact {artifact_id}")
+            conn.commit()
+            return {"artifact_id": row["id"], "task_id": row["task_id"],
+                    "run_id": row["run_id"], "fence": row["fence"],
+                    "revision": row["revision"], "sha256": row["sha256"],
+                    "mime": row["mime"], "size": row["size"],
+                    "filename": row["name"],
+                    "data_base64": base64.b64encode(data).decode("ascii")}
+        finally:
+            conn.close()
 
     return mcp
 

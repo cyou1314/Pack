@@ -46,6 +46,7 @@ jobs:
           python hub/test_resolve_mention.py
           python hub/test_db_query_indexes.py
           python hub/test_task_lifecycle_guards.py
+          python hub/test_task_artifacts.py
           python hub/test_collaboration_policy.py
           python hub/test_collaboration_store.py
           python hub/test_collaboration_task_adapter.py

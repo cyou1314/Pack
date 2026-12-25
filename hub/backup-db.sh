@@ -1,5 +1,5 @@
 #!/bin/bash
-# Pack 在线备份：SQLite 快照 + content-addressed attachments + SHA-256 manifest。
+# Pack 在线备份：SQLite 快照 + content-addressed files + SHA-256 manifest。
 # 默认保留最近 14 套备份；通过 PACK_HUB_DIR / PACK_BACKUP_DIR 可覆盖路径。
 set -euo pipefail
 
@@ -14,9 +14,11 @@ fi
 KEEP=$((10#$KEEP))
 DB="$HUB/pack.db"
 ATTACH="$HUB/attachments"
+TASK_ARTIFACTS="$HUB/task-artifacts"
 LOG="$HUB/backup.log"
 
-mkdir -p "$DIR" "$ATTACH"
+mkdir -p "$DIR" "$ATTACH" "$TASK_ARTIFACTS"
+chmod 700 "$TASK_ARTIFACTS"
 [ -f "$DB" ] || { echo "backup failed: missing $DB" >&2; exit 1; }
 command -v sqlite3 >/dev/null 2>&1 || { echo "backup failed: sqlite3 not found" >&2; exit 1; }
 command -v tar >/dev/null 2>&1 || { echo "backup failed: tar not found" >&2; exit 1; }
@@ -49,8 +51,8 @@ live_check="$(sqlite3 "$DB" "PRAGMA integrity_check;" 2>/dev/null | head -1)"
 [ "$db_check" = "ok" ] || { echo "backup failed: snapshot integrity=$db_check" >&2; exit 1; }
 [ "$live_check" = "ok" ] || { echo "backup failed: live integrity=$live_check" >&2; exit 1; }
 
-# Attachments are content-addressed and written atomically by the Hub.
-tar -C "$HUB" -czf "$attachments_tmp" "$(basename "$ATTACH")"
+# Attachments and task artifacts are content-addressed and written atomically.
+tar -C "$HUB" -czf "$attachments_tmp" "$(basename "$ATTACH")" "$(basename "$TASK_ARTIFACTS")"
 
 mv "$db_tmp" "$db_out"
 mv "$attachments_tmp" "$attachments_out"
