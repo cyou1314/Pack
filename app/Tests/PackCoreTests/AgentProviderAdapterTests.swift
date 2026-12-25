@@ -108,7 +108,7 @@ final class AgentProviderAdapterTests: XCTestCase {
             "          \"failureCode\": None}",
             "path = os.path.join(directory, \"agent-execution-journal.json\")",
             "with open(path, \"w\", encoding=\"utf-8\") as stream:",
-            "    json.dump({\"schemaVersion\": 2, \"records\": [record], \"resultDigests\": {}}, stream)",
+            "    json.dump({\"schemaVersion\": 2, \"records\": [record], \"resultDigests\": []}, stream)",
             "    stream.flush()",
             "    os.fsync(stream.fileno())",
             "os.chmod(path, 0o600)",
@@ -145,6 +145,7 @@ final class AgentProviderAdapterTests: XCTestCase {
           "id": "resp_fixture_1",
           "status": "completed",
           "model": "test-openai-model",
+          "service_tier": "default",
           "output": [
             {
               "type": "message",
@@ -198,6 +199,7 @@ final class AgentProviderAdapterTests: XCTestCase {
           "id": "interaction_fixture_1",
           "status": "completed",
           "model": "gemini-test-model",
+          "service_tier": "standard",
           "steps": [
             {"type": "thought", "summary": [{"type": "text", "text": "not surfaced"}]},
             {"type": "model_output", "content": [
